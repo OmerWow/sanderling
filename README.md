@@ -105,7 +105,7 @@ No extension is included. [You add the ones you want](docs/guide.md#extensions),
 | ✅ | Windows 10 and 11 | Where we test the most |
 | 🧪 | macOS | macOS 12 or later, on Apple silicon |
 | 🧪 | Linux | Packages for Ubuntu, Debian and Fedora |
-| 🧪 | Installer and automatic updates | The installer is for Windows. Updates start soon after this release, and every one is signed |
+| 🧪 | Installer and automatic updates | The installer is for Windows, and copies from it update themselves. Every update is signed |
 
 ## Install
 
@@ -130,7 +130,7 @@ The Windows program is not signed, so Windows may say that it does not recognise
 - Some sites notice the ad blocker. Ads in YouTube videos are skipped, but YouTube then holds the video back, often for 5 to 15 seconds.
 - Our JavaScript engine is slower than Firefox's on heavy pages. Large news sites take longer to load, and big 3D games run at fewer frames a second, take longer to start and can need more than 4 GB of memory.
 - On Windows, pages run in a sandbox, but drawing and video still happen outside of it. On macOS and Linux there is no sandbox yet, so a malicious page that finds a bug could reach your files.
-- A tab can keep more than 2 GB of memory after several YouTube videos. Closing the browser gives it back.
+- Several YouTube videos in a row can take about 3 GB of memory while they play.
 
 ## How it is built
 
