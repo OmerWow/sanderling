@@ -8,12 +8,13 @@
 //! The window is what the pinned register says, and only what is read or written through that value itself is a register at a known place. What goes through
 //! an address that is made from it may be any register, as may what a call does. Nothing else in memory is one.
 
-use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::types::{F64, I64, I64X2};
 use cranelift_codegen::ir::{Block, BlockArg, Function, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, Type, Value};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 /// Registers by their number among those that the function reads.
 type Set = Vec<u64>;
@@ -60,24 +61,26 @@ struct Part {
     known: Set,
 }
 
-/// Gives the values of registers to where ways come together.
-pub fn carry(func: &mut Function) {
+/// Gives the values of registers to where ways come together. `counts` are registers that have a [`Fact::Count`](crate::facts::Fact::Count) where a block
+/// starts, by their place; gives the parameters that have those. `reads` are calls that write to no register.
+pub fn carry(func: &mut Function, counts: &HashMap<Block, Rc<[i32]>>, reads: &HashSet<Inst>) -> HashSet<Value> {
     /// The most work to do for a function: blocks times registers.
     const MOST: usize = 1 << 22;
     let cfg = ControlFlowGraph::with_function(func);
-    let Some(entry) = func.layout.entry_block() else { return };
+    let Some(entry) = func.layout.entry_block() else { return HashSet::default() };
     let order = order(&cfg, entry);
     drop_others(func, &order);
     let window = Window::new(func, &order);
     if window.slots.is_empty() || window.places.len() * order.len() > MOST {
-        return;
+        return HashSet::default();
     }
-    let mut parts = window.parts(&cfg, &order);
+    let mut parts = window.parts(&cfg, &order, reads);
     window.want(&mut parts);
     window.know(&mut parts);
     if parts.iter().any(|part| part.before.len() > 1 && part.known.iter().any(|&word| word != 0)) {
-        window.give(&parts);
+        return window.give(&parts, counts, reads);
     }
+    HashSet::default()
 }
 
 /// Takes away the blocks that control never gets to: they would have to give what the others do.
@@ -94,7 +97,7 @@ fn drop_others(func: &mut Function, order: &[Block]) {
 
 /// The blocks that control gets to, each after those before it but for loops.
 pub fn order(cfg: &ControlFlowGraph, entry: Block) -> Vec<Block> {
-    let mut seen = HashSet::from([entry]);
+    let mut seen = HashSet::from_iter([entry]);
     let mut stack = vec![(entry, cfg.succ_iter(entry))];
     let mut done = Vec::new();
     while let Some((block, next)) = stack.last_mut() {
@@ -111,12 +114,21 @@ pub fn order(cfg: &ControlFlowGraph, entry: Block) -> Vec<Block> {
     done
 }
 
+/// What a value has to do with the window.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Near {
+    #[default]
+    Nothing,
+    /// It is its address.
+    Is,
+    /// It is made from that.
+    From,
+}
+
 pub struct Window<'f> {
     pub func: &'f mut Function,
-    /// The values that are the window's address.
-    is: HashSet<Value>,
-    /// Those that are made from it.
-    near: HashSet<Value>,
+    /// By the number of a value whether it is the window's address, or made from that.
+    near: Vec<Near>,
     /// The registers that are read, by where they are in the window, and the other way round.
     slots: HashMap<i32, usize>,
     places: Vec<i32>,
@@ -126,18 +138,21 @@ pub struct Window<'f> {
 
 impl<'f> Window<'f> {
     pub fn new(func: &'f mut Function, order: &[Block]) -> Self {
-        let mut window = Self { func, is: HashSet::new(), near: HashSet::new(), slots: HashMap::new(), places: Vec::new(), numbers: Vec::new() };
+        let near = vec![Near::Nothing; func.dfg.num_values()];
+        let mut window = Self { func, near, slots: HashMap::default(), places: Vec::new(), numbers: Vec::new() };
         for &block in order {
             for inst in window.func.layout.block_insts(block) {
                 let dfg = &window.func.dfg;
                 let data = dfg.insts[inst];
                 if data.opcode() == Opcode::GetPinnedReg {
-                    window.is.insert(dfg.first_result(inst));
+                    window.near[dfg.first_result(inst).as_u32() as usize] = Near::Is;
                 } else if !data.opcode().can_load()
                     && !data.opcode().is_call()
-                    && dfg.inst_args(inst).iter().map(|&v| dfg.resolve_aliases(v)).any(|v| window.is.contains(&v) || window.near.contains(&v))
+                    && dfg.inst_args(inst).iter().map(|&v| dfg.resolve_aliases(v)).any(|v| window.near[v.as_u32() as usize] != Near::Nothing)
                 {
-                    window.near.extend(dfg.inst_results(inst));
+                    for &v in dfg.inst_results(inst) {
+                        window.near[v.as_u32() as usize] = Near::From;
+                    }
                 }
             }
         }
@@ -167,8 +182,12 @@ impl<'f> Window<'f> {
 
     /// Whether `v` is an address in the window, or its own.
     pub fn is_near(&self, v: Value) -> bool {
-        let v = self.func.dfg.resolve_aliases(v);
-        self.is.contains(&v) || self.near.contains(&v)
+        self.nearness(self.func.dfg.resolve_aliases(v)) != Near::Nothing
+    }
+
+    fn nearness(&self, v: Value) -> Near {
+        // Those made since are not asked for.
+        self.near.get(v.as_u32() as usize).copied().unwrap_or_default()
     }
 
     pub fn does(&self, inst: Inst) -> Does {
@@ -176,11 +195,10 @@ impl<'f> Window<'f> {
         match dfg.insts[inst] {
             InstructionData::Store { opcode, args: [v, base], offset, .. } => {
                 let base = dfg.resolve_aliases(base);
-                if self.near.contains(&base) {
-                    return Does::Runs;
-                }
-                if !self.is.contains(&base) {
-                    return Does::Nothing;
+                match self.nearness(base) {
+                    Near::From => return Does::Runs,
+                    Near::Nothing => return Does::Nothing,
+                    Near::Is => {}
                 }
                 let v = dfg.resolve_aliases(v);
                 match dfg.value_type(v) {
@@ -196,7 +214,7 @@ impl<'f> Window<'f> {
                     _ => Does::Runs,
                 }
             }
-            InstructionData::Load { opcode: Opcode::Load, arg, offset, .. } if self.is.contains(&dfg.resolve_aliases(arg)) => match dfg.value_type(dfg.first_result(inst)) {
+            InstructionData::Load { opcode: Opcode::Load, arg, offset, .. } if self.nearness(dfg.resolve_aliases(arg)) == Near::Is => match dfg.value_type(dfg.first_result(inst)) {
                 ty @ (I64 | F64) => Does::Reads(offset.into(), ty),
                 _ => Does::Nothing,
             },
@@ -230,8 +248,15 @@ impl<'f> Window<'f> {
         copied
     }
 
-    fn parts(&self, cfg: &ControlFlowGraph, order: &[Block]) -> Vec<Part> {
+    fn parts(&self, cfg: &ControlFlowGraph, order: &[Block], reads: &HashSet<Inst>) -> Vec<Part> {
         let copied = self.copied(order);
+        // The words that are taken as numbers.
+        let dfg = &self.func.dfg;
+        let taken = order.iter().flat_map(|&block| self.func.layout.block_insts(block)).filter_map(|inst| match dfg.insts[inst] {
+            InstructionData::LoadNoOffset { opcode: Opcode::Bitcast, arg, .. } if dfg.value_type(arg) == I64 => Some(dfg.resolve_aliases(arg)),
+            _ => None,
+        });
+        let numbers: HashSet<Value> = taken.collect();
         let number: HashMap<Block, usize> = order.iter().copied().zip(0..).collect();
         let none = vec![0; self.places.len().div_ceil(64)];
         let all = vec![u64::MAX; none.len()];
@@ -252,8 +277,14 @@ impl<'f> Window<'f> {
                         add(&mut part.wants, r);
                         if ty == F64 {
                             add(&mut part.floats, r);
-                        } else if !copied.contains(&self.func.dfg.first_result(inst)) {
-                            add(&mut part.words, r);
+                        } else {
+                            let word = self.func.dfg.first_result(inst);
+                            if numbers.contains(&word) {
+                                add(&mut part.floats, r);
+                            }
+                            if !copied.contains(&word) {
+                                add(&mut part.words, r);
+                            }
                         }
                     }
                     add(&mut part.leaves, r);
@@ -269,6 +300,7 @@ impl<'f> Window<'f> {
                         there(at + 8, None);
                     }
                     Does::Reads(at, ty) => there(at, Some(ty)),
+                    Does::Runs if reads.contains(&inst) => {}
                     Does::Runs => {
                         part.leaves.fill(0);
                         part.keeps.fill(0);
@@ -344,14 +376,21 @@ impl<'f> Window<'f> {
     }
 
     /// Goes through all blocks with what is known then, and gives the rest on the ways to them.
-    fn give(self, parts: &[Part]) {
+    fn give(self, parts: &[Part], counts: &HashMap<Block, Rc<[i32]>>, reads: &HashSet<Inst>) -> HashSet<Value> {
+        let mut found = HashSet::default();
         let mut params: Vec<HashMap<usize, Value>> = Vec::with_capacity(parts.len());
         let mut window = self;
         for part in parts {
-            let mut here = HashMap::new();
+            let mut here = HashMap::default();
             if part.before.len() > 1 {
                 for r in (0..window.places.len()).filter(|&r| has(&part.known, r)) {
-                    here.insert(r, window.func.dfg.append_block_param(part.block, if has(&window.numbers, r) && (has(&part.floats, r) || !has(&part.words, r)) { F64 } else { I64 }));
+                    let count = counts.get(&part.block).is_some_and(|all| all.contains(&window.places[r]));
+                    let number = has(&part.floats, r) && count || has(&window.numbers, r) && (has(&part.floats, r) || !has(&part.words, r));
+                    let param = window.func.dfg.append_block_param(part.block, if number { F64 } else { I64 });
+                    here.insert(r, param);
+                    if number && count {
+                        found.insert(param);
+                    }
                 }
             }
             params.push(here);
@@ -363,16 +402,17 @@ impl<'f> Window<'f> {
                 [from] if from < i => ends[from].iter().filter(|&(&r, _)| has(&part.known, r)).map(|(&r, &v)| (r, v)).collect(),
                 _ => params[i].clone(),
             };
-            window.go(part.block, &mut now);
+            window.go(part.block, &mut now, reads);
             ends.push(now);
         }
         for (i, part) in parts.iter().enumerate() {
             window.pass(part, &ends[i], parts, &params);
         }
+        found
     }
 
     /// Goes through `block` with the values that are known.
-    fn go(&mut self, block: Block, now: &mut HashMap<usize, Value>) {
+    fn go(&mut self, block: Block, now: &mut HashMap<usize, Value>, reads: &HashSet<Inst>) {
         let mut next = self.func.layout.first_inst(block);
         while let Some(inst) = next {
             next = self.func.layout.next_inst(inst);
@@ -402,6 +442,7 @@ impl<'f> Window<'f> {
                         now.insert(r, read);
                     }
                 }
+                Does::Runs if reads.contains(&inst) => {}
                 Does::Runs => now.clear(),
             }
         }
@@ -458,20 +499,25 @@ impl<'f> Window<'f> {
         to.ins().load(ty, MemFlagsData::trusted(), window, at)
     }
 
-    /// Makes a block on way `n` of `last`, which goes to `to`, and gives the jump at its end.
+    /// See [`split`].
     pub fn between(&mut self, block: Block, last: Inst, n: usize, to: Block) -> Inst {
-        let between = self.func.dfg.make_block();
-        self.func.layout.insert_block_after(between, block);
-        if self.func.layout.is_cold(to) || self.func.layout.is_cold(block) {
-            self.func.layout.set_cold(between);
-        }
-        let dfg = &mut self.func.dfg;
-        let call = &mut dfg.insts[last].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[n];
-        let given: Vec<BlockArg> = call.args(&dfg.value_lists).collect();
-        call.clear(&mut dfg.value_lists);
-        call.set_block(between, &mut dfg.value_lists);
-        let mut at = FuncCursor::new(self.func).at_bottom(between);
-        at.use_srcloc(last);
-        at.ins().jump(to, &given)
+        split(self.func, block, last, n, to)
     }
+}
+
+/// Makes a block on way `n` of `last`, which goes to `to`, and gives the jump at its end.
+pub fn split(func: &mut Function, block: Block, last: Inst, n: usize, to: Block) -> Inst {
+    let between = func.dfg.make_block();
+    func.layout.insert_block_after(between, block);
+    if func.layout.is_cold(to) || func.layout.is_cold(block) {
+        func.layout.set_cold(between);
+    }
+    let dfg = &mut func.dfg;
+    let call = &mut dfg.insts[last].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[n];
+    let given: Vec<BlockArg> = call.args(&dfg.value_lists).collect();
+    call.clear(&mut dfg.value_lists);
+    call.set_block(between, &mut dfg.value_lists);
+    let mut at = FuncCursor::new(func).at_bottom(between);
+    at.use_srcloc(last);
+    at.ins().jump(to, &given)
 }

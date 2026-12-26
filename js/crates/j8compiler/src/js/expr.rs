@@ -1,7 +1,7 @@
 //! Expressions. `expr(e, d)` may write `d` at any point, so `d` must be a register `e` cannot read: a temporary of the
 //! caller's (or the completion register), never a variable's own register.
 
-use j8bytecode::{ArrayBoilerplate, Constant, LiteralValue, ObjectBoilerplate, Op, Runtime};
+use j8bytecode::{Amid, ArrayBoilerplate, Constant, LiteralValue, ObjectBoilerplate, Op, Runtime};
 use j8framework::Error;
 use oxc_ast::ast::{
     ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator, ChainElement,
@@ -755,6 +755,12 @@ impl<'a> Compiler<'a, '_> {
     }
 
     fn static_member(&mut self, m: &'a StaticMemberExpression<'a>, d: Reg) -> Result<(), Error> {
+        if m.property.name == "length"
+            && let Some(given) = self.given_by(&m.object)
+        {
+            self.op_n(Op::ArgumentsLength, d, Reg(0), given);
+            return Ok(());
+        }
         let obj = match self.in_register(&m.object).filter(|_| !m.optional) {
             Some(obj) => obj,
             None => {
@@ -770,6 +776,13 @@ impl<'a> Compiler<'a, '_> {
 
     fn computed_member(&mut self, m: &'a ComputedMemberExpression<'a>, d: Reg) -> Result<(), Error> {
         let mark = self.mark();
+        if let Some(given) = self.given_by(&m.object) {
+            let key = self.value(&m.expression)?;
+            self.at(m.expression.span().start);
+            self.op_n(Op::ArgumentsAt, d, key, given);
+            self.release_to(mark);
+            return Ok(());
+        }
         let obj = match self.in_register(&m.object).filter(|_| !m.optional && Self::cannot_assign(&m.expression)) {
             Some(obj) => obj,
             None => {
@@ -832,8 +845,58 @@ impl<'a> Compiler<'a, '_> {
         Ok(())
     }
 
+    /// How many registers there have to be for [`Self::lay_amid`], if that can do it: one of `elements` is spread, and there are not many.
+    pub(super) fn amid(elements: impl Iterator<Item = Element<'a>>) -> Option<u16> {
+        let (mut all, mut spreads) = (0, 0);
+        for e in elements {
+            match e {
+                Element::Value(_) => {}
+                Element::Spread(_) => spreads += 1,
+                Element::Hole => return None,
+            }
+            all += 1;
+        }
+        u16::try_from(all).ok().filter(|_| spreads == 1 && all <= Amid::MOST)
+    }
+
+    /// Evaluates `elements` into the registers from `base` on, and gives which of them is spread, as an [`Amid`].
+    pub(super) fn lay_amid(&mut self, elements: impl Iterator<Item = Element<'a>>, base: Reg) -> Result<u16, Error> {
+        let elements: Vec<Element<'a>> = elements.collect();
+        let at = elements.iter().position(|e| matches!(e, Element::Spread(_))).expect("one is spread");
+        // Else the others could change what it has.
+        let own = !elements[at + 1..].iter().all(|e| matches!(e, Element::Value(e) if self.is_inert(e)));
+        for (i, e) in (0..).zip(&elements) {
+            let (Element::Value(e) | Element::Spread(e)) = e else { continue };
+            self.expr(e, base.offset(i))?;
+            if own && usize::from(i) == at {
+                self.at_name(e.span().start);
+                self.runtime(Runtime::ListAmid, base.offset(i), Amid { count: 1, after: 0, own: false }.bits());
+            }
+        }
+        Ok(Amid { count: elements.len(), after: elements.len() - at - 1, own }.bits())
+    }
+
+    /// Whether evaluating `e` has no effect and nothing has one on it.
+    pub(super) fn is_inert(&self, e: &Expression<'a>) -> bool {
+        match e {
+            Expression::Identifier(id) => self.register_of(id.name.as_str(), id.span.start).is_some(),
+            Expression::NumericLiteral(_) | Expression::StringLiteral(_) | Expression::BooleanLiteral(_) | Expression::NullLiteral(_) | Expression::BigIntLiteral(_) => true,
+            _ => false,
+        }
+    }
+
     /// `arr = [...elements]`, stepping the iterators of the spread elements.
-    pub(super) fn spread_array(&mut self, elements: impl Iterator<Item = Element<'a>>, arr: Reg) -> Result<(), Error> {
+    pub(super) fn spread_array(&mut self, elements: impl Iterator<Item = Element<'a>> + Clone, arr: Reg) -> Result<(), Error> {
+        if let Some(count) = Self::amid(elements.clone()) {
+            let base = self.temps(count);
+            let name = elements.clone().find_map(|e| if let Element::Spread(e) = e { Some(e.span().start) } else { None });
+            let amid = self.lay_amid(elements, base)?;
+            self.at_name(name.unwrap_or(0));
+            self.runtime(Runtime::ListAmid, base, amid);
+            self.mov(arr, base);
+            self.release(base);
+            return Ok(());
+        }
         let index = self.temp();
         let v = self.temp();
         self.e().wide(Op::NewArrayEmpty, arr, 0);

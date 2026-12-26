@@ -7,18 +7,20 @@
 //! Each instruction has its common case here, and the interpreter runs the others, one at a time. That the operands of
 //! arithmetic are numbers is not tested first: any other value is, as a number, not a number, and so is what comes out.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I8, I16, I32, I64, I64X2};
-use cranelift_codegen::ir::{self, AbiParam, Block, BlockArg, InstBuilder, JumpTableData, MemFlagsData, SigRef, Signature, TrapCode, Type, Value};
+use cranelift_codegen::ir::{self, AbiParam, Block, BlockArg, InstBuilder, InstructionData, JumpTableData, MemFlagsData, Opcode, SigRef, Signature, TrapCode, Type, Value, ValueDef};
 use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use j8bytecode::{Arg, Constant, Context, Fmt, Insn, Op};
-use j8executor::{CacheLayout, CallLayout, Called, Direct, Gives, GlobalLayout, Helpers, Hint, Import, InContext, Machine, MachineCtx, MachineJob, Reaches, Shapes, Site, Source, What};
-use j8framework::{Asks, ElementKind, Image, Layout, Native, Places, Reads, Shared, ValueBits, ValueTag, Views, Walk};
+use j8bytecode::{Arg, Constant, Context, Fmt, Insn, Op, Runtime};
+use j8executor::{CacheLayout, CallLayout, Called, Direct, Gives, GlobalLayout, Helpers, Hint, Import, InContext, Machine, MachineCtx, MachineJob, Marked, Reaches, Shapes, Site, Source, What};
+use j8framework::{Asks, ElementKind, Image, Layout, Native, Places, Reads, ShapeMarks, Shared, ValueBits, ValueTag, Views, Walk};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
-use crate::facts::{Fact, Facts, Writes};
+use crate::facts::{COUNT_BITS, Fact, Facts, Writes};
 use crate::sink::Marks;
 
 /// The most instructions of a function: compiling takes longer than it may be worth.
@@ -37,10 +39,10 @@ const GLOBALS: usize = 8;
 const NO_VALUE: i64 = -1;
 
 /// The most prototypes to look at for a property.
-const ABOVE: u8 = 3;
+const ABOVE: u8 = CacheLayout::DEPTH as u8;
 
 /// 2^52 + 2^51: with it added, an integer of less than 51 bits is in the low bits of the number.
-const TO_INTEGER: f64 = 6_755_399_441_055_744.0;
+pub const TO_INTEGER: f64 = 6_755_399_441_055_744.0;
 
 /// What machine code of functions takes: the context, the number of the entry and the function's data. The window is in the pinned register.
 /// It returns whether to leave, and the function's result.
@@ -185,31 +187,34 @@ pub fn direct(func: &mut ir::Function, frontend: &mut FunctionBuilderContext, _:
         b.ins().iadd(before, from)
     };
     let before = b.ins().get_pinned_reg(I64);
-    let win = of_call(&mut b, Direct::WIN);
+    let win = b.ins().uload16(I64, trusted, call, offset(Direct::WIN));
     let window = register(&mut b, before, win);
     let word = b.ins().load(I64, trusted, window, 0);
     let known = of_call(&mut b, Direct::WORD);
     let same = b.ins().icmp(IntCC::Equal, word, known);
     need(&mut b, same, other);
-    let end = of_call(&mut b, Direct::END);
+    let wraps = b.ins().load(I8, trusted, call, offset(Direct::WRAPS_THIS));
+    let (this, fine) = (b.create_block(), b.create_block());
+    b.ins().brif(wraps, this, &[], fine, &[]);
+    b.switch_to_block(this);
+    let receiver = b.ins().load(I64, trusted, window, 8);
+    let kind = b.ins().ushr_imm_u(receiver, i64::from(ValueBits::TAG_SHIFT));
+    let is = b.ins().icmp_imm_s(IntCC::Equal, kind, tag(ValueTag::OBJECT).cast_signed());
+    b.ins().brif(is, fine, &[], other, &[]);
+    b.switch_to_block(fine);
+    let end = b.ins().uload32(trusted, call, offset(Direct::END));
     let top = register(&mut b, before, end);
     let next = has_room(&mut b, ctx, top, other);
-    let of_caller = b.ins().load(I64X2, trusted, call, offset(Direct::CALLER));
-    open_frame(&mut b, ctx, next, top, of_caller, |b, field| match field {
-        Field::Loaded => of_call(b, Direct::CODE),
-        Field::Base => of_call(b, Direct::WIN),
-        Field::Top => of_call(b, Direct::END),
-        Field::Ret => of_call(b, Direct::RET),
-        Field::Header => b.ins().load(I64X2, trusted, call, offset(Direct::HEADER)),
-        Field::Func => of_call(b, Direct::FUNC),
-    });
+    // The rest of the frame is only written if somebody wants to know.
+    b.ins().store(trusted, call, next, offset(CallLayout::NOTE));
+    b.ins().store(trusted, next, ctx, offset(MachineCtx::FRAME));
     b.ins().set_pinned_reg(window);
     let known = b.ins().load(I64X2, trusted, call, offset(Direct::KNOWN));
     b.ins().store(trusted, known, ctx, offset(MachineCtx::KNOWN));
     let [enter, data] = [Direct::ENTER, Direct::DATA].map(|at| of_call(&mut b, at));
     let entry = b.import_signature(self::entry());
-    let called = b.ins().iconst(I32, i64::from(Machine::CALLED));
-    b.ins().return_call_indirect(entry, enter, &[ctx, called, data]);
+    let number = b.ins().load(I32, trusted, call, offset(Direct::NUMBER));
+    b.ins().return_call_indirect(entry, enter, &[ctx, number, data]);
     // Apart from this, so that what it calls does not need registers saved here.
     b.switch_to_block(other);
     let to = b.ins().load(I64, trusted, ctx, offset(MachineCtx::DIRECT_FAR));
@@ -228,7 +233,7 @@ pub fn direct_far(func: &mut ir::Function, frontend: &mut FunctionBuilderContext
     b.append_block_params_for_function_params(first);
     b.switch_to_block(first);
     let &[ctx, call] = b.block_params(first) else { unreachable!("its two parameters") };
-    let others = b.ins().load(I32, trusted, call, offset(Direct::OTHERS));
+    let others = b.ins().load(I16, trusted, call, offset(Direct::OTHERS));
     let few = b.ins().icmp_imm_u(IntCC::UnsignedLessThan, others, i64::from(Direct::MANY));
     let (look, rest) = (b.create_block(), b.create_block());
     b.ins().brif(few, look, &[], rest, &[]);
@@ -239,14 +244,202 @@ pub fn direct_far(func: &mut ir::Function, frontend: &mut FunctionBuilderContext
     careful.params.extend(CAREFUL.map(AbiParam::new));
     let kind = b.import_signature(careful);
     let through = b.ins().load(I64, trusted, ctx, offset(MachineCtx::CAREFUL));
-    let win = b.ins().uload32(trusted, call, offset(Direct::WIN));
+    let win = b.ins().uload16(I64, trusted, call, offset(Direct::WIN));
     b.ins().call_indirect(kind, through, &[to, ctx, win, call]);
     b.ins().jump(rest, &[]);
     b.switch_to_block(rest);
-    let [pc, win, argc, ret] = [Direct::PC, Direct::WIN, Direct::ARGC, Direct::RET].map(|at| b.ins().load(I32, trusted, call, offset(at)));
-    let to = b.ins().load(I64, trusted, ctx, offset(MachineCtx::CALL));
+    let construct = b.ins().load(I8, trusted, call, offset(Direct::CONSTRUCT));
+    let (makes, ready) = (b.create_block(), b.create_block());
+    let to = b.append_block_param(ready, I64);
+    let calls = b.ins().load(I64, trusted, ctx, offset(MachineCtx::CALL));
+    b.ins().brif(construct, makes, &[], ready, &[BlockArg::Value(calls)]);
+    // The object that the caller made is not for this one.
+    b.switch_to_block(makes);
+    let window = b.ins().get_pinned_reg(I64);
+    let win = b.ins().uload16(I64, trusted, call, offset(Direct::WIN));
+    let from = b.ins().ishl_imm_u(win, 3);
+    let window = b.ins().iadd(window, from);
+    let argc = b.ins().uload16(I64, trusted, call, offset(Direct::ARGC));
+    let from = b.ins().ishl_imm_u(argc, 3);
+    let from = b.ins().iadd(window, from);
+    let word = b.ins().load(I64, trusted, from, 16);
+    b.ins().store(trusted, word, window, 8);
+    let constructs = b.ins().load(I64, trusted, ctx, offset(MachineCtx::CONSTRUCT));
+    b.ins().jump(ready, &[BlockArg::Value(constructs)]);
+    b.switch_to_block(ready);
+    let pc = b.ins().load(I32, trusted, call, offset(Direct::PC));
+    let [win, argc, ret] = [Direct::WIN, Direct::ARGC, Direct::RET].map(|at| b.ins().uload16(I32, trusted, call, offset(at)));
     let kind = b.import_signature(caller());
     b.ins().return_call_indirect(kind, to, &[ctx, pc, win, argc, ret]);
+    b.seal_all_blocks();
+    b.finalize(target);
+}
+
+/// What `Launcher::append` is: it puts a value at the end of an array that has room for it and is like any other. Given the context, the registers of the value and of
+/// the array as [`Helpers::set_places`] has them, the window, and the register with the place or [`MachineCtx::AT_END`]. Gives how many elements there are then,
+/// or 0 if nothing was done.
+pub fn append(func: &mut ir::Function, frontend: &mut FunctionBuilderContext, convention: CallConv, target: TargetFrontendConfig) {
+    let trusted = MemFlagsData::trusted();
+    func.signature = Signature::new(convention);
+    func.signature.params.extend([I64, I32, I64, I64].map(AbiParam::new));
+    func.signature.returns.push(AbiParam::new(I64));
+    let mut b = FunctionBuilder::new(func, frontend);
+    let first = b.create_block();
+    b.append_block_params_for_function_params(first);
+    b.switch_to_block(first);
+    let &[ctx, places, window, at] = b.block_params(first) else { unreachable!("its four parameters") };
+    let other = b.create_block();
+    b.set_cold_block(other);
+    let register = |b: &mut FunctionBuilder<'_>, r: Value| {
+        let from = b.ins().ishl_imm_u(r, 3);
+        let from = b.ins().iadd(window, from);
+        b.ins().load(I64, trusted, from, 0)
+    };
+    let places = b.ins().uextend(I64, places);
+    let of = b.ins().ushr_imm_u(places, 16);
+    let of = register(&mut b, of);
+    let object = b.ins().bxor_imm_s(of, (tag(ValueTag::OBJECT) << ValueBits::TAG_SHIFT).cast_signed());
+    let rest = b.ins().ushr_imm_u(object, i64::from(ValueBits::TAG_SHIFT));
+    let is = b.ins().icmp_imm_s(IntCC::Equal, rest, 0);
+    need(&mut b, is, other);
+    let class = b.ins().load(I8, trusted, object, offset(Layout::OBJECT_CLASS));
+    let is = b.ins().band_imm_s(class, i64::from(Layout::OBJECT_ARRAY_BIT));
+    need(&mut b, is, other);
+    let flags = b.ins().load(I8, trusted, object, offset(Layout::OBJECT_FLAGS));
+    let not = b.ins().band_imm_s(flags, i64::from(Layout::ARRAY_CLOSED));
+    let sparse = b.ins().load(I32, trusted, object, offset(Layout::ARRAY_SPARSE_LEN));
+    let not = b.ins().uextend(I32, not);
+    let not = b.ins().bor(not, sparse);
+    let is = b.ins().icmp_imm_s(IntCC::Equal, not, 0);
+    need(&mut b, is, other);
+    // Its prototype is the common one, of which it is known that no elements are there or in what that inherits from.
+    let proto = b.ins().load(I64, trusted, object, offset(Layout::OBJECT_PROTO));
+    let proto = b.ins().band_imm_s(proto, (1 << 48) - 1);
+    let [list, known, now] = [MachineCtx::LIST, MachineCtx::PLAIN, MachineCtx::STAMP].map(|at| {
+        let place = b.ins().load(I64, trusted, ctx, offset(at));
+        b.ins().load(I64, trusted, place, 0)
+    });
+    let now = b.ins().bor_imm_s(now, i64::MIN);
+    let (proto, now) = (b.ins().bxor(proto, list), b.ins().bxor(now, known));
+    let not = b.ins().bor(proto, now);
+    let is = b.ins().icmp_imm_s(IntCC::Equal, not, 0);
+    need(&mut b, is, other);
+    let length = b.ins().load(I32, trusted, object, offset(Layout::ARRAY_LEN));
+    let (given, end) = (b.create_block(), b.create_block());
+    let anywhere = b.ins().icmp_imm_s(IntCC::Equal, at, MachineCtx::AT_END);
+    b.ins().brif(anywhere, end, &[], given, &[]);
+    b.switch_to_block(given);
+    let at = register(&mut b, at);
+    let at = b.ins().bitcast(F64, MemFlagsData::new(), at);
+    let float = b.ins().fcvt_from_uint(F64, length);
+    let is = b.ins().fcmp(FloatCC::Equal, at, float);
+    b.ins().brif(is, end, &[], other, &[]);
+    b.switch_to_block(end);
+    let i = b.ins().uextend(I64, length);
+    let root = b.ins().load(I64, trusted, object, offset(Layout::ARRAY_ROOT));
+    let is = b.ins().icmp_imm_s(IntCC::NotEqual, root, 0);
+    need(&mut b, is, other);
+    let root = b.ins().band_imm_s(root, (1 << 48) - 1);
+    let head = b.ins().load(I64, trusted, root, 0);
+    let (parted, found) = (b.create_block(), b.create_block());
+    let [leaf, place] = [(); 2].map(|()| b.append_block_param(found, I64));
+    // That of a store with others below it is below zero.
+    let within = b.ins().icmp(IntCC::SignedLessThan, i, head);
+    b.ins().brif(within, found, &[root, i].map(BlockArg::Value), parted, &[]);
+    b.switch_to_block(parted);
+    let is = b.ins().icmp_imm_s(IntCC::SignedLessThan, head, 0);
+    need(&mut b, is, other);
+    let tail = b.ins().load(I64, trusted, root, offset(Layout::STORE_TAIL));
+    let is = b.ins().icmp_imm_s(IntCC::NotEqual, tail, 0);
+    need(&mut b, is, other);
+    let tail = b.ins().band_imm_s(tail, (1 << 48) - 1);
+    let meta = b.ins().load(I64, trusted, root, offset(Layout::STORE_TAIL_META));
+    let base = b.ins().band_imm_s(meta, i64::from(u32::MAX));
+    let room = b.ins().ushr_imm_u(meta, 32);
+    let place_there = b.ins().isub(i, base);
+    let within = b.ins().icmp(IntCC::UnsignedLessThan, place_there, room);
+    b.ins().brif(within, found, &[tail, place_there].map(BlockArg::Value), other, &[]);
+    b.switch_to_block(found);
+    let value = b.ins().band_imm_s(places, 0xFFFF);
+    let value = register(&mut b, value);
+    let to = b.ins().ishl_imm_u(place, CELL);
+    let to = b.ins().iadd(leaf, to);
+    b.ins().store(trusted, value, to, offset(Layout::STORE_CELLS));
+    let more = b.ins().iadd_imm_s(length, 1);
+    b.ins().store(trusted, more, object, offset(Layout::ARRAY_LEN));
+    let more = b.ins().uextend(I64, more);
+    b.ins().return_(&[more]);
+    b.switch_to_block(other);
+    let none = b.ins().iconst(I64, 0);
+    b.ins().return_(&[none]);
+    b.seal_all_blocks();
+    b.finalize(target);
+}
+
+/// What `Launcher::reach` is: it finds an element of an array where machine code does not by itself, in a store of several levels or between gaps. Given the address
+/// of the array, a number that is not used, the index and another number that is not. Gives the address for
+/// [`Layout::STORE_CELLS`], or 0 if there is no such element.
+pub fn reach(func: &mut ir::Function, frontend: &mut FunctionBuilderContext, convention: CallConv, target: TargetFrontendConfig) {
+    let trusted = MemFlagsData::trusted();
+    func.signature = Signature::new(convention);
+    func.signature.params.extend([I64, I32, I64, I64].map(AbiParam::new));
+    func.signature.returns.push(AbiParam::new(I64));
+    let mut b = FunctionBuilder::new(func, frontend);
+    let first = b.create_block();
+    b.append_block_params_for_function_params(first);
+    b.switch_to_block(first);
+    let &[object, _, i, _] = b.block_params(first) else { unreachable!("its four parameters") };
+    let (none, gaps, there, step, leaf, below) = (b.create_block(), b.create_block(), b.create_block(), b.create_block(), b.create_block(), b.create_block());
+    b.set_cold_block(none);
+    let length = b.ins().uload32(trusted, object, offset(Layout::ARRAY_LEN));
+    let within = b.ins().icmp(IntCC::UnsignedLessThan, i, length);
+    b.ins().brif(within, there, &[], gaps, &[]);
+    b.switch_to_block(gaps);
+    let flags = b.ins().load(I8, trusted, object, offset(Layout::OBJECT_FLAGS));
+    let has = b.ins().band_imm_s(flags, i64::from(Layout::ARRAY_GAPS));
+    need(&mut b, has, none);
+    // It has room for all elements that it has. Others may not be asked for further down.
+    let length = b.ins().uload32(trusted, object, offset(Layout::ARRAY_SPARSE_LEN));
+    let within = b.ins().icmp(IntCC::UnsignedLessThan, i, length);
+    b.ins().brif(within, there, &[], none, &[]);
+    b.switch_to_block(there);
+    let root = b.ins().load(I64, trusted, object, offset(Layout::ARRAY_ROOT));
+    let rest = b.append_block_param(step, I64);
+    let at = b.append_block_param(step, I64);
+    b.ins().jump(step, &[root, i].map(BlockArg::Value));
+    b.switch_to_block(step);
+    let is = b.ins().icmp_imm_s(IntCC::NotEqual, rest, 0);
+    need(&mut b, is, none);
+    let piece = b.ins().band_imm_s(rest, (1 << 48) - 1);
+    let head = b.ins().load(I64, trusted, piece, 0);
+    let is = b.ins().icmp_imm_s(IntCC::SignedLessThan, head, 0);
+    b.ins().brif(is, below, &[], leaf, &[]);
+    b.switch_to_block(below);
+    let bits = i64::from(Layout::LEAF_CELLS.trailing_zeros());
+    // The marker is above what this looks at.
+    let level = b.ins().ireduce(I32, head);
+    let shift = b.ins().imul_imm_s(level, bits);
+    let which = b.ins().ushr(at, shift);
+    let within = b.ins().icmp_imm_s(IntCC::UnsignedLessThan, which, i64::try_from(Layout::LEAF_CELLS).unwrap_or(0));
+    need(&mut b, within, none);
+    let from = b.ins().ishl_imm_u(which, 3);
+    let from = b.ins().iadd(piece, from);
+    let kid = b.ins().load(I64, trusted, from, offset(Layout::STORE_CELLS));
+    let before = b.ins().ishl(which, shift);
+    let left = b.ins().isub(at, before);
+    b.ins().jump(step, &[kid, left].map(BlockArg::Value));
+    b.switch_to_block(leaf);
+    let within = b.ins().icmp(IntCC::UnsignedLessThan, at, head);
+    need(&mut b, within, none);
+    let place = b.ins().ishl_imm_u(at, CELL);
+    let place = b.ins().iadd(piece, place);
+    let word = b.ins().load(I64, trusted, place, offset(Layout::STORE_CELLS));
+    let is = b.ins().icmp_imm_s(IntCC::NotEqual, word, ValueBits::UNINIT.cast_signed());
+    need(&mut b, is, none);
+    b.ins().return_(&[place]);
+    b.switch_to_block(none);
+    let nothing = b.ins().iconst(I64, 0);
+    b.ins().return_(&[nothing]);
     b.seal_all_blocks();
     b.finalize(target);
 }
@@ -272,46 +465,18 @@ fn has_room(b: &mut FunctionBuilder<'_>, ctx: Value, top: Value, other: Block) -
     let more = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, left, 0);
     need(b, more, other);
     b.ins().store(trusted, left, tick, 0);
+    nowhere(b, frame);
     next
 }
 
-/// What a frame is made up of, for [`open_frame`]: `Base`, `Top` and `Ret` from the caller's first register.
-#[derive(Clone, Copy)]
-enum Field {
-    Loaded,
-    Base,
-    Top,
-    Ret,
-    /// Two words: that there is no header, and the number of arguments.
-    Header,
-    /// The function's number, and in the upper half that it does not construct.
-    Func,
-}
-
-/// Makes `next` the last frame, whose registers go up to `top`. The frame before it goes on at the first word of `caller`, and is at the second. Each field is
-/// written before the next is asked for, so that it takes few registers: those that the callers want back would have to be saved.
-fn open_frame(b: &mut FunctionBuilder<'_>, ctx: Value, next: Value, top: Value, caller: Value, mut field: impl FnMut(&mut FunctionBuilder<'_>, Field) -> Value) {
-    let trusted = MemFlagsData::trusted();
-    let before = |at: usize| offset(at) - offset(CallLayout::FRAME);
-    b.ins().store(trusted, caller, next, before(CallLayout::PC));
-    let base = b.ins().load(I64, trusted, next, before(CallLayout::BASE));
-    for (of, at) in [(Field::Base, CallLayout::BASE), (Field::Top, CallLayout::TOP), (Field::Ret, CallLayout::RET)] {
-        let from = field(b, of);
-        let r = b.ins().iadd(base, from);
-        b.ins().store(trusted, r, next, offset(at));
+/// With debug assertions: the place in `frame` is of no use any more, as what comes next says where the call is.
+fn nowhere(b: &mut FunctionBuilder<'_>, frame: Value) {
+    if cfg!(debug_assertions) {
+        let nowhere = b.ins().iconst(I64, CallLayout::NOWHERE);
+        for at in [CallLayout::PC, CallLayout::INSN] {
+            b.ins().store(MemFlagsData::trusted(), nowhere, frame, offset(at));
+        }
     }
-    for (of, at) in [(Field::Loaded, CallLayout::LOADED), (Field::Header, CallLayout::SIDE), (Field::Func, CallLayout::FUNC)] {
-        let it = field(b, of);
-        b.ins().store(trusted, it, next, offset(at));
-    }
-    for (n, at) in [(1, CallLayout::PC), (0, CallLayout::INSN)] {
-        let n = b.ins().iconst(I64, n);
-        b.ins().store(trusted, n, next, offset(at));
-    }
-    b.ins().store(trusted, next, ctx, offset(MachineCtx::FRAME));
-    let used = b.ins().load(I64, trusted, ctx, offset(MachineCtx::TOP));
-    let used = b.ins().umax(used, top);
-    b.ins().store(trusted, used, ctx, offset(MachineCtx::TOP));
 }
 
 /// Opens the frame of the function in `window`, and goes to its machine code; goes to `other` if it has none, or something else is in the way.
@@ -340,6 +505,15 @@ fn open(b: &mut FunctionBuilder<'_>, params: &[Value], window: Value, other: Blo
     let rest = b.ins().ushr_imm_u(object, i64::from(ValueBits::TAG_SHIFT));
     let is = b.ins().icmp_imm_s(IntCC::Equal, rest, 0);
     need(b, is, other);
+    // What the function is lies beside the object if both were made one after the other, at one of these places. Nobody may have looked at either for a
+    // while, and the wait for the one would only start after that for the other.
+    let block = b.ins().band_imm_s(object, -Layout::BLOCK);
+    for beside in Layout::CALL_BESIDE {
+        let place = b.ins().iadd_imm_s(object, beside);
+        let place = b.ins().band_imm_s(place, Layout::BLOCK - 1);
+        let place = b.ins().bor(block, place);
+        b.ins().load(I8, MemFlagsData::new(), place, 0);
+    }
     let call = b.ins().load(I64, trusted, object, offset(Layout::OBJECT_CALL));
     // Without what it keeps in the upper bits.
     let call = b.ins().ishl_imm_u(call, 16);
@@ -368,11 +542,13 @@ fn open(b: &mut FunctionBuilder<'_>, params: &[Value], window: Value, other: Blo
     for (ty, base, from, to) in [
         (I8, loaded, CallLayout::WRAPS_THIS, CallLayout::CALLEE_WRAPS_THIS),
         (I16, prepared, CallLayout::REGISTERS, CallLayout::CALLEE_REGISTERS),
-        (I32, call, Layout::FAST_CLOSURE + Layout::CLOSURE_FUNC, CallLayout::CALLEE_FUNC),
+        (I16, prepared, CallLayout::PARAMS, CallLayout::CALLEE_PARAMS),
     ] {
         let it = b.ins().load(ty, trusted, base, offset(from));
         b.ins().store(trusted, it, entry, offset(to));
     }
+    let func = b.ins().uload32(trusted, call, offset(Layout::FAST_CLOSURE + Layout::CLOSURE_FUNC));
+    b.ins().store(trusted, func, entry, offset(CallLayout::CALLEE_FUNC));
     // Without a context no function is known.
     let context = b.ins().load(I64, trusted, call, offset(Layout::FAST_CLOSURE + Layout::CLOSURE_ENV));
     let none = b.ins().iconst(I64, -1);
@@ -400,35 +576,26 @@ fn open(b: &mut FunctionBuilder<'_>, params: &[Value], window: Value, other: Blo
     let bytes = b.ins().ishl_imm_u(registers, 3);
     let top = b.ins().iadd(window, bytes);
     let next = has_room(b, ctx, top, other);
-    let pc = b.ins().uextend(I64, pc);
-    let after = b.ins().iadd_imm_s(pc, 1);
-    let of_caller = pair(b, after, pc);
-    open_frame(b, ctx, next, top, of_caller, |b, field| match field {
-        Field::Loaded => b.ins().load(I64, trusted, entry, offset(CallLayout::CALLEE_CODE)),
-        Field::Base => b.ins().uextend(I64, win),
-        Field::Top => {
-            let win = b.ins().uextend(I64, win);
-            b.ins().iadd(win, registers)
-        }
-        Field::Ret => b.ins().uextend(I64, ret),
-        Field::Header => {
-            let (none, argc) = (b.ins().iconst(I64, i64::try_from(CallLayout::NO_HEADER).expect("half of all there are")), b.ins().uextend(I64, argc));
-            pair(b, none, argc)
-        }
-        Field::Func => b.ins().uload32(trusted, entry, offset(CallLayout::CALLEE_FUNC)),
-    });
+    let two = b.ins().load(I64X2, trusted, entry, offset(CallLayout::CALLEE_CODE));
+    b.ins().store(trusted, two, next, offset(CallLayout::LOADED));
+    let none = b.ins().iconst(I64, i64::try_from(CallLayout::NO_HEADER).expect("half of all there are"));
+    let [pc, win, given, ret] = [pc, win, argc, ret].map(|n| b.ins().uextend(I64, n));
+    let note = b.ins().ishl_imm_u(pc, CallLayout::NOTE_OVER_SHIFT);
+    let note = b.ins().bor_imm_s(note, CallLayout::NOTE_OVER);
+    for (it, at) in [(none, CallLayout::SIDE), (given, CallLayout::ARGC), (registers, CallLayout::COUNT), (ret, CallLayout::RET), (win, CallLayout::BASE), (note, CallLayout::NOTE)] {
+        b.ins().store(trusted, it, next, offset(at));
+    }
+    b.ins().store(trusted, next, ctx, offset(MachineCtx::FRAME));
     let known = b.ins().load(I64X2, trusted, entry, offset(CallLayout::CALLEE_KNOWN));
     b.ins().store(trusted, known, ctx, offset(MachineCtx::KNOWN));
     let (direct, prepared) = (b.ins().load(I64, trusted, entry, offset(CallLayout::CALLEE_DIRECT)), b.ins().load(I64, trusted, entry, offset(CallLayout::CALLEE_DATA)));
-    let entry = b.import_signature(self::entry());
+    let params = b.ins().uload16(I32, trusted, entry, offset(CallLayout::CALLEE_PARAMS));
+    let fewer = b.ins().icmp(IntCC::UnsignedLessThan, argc, params);
+    let few = b.ins().bor_imm_s(argc, i64::from(Machine::FEW.cast_signed()));
     let called = b.ins().iconst(I32, i64::from(Machine::CALLED));
-    b.ins().return_call_indirect(entry, direct, &[ctx, called, prepared]);
-}
-
-/// Both words, the first below the other.
-fn pair(b: &mut FunctionBuilder<'_>, low: Value, high: Value) -> Value {
-    let low = b.ins().scalar_to_vector(I64X2, low);
-    b.ins().insertlane(low, high, 1)
+    let number = b.ins().select(fewer, few, called);
+    let entry = b.import_signature(self::entry());
+    b.ins().return_call_indirect(entry, direct, &[ctx, number, prepared]);
 }
 
 /// Builds a function of these parameters that `body` gives the instructions of.
@@ -462,63 +629,6 @@ pub fn launch(func: &mut ir::Function, frontend: &mut FunctionBuilderContext, co
     });
 }
 
-/// What [`MachineCtx::OPEN`] takes: the context and the address of a [`Site`].
-const OPENER: [Type; 2] = [I64, I64];
-
-fn opener() -> Signature {
-    let mut s = Signature::new(CallConv::PreserveAll);
-    s.params.extend(OPENER.map(AbiParam::new));
-    s
-}
-
-/// What [`MachineCtx::OPEN`] is: it opens the frame of a function that was merged at the site, after those of the merged functions that it is in. The
-/// window has to be set then.
-pub fn open_merged(func: &mut ir::Function, frontend: &mut FunctionBuilderContext, _: CallConv, target: TargetFrontendConfig) {
-    plain(func, frontend, target, CallConv::PreserveAll, &OPENER, |b, params| {
-        let trusted = MemFlagsData::trusted();
-        let &[ctx, site] = params else { unreachable!("its two parameters") };
-        let of_site = |b: &mut FunctionBuilder<'_>, at: usize| b.ins().uload32(trusted, site, offset(at));
-        let up = of_site(b, Site::UP);
-        let (above, here) = (b.create_block(), b.create_block());
-        b.ins().brif(up, above, &[], here, &[]);
-        b.switch_to_block(above);
-        let distance = b.ins().imul_imm_s(up, i64::from(offset(Site::SIZE)));
-        let outer = b.ins().isub(site, distance);
-        let to = b.ins().load(I64, trusted, ctx, offset(MachineCtx::OPEN));
-        let kind = b.import_signature(opener());
-        b.ins().call_indirect(kind, to, &[ctx, outer]);
-        b.ins().jump(here, &[]);
-        b.switch_to_block(here);
-        let word = |b: &mut FunctionBuilder<'_>, at: usize| b.ins().load(I64, trusted, site, offset(at));
-        let frame = b.ins().load(I64, trusted, ctx, offset(MachineCtx::FRAME));
-        let registers = b.ins().load(I64, trusted, ctx, offset(MachineCtx::REGS));
-        let mut register = |at: usize| {
-            let base = b.ins().load(I64, trusted, frame, offset(CallLayout::BASE));
-            let r = word(b, at);
-            let r = b.ins().iadd(base, r);
-            let r = b.ins().ishl_imm_u(r, 3);
-            b.ins().iadd(registers, r)
-        };
-        let (window, top) = (register(Site::WIN), register(Site::END));
-        // Which function it is says the window, as the site may know another by now.
-        let callee = b.ins().load(I64, trusted, window, 0);
-        let object = b.ins().bxor_imm_s(callee, (tag(ValueTag::OBJECT) << ValueBits::TAG_SHIFT).cast_signed());
-        let call = b.ins().load(I64, trusted, object, offset(Layout::OBJECT_CALL));
-        let call = b.ins().ishl_imm_u(call, 16);
-        let call = b.ins().ushr_imm_u(call, 16);
-        let next = b.ins().iadd_imm_s(frame, i64::from(offset(CallLayout::FRAME)));
-        let of_caller = b.ins().load(I64X2, trusted, site, offset(Site::CALLER));
-        open_frame(b, ctx, next, top, of_caller, |b, field| match field {
-            Field::Loaded => b.ins().load(I64, trusted, call, offset(Layout::FAST_CLOSURE + Layout::CLOSURE_CODE)),
-            Field::Base => word(b, Site::WIN),
-            Field::Top => word(b, Site::END),
-            Field::Ret => word(b, Site::RET),
-            Field::Header => b.ins().load(I64X2, trusted, site, offset(Site::HEADER)),
-            Field::Func => b.ins().uload32(trusted, call, offset(Layout::FAST_CLOSURE + Layout::CLOSURE_FUNC)),
-        });
-    });
-}
-
 const CAREFUL: [Type; 4] = [I64; 4];
 
 /// What [`MachineCtx::CAREFUL`] is: it takes the address of the function and what to give that, first the context.
@@ -549,12 +659,29 @@ fn same_text(convention: CallConv) -> Signature {
     s
 }
 
+/// What works out a function of `Math`.
+fn work(convention: CallConv) -> Signature {
+    let mut s = Signature::new(convention);
+    s.params = vec![AbiParam::new(F64); 3];
+    s.returns = vec![AbiParam::new(F64)];
+    s
+}
+
 /// [`Layout::CELL`] as a shift.
 const CELL: i64 = Layout::CELL.trailing_zeros() as i64;
 const _: () = assert!(Layout::CELL.is_power_of_two());
 
 /// Where a merged function returns to, among the instructions that control goes to.
 const RETURNED: usize = usize::MAX;
+
+/// A number that is an integer.
+#[derive(Clone, Copy)]
+enum Whole {
+    /// This one, of 32 bits.
+    Int(Value),
+    /// One for which there is this fact, a [`Fact::Small`] or a [`Fact::Count`].
+    Of(Fact),
+}
 
 /// What is known of a register.
 #[derive(Clone, Copy, Default)]
@@ -615,6 +742,8 @@ struct Seen {
     address: Option<Value>,
     /// Where its properties are that are not in it, if its shape tells that they are in one piece. That is so for as long as the shape.
     store: Option<Value>,
+    /// Where its shape is, and how many properties that has at least. That is so for as long as the shape.
+    marks: Option<(Value, usize)>,
 }
 
 /// What is known at one place. All values in it are there wherever control can be then.
@@ -641,17 +770,26 @@ impl State {
             seen.list = seen.list.filter(|_| seen.list == other.list);
             seen.address = seen.address.filter(|_| seen.address == other.address);
             seen.store = seen.store.filter(|_| seen.store == other.store);
+            seen.marks = seen.marks.filter(|_| seen.marks == other.marks);
             true
         });
         self.current &= other.current;
     }
 }
 
-/// Registers that hold the same as another, by what was last copied to them.
+/// Registers that hold the same as another, by what was last copied to them, or where from an object or context they were read.
+///
+/// It only decides what shares a variable, so it may be wrong: what is in that is compared with what is looked for.
 #[derive(Default)]
 struct Copies(HashMap<usize, usize>);
 
 impl Copies {
+    /// Stands for what is at `place` in what register `r` holds. No register has a number like this.
+    fn read(&self, r: usize, place: usize) -> usize {
+        const PRIME: usize = 1_000_003;
+        1 << 32 | (self.of(r).wrapping_mul(PRIME) ^ place).wrapping_mul(PRIME) & 0xFFFF_FFFF
+    }
+
     fn of(&self, r: usize) -> usize {
         self.0.get(&r).copied().unwrap_or(r)
     }
@@ -659,8 +797,14 @@ impl Copies {
     /// Goes past an instruction.
     fn pass(&mut self, op: Op, w: Insn) {
         let writes = Writes::of(op, w);
-        if op == Op::Mov {
-            let (d, from) = (usize::from(w.d()), self.of(usize::from(w.a())));
+        let from = match op {
+            Op::Mov => Some(self.of(usize::from(w.a()))),
+            // The arrays of a loop are often in an object or outside of the function, and come by way of the same few registers.
+            Op::GetNamed | Op::LoadContext => Some(self.read(usize::from(w.a()), usize::from(w.b()))),
+            _ => None,
+        };
+        if let Some(from) = from {
+            let d = usize::from(w.d());
             if from != d {
                 self.0.retain(|&copy, &mut of| copy != d && of != d);
                 self.0.insert(d, from);
@@ -685,6 +829,8 @@ struct Shape {
     fresh: BTreeSet<usize>,
     /// What is true of the registers at the starts.
     facts: BTreeMap<usize, Facts>,
+    /// The registers that are of no use there.
+    unused: BTreeMap<usize, Vec<usize>>,
     /// Whether anything is run more than once.
     loops: bool,
 }
@@ -704,7 +850,7 @@ impl Shape {
 
     /// Whether the next instruction to run after `op` may be in another frame, and then the one after it.
     fn calls(op: Op) -> bool {
-        matches!(op, Op::Call | Op::CallNamed | Op::CallGlobal | Op::CallSpread | Op::Construct | Op::ConstructSpread | Op::ConstructForward | Op::CallJsRuntime | Op::SuspendGenerator)
+        matches!(op, Op::Call | Op::CallNamed | Op::CallGlobal | Op::CallSpread | Op::CallSpreadAmid | Op::CallArguments | Op::ApplyArguments | Op::Construct | Op::ConstructSpread | Op::ConstructArguments | Op::ConstructForward | Op::CallJsRuntime | Op::SuspendGenerator)
     }
 
     /// `apart` says whether the code is that of a function of its own, not of one merged into another.
@@ -753,7 +899,8 @@ impl Shape {
         }
         let roots = source.code.handlers.iter().map(|h| h.handler as usize).chain([0]);
         let facts = Facts::at_starts(source, &starts, &jumps, roots);
-        Some(Self { starts, entries, fresh, facts, loops })
+        let unused = crate::facts::unused(source, &starts, &jumps);
+        Some(Self { starts, entries, fresh, facts, unused, loops })
     }
 }
 
@@ -764,8 +911,7 @@ pub struct Merged<'a> {
     /// The function that calls it, as [`MachineJob::calls`] has it, and its own number of that kind.
     by: u32,
     number: u32,
-    /// The bytecode of the caller, and how many of these before this one that is, or 0.
-    pub caller: &'a Source,
+    /// How many of these before this one its caller is, or 0.
     pub up: u32,
 }
 
@@ -773,23 +919,23 @@ pub struct Merged<'a> {
 pub fn merged(job: &MachineJob) -> Vec<Merged<'_>> {
     /// The most instructions of all together: those that are called from the function itself, and all.
     const MOST: [usize; 2] = [600, 800];
+    /// One with no more than these is hardly longer than a call, so it counts for a quarter.
+    const TINY: usize = 12;
     let mut used = 0;
     // By the place among all, that among those which are merged.
     let mut places: Vec<Option<usize>> = Vec::new();
     let mut merged: Vec<Merged<'_>> = Vec::new();
     for (called, number) in job.callees.iter().zip(1..) {
         let by = called.by.map(|by| places[by]);
-        let length = used + called.source.code.insns.len();
+        let own = called.source.code.insns.len();
+        let length = used + if own <= TINY { own.div_ceil(4) } else { own };
         let fits = by != Some(None) && length <= MOST[usize::from(by.is_some())] && Inner::takes(&called.source);
         places.push(fits.then_some(merged.len()));
         if fits {
             used = length;
-            let (caller, up) = match by.flatten() {
-                Some(by) => (&merged[by].called.source, merged.len() - by),
-                None => (&job.source, 0),
-            };
+            let up = by.flatten().map_or(0, |by| merged.len() - by);
             let by = called.by.and_then(|by| u32::try_from(by + 1).ok()).unwrap_or(0);
-            merged.push(Merged { called, by, number, caller, up: u32::try_from(up).unwrap_or(0) });
+            merged.push(Merged { called, by, number, up: u32::try_from(up).unwrap_or(0) });
         }
     }
     merged
@@ -814,6 +960,8 @@ struct Inner {
     closure: Value,
     /// The register that the result goes to, as `win`.
     ret: usize,
+    /// It fills the object in its second register, which is the result unless it returns another.
+    construct: bool,
     /// Where its registers end, as `win`.
     top: usize,
     /// Where a return goes.
@@ -852,6 +1000,8 @@ impl Inner {
                     Op::LoadGlobalTypeof | Op::LoadModule | Op::StoreModule => false,
                     Op::NewClosure | Op::NewObject | Op::NewObjectEmpty | Op::NewArray | Op::NewArrayEmpty => false,
                     Op::DefineNamed | Op::DefineKeyed | Op::DefineInLiteral | Op::SetInArrayLiteral => false,
+                    Op::In | Op::InstanceOf | Op::ToName | Op::ToObject | Op::DeleteStrict | Op::DeleteSloppy => false,
+                    Op::ForInEnumerate | Op::ForInPrepare | Op::ForInNext | Op::JumpIfForInDone => false,
                     _ => !matches!(Writes::of(op, w), Writes::Any | Writes::Call(..) | Writes::Step(..)),
                 }
             })
@@ -862,8 +1012,9 @@ impl Inner {
         match op {
             Op::JumpLoop | Op::LoopInc | Op::GeneratorSwitch | Op::SuspendGenerator | Op::ResumeGenerator => false,
             Op::LoadNewTarget | Op::NewMappedArguments | Op::NewUnmappedArguments | Op::NewRestParameter => false,
+            Op::ArgumentsLength | Op::ArgumentsAt | Op::CallArguments | Op::ApplyArguments => false,
             Op::CheckSuperCalled | Op::CheckSuperNotCalled | Op::CheckSuperConstructor | Op::FindConstructor => false,
-            Op::ConstructSpread | Op::ConstructForward | Op::CallJsRuntime | Op::StoreModule => false,
+            Op::ConstructSpread | Op::ConstructArguments | Op::ConstructForward | Op::CallJsRuntime | Op::StoreModule => false,
             _ => true,
         }
     }
@@ -881,9 +1032,14 @@ pub struct Script<'a> {
     inner: Option<Inner>,
     /// The merged functions that it is in, the outermost first.
     outer: Vec<Inner>,
+    /// What says for which objects the functions that this one is merged into know views and which global variables they know, as [`Self::forget_views`] forgets
+    /// it.
+    above: Vec<Variable>,
     /// Whether merged functions may open their frames for a while, and whether one did.
     frames: bool,
     opened: bool,
+    /// Whether those of the merged functions are open.
+    framed: bool,
     /// Whether what [`Self::find`] finds may also be an accessor or [`Reaches::NOTHING`], as it is compared with a function next.
     raw: bool,
     /// What the code says of itself, for [`crate::sink`].
@@ -892,15 +1048,21 @@ pub struct Script<'a> {
     unsure: Option<Block>,
     /// Blocks that go on apart: where that is, and with which instruction.
     after: Vec<(Block, Block, usize)>,
+    /// See [`Self::leaving`]: for instructions that call nothing, and for the others.
+    leaves: [Option<Block>; 2],
     shape: Shape,
     target: TargetFrontendConfig,
     at: BTreeMap<usize, Block>,
     known: HashMap<usize, Known>,
+    /// Numbers that are integers, and what they are made from, where that is not to be seen in the instructions.
+    whole: HashMap<Value, Whole>,
     /// See [`State`].
     seen: HashMap<Value, Seen>,
     current: bool,
     /// The address of the function's [`Reaches`].
     reaches: usize,
+    places: usize,
+    changes: usize,
     /// What is known where control goes to an instruction further on, and by [`RETURNED`] where it leaves a merged function.
     arrived: BTreeMap<usize, State>,
     /// What is true before the instruction at hand.
@@ -924,13 +1086,14 @@ pub struct Script<'a> {
     registers: usize,
     step: SigRef,
     same_text: SigRef,
+    work: SigRef,
+    next: SigRef,
     caller: SigRef,
     seeker: SigRef,
     /// See [`MachineJob::calls`].
     calls: &'a (usize, Vec<(u32, u32)>),
     /// Of what [`MachineCtx::CAREFUL`] is.
     careful: SigRef,
-    opener: SigRef,
     find: SigRef,
     /// Of the [`Helpers::ANSWERS`].
     answer: SigRef,
@@ -947,6 +1110,9 @@ pub struct Script<'a> {
 }
 
 impl<'a> Script<'a> {
+    /// How many instructions are looked at at most to see that a number is an integer.
+    const STEPS: usize = 24;
+
     pub fn new(func: &'a mut ir::Function, frontend: &'a mut FunctionBuilderContext, job: &'a MachineJob, convention: CallConv, target: TargetFrontendConfig) -> Option<Self> {
         let source = &job.source;
         if source.code.insns.len() > MOST {
@@ -965,12 +1131,16 @@ impl<'a> Script<'a> {
         let at = shape.starts.iter().map(|&pc| (pc, b.create_block())).collect();
         let step = b.import_signature(step(convention));
         let same_text = b.import_signature(self::same_text(convention));
+        let work = b.import_signature(self::work(convention));
         let mut import = self::step(convention);
         import.returns = vec![AbiParam::new(I64)];
         let import = b.import_signature(import);
         let mut find = self::step(convention);
         find.params.push(AbiParam::new(I64));
         find.returns = vec![AbiParam::new(I64)];
+        let mut next = find.clone();
+        next.params.push(AbiParam::new(I64));
+        let next = b.import_signature(next);
         let find = b.import_signature(find);
         let mut answer = Signature::new(convention);
         answer.params.extend([I64; 3].map(AbiParam::new));
@@ -985,11 +1155,10 @@ impl<'a> Script<'a> {
         let mut careful = Signature::new(CallConv::PreserveAll);
         careful.params.extend(CAREFUL.map(AbiParam::new));
         let careful = b.import_signature(careful);
-        let opener = b.import_signature(self::opener());
         let (exit, done, stray) = (b.create_block(), b.create_block(), b.create_block());
         b.append_block_param(stray, I32);
         b.set_cold_block(stray);
-        for ty in [I32, I32, I64] {
+        for ty in [I32, I64] {
             b.append_block_param(done, ty);
         }
         b.set_cold_block(exit);
@@ -1035,19 +1204,25 @@ impl<'a> Script<'a> {
             merged: by_call,
             inner: None,
             outer: Vec::new(),
+            above: Vec::new(),
             frames: source.guesses(),
             opened: false,
+            framed: false,
             raw: false,
             marks: Marks::default(),
             unsure: None,
             after: Vec::new(),
+            leaves: [None; 2],
             shape,
             target,
             at,
-            known: HashMap::new(),
-            seen: HashMap::new(),
+            known: HashMap::default(),
+            whole: HashMap::default(),
+            seen: HashMap::default(),
             current: false,
             reaches: job.reaches,
+            places: job.places,
+            changes: job.changes,
             arrived: BTreeMap::new(),
             facts,
             copies: Copies::default(),
@@ -1062,11 +1237,12 @@ impl<'a> Script<'a> {
             registers: usize::from(source.code.registers).max(2 + usize::from(source.code.params)),
             step,
             same_text,
+            work,
+            next,
             caller,
             seeker,
             calls: &job.calls,
             careful,
-            opener,
             find,
             answer,
             import,
@@ -1086,12 +1262,14 @@ impl<'a> Script<'a> {
         const { assert!(Machine::CALLED == 0) };
         self.b.ins().brif(which, others, &[], called, &[]);
         self.b.switch_to_block(others);
+        self.missing(which, called)?;
         let blocks: Vec<_> = [self.exit].into_iter().chain(entries.iter().map(|pc| self.at[pc])).collect();
         self.table(which, &blocks, self.exit);
         self.b.switch_to_block(called);
         self.begin()?;
         self.marks.start = self.b.func.dfg.num_insts();
         self.body()?;
+        self.leaving();
         self.finish();
         self.b.switch_to_block(self.stray);
         let pc = self.b.block_params(self.stray)[0];
@@ -1112,24 +1290,34 @@ impl<'a> Script<'a> {
         let code = &self.source.code;
         let params = 2 + usize::from(code.params);
         let registers = usize::from(code.registers).max(params);
-        let undefined = self.bits(ValueBits::UNDEFINED);
         self.fill(params, registers);
         let start = *self.at.get(&0)?;
-        if params > 2 {
-            let frame = self.of_context(I64, MachineCtx::FRAME);
-            let given = self.load(I64, frame, CallLayout::ARGC);
-            let less = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, given, i64::from(code.params));
-            let fill = self.cold();
-            self.b.ins().brif(less, fill, &[], start, &[]);
-            self.b.switch_to_block(fill);
-            for r in 2..params {
-                let there = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, given, i64::try_from(r - 2).ok()?);
-                let word = self.load(I64, self.window, r * 8);
-                let word = self.b.ins().select(there, word, undefined);
-                self.store(word, self.window, r * 8);
-            }
-        }
         self.b.ins().jump(start, &[]);
+        Some(())
+    }
+
+    /// Goes to `called` if the function was called with fewer arguments than it has parameters, once the others are there.
+    fn missing(&mut self, which: Value, called: Block) -> Option<()> {
+        let params = 2 + usize::from(self.source.code.params);
+        if params == 2 {
+            return Some(());
+        }
+        let (fill, entry) = (self.cold(), self.cold());
+        let few = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, which, 0);
+        self.b.ins().brif(few, fill, &[], entry, &[]);
+        self.b.switch_to_block(fill);
+        // From the first that is missing on.
+        let missing: Vec<_> = (2..params).map(|r| (r, self.cold())).collect();
+        let given = self.b.ins().band_imm_s(which, i64::from(!Machine::FEW));
+        self.table(given, &missing.iter().map(|&(_, block)| block).collect::<Vec<_>>(), called);
+        let undefined = i64::try_from(ValueBits::UNDEFINED.cast_signed()).ok()?;
+        for (i, &(r, block)) in missing.iter().enumerate() {
+            self.b.switch_to_block(block);
+            let undefined = self.b.ins().iconst(I64, undefined);
+            self.store(undefined, self.window, r * 8);
+            self.b.ins().jump(missing.get(i + 1).map_or(called, |next| next.1), &[]);
+        }
+        self.b.switch_to_block(entry);
         Some(())
     }
 
@@ -1152,14 +1340,11 @@ impl<'a> Script<'a> {
     /// Closes the frame, for all returns of the function.
     fn finish(&mut self) {
         self.b.switch_to_block(self.done);
-        let &[pc, from, word] = self.b.block_params(self.done) else { unreachable!("its three parameters") };
+        let &[pc, word] = self.b.block_params(self.done) else { unreachable!("its two parameters") };
         let slow = self.cold();
-        let (frame, floor) = (self.of_context(I64, MachineCtx::FRAME), self.of_context(I64, MachineCtx::FLOOR));
-        let called = self.b.ins().icmp(IntCC::NotEqual, frame, floor);
-        self.need(called, slow);
-        let side = self.load(I64, frame, CallLayout::SIDE);
-        let none = self.b.ins().iconst(I64, i64::try_from(CallLayout::NO_HEADER).expect("half of all there are"));
-        let plain = self.b.ins().icmp(IntCC::Equal, side, none);
+        let frame = self.of_context(I64, MachineCtx::FRAME);
+        let note = self.load(I64, frame, CallLayout::NOTE);
+        let plain = self.b.ins().icmp_imm_s(IntCC::NotEqual, note, CallLayout::NOTE_SLOW);
         self.need(plain, slow);
         let below = self.b.ins().iadd_imm_s(frame, -i64::from(offset(CallLayout::FRAME)));
         self.store(below, self.ctx, MachineCtx::FRAME);
@@ -1168,7 +1353,7 @@ impl<'a> Script<'a> {
         self.b.ins().return_(&[next, word]);
         self.b.switch_to_block(slow);
         let helper = self.helper(Helpers::LEAVE);
-        let call = self.b.ins().call_indirect(self.leave, helper, &[self.ctx, pc, from]);
+        let call = self.b.ins().call_indirect(self.leave, helper, &[self.ctx, pc, pc]);
         let status = self.b.inst_results(call)[0];
         let status = self.b.ins().ireduce(I32, status);
         let word = self.of_context(I64, MachineCtx::CAME);
@@ -1185,6 +1370,13 @@ impl<'a> Script<'a> {
                     self.goto(pc)?;
                 }
                 self.b.switch_to_block(block);
+                // Not those of a merged function: what a collection meets there before the first write is left from an earlier call, and has not been
+                // looked after since.
+                if self.inner.is_none()
+                    && let Some(unused) = self.shape.unused.get(&pc)
+                {
+                    self.marks.unused.push((block, unused.iter().map(|r| offset(r * 8)).collect()));
+                }
                 self.find_window();
                 let state = self.arrived.remove(&pc).unwrap_or_default();
                 // The interpreter knows nothing of what is in the machine's registers, and a loop's end is not known at its start.
@@ -1192,6 +1384,8 @@ impl<'a> Script<'a> {
                 self.restore(if fresh { State::default() } else { state });
                 self.copies.0.clear();
                 self.facts = self.shape.facts.get(&pc).cloned().unwrap_or_else(Facts::of_none);
+                let first = self.first();
+                self.marks.counts.insert(block, self.facts.counts().map(|r| offset((first + r) * 8)).collect());
                 open = true;
             }
             if open && self.source.is_unrun(pc) {
@@ -1202,7 +1396,9 @@ impl<'a> Script<'a> {
             } else if open {
                 self.prune();
                 let w = self.source.code.insns[pc];
+                let made = self.b.func.dfg.num_blocks();
                 open = self.instruction(w)?;
+                self.note_counts(made, w);
                 if open && let Some(op) = w.op() {
                     self.copies.pass(op, w);
                 }
@@ -1210,6 +1406,24 @@ impl<'a> Script<'a> {
             }
         }
         (!open).then_some(())
+    }
+
+    /// Notes what is a [`Fact::Count`] both before and after the instruction `w`, and so at all times between, for the blocks from number `made` on, which
+    /// are its own. Cold ones may be for others too.
+    fn note_counts(&mut self, made: usize, w: Insn) {
+        let to = self.b.func.dfg.num_blocks();
+        let mut blocks = (made..to).filter_map(|i| u32::try_from(i).ok().and_then(Block::with_number)).filter(|&block| !self.b.func.layout.is_cold(block)).peekable();
+        if blocks.peek().is_none() {
+            return;
+        }
+        let (first, mut after) = (self.first(), self.facts.clone());
+        after.pass(self.source, w);
+        let all: Rc<[i32]> = self.facts.counts().filter(|&r| after.of(r) >= Fact::Count).map(|r| offset((first + r) * 8)).collect();
+        if !all.is_empty() {
+            // Those of a merged function have its own registers already.
+            let counts = &mut self.marks.counts;
+            blocks.for_each(|block| _ = counts.entry(block).and_modify(|own| *own = own.iter().chain(&*all).copied().collect()).or_insert_with(|| Rc::clone(&all)));
+        }
     }
 
     fn table(&mut self, which: Value, blocks: &[Block], other: Block) {
@@ -1278,9 +1492,9 @@ impl<'a> Script<'a> {
 
     /// The typed arrays may be elsewhere now, and global variables may be others.
     fn forget_views(&mut self) {
-        if !self.views.is_empty() || !self.globals.is_empty() {
+        if !self.views.is_empty() || !self.globals.is_empty() || !self.above.is_empty() {
             let none = self.b.ins().iconst(I64, NO_VALUE);
-            for var in self.views.values().map(|&[word, _]| word).chain(self.globals.values().copied()) {
+            for var in self.views.values().map(|&[word, _]| word).chain(self.globals.values().copied()).chain(self.above.iter().copied()) {
                 self.b.def_var(var, none);
             }
         }
@@ -1310,13 +1524,33 @@ impl<'a> Script<'a> {
     fn float(&mut self, r: usize) -> Value {
         let known = self.known(r);
         let float = match known {
-            Known { float: Some(float), .. } => return float,
+            Known { float: Some(float), int, .. } => {
+                self.see_whole(r, float, int);
+                return float;
+            }
             Known { constant: Some(bits), .. } => self.b.ins().f64const(f64::from_bits(bits)),
             Known { word: Some(word), .. } => self.b.ins().bitcast(F64, MemFlagsData::new(), word),
             _ => self.load(F64, self.window, r * 8),
         };
         self.known.insert(r, Known { float: Some(float), ..known });
+        self.see_whole(r, float, known.int);
         float
+    }
+
+    /// Notes that `float`, which is what register `r` has, is an integer, if that is known.
+    fn see_whole(&mut self, r: usize, float: Value, int: Option<Value>) {
+        if self.known(r).constant.is_some() {
+            // The instruction says more.
+            return;
+        }
+        if let Some(int) = int {
+            self.whole.insert(float, Whole::Int(int));
+            return;
+        }
+        let fact = self.fact(r);
+        if fact >= Fact::Count {
+            self.whole.entry(float).or_insert(Whole::Of(fact));
+        }
     }
 
     fn put(&mut self, r: usize, v: Value, known: Known) {
@@ -1339,7 +1573,7 @@ impl<'a> Script<'a> {
     fn moved(&mut self) {
         // Else whatever runs has its own frame by then, and nobody comes back from there.
         if self.inner.is_none() || self.frames {
-            self.seen.values_mut().for_each(|seen| (seen.shape, seen.list, seen.store) = (None, None, None));
+            self.seen.values_mut().for_each(|seen| (seen.shape, seen.list, seen.store, seen.marks) = (None, None, None, None));
             self.current = false;
         }
     }
@@ -1398,49 +1632,16 @@ impl<'a> Script<'a> {
     /// Opens the frames of the merged functions whose instructions these are, if there are any, as [`Self::close`] ends that.
     fn open(&mut self) {
         let Some(inner) = self.inner else { return };
-        self.opened = true;
-        let sites = self.load(I64, self.prepared, CallLayout::SITES);
-        if self.is_cold() {
-            let site = self.b.ins().iadd_imm_s(sites, i64::try_from(inner.site * Site::SIZE).unwrap_or(0));
-            let to = self.of_context(I64, MachineCtx::OPEN);
-            self.b.ins().call_indirect(self.opener, to, &[self.ctx, site]);
-        } else {
-            self.open_here(sites, inner);
-        }
+        (self.opened, self.framed) = (true, true);
+        // What there is to know of them follows from the site.
+        let frame = self.of_context(I64, MachineCtx::FRAME);
+        nowhere(&mut self.b, frame);
+        let last = self.b.ins().iadd_imm_s(frame, i64::try_from(inner.depth * CallLayout::FRAME).unwrap_or(0));
+        let note = self.b.ins().iconst(I64, CallLayout::note_merged(inner.site, inner.depth));
+        self.store(note, last, CallLayout::NOTE);
+        self.store(last, self.ctx, MachineCtx::FRAME);
         let window = self.b.ins().iadd_imm_s(self.window, i64::try_from(inner.win * 8).unwrap_or(0));
         self.b.ins().set_pinned_reg(window);
-    }
-
-    /// As what [`MachineCtx::OPEN`] is does it, with all that is known here. No function has been called since the frames were closed, so each of them is
-    /// where it was then.
-    fn open_here(&mut self, sites: Value, inner: Inner) {
-        let frame = self.of_context(I64, MachineCtx::FRAME);
-        let base = self.load(I64, frame, CallLayout::BASE);
-        let opened: Vec<Inner> = self.outer.iter().copied().chain([inner]).collect();
-        for (n, it) in opened.iter().enumerate() {
-            let site = it.site * Site::SIZE;
-            let (last, next) = (n * CallLayout::FRAME, (n + 1) * CallLayout::FRAME);
-            for (from, to) in [(Site::CALLER, last + CallLayout::PC), (Site::HEADER, next + CallLayout::SIDE)] {
-                let pair = self.load(I64X2, sites, site + from);
-                self.store(pair, frame, to);
-            }
-            for (r, to) in [(it.win, CallLayout::BASE), (it.top, CallLayout::TOP), (it.ret, CallLayout::RET)] {
-                let r = self.b.ins().iadd_imm_s(base, i64::try_from(r).unwrap_or(0));
-                self.store(r, frame, next + to);
-            }
-            let (code, func) = (self.load(I64, it.closure, Layout::CLOSURE_CODE), self.b.ins().uload32(MemFlagsData::trusted(), it.closure, offset(Layout::CLOSURE_FUNC)));
-            let (one, none) = (self.b.ins().iconst(I64, 1), self.b.ins().iconst(I64, 0));
-            for (word, to) in [(code, CallLayout::LOADED), (func, CallLayout::FUNC), (one, CallLayout::PC), (none, CallLayout::INSN)] {
-                self.store(word, frame, next + to);
-            }
-        }
-        let last = self.b.ins().iadd_imm_s(frame, i64::try_from(opened.len() * CallLayout::FRAME).unwrap_or(0));
-        self.store(last, self.ctx, MachineCtx::FRAME);
-        let top = opened.iter().map(|it| it.top).max().unwrap_or(0);
-        let top = self.b.ins().iadd_imm_s(self.window, i64::try_from(top * 8).unwrap_or(0));
-        let used = self.of_context(I64, MachineCtx::TOP);
-        let used = self.b.ins().umax(used, top);
-        self.store(used, self.ctx, MachineCtx::TOP);
     }
 
     /// Closes the frames that [`Self::open`] opened.
@@ -1453,6 +1654,7 @@ impl<'a> Script<'a> {
     }
 
     fn close_frames(&mut self) {
+        self.framed = false;
         let Some(inner) = self.inner else { return };
         let frame = self.of_context(I64, MachineCtx::FRAME);
         let frame = self.b.ins().iadd_imm_s(frame, -i64::try_from(inner.depth * CallLayout::FRAME).unwrap_or(0));
@@ -1486,6 +1688,13 @@ impl<'a> Script<'a> {
         self.window = self.b.ins().get_pinned_reg(I64);
     }
 
+    /// The call writes to no register. It may still look at those that say which functions the open frames are for.
+    fn reads(&mut self, call: ir::Inst) {
+        if !self.framed {
+            self.marks.reads.insert(call);
+        }
+    }
+
     /// Calls a function of the executor's, of the type `kind`, with the context, `x` and `y`.
     fn native(&mut self, kind: SigRef, to: Value, x: Value, y: Option<Value>) -> Value {
         let result = self.b.func.dfg.signatures[kind].returns[0].value_type;
@@ -1493,7 +1702,7 @@ impl<'a> Script<'a> {
             let given: Vec<Value> = [self.ctx, x].into_iter().chain(y).collect();
             let call = self.b.ins().call_indirect(kind, to, &given);
             if [self.find, self.answer, self.import].contains(&kind) {
-                self.marks.reads.insert(call);
+                self.reads(call);
             }
             return self.b.inst_results(call)[0];
         }
@@ -1510,7 +1719,7 @@ impl<'a> Script<'a> {
         let x = if self.b.func.dfg.value_type(x) == I64 { x } else { self.b.ins().uextend(I64, x) };
         let call = self.b.ins().call_indirect(self.careful, careful, &[to, self.ctx, x, y]);
         if reads {
-            self.marks.reads.insert(call);
+            self.reads(call);
         }
         self.of_context(result, MachineCtx::CAME)
     }
@@ -1523,22 +1732,47 @@ impl<'a> Script<'a> {
 
     /// Has the interpreter run the instruction and go on after it, or go on with it in a merged function. The current block ends here.
     fn leave(&mut self, op: Op) {
-        if self.inner.is_none() && Shape::calls(op) {
-            let helper = self.helper(Helpers::MISSES);
-            let pc = self.b.ins().iconst(I32, i64::try_from(self.pc).unwrap_or(0));
-            self.native(self.step, helper, pc, None);
+        if self.inner.is_some() {
+            self.call(op);
+            self.b.ins().jump(self.exit, &[]);
+            return;
         }
-        let status = self.call(op);
-        if self.inner.is_none() {
+        let which = usize::from(Shape::calls(op));
+        let to = if let Some(to) = self.leaves[which] {
+            to
+        } else {
+            let to = self.cold();
+            self.b.append_block_param(to, I32);
+            self.b.append_block_param(to, I32);
+            *self.leaves[which].insert(to)
+        };
+        let [pc, step] = [self.pc, usize::from(op.code()) * 8].map(|n| self.b.ins().iconst(I32, i64::try_from(n).unwrap_or(0)));
+        self.b.ins().jump(to, &[BlockArg::Value(pc), BlockArg::Value(step)]);
+    }
+
+    /// Where all instructions go that the interpreter is to run and go on after. There are many, and hardly any is ever left.
+    fn leaving(&mut self) {
+        for (calls, to) in [false, true].into_iter().zip(std::mem::take(&mut self.leaves)) {
+            let Some(to) = to else { continue };
+            self.b.switch_to_block(to);
+            let &[pc, step] = self.b.block_params(to) else { unreachable!("its two parameters") };
+            if calls {
+                let helper = self.helper(Helpers::MISSES);
+                self.native(self.step, helper, pc, None);
+            }
+            let steps = self.of_context(I64, MachineCtx::STEPS);
+            let step = self.b.ins().uextend(I64, step);
+            let step = self.b.ins().iadd(steps, step);
+            let step = self.load(I64, step, 0);
+            let status = self.native(self.step, step, pc, None);
             let done = self.cold();
             let leaves = self.b.ins().icmp_imm_s(IntCC::Equal, status, i64::from(MachineCtx::LEAVE));
             self.b.ins().brif(leaves, self.exit, &[], done, &[]);
             self.b.switch_to_block(done);
             let helper = self.helper(Helpers::MISSED);
-            let pc = self.b.ins().iconst(I32, i64::try_from(self.pc).unwrap_or(0));
             self.native(self.step, helper, pc, None);
+            self.b.ins().jump(self.exit, &[]);
         }
-        self.b.ins().jump(self.exit, &[]);
     }
 
     /// Has the interpreter run the instruction, for what the machine code is not made for. If this is true, it goes on in the current block then;
@@ -1622,7 +1856,7 @@ impl<'a> Script<'a> {
     /// Forgets the objects that no register has any more: what is known is copied wherever ways part.
     fn prune(&mut self) {
         if self.seen.len() > 16.max(2 * self.known.len()) {
-            let words: std::collections::HashSet<Value> = self.known.values().filter_map(|known| known.word).collect();
+            let words: HashSet<Value> = self.known.values().filter_map(|known| known.word).collect();
             self.seen.retain(|word, _| words.contains(word));
         }
     }
@@ -1681,16 +1915,22 @@ impl<'a> Script<'a> {
             return Some(());
         }
         const { assert!(MachineCtx::NEXT == 0 && MachineCtx::LEAVE == 1 && MachineCtx::JUMPED == 2) };
+        // Whether a value counts as true is found without a script.
+        let quiet = matches!(op, Op::JumpIfTrue | Op::JumpIfFalse);
         if self.inner.is_none() {
             let status = self.call(op);
-            self.moved();
+            if !quiet {
+                self.moved();
+            }
             let to = self.toward(to)?;
             self.table(status, &[next, self.exit], to);
             return Some(());
         }
         self.open();
         let status = self.call_here(op);
-        self.moved();
+        if !quiet {
+            self.moved();
+        }
         let to = self.toward(to)?;
         let (goes, stays) = (self.cold(), self.cold());
         self.table(status, &[stays, self.exit], goes);
@@ -1737,11 +1977,97 @@ impl<'a> Script<'a> {
         self.b.ins().fcmp(FloatCC::Ordered, float, float)
     }
 
+    /// How many bits the number `v` has at most, without its sign, if it is seen to be an integer that a float is exact for. Then it is no NaN.
+    /// `steps` counts what was looked at.
+    fn exact(&self, v: Value, steps: &mut usize) -> Option<u32> {
+        *steps += 1;
+        if *steps > Self::STEPS {
+            return None;
+        }
+        if let Some(whole) = self.whole.get(&v) {
+            return Some(match *whole {
+                Whole::Int(int) => self.bits_of(int),
+                // As far as 2^32, and that too.
+                Whole::Of(Fact::Small) => 33,
+                Whole::Of(_) => COUNT_BITS,
+            });
+        }
+        let ValueDef::Result(inst, 0) = self.b.func.dfg.value_def(v) else { return None };
+        let bits = match self.b.func.dfg.insts[inst] {
+            InstructionData::Unary { opcode: Opcode::FcvtFromSint | Opcode::FcvtFromUint, arg } if self.b.func.dfg.value_type(arg) == I32 => self.bits_of(arg),
+            InstructionData::UnaryIeee64 { opcode: Opcode::F64const, imm } => {
+                let n = f64::from_bits(imm.bits());
+                if n.fract() != 0.0 || n.abs() > f64::from(u32::MAX) {
+                    return None;
+                }
+                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked")]
+                let n = n.abs() as u64;
+                u64::BITS - n.leading_zeros()
+            }
+            InstructionData::Binary { opcode: Opcode::Fadd | Opcode::Fsub, args: [a, b] } => self.exact(a, steps)?.max(self.exact(b, steps)?) + 1,
+            InstructionData::Binary { opcode: Opcode::Fmul, args: [a, b] } => self.exact(a, steps)? + self.exact(b, steps)?,
+            _ => return None,
+        };
+        (bits <= 53).then_some(bits)
+    }
+
+    /// How many bits an integer of 32 bits has at most, without its sign.
+    fn bits_of(&self, int: Value) -> u32 {
+        let dfg = &self.b.func.dfg;
+        let constant = |v: Value| match dfg.value_def(v) {
+            ValueDef::Result(inst, _) => match dfg.insts[inst] {
+                InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => u32::try_from(imm.bits()).ok(),
+                _ => None,
+            },
+            _ => None,
+        };
+        let ValueDef::Result(inst, _) = dfg.value_def(int) else { return 32 };
+        match dfg.insts[inst] {
+            // Without the upper bit it has no sign.
+            InstructionData::Binary { opcode: Opcode::Band, args: [a, b] } => match constant(b).or_else(|| constant(a)) {
+                Some(mask) => 32 - mask.leading_zeros(),
+                None => 32,
+            },
+            InstructionData::Load { opcode: Opcode::Uload8, .. } => 8,
+            InstructionData::Load { opcode: Opcode::Sload8, .. } => 8,
+            InstructionData::Load { opcode: Opcode::Uload16 | Opcode::Sload16, .. } => 16,
+            _ => 32,
+        }
+    }
+
+    /// The low 32 bits of a number for which [`Self::exact`] gives something.
+    fn exact_low(&mut self, v: Value) -> Value {
+        match self.whole.get(&v) {
+            Some(&Whole::Int(int)) => return int,
+            Some(Whole::Of(_)) => return self.nearest(v),
+            None => {}
+        }
+        if let ValueDef::Result(inst, _) = self.b.func.dfg.value_def(v) {
+            match self.b.func.dfg.insts[inst] {
+                InstructionData::Unary { opcode: Opcode::FcvtFromSint | Opcode::FcvtFromUint, arg } => return arg,
+                InstructionData::UnaryIeee64 { imm, .. } => {
+                    #[expect(clippy::cast_possible_truncation, reason = "an integer, and the low bits are asked for")]
+                    return self.int(f64::from_bits(imm.bits()) as i64 as i32);
+                }
+                InstructionData::Binary { opcode, args } => {
+                    let [a, b] = args.map(|v| self.exact_low(v));
+                    return match opcode {
+                        Opcode::Fadd => self.b.ins().iadd(a, b),
+                        Opcode::Fsub => self.b.ins().isub(a, b),
+                        _ => self.b.ins().imul(a, b),
+                    };
+                }
+                _ => {}
+            }
+        }
+        self.nearest(v)
+    }
+
     /// `make` of two numbers, unless it gives none: then the interpreter runs the instruction.
     fn arithmetic(&mut self, op: Op, d: usize, x: Value, y: Value, make: impl FnOnce(&mut Self, Value, Value) -> Value) {
         let made = make(self, x, y);
         let w = self.source.code.insns[self.pc];
-        if self.facts.made(self.source, op, w) >= Fact::Whole {
+        if self.facts.made(self.source, op, w) >= Fact::Whole || self.exact(made, &mut 0).is_some() {
             return self.put(d, made, Known { float: Some(made), number: true, ..Known::default() });
         }
         let fine = self.ordered(made);
@@ -1790,7 +2116,7 @@ impl<'a> Script<'a> {
     /// The [`Fact::Whole`] or [`Fact::Index`] in register `r` as an integer of 64 bits, if it is one. Of a number below zero or above 2^51, and of
     /// `undefined`, comes one that is larger than 2^50 when taken without a sign.
     fn wide(&mut self, r: usize) -> Option<Value> {
-        if !matches!(self.fact(r), Fact::Index | Fact::Whole | Fact::Small) {
+        if !matches!(self.fact(r), Fact::Index | Fact::Whole | Fact::Count | Fact::Small) {
             return None;
         }
         if let Some(wide) = self.known(r).wide {
@@ -1821,8 +2147,17 @@ impl<'a> Script<'a> {
         if let Some(wide) = self.wide(r) {
             return (wide, None);
         }
+        let word = self.known(r).word;
         let float = self.float(r);
-        let (int, is) = self.small(float);
+        let (int, is) = if let Some(word) = word {
+            // One comparison, and not whether it is a number at all. It leaves out -0.
+            let int = self.nearest(float);
+            let back = self.b.ins().fcvt_from_sint(F64, int);
+            let back = self.b.ins().bitcast(I64, MemFlagsData::new(), back);
+            (int, self.b.ins().icmp(IntCC::Equal, back, word))
+        } else {
+            self.small(float)
+        };
         (self.b.ins().sextend(I64, int), Some(is))
     }
 
@@ -1860,8 +2195,8 @@ impl<'a> Script<'a> {
             return (low, true);
         }
         let float = self.float(r);
-        if self.fact(r) == Fact::Small {
-            return (self.nearest(float), false);
+        if self.exact(float, &mut 0).is_some() {
+            return (self.exact_low(float), false);
         }
         let (other, done) = (self.cold(), self.block());
         let out = self.b.append_block_param(done, I32);
@@ -1880,38 +2215,38 @@ impl<'a> Script<'a> {
 
     /// Register `r` as an integer of 31 bits, and whether it is one: not -0, which has the sign of a negative number.
     fn natural(&mut self, r: usize) -> (Value, Value) {
-        let (float, word) = (self.float(r), self.word(r));
-        let int = self.b.ins().fcvt_to_sint_sat(I32, float);
-        let back = self.b.ins().fcvt_from_sint(F64, int);
-        let same = self.b.ins().fcmp(FloatCC::Equal, back, float);
-        let positive = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, word, 0);
+        let float = self.float(r);
+        let (int, same) = self.small(float);
+        let positive = if self.fact(r) >= Fact::Count {
+            self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, int, 0)
+        } else {
+            let word = self.word(r);
+            self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, word, 0)
+        };
         (int, self.b.ins().band(same, positive))
     }
 
     /// `make` of two integers of 32 bits; `unsigned`: whether what comes out is one without a sign. In `ask`, if anything goes there, the interpreter does it.
     fn integers(&mut self, op: Op, d: usize, (x, y): (Value, Value), ask: Option<Block>, unsigned: bool, make: impl FnOnce(&mut Self, Value, Value) -> Value) {
-        let int = make(self, x, y);
-        let float = if unsigned { self.b.ins().fcvt_from_uint(F64, int) } else { self.b.ins().fcvt_from_sint(F64, int) };
-        let known = |int, float| Known { float: Some(float), int: (!unsigned).then_some(int), number: true, ..Known::default() };
-        let Some(ask) = ask else {
-            return self.put(d, float, known(int, float));
-        };
-        self.store(float, self.window, d * 8);
-        let done = self.block();
-        let given = [int, float].map(BlockArg::Value);
-        let (int, float) = (self.b.append_block_param(done, I32), self.b.append_block_param(done, F64));
-        self.b.ins().jump(done, &given);
-        self.b.switch_to_block(ask);
-        if self.back_after(op) {
-            // The interpreter gave the same kind of number, unless that was a BigInt.
-            let other = self.load(F64, self.window, d * 8);
-            let (wide, is) = self.integer(other);
-            let low = self.b.ins().ireduce(I32, wide);
-            let after = self.after();
-            self.b.ins().brif(is, done, &[BlockArg::Value(low), BlockArg::Value(other)], after, &[]);
+        let mut int = make(self, x, y);
+        if let Some(ask) = ask {
+            let done = self.block();
+            self.b.ins().jump(done, &[BlockArg::Value(int)]);
+            int = self.b.append_block_param(done, I32);
+            self.b.switch_to_block(ask);
+            if self.back_after(op) {
+                // The interpreter gave the same kind of number, unless that was a BigInt.
+                let other = self.load(F64, self.window, d * 8);
+                let (wide, is) = self.integer(other);
+                let low = self.b.ins().ireduce(I32, wide);
+                let after = self.after();
+                self.b.ins().brif(is, done, &[BlockArg::Value(low)], after, &[]);
+            }
+            self.b.switch_to_block(done);
         }
-        self.b.switch_to_block(done);
-        self.known.insert(d, known(int, float));
+        // It is written again where the interpreter did.
+        let float = if unsigned { self.b.ins().fcvt_from_uint(F64, int) } else { self.b.ins().fcvt_from_sint(F64, int) };
+        self.put(d, float, Known { float: Some(float), int: (!unsigned).then_some(int), number: true, ..Known::default() });
     }
 
     // ---- comparisons and truth ----
@@ -1952,11 +2287,24 @@ impl<'a> Script<'a> {
         let sure = number(self, x) && y.is_none_or(|y| number(self, y));
         let (target, next) = (self.toward(to)?, self.block());
         if !sure {
+            // What is so is so of two numbers. Only of what is not it has to be asked.
+            let cond = self.b.ins().fcmp(cc, a, b);
+            let (yes, no) = if want { (target, next) } else { (next, target) };
+            let (not, fast) = (self.block(), self.block());
+            self.b.ins().brif(cond, yes, &[], not, &[]);
+            self.b.switch_to_block(not);
             let ordered = self.b.ins().fcmp(FloatCC::Ordered, a, b);
-            let fast = self.block();
             self.unless(ordered, fast);
             self.step_branch(op, to, next)?;
             self.b.switch_to_block(fast);
+            self.b.ins().jump(no, &[]);
+            self.b.switch_to_block(next);
+            if self.sticks() {
+                for r in [Some(x), y].into_iter().flatten() {
+                    self.known.entry(r).or_default().number = true;
+                }
+            }
+            return Some(());
         }
         let cond = self.b.ins().fcmp(cc, a, b);
         if want {
@@ -2350,10 +2698,10 @@ impl<'a> Script<'a> {
     /// A pointer of the heap's, without what it keeps in the upper bits; goes to `other` if there is none.
     fn reference(&mut self, base: Value, offset: usize, other: Block) -> Value {
         let word = self.load(I64, base, offset);
-        let word = self.pointer(word);
+        // The upper bits are only set if there is one.
         let some = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, 0);
         self.need(some, other);
-        word
+        self.pointer(word)
     }
 
     /// Whether the object's class has this bit; goes to `other` if not.
@@ -2361,6 +2709,14 @@ impl<'a> Script<'a> {
         let class = self.load(I8, object, Layout::OBJECT_CLASS);
         let is = self.b.ins().band_imm_s(class, i64::from(bit));
         self.need(is, other);
+    }
+
+    /// Goes to `list` if the object at the address `object` is a plain array.
+    fn unless_list(&mut self, object: Value, list: Block) {
+        let class = self.load(I8, object, Layout::OBJECT_CLASS);
+        let is = self.b.ins().band_imm_s(class, i64::from(Layout::OBJECT_ARRAY_BIT));
+        let not = self.b.ins().icmp_imm_s(IntCC::Equal, is, 0);
+        self.need(not, list);
     }
 
     /// The address of the object in register `x`, which has the shape of `shapes` and its properties where those of an ordinary one are; goes to `other` if not.
@@ -2633,7 +2989,7 @@ impl<'a> Script<'a> {
         self.b.ins().jump(done, &[BlockArg::Value(at)]);
         self.b.switch_to_block(outside);
         let place = self.b.ins().iadd_imm_s(index, -i64::try_from(Layout::INLINE_PROPS).ok()?);
-        let near = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, place, i64::try_from(Layout::LEAF_CELLS).ok()?);
+        let near = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, place, i64::try_from(Layout::PROPERTY_CELLS).ok()?);
         self.need(near, other);
         let store = self.store_of(holder, other);
         let at = self.cell(store, place, Layout::STORE_CELLS)?;
@@ -2650,7 +3006,18 @@ impl<'a> Script<'a> {
             let shape = self.load(I64, holder, Layout::OBJECT_SHAPE);
             let want = self.load(I64, far, CacheLayout::FAR_CHAIN + level * 8);
             let same = self.b.ins().icmp(IntCC::Equal, shape, want);
+            // One without properties has no shape, and the cache has a word for that.
+            let (empty, right) = (self.cold(), self.block());
+            self.b.ins().brif(same, right, &[], empty, &[]);
+            self.b.switch_to_block(empty);
+            let dict = self.load(I64, holder, Layout::OBJECT_DICT);
+            let none = self.b.ins().bor(shape, dict);
+            let want = self.b.ins().bxor_imm_s(want, CacheLayout::BARE);
+            let off = self.b.ins().bor(none, want);
+            let same = self.b.ins().icmp_imm_s(IntCC::Equal, off, 0);
             self.need(same, other);
+            self.b.ins().jump(right, &[]);
+            self.b.switch_to_block(right);
             self.class(holder, Layout::OBJECT_PLAIN_BIT, other);
         }
         holder
@@ -2660,7 +3027,7 @@ impl<'a> Script<'a> {
     fn place(&mut self, holder: Value, slot: usize, other: Block) -> Option<Value> {
         let (base, offset) = match slot.checked_sub(Layout::INLINE_PROPS) {
             None => (holder, Layout::OBJECT_INLINE + slot * Layout::CELL),
-            Some(place) if place < Layout::LEAF_CELLS => (self.store_of(holder, other), Layout::STORE_CELLS + place * Layout::CELL),
+            Some(place) if place < Layout::PROPERTY_CELLS => (self.store_of(holder, other), Layout::STORE_CELLS + place * Layout::CELL),
             Some(_) => return None,
         };
         Some(self.b.ins().iadd_imm_s(base, i64::try_from(offset).ok()?))
@@ -2795,6 +3162,29 @@ impl<'a> Script<'a> {
         Some(())
     }
 
+    /// Writes what is in register `d` to the property that the instruction is for of the object in register `x`, which is `of` in the code: has the setter
+    /// called, if that is one, which returns to `ret`.
+    fn call_setter(&mut self, d: usize, x: usize, of: u16, registers: u16, ret: u16) {
+        let (other, done) = (self.cold(), self.block());
+        let given = self.word(d);
+        self.word(x);
+        if let Some(tag) = self.tag_here().filter(|_| Layout::PLAIN_WRITES) {
+            self.set_known(x, tag, true, given, done, other);
+        } else {
+            self.b.ins().jump(other, &[]);
+        }
+        self.b.switch_to_block(other);
+        let which = self.b.ins().iconst(I32, i64::from(of));
+        let registers_ = self.b.ins().iconst(I32, i64::from(registers));
+        self.call_of(MachineCtx::GETTER, which, registers_, registers, ret);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.find_window();
+        let first = self.first();
+        self.forget_from(first + usize::from(registers), first + usize::from(ret));
+        self.forget_globals();
+    }
+
     /// Whether there is room for so many registers from the window's first, and two more for the call of a getter: see [`MachineCtx::MERGED`].
     fn fits(&self, registers: usize) -> bool {
         registers + 2 <= self.registers + MachineCtx::MERGED
@@ -2904,7 +3294,7 @@ impl<'a> Script<'a> {
     fn store_of(&mut self, holder: Value, other: Block) -> Value {
         let store = self.reference(holder, Layout::OBJECT_STORE, other);
         let head = self.load(I64, store, 0);
-        let leaf = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThanOrEqual, head, i64::try_from(Layout::LEAF_CELLS).expect("offsets are small"));
+        let leaf = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThanOrEqual, head, i64::try_from(Layout::PROPERTY_CELLS).expect("offsets are small"));
         self.need(leaf, other);
         store
     }
@@ -2985,6 +3375,125 @@ impl<'a> Script<'a> {
             }
             self.restore(before.clone());
         }
+        if let Some(marked) = self.source.marks(self.pc) {
+            return self.find_marked(x, marked, ask);
+        }
+        self.find_other(x, ask, before)
+    }
+
+    /// The property that the instruction is for, which objects of several shapes that came to it have at the same place: the marks of the shape say whether this
+    /// one has. That is less to look at than the shapes one after another, or the table of all.
+    fn find_marked(&mut self, x: usize, marked: &Marked, ask: Block) -> Value {
+        let word = self.word(x);
+        let found = self.block();
+        let out = self.b.append_block_param(found, I64);
+        if let Some(object) = self.marked(x, marked, ask) {
+            self.at_marks(object, self.seen(x).marks, marked, ask, |s, at| {
+                let word = s.load(I64, at, 0);
+                s.b.ins().jump(found, &[BlockArg::Value(word)]);
+            });
+            self.b.switch_to_block(found);
+            return out;
+        }
+        let other = if marked.whole { self.cold() } else { self.block() };
+        let (object, is) = self.address(x, ValueTag::OBJECT);
+        if let Some(is) = is {
+            self.need(is, other);
+        }
+        self.at_marks(object, None, marked, other, |s, at| {
+            let word = s.load(I64, at, 0);
+            s.b.ins().jump(found, &[BlockArg::Value(word)]);
+        });
+        self.b.switch_to_block(other);
+        // What is found out from here on is not so for what was found above.
+        let before = self.state();
+        let far = self.source.cases(self.pc).iter().any(|case| !matches!(case.what, What::Own { .. }));
+        let word = if far {
+            self.find_other(x, ask, before.clone())
+        } else {
+            if (self.inner.is_none() || self.frames) && self.is_plain_after() && !self.seen(x).plain && self.next_use(x).is_some() {
+                self.has_tag(word, ValueTag::OBJECT, ask);
+            }
+            self.find_or(word, ask)
+        };
+        self.restore(before);
+        self.b.ins().jump(found, &[BlockArg::Value(word)]);
+        self.b.switch_to_block(found);
+        out
+    }
+
+    /// The object in register `x`, if the instruction always found its property where the marks say and control does not come back from `ask`, where it goes if
+    /// this has none. What was read of its shape then need not be read again for what follows: see [`Seen::marks`].
+    fn marked(&mut self, x: usize, marked: &Marked, ask: Block) -> Option<Value> {
+        if !(marked.whole && self.sticks() && self.source.trusts(self.pc)) {
+            return None;
+        }
+        let word = self.word(x);
+        let (object, is) = self.address(x, ValueTag::OBJECT);
+        if let Some(is) = is {
+            self.need(is, ask);
+        }
+        let known = self.seen(x).marks;
+        let shape = match known {
+            Some((shape, _)) => {
+                self.prove(|s| {
+                    let handle = s.load(I64, object, Layout::OBJECT_SHAPE);
+                    let own = s.load(I64, handle, 0);
+                    s.b.ins().icmp(IntCC::Equal, own, shape)
+                });
+                shape
+            }
+            None => self.shape_of(object, ask),
+        };
+        // Wherever the property is, there are all before it.
+        let least = marked.at.iter().min().map_or(0, |&slot| slot + 1);
+        let len = known.map_or(ShapeMarks::ALWAYS, |(_, len)| len);
+        if len < least {
+            self.is_longer(shape, least - 1, ask);
+        }
+        let seen = self.seen.entry(word).or_default();
+        (seen.address, seen.marks) = (Some(object), Some((shape, len.max(least))));
+        Some(object)
+    }
+
+    /// Where the shape of `object` is; goes to `other` if it has none.
+    fn shape_of(&mut self, object: Value, other: Block) -> Value {
+        let shape = self.load(I64, object, Layout::OBJECT_SHAPE);
+        self.need(shape, other);
+        self.load(I64, shape, 0)
+    }
+
+    /// Goes to `other` if the shape at `shape` has no property at `slot`.
+    fn is_longer(&mut self, shape: Value, slot: usize, other: Block) {
+        let len = self.load(I32, shape, Layout::HANDLE_TO_DATA + ShapeMarks::LEN);
+        let there = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, len, i64::try_from(slot).unwrap_or(i64::MAX));
+        self.need(there, other);
+    }
+
+    /// Has `go` go on with the address of the property of `object` where its marks say that this is; control goes to `other` if they do not, and is nowhere then.
+    /// `known`: see [`Seen::marks`].
+    fn at_marks(&mut self, object: Value, known: Option<(Value, usize)>, marked: &Marked, other: Block, mut go: impl FnMut(&mut Self, Value)) {
+        let (shape, len) = known.unwrap_or_else(|| (self.shape_of(object, other), ShapeMarks::ALWAYS));
+        for (i, &slot) in marked.at.iter().enumerate() {
+            let next = if i + 1 == marked.at.len() { other } else { self.block() };
+            if slot >= len {
+                self.is_longer(shape, slot, next);
+            }
+            let mark = self.load(I16, shape, Layout::HANDLE_TO_DATA + ShapeMarks::FIRST + slot * ShapeMarks::SIZE);
+            let is = self.b.ins().icmp_imm_u(IntCC::Equal, mark, i64::from(marked.mark));
+            self.need(is, next);
+            match self.place_in(object, slot, true, other) {
+                Some(at) => go(self, at),
+                None => _ = self.b.ins().jump(other, &[]),
+            }
+            if next != other {
+                self.b.switch_to_block(next);
+            }
+        }
+    }
+
+    /// As [`Self::find`], for an instruction that may find any object. `before` is what was known before.
+    fn find_other(&mut self, x: usize, ask: Block, before: State) -> Value {
         if !self.source.cases(self.pc).is_empty() {
             return self.find_among(x, ask);
         }
@@ -3067,7 +3576,7 @@ impl<'a> Script<'a> {
         let from = self.b.ins().ishl_imm_u(shape, i64::from(Shared::SHAPE_SHIFT));
         let from = self.b.ins().iadd_imm_s(from, Shared::from(name) as i64);
         let from = self.b.ins().band_imm_s(from, Shared::MASK as i64);
-        let places = self.of_context(I64, MachineCtx::PLACES);
+        let places = self.places();
         let pair = self.b.ins().iadd(places, from);
         let number = self.b.ins().iconst(I64, (u64::from(name) << Shared::NAME_SHIFT).cast_signed());
         let key = self.b.ins().bor(shape, number);
@@ -3112,6 +3621,17 @@ impl<'a> Script<'a> {
         out
     }
 
+    /// Where [`Places`] are.
+    fn places(&mut self) -> Value {
+        if self.places == 0 { self.of_context(I64, MachineCtx::PLACES) } else { self.b.ins().iconst(I64, self.places as i64) }
+    }
+
+    /// The number to compare that of [`Places`] with.
+    fn changes(&mut self) -> Value {
+        let at = if self.changes == 0 { self.of_context(I64, MachineCtx::CHANGES) } else { self.b.ins().iconst(I64, self.changes as i64) };
+        self.load(I64, at, 0)
+    }
+
     /// The property that the instruction is for of the object `word`, if it is known where that is: see [`Places`].
     fn near(&mut self, word: Value, other: Block) -> Option<Value> {
         if let Some(name) = self.source.shared_name(self.pc) {
@@ -3145,6 +3665,9 @@ impl<'a> Script<'a> {
             Op::DefineNamed => Places::NAME_DEFINED,
             _ => return None,
         };
+        if let Some(number) = self.source.number(self.pc) {
+            return Some(self.bits(what | u64::from(number)));
+        }
         let at = i32::try_from(self.source.cache(self.pc)? as usize * size_of::<u32>()).ok()?;
         let data = self.inner.map_or(self.prepared, |inner| inner.data);
         let names = self.load(I64, data, CallLayout::NAMES);
@@ -3210,16 +3733,20 @@ impl<'a> Script<'a> {
 
     /// The place in the table for `tag` and the shape or whatever else has the number `shape`; goes to `other` if something else is there.
     fn place_for(&mut self, shape: Value, tag: Value, other: Block) -> Value {
-        let turned = self.b.ins().rotl_imm_u(tag, i64::from(Places::TURN));
+        let turned = match self.b.func.dfg.value_def(tag) {
+            ValueDef::Result(inst, _) if let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = self.b.func.dfg.insts[inst] => {
+                self.bits(imm.bits().cast_unsigned().rotate_left(Places::TURN))
+            }
+            _ => self.b.ins().rotl_imm_u(tag, i64::from(Places::TURN)),
+        };
         let mixed = self.b.ins().bxor(shape, turned);
         let mixed = self.b.ins().imul_imm_s(mixed, Places::FACTOR.cast_signed());
         let index = self.b.ins().ushr_imm_u(mixed, i64::from(u64::BITS - Places::SIZE.trailing_zeros()));
         let index = self.b.ins().ishl_imm_u(index, i64::from(Places::PAIR.trailing_zeros()));
-        let places = self.of_context(I64, MachineCtx::PLACES);
+        let places = self.places();
         let first = self.b.ins().iadd(places, index);
         let first = self.b.ins().iadd_imm_s(first, Places::PAIRS as i64);
-        let now = self.of_context(I64, MachineCtx::CHANGES);
-        let (now, then) = (self.load(I64, now, 0), self.load(I64, places, Places::CHANGES));
+        let (now, then) = (self.changes(), self.load(I64, places, Places::CHANGES));
         let same = self.b.ins().icmp(IntCC::Equal, now, then);
         self.need(same, other);
         let stamp = self.load(I64, places, Places::STAMP);
@@ -3330,13 +3857,9 @@ impl<'a> Script<'a> {
         let base = self.b.append_block_param(write, I64);
         self.b.ins().brif(in_store, stored, &[], write, &[BlockArg::Value(object)]);
         self.b.switch_to_block(stored);
-        let store = pointer(self, Layout::OBJECT_STORE);
-        self.need(store, other);
-        let cells = self.load(I64, store, 0);
-        let end = self.b.ins().ishl_imm_u(cells, i64::from(Layout::CELL.trailing_zeros()));
-        let end = self.b.ins().iadd_imm_s(end, Layout::STORE_CELLS as i64);
-        let room = self.b.ins().icmp(IntCC::UnsignedLessThan, from, end);
-        self.need(room, other);
+        let cell = self.b.ins().iadd_imm_s(from, -(Layout::STORE_CELLS as i64));
+        let cell = self.b.ins().ushr_imm_u(cell, i64::from(Layout::CELL.trailing_zeros()));
+        let store = self.store_with_room(object, cell, other);
         self.b.ins().jump(write, &[BlockArg::Value(store)]);
         self.b.switch_to_block(write);
         let cell = self.b.ins().iadd(base, from);
@@ -3363,6 +3886,17 @@ impl<'a> Script<'a> {
         word
     }
 
+    /// Goes to `made` with a function's `context` as a value, which is undefined if it has none.
+    fn context_or_none(&mut self, context: Value, made: Block) {
+        let none = self.cold();
+        self.need(context, none);
+        let word = self.b.ins().bxor_imm_s(context, (tag(ValueTag::CONTEXT) << ValueBits::TAG_SHIFT).cast_signed());
+        self.b.ins().jump(made, &[BlockArg::Value(word)]);
+        self.b.switch_to_block(none);
+        let undefined = self.bits(ValueBits::UNDEFINED);
+        self.b.ins().jump(made, &[BlockArg::Value(undefined)]);
+    }
+
     /// The next instruction that may read register `r`, if it surely comes after the one at hand and nothing goes there from elsewhere.
     fn next_use(&self, r: usize) -> Option<Op> {
         /// How many instructions to look at.
@@ -3376,7 +3910,7 @@ impl<'a> Script<'a> {
             let writes = Writes::of(op, w);
             let [d, x, y] = [w.d(), w.a(), w.b()].map(usize::from);
             // Some of these are not registers. That may only be taken for a use that there is not.
-            if x == r || y == r || op == Op::CallNamed && y + 1 == r || d == r && !matches!(writes, Writes::One(_)) {
+            if x == r || y == r || op == Op::CallNamed && y + 1 == r || op == Op::ForInNext && [y + 1, y + 3].contains(&r) || d == r && !matches!(writes, Writes::One(_)) {
                 return Some(op);
             }
             if writes.to(r) {
@@ -3439,12 +3973,10 @@ impl<'a> Script<'a> {
 
     /// Writes the `length` of `word`, from register `x`, to `d` and goes to `after` with it, if that is a typed array. Else control goes on.
     fn typed_length(&mut self, d: usize, x: usize, word: Value, after: Block) {
-        if self.inner.is_some() && !self.frames {
-            return;
-        }
-        let (found, look, other) = (self.block(), self.block(), self.cold());
-        let at = self.b.append_block_param(found, I64);
         let kept = self.views.get(&(self.copies.of(x), LENGTH)).copied();
+        // In a loop it is looked for once.
+        let (found, look, other) = (self.block(), if kept.is_some() { self.cold() } else { self.block() }, self.cold());
+        let at = self.b.append_block_param(found, I64);
         if let Some(kept) = kept {
             let [last, view] = kept.map(|var| self.b.use_var(var));
             let same = self.b.ins().icmp(IntCC::Equal, last, word);
@@ -3453,15 +3985,17 @@ impl<'a> Script<'a> {
             self.b.ins().jump(look, &[]);
         }
         self.b.switch_to_block(look);
-        let helper = self.helper(Helpers::LENGTH);
-        let pc = self.b.ins().iconst(I32, i64::try_from(self.pc).unwrap_or(0));
-        self.open();
-        let view = self.native(self.find, helper, pc, Some(word));
-        self.close();
-        // The helper may have given the place of another array's view to this one.
-        self.forget_views();
-        self.b.ins().brif(view, found, &[BlockArg::Value(view)], other, &[]);
+        let asks = self.inner.is_none() || self.frames;
+        let ask = if asks { self.cold() } else { other };
+        if let Some(view) = self.view_with_length(word, ask) {
+            self.b.ins().jump(found, &[BlockArg::Value(view)]);
+        }
+        if asks {
+            self.b.switch_to_block(ask);
+            self.ask_length(word, found, other);
+        }
         self.b.switch_to_block(found);
+        self.prove_view(at, word);
         if let Some([last, view]) = kept {
             self.b.def_var(last, word);
             self.b.def_var(view, at);
@@ -3471,6 +4005,36 @@ impl<'a> Script<'a> {
         self.store(float, self.window, d * 8);
         self.b.ins().jump(after, &[BlockArg::Value(float)]);
         self.b.switch_to_block(other);
+    }
+
+    /// The place among [`Views`] that is for `word`, or goes to `other` unless that is a typed array whose `length` is known to be the one of all of them.
+    fn view_with_length(&mut self, word: Value, other: Block) -> Option<Value> {
+        let object = self.b.ins().bxor_imm_s(word, (tag(ValueTag::OBJECT) << ValueBits::TAG_SHIFT).cast_signed());
+        let is = self.is_address(object);
+        self.need(is, other);
+        let view = self.view_of(object)?;
+        self.view_is(view, object, other);
+        let changes = self.changes();
+        let [proto, shape, dict] = [Layout::OBJECT_PROTO, Layout::OBJECT_SHAPE, Layout::OBJECT_DICT].map(|at| self.load(I64, object, at));
+        let proto = self.pointer(proto);
+        let [had, then] = [Views::PROTO, Views::CHANGES].map(|at| self.load(I64, view, at));
+        let (proto, changes) = (self.b.ins().bxor(proto, had), self.b.ins().bxor(changes, then));
+        let either = [changes, shape, dict].into_iter().fold(proto, |all, one| self.b.ins().bor(all, one));
+        let same = self.b.ins().icmp_imm_s(IntCC::Equal, either, 0);
+        self.need(same, other);
+        Some(view)
+    }
+
+    /// Goes to `found` with the place that the engine finds among [`Views`] for `word`, or to `other` if that is no typed array.
+    fn ask_length(&mut self, word: Value, found: Block, other: Block) {
+        let helper = self.helper(Helpers::LENGTH);
+        let pc = self.b.ins().iconst(I32, i64::try_from(self.pc).unwrap_or(0));
+        self.open();
+        let view = self.native(self.find, helper, pc, Some(word));
+        self.close();
+        // It may have the place of another one that was found before.
+        self.forget_views();
+        self.b.ins().brif(view, found, &[BlockArg::Value(view)], other, &[]);
     }
 
     /// The `length` of an array or a string.
@@ -3530,15 +4094,21 @@ impl<'a> Script<'a> {
         self.known.insert(d, Known { float: Some(out), ..Known::default() });
     }
 
-    /// The address of the element of the array in register `x` that register `y` says, or goes to `other`.
-    fn element(&mut self, x: usize, y: usize, other: Block) -> Option<Value> {
+    /// The address of the element of the array in register `x` that register `y` says, or goes to `other`. It does so if the element is between `gaps` too, unless
+    /// that is said.
+    fn element(&mut self, x: usize, y: usize, gaps: bool, other: Block) -> Option<Value> {
+        self.element_in(x, y, gaps, other).map(|(place, _)| place)
+    }
+
+    /// As [`Self::element`], with what [`Self::element_at`] says of the others.
+    fn element_in(&mut self, x: usize, y: usize, gaps: bool, other: Block) -> Option<(Value, (Value, Value))> {
         // Read before the common case parts from the others, so that it is there after both.
         let (i, whole) = self.index(y);
         self.word(x);
         if let Some(whole) = whole {
             self.need(whole, other);
         }
-        self.element_at(x, i, false, other).map(|(place, _)| place)
+        self.element_at(x, i, false, gaps, other)
     }
 
     /// Whether the instruction is taken to meet only elements of arrays: numbers say which, and it is one of a few for the array in register `x`.
@@ -3564,7 +4134,7 @@ impl<'a> Script<'a> {
     }
 
     /// As [`Self::element`] for an instruction that is only ever to meet such elements. The next one that meets the same array looks at less.
-    fn element_again(&mut self, x: usize, y: usize, other: Block) -> Option<Value> {
+    fn element_again(&mut self, x: usize, y: usize, gaps: bool, other: Block) -> Option<Value> {
         let (i, whole) = self.index(y);
         let word = self.word(x);
         if let Some(whole) = whole {
@@ -3572,7 +4142,7 @@ impl<'a> Script<'a> {
         }
         let Some((first, count)) = self.seen(x).list else {
             let sticks = self.sticks();
-            let (place, list) = self.element_at(x, i, sticks, other)?;
+            let (place, list) = self.element_at(x, i, sticks, gaps, other)?;
             if self.sticks() {
                 self.seen.entry(word).or_default().list = Some(list);
             }
@@ -3587,7 +4157,7 @@ impl<'a> Script<'a> {
         let at = self.b.ins().iadd(first, at);
         self.b.ins().jump(found, &[BlockArg::Value(at)]);
         self.b.switch_to_block(far);
-        let (at, _) = self.element_at(x, i, false, other)?;
+        let (at, _) = self.element_at(x, i, false, gaps, other)?;
         self.b.ins().jump(found, &[BlockArg::Value(at)]);
         self.b.switch_to_block(found);
         Some(place)
@@ -3595,51 +4165,138 @@ impl<'a> Script<'a> {
 
     /// The address of element `i` of the array in register `x`, and that of its first one with how many there are after that, which is none if they are in pieces. The
     /// last is only for a `list`.
-    fn element_at(&mut self, x: usize, i: Value, list: bool, other: Block) -> Option<(Value, (Value, Value))> {
+    fn element_at(&mut self, x: usize, i: Value, list: bool, gaps: bool, other: Block) -> Option<(Value, (Value, Value))> {
         let (object, is) = self.address(x, ValueTag::OBJECT);
         if let Some(is) = is {
             self.need(is, other);
         }
         self.class(object, Layout::OBJECT_ARRAY_BIT, other);
+        let (index, reach) = (i, self.cold());
+        let beyond = if gaps { reach } else { other };
         let length = self.load(I32, object, Layout::ARRAY_LEN);
-        let length = self.b.ins().uextend(I64, length);
-        let within = self.b.ins().icmp(IntCC::UnsignedLessThan, i, length);
-        self.need(within, other);
+        // No array has as many elements as a number below zero is without its sign.
+        let i = match self.b.func.dfg.value_def(i) {
+            ValueDef::Result(inst, _)
+                if let InstructionData::Unary { opcode: Opcode::Sextend, arg } = self.b.func.dfg.insts[inst]
+                    && self.b.func.dfg.value_type(arg) == I32 =>
+            {
+                let within = self.b.ins().icmp(IntCC::UnsignedLessThan, arg, length);
+                self.need(within, beyond);
+                self.b.ins().uextend(I64, arg)
+            }
+            _ => {
+                let length = self.b.ins().uextend(I64, length);
+                let within = self.b.ins().icmp(IntCC::UnsignedLessThan, i, length);
+                self.need(within, beyond);
+                i
+            }
+        };
         let root = self.reference(object, Layout::ARRAY_ROOT, other);
         let head = self.load(I64, root, 0);
-        let (leaf, node, found) = (self.block(), self.cold(), self.block());
+        let (node, found) = (self.block(), self.block());
         let [piece, at, count] = [(); 3].map(|()| self.b.append_block_param(found, I64));
         let whole = i64::try_from(Layout::LEAF_CELLS).ok()?;
-        let single = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThanOrEqual, head, whole);
-        self.b.ins().brif(single, leaf, &[], node, &[]);
-        self.b.switch_to_block(leaf);
-        let within = self.b.ins().icmp(IntCC::UnsignedLessThan, i, head);
-        let both = if list { self.b.ins().umin(head, length) } else { head };
-        self.b.ins().brif(within, found, &[root, i, both].map(BlockArg::Value), other, &[]);
+        // That of a store with others below it is below zero.
+        let within = self.b.ins().icmp(IntCC::SignedLessThan, i, head);
+        let both = if list {
+            let length = self.b.ins().uextend(I64, length);
+            self.b.ins().umin(head, length)
+        } else {
+            head
+        };
+        self.b.ins().brif(within, found, &[root, i, both].map(BlockArg::Value), node, &[]);
         self.b.switch_to_block(node);
-        let one = self.b.ins().icmp_imm_s(IntCC::Equal, head, i64::try_from(Layout::STORE_NODE + 1).ok()?);
-        self.need(one, other);
-        let which = self.b.ins().ushr_imm_u(i, i64::from(Layout::LEAF_CELLS.trailing_zeros()));
-        let within = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, which, whole);
-        self.need(within, other);
+        let (two, last) = (self.cold(), self.block());
+        let [above, place] = [(); 2].map(|()| self.b.append_block_param(last, I64));
+        let one = self.b.ins().icmp_imm_s(IntCC::Equal, head, (Layout::STORE_NODE + 1).cast_signed() as i64);
+        self.b.ins().brif(one, last, &[root, i].map(BlockArg::Value), two, &[]);
+        self.b.switch_to_block(two);
+        // One that is deeper still has more than two million elements.
+        let deep = self.b.ins().icmp_imm_s(IntCC::Equal, head, (Layout::STORE_NODE + 2).cast_signed() as i64);
+        self.need(deep, reach);
+        let bits = i64::from(Layout::LEAF_CELLS.trailing_zeros());
+        let which = self.b.ins().ushr_imm_u(i, 2 * bits);
         let which = self.b.ins().ishl_imm_u(which, 3);
         let kid = self.b.ins().iadd(root, which);
         let kid = self.reference(kid, Layout::STORE_CELLS, other);
-        let rest = self.b.ins().band_imm_s(i, whole - 1);
+        let rest = self.b.ins().band_imm_s(i, whole * whole - 1);
+        self.b.ins().jump(last, &[kid, rest].map(BlockArg::Value));
+        self.b.switch_to_block(last);
+        let which = self.b.ins().ushr_imm_u(place, bits);
+        let which = self.b.ins().ishl_imm_u(which, 3);
+        let kid = self.b.ins().iadd(above, which);
+        let kid = self.reference(kid, Layout::STORE_CELLS, other);
+        let rest = self.b.ins().band_imm_s(place, whole - 1);
         let none = self.b.ins().iconst(I64, 0);
         self.b.ins().jump(found, &[kid, rest, none].map(BlockArg::Value));
+        self.b.switch_to_block(reach);
+        let to = self.of_context(I64, MachineCtx::REACH);
+        let nothing = self.b.ins().iconst(I32, 0);
+        let call = self.b.ins().call_indirect(self.next, to, &[object, nothing, index, index]);
+        self.reads(call);
+        let place = self.b.inst_results(call)[0];
+        self.need(place, other);
+        let none = self.b.ins().iconst(I64, 0);
+        self.b.ins().jump(found, &[place, none, none].map(BlockArg::Value));
         self.b.switch_to_block(found);
         let at = self.b.ins().ishl_imm_u(at, CELL);
         Some((self.b.ins().iadd(piece, at), (piece, count)))
+    }
+
+    /// Whether the instruction is in a loop that calls something and counts register `y` up by one each time.
+    fn goes_over(&self, y: usize) -> bool {
+        /// How many instructions to look at.
+        const FAR: usize = 400;
+        let Some(r) = y.checked_sub(self.first()) else { return false };
+        let (mut calls, mut counts) = (false, false);
+        for (pc, &w) in self.source.code.insns.iter().enumerate().skip(self.pc + 1).take(FAR) {
+            let Some(op) = w.op() else { return false };
+            calls |= Shape::calls(op);
+            if (op == Op::LoopInc || op == Op::AddImm && w.d() == w.a() && w.b() == 1) && usize::from(w.a()) == r {
+                counts = true;
+            } else if Writes::of(op, w).to(r) {
+                return false;
+            }
+            if Shape::target(pc, w, op).is_some_and(|to| to <= self.pc) {
+                return calls && counts;
+            }
+        }
+        false
+    }
+
+    /// If such a loop has come to the element at `place`: has the memory of the next objects on its way. The last is what [`Self::element_at`] says of the
+    /// others.
+    fn ahead_of(&mut self, y: usize, place: Value, (first, count): (Value, Value)) {
+        if !self.goes_over(y) {
+            return;
+        }
+        let end = self.b.ins().ishl_imm_u(count, CELL);
+        let end = self.b.ins().iadd(first, end);
+        let left = self.b.ins().isub(end, place);
+        let left = self.b.ins().sshr_imm_u(left, CELL);
+        let (some, on) = (self.block(), self.block());
+        let more = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, left, 1);
+        self.b.ins().brif(more, some, &[], on, &[]);
+        self.b.switch_to_block(some);
+        let left = self.b.ins().ireduce(I32, left);
+        let first = self.b.ins().iadd_imm_s(place, i64::try_from(Layout::STORE_CELLS).unwrap_or(0));
+        let helper = self.helper(Helpers::AHEAD_OF);
+        self.native(self.find, helper, left, Some(first));
+        self.b.ins().jump(on, &[]);
+        self.b.switch_to_block(on);
     }
 
     /// The next element, into `d`, of the array that the iterator record at `x` goes through, and false into `done`.
     fn iterate(&mut self, d: usize, x: usize, done: usize) -> Option<()> {
         let (other, ask, next) = (self.block(), self.cold(), self.block());
         let index = x + 3;
+        // Whether it is over. The branch by that comes next mostly, and is left out then: see [`crate::tidy::shorten`].
+        let sticks = self.sticks();
+        let truth = sticks.then(|| self.b.append_block_param(next, I8));
+        let [yes, no] = [1, 0].map(|is| if sticks { vec![BlockArg::Value(self.b.ins().iconst(I8, is))] } else { Vec::new() });
         let float = self.float(index);
         self.word(x);
-        let place = self.element(x, index, other)?;
+        let place = self.element(x, index, false, other)?;
         let word = self.load(I64, place, Layout::STORE_CELLS);
         let one = self.b.ins().f64const(1.0);
         let after = self.b.ins().fadd(float, one);
@@ -3647,14 +4304,15 @@ impl<'a> Script<'a> {
         self.store(word, self.window, d * 8);
         self.store(more, self.window, done * 8);
         self.store(after, self.window, index * 8);
-        self.b.ins().jump(next, &[]);
+        self.b.ins().jump(next, &no);
         self.b.switch_to_block(other);
         // At its end there is no more to it than that.
         let (object, is) = self.address(x, ValueTag::OBJECT);
         if let Some(is) = is {
             self.need(is, ask);
         }
-        self.class(object, Layout::OBJECT_ARRAY_BIT, ask);
+        let step = self.block();
+        self.class(object, Layout::OBJECT_ARRAY_BIT, step);
         let (elements, sparse) = (self.load(I32, object, Layout::ARRAY_LEN), self.load(I32, object, Layout::ARRAY_SPARSE_LEN));
         let length = self.b.ins().umax(elements, sparse);
         let length = self.b.ins().fcvt_from_uint(F64, length);
@@ -3664,7 +4322,24 @@ impl<'a> Script<'a> {
         let over = self.bits(ValueBits::TRUE);
         self.store(none, self.window, d * 8);
         self.store(over, self.window, done * 8);
-        self.b.ins().jump(next, &[]);
+        self.b.ins().jump(next, &yes);
+        self.b.switch_to_block(step);
+        if let Some(places) = Helpers::next_places(d, done) {
+            let helper = self.helper(Helpers::NEXT);
+            let (places, of) = (self.b.ins().iconst(I32, i64::from(places)), self.b.ins().iconst(I64, i64::try_from(x).ok()?));
+            let call = self.b.ins().call_indirect(self.next, helper, &[self.ctx, places, self.window, of]);
+            let made = self.b.inst_results(call)[0];
+            let stepped = self.block();
+            self.b.ins().brif(made, stepped, &[], ask, &[]);
+            self.b.switch_to_block(stepped);
+            let is = sticks.then(|| {
+                let word = self.load(I64, self.window, done * 8);
+                BlockArg::Value(self.b.ins().icmp_imm_s(IntCC::Equal, word, ValueBits::TRUE.cast_signed()))
+            });
+            self.b.ins().jump(next, is.as_slice());
+        } else {
+            self.b.ins().jump(ask, &[]);
+        }
         self.b.switch_to_block(ask);
         if self.back_after(Op::IteratorNext) {
             self.b.ins().jump(next, &[]);
@@ -3673,12 +4348,26 @@ impl<'a> Script<'a> {
         for r in [d, done, index] {
             self.known.remove(&r);
         }
+        if truth.is_some() {
+            self.known.insert(done, Known { truth, tag: Some(tag(ValueTag::BOOL)), ..Known::default() });
+        }
         Some(())
     }
 
     /// The array in register `x`, if a loop over it is one over its elements: see [`Walk`]. Goes to `other` if not.
     fn walked(&mut self, x: usize, other: Block) -> Value {
         let word = self.word(x);
+        let object = self.bare(x, other);
+        let proto = self.reference(object, Layout::OBJECT_PROTO, other);
+        self.walks(proto, other);
+        let helper = self.helper(Helpers::AHEAD);
+        let none = self.b.ins().iconst(I32, 0);
+        self.native(self.find, helper, none, Some(object));
+        word
+    }
+
+    /// Where the array in register `x` is, if that has no symbols, or goes to `other`.
+    fn bare(&mut self, x: usize, other: Block) -> Value {
         let (object, is) = self.address(x, ValueTag::OBJECT);
         if let Some(is) = is {
             self.need(is, other);
@@ -3687,9 +4376,39 @@ impl<'a> Script<'a> {
         let class = self.b.ins().band_imm_s(class, i64::from(Layout::OBJECT_ARRAY_BIT | Layout::OBJECT_SYMBOLS_BIT));
         let bare = self.b.ins().icmp_imm_s(IntCC::Equal, class, i64::from(Layout::OBJECT_ARRAY_BIT));
         self.need(bare, other);
+        object
+    }
+
+    /// `Runtime::TakeElements` for the array in register `y`, whose first elements go to the `count` registers after it.
+    fn take_elements(&mut self, y: usize, count: usize, other: Block) {
+        let object = self.bare(y, other);
         let proto = self.reference(object, Layout::OBJECT_PROTO, other);
         self.walks(proto, other);
-        word
+        self.quiet(other);
+        let least = i64::try_from(count).unwrap_or(i64::MAX);
+        let length = self.load(I32, object, Layout::ARRAY_LEN);
+        let enough = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, length, least);
+        self.need(enough, other);
+        let root = self.reference(object, Layout::ARRAY_ROOT, other);
+        // Below zero in a store with others below it.
+        let head = self.load(I64, root, 0);
+        let enough = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, head, least);
+        self.need(enough, other);
+        for i in 0..count {
+            let word = self.load(I64, root, Layout::STORE_CELLS + i * 8);
+            self.store(word, self.window, (y + 1 + i) * 8);
+        }
+        let yes = self.bits(ValueBits::TRUE);
+        self.store(yes, self.window, y * 8);
+        self.known.retain(|&r, _| r < y || r > y + count);
+    }
+
+    /// Goes to `other` if a loop over an array that is left early could have a `return` to call. Only after [`Self::walks`].
+    fn quiet(&mut self, other: Block) {
+        let walk = self.of_context(I64, MachineCtx::WALK);
+        let [changes, quiet] = [Walk::CHANGES, Walk::QUIET].map(|at| self.load(I64, walk, at));
+        let same = self.b.ins().icmp(IntCC::Equal, changes, quiet);
+        self.need(same, other);
     }
 
     /// The prototype of the arrays that the running function makes, if a loop over one needs no iterator, or goes to `other`.
@@ -3703,8 +4422,7 @@ impl<'a> Script<'a> {
     /// Goes to `other` unless arrays with the prototype `proto` are what a loop gets its values from without an iterator.
     fn walks(&mut self, proto: Value, other: Block) {
         let walk = self.of_context(I64, MachineCtx::WALK);
-        let now = self.of_context(I64, MachineCtx::CHANGES);
-        let now = self.load(I64, now, 0);
+        let now = self.changes();
         let [known, changes] = [Walk::PROTO, Walk::CHANGES].map(|at| self.load(I64, walk, at));
         let (proto, changes) = (self.b.ins().bxor(proto, known), self.b.ins().bxor(changes, now));
         let either = self.b.ins().bor(proto, changes);
@@ -3753,10 +4471,16 @@ impl<'a> Script<'a> {
 
     /// The place among [`Views`] that is for the object at the address `object`.
     fn view_of(&mut self, object: Value) -> Option<Value> {
+        self.view_at(object, 0)
+    }
+
+    /// The place that is for the object at the address `object`, or with [`Views::SECOND`] the one it goes to when another takes that.
+    fn view_at(&mut self, object: Value, bit: usize) -> Option<Value> {
         let views = self.of_context(I64, MachineCtx::VIEWS);
         let [a, b] = Views::SHIFTS.map(|n| self.b.ins().ushr_imm_u(object, i64::from(n)));
         let place = self.b.ins().bxor(a, b);
         let place = self.b.ins().band_imm_s(place, i64::try_from(Views::SIZE - 1).ok()?);
+        let place = if bit == 0 { place } else { self.b.ins().bxor_imm_s(place, i64::try_from(bit).ok()?) };
         let place = self.b.ins().ishl_imm_u(place, i64::from(Views::VIEW.trailing_zeros()));
         Some(self.b.ins().iadd(views, place))
     }
@@ -3772,12 +4496,24 @@ impl<'a> Script<'a> {
         }
     }
 
+    /// Of a debug build: ends the program if `view`, which was found before, is another object's than `word`'s by now, or the elements may be elsewhere.
+    fn prove_view(&mut self, view: Value, word: Value) {
+        self.prove(|s| {
+            let object = s.b.ins().bxor_imm_s(word, (tag(ValueTag::OBJECT) << ValueBits::TAG_SHIFT).cast_signed());
+            let moves = s.of_context(I64, MachineCtx::MOVES);
+            let now = s.load(I64, moves, 0);
+            let [of, then] = [Views::OBJECT, Views::MOVES].map(|at| s.load(I64, view, at));
+            let [of, then] = [(of, object), (then, now)].map(|(has, want)| s.b.ins().icmp(IntCC::Equal, has, want));
+            s.b.ins().band(of, then)
+        });
+    }
+
     /// Where the typed array of `kind` in register `x` is among [`Views`], or goes to `other`. Within a loop it is looked for once.
     fn view(&mut self, x: usize, kind: ElementKind, other: Block) -> Option<Value> {
         let kept = self.views.get(&(self.copies.of(x), kind as u8)).copied();
         let word = self.word(x);
         let found = kept.map(|kept| {
-            let (found, look) = (self.block(), self.block());
+            let (found, look) = (self.block(), self.cold());
             self.b.append_block_param(found, I64);
             let [last, view] = kept.map(|var| self.b.use_var(var));
             let same = self.b.ins().icmp(IntCC::Equal, last, word);
@@ -3791,7 +4527,25 @@ impl<'a> Script<'a> {
             self.need(is, other);
         }
         let view = self.view_of(object)?;
-        self.view_is(view, object, other);
+        let (there, beside, anew) = (self.block(), self.cold(), self.cold());
+        self.b.append_block_param(there, I64);
+        self.view_is(view, object, beside);
+        self.b.ins().jump(there, &[BlockArg::Value(view)]);
+        self.b.switch_to_block(beside);
+        // Some instructions meet plain arrays in turns with these, which have no place to look for.
+        self.unless_list(object, other);
+        let second = self.view_at(object, Views::SECOND)?;
+        self.view_is(second, object, anew);
+        self.b.ins().jump(there, &[BlockArg::Value(second)]);
+        self.b.switch_to_block(anew);
+        // Others took both places, or objects have moved. It says nothing about what the instruction meets.
+        let helper = self.helper(Helpers::VIEW);
+        let is = self.native(self.answer, helper, word, Some(word));
+        self.forget_views();
+        self.need(is, other);
+        self.b.ins().jump(there, &[BlockArg::Value(view)]);
+        self.b.switch_to_block(there);
+        let view = self.b.block_params(there)[0];
         let has = self.load(I64, view, Views::KIND);
         let same = self.b.ins().icmp_imm_s(IntCC::Equal, has, i64::from(kind as u8));
         self.need(same, other);
@@ -3799,6 +4553,7 @@ impl<'a> Script<'a> {
         self.b.ins().jump(found, &[BlockArg::Value(view)]);
         self.b.switch_to_block(found);
         let view = self.b.block_params(found)[0];
+        self.prove_view(view, word);
         self.b.def_var(kept[0], word);
         self.b.def_var(kept[1], view);
         Some(view)
@@ -3847,8 +4602,10 @@ impl<'a> Script<'a> {
             self.need(whole, slow);
         }
         let object = self.b.ins().bxor_imm_s(word, (tag(ValueTag::OBJECT) << ValueBits::TAG_SHIFT).cast_signed());
+        let is = self.is_address(object);
+        self.need(is, slow);
+        self.unless_list(object, plain);
         let view = self.view_of(object)?;
-        // An object that is not there has no view, and neither has what is none.
         self.view_is(view, object, plain);
         let length = self.load(I64, view, Views::LENGTH);
         let within = self.b.ins().icmp(IntCC::UnsignedLessThan, i, length);
@@ -3872,7 +4629,7 @@ impl<'a> Script<'a> {
         }
         self.b.ins().jump(slow, &[]);
         self.b.switch_to_block(plain);
-        let place = self.element_at(x, i, false, slow)?.0;
+        let place = self.element_at(x, i, false, true, slow)?.0;
         let word = self.load(I64, place, Layout::STORE_CELLS);
         self.store(word, self.window, d * 8);
         self.b.ins().jump(got, &[]);
@@ -3908,6 +4665,11 @@ impl<'a> Script<'a> {
             self.leave(op);
         } else {
             let got = self.get_mixed(d, x, y)?;
+            let far = self.cold();
+            let word = self.keyed(x, y, far);
+            self.store(word, self.window, d * 8);
+            self.b.ins().jump(got, &[]);
+            self.b.switch_to_block(far);
             self.step(op);
             self.moved();
             self.b.ins().jump(got, &[]);
@@ -3982,16 +4744,69 @@ impl<'a> Script<'a> {
         if Layout::PLAIN_WRITES {
             let before = self.state();
             let word = self.word(d);
-            let place = self.element(x, y, ask)?;
+            let place = self.element(x, y, false, ask)?;
             self.restore(before);
             self.store(word, place, Layout::STORE_CELLS);
             self.b.ins().jump(done, &[]);
         } else {
             self.b.ins().jump(ask, &[]);
         }
+        let ask = self.set_keyed([d, x, y], false, ask, done);
         self.b.switch_to_block(done);
         self.word_or_ask(op, None, None, ask);
         Some(())
+    }
+
+    /// The element or property of the object in register `x` for the key in `y` by way of the executor, or goes to `ask` if it takes the interpreter to get it.
+    fn keyed(&mut self, x: usize, y: usize, ask: Block) -> Value {
+        // From where the interpreter would take them: control comes from several places, and what is known of the registers is not so for all.
+        let [object, key] = [x, y].map(|r| self.load(I64, self.window, r * 8));
+        // Where a typed array is something new, the interpreter notes that, and the next machine code reads its numbers by itself.
+        let new = self.inner.is_none() && self.source.trusts(self.pc) && self.source.kind(self.pc).is_none();
+        let helper = self.helper(if new { Helpers::KEYED_OTHER } else { Helpers::KEYED });
+        let word = self.native(self.answer, helper, object, Some(key));
+        self.forget_views();
+        let there = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, ValueBits::UNINIT.cast_signed());
+        self.need(there, ask);
+        word
+    }
+
+    /// Makes the block `from` store what is in register `d` for the key in `y` in the object in `x` by way of the executor, and go on at `done`. Gives the
+    /// block that control goes to if it takes the interpreter to do that.
+    fn set_keyed(&mut self, [d, x, y]: [usize; 3], literal: bool, from: Block, done: Block) -> Block {
+        let Some(places) = Helpers::set_places(d, x).filter(|_| !self.sticks()) else { return from };
+        self.b.switch_to_block(from);
+        let (places, key) = (self.b.ins().iconst(I32, i64::from(places)), self.b.ins().iconst(I64, i64::try_from(y).unwrap_or(0)));
+        if Layout::PLAIN_WRITES {
+            // Most often it is the next element of a list.
+            let made = self.append(places, key);
+            let slowly = self.cold();
+            self.b.ins().brif(made, done, &[], slowly, &[]);
+            self.b.switch_to_block(slowly);
+        }
+        if literal {
+            // What the others do is an assignment, which asks what the list inherits from.
+            let ask = self.cold();
+            self.b.ins().jump(ask, &[]);
+            return ask;
+        }
+        let helper = self.helper(Helpers::SET_KEYED);
+        let call = self.b.ins().call_indirect(self.next, helper, &[self.ctx, places, self.window, key]);
+        let made = self.b.inst_results(call)[0];
+        self.forget_views();
+        self.moved();
+        let ask = self.cold();
+        self.b.ins().brif(made, done, &[], ask, &[]);
+        ask
+    }
+
+    /// See [`append`].
+    fn append(&mut self, places: Value, at: Value) -> Value {
+        let to = self.of_context(I64, MachineCtx::APPEND);
+        let call = self.b.ins().call_indirect(self.next, to, &[self.ctx, places, self.window, at]);
+        // The next elements are read from where they are then.
+        self.seen.values_mut().for_each(|seen| (seen.list, seen.store) = (None, None));
+        self.b.inst_results(call)[0]
     }
 
     /// The kinds of numbers that elements are read and written as here.
@@ -4044,26 +4859,45 @@ impl<'a> Script<'a> {
     /// The instructions of the functions that the call at hand went to before, one after the other, if they can be here: then what comes next is for any
     /// other.
     fn merge(&mut self, win: usize, argc: usize, ret: usize) -> Option<()> {
-        let several = self.merged.get(&(self.which, self.pc)).map_or(0, Vec::len);
-        (0..several).try_for_each(|i| self.merge_one(i, win, argc, ret))
+        self.merge_all(win, argc, ret).map(drop)
+    }
+
+    /// As [`Self::merge`]. Says whether what goes on after it is only for functions that the call did not go to so far, and `op` can be left to the interpreter
+    /// from its start: then what is known of objects before the call is known after it too, as far as the merged functions keep it.
+    fn merge_all(&mut self, win: usize, argc: usize, ret: usize) -> Option<bool> {
+        let all = self.merged.get(&(self.which, self.pc));
+        // What a bound function is bound to is in the window by then.
+        let mut only = self.source.trusts(self.pc) && all.is_some_and(|all| all.iter().all(|(_, merged)| !merged.called.bound));
+        for i in 0..all.map_or(0, Vec::len) {
+            only &= self.merge_one(i, win, argc, ret)?;
+        }
+        Some(only)
     }
 
     /// As [`Self::merge`], for one of the functions.
-    fn merge_one(&mut self, i: usize, win: usize, argc: usize, ret: usize) -> Option<()> {
+    fn merge_one(&mut self, i: usize, win: usize, argc: usize, ret: usize) -> Option<bool> {
         let (number, Merged { called: Called { source, bound, .. }, number: which, .. }) = self.merged[&(self.which, self.pc)][i];
         let params = usize::from(source.code.params);
         let registers = usize::from(source.code.registers).max(2 + params);
         if !self.fits(win + registers) {
             self.be_sure(win);
-            return Some(());
+            return Some(false);
         }
         let mut shape = Shape::new(source, false)?;
         let (other, again) = (self.cold(), self.cold());
         if *bound {
             self.unbind(win);
         }
+        // Read before the first way to `other`, where it is known too.
         let word = self.word(win);
-        let sites = self.load(I64, self.prepared, CallLayout::SITES);
+        if source.wraps_this
+            && let (_, Some(is)) = self.address(win + 1, ValueTag::OBJECT)
+        {
+            // Another value it would have to be made one from.
+            self.be_sure(win);
+            self.need(is, other);
+        }
+        let sites = self.b.ins().load(I64, MemFlagsData::trusted(), self.prepared, offset(CallLayout::SITES));
         let site = self.b.ins().iadd_imm_s(sites, i64::try_from(number * Site::SIZE).ok()?);
         // The same function as the last time, or else another that has the same code.
         let last = self.load(I64, site, Site::CALLEE);
@@ -4097,15 +4931,20 @@ impl<'a> Script<'a> {
         let (ics, strings) = (self.load(I64, site, Site::ICS), self.load(I64, site, Site::STRINGS));
         let data = self.load(I64, site, Site::DATA);
         let depth = self.inner.map_or(0, |outer| outer.depth) + 1;
-        let inner = Inner { win, site: number, depth, ics, strings, data, closure, ret, top: win + registers, end: self.block(), apart: self.cold() };
+        let inner = Inner { win, site: number, depth, ics, strings, data, closure, ret, construct: self.source.code.insns[self.pc].op() == Some(Op::Construct), top: win + registers, end: self.block(), apart: self.cold() };
         let pc = self.b.append_block_param(inner.apart, I32);
         self.b.append_block_param(inner.end, I64);
         self.known.insert(win, Known { tag: Some(tag(ValueTag::OBJECT)), word: Some(word), ..Known::default() });
+        if source.wraps_this {
+            self.known.entry(win + 1).or_default().tag = Some(tag(ValueTag::OBJECT));
+        }
         let (from, to) = (win + 2 + argc.min(params), win + registers);
         self.fill(from, to);
         self.known.extend((from..to).map(|r| (r, Known::constant(ValueBits::UNDEFINED))));
         let at = shape.starts.iter().map(|&pc| (pc, self.b.create_block())).collect();
         let arrived = std::mem::take(&mut self.arrived);
+        let above = self.above.len();
+        self.above.extend(self.views.values().map(|&[word, _]| word).chain(self.globals.values().copied()));
         let outer = (self.source, self.pc, std::mem::take(&mut self.copies), std::mem::take(&mut self.views), std::mem::take(&mut self.globals), self.facts.clone());
         std::mem::swap(&mut self.shape, &mut shape);
         let outer_at = std::mem::replace(&mut self.at, at);
@@ -4124,6 +4963,7 @@ impl<'a> Script<'a> {
         self.at = outer_at;
         self.shape = shape;
         (self.source, self.pc, self.copies, self.views, self.globals, self.facts) = outer;
+        self.above.truncate(above);
         done?;
 
         for (block, apart, pc) in std::mem::take(&mut self.after) {
@@ -4174,7 +5014,7 @@ impl<'a> Script<'a> {
         self.b.ins().jump(other, &[]);
         self.b.switch_to_block(other);
         self.restore(before);
-        Some(())
+        Some(true)
     }
 
     /// Has the value in register `x` be one that a script can have, if nobody looked yet.
@@ -4215,10 +5055,10 @@ impl<'a> Script<'a> {
         }
     }
 
-    /// Calls the method that the last call found, if it is still there.
-    fn call_named(&mut self, w: Insn) -> Option<()> {
+    /// Calls the method that the last call found, if it is still there. Says whether what comes next can be reached from here.
+    fn call_named(&mut self, w: Insn) -> Option<bool> {
         if let Some(what) = Self::of_math(self.source, self.pc, w) {
-            return self.math(w, what);
+            return self.math(w, what).map(|()| true);
         }
         let win = self.first() + usize::from(w.b());
         let ask = self.cold();
@@ -4238,7 +5078,7 @@ impl<'a> Script<'a> {
                 self.b.ins().jump(ask, &[]);
                 self.b.switch_to_block(ask);
                 self.call(Op::CallNamed);
-                return Some(());
+                return Some(true);
             }
         }
         if let Some(asks) = self.only_asks(w) {
@@ -4318,49 +5158,25 @@ impl<'a> Script<'a> {
     /// something changed since then.
     fn global_at(&mut self, prepared: Value, other: Block) -> Option<Value> {
         let place = self.global_place(prepared, false, other)?;
-        let word = self.load(I64, place, 0);
-        self.data(word, other);
-        let there = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, ValueBits::UNINIT.cast_signed());
-        self.need(there, other);
-        Some(word)
+        Some(self.load(I64, place, 0))
     }
 
     /// Where the value of that variable is, which can be written if it is to be.
     fn global_place(&mut self, prepared: Value, write: bool, other: Block) -> Option<Value> {
         let at = self.source.cache(self.pc)? as usize * GlobalLayout::SIZE;
         let globals = self.load(I64, prepared, CallLayout::GLOBALS);
-        let (then, now) = (self.load(I64, globals, at + GlobalLayout::GENERATION), self.of_context(I64, MachineCtx::GENERATION));
+        let now = self.of_context(I64, MachineCtx::GLOBALS);
+        let (then, now) = (self.load(I64, globals, at + GlobalLayout::NOW), self.load(I64, now, 0));
         let same = self.b.ins().icmp(IntCC::Equal, then, now);
         self.need(same, other);
-        let place = self.of_context(I64, MachineCtx::SCOPE);
-        let scope = self.reference(place, 0, other);
-        let want = self.load(I64, globals, at + GlobalLayout::SCOPE);
-        self.has_shape(scope, want, other);
-        let want = self.load(I64, globals, at + GlobalLayout::GLOBAL);
-        let (global, found) = (self.block(), self.block());
-        self.b.ins().brif(want, global, &[], found, &[]);
-        self.b.switch_to_block(global);
-        let place = self.of_context(I64, MachineCtx::GLOBAL);
-        let object = self.reference(place, 0, other);
-        self.has_shape(object, want, other);
-        self.b.ins().jump(found, &[]);
-        self.b.switch_to_block(found);
+        let (then, now) = (self.load(I64, globals, at + GlobalLayout::REALM), self.of_context(I64, MachineCtx::SCOPE));
+        let same = self.b.ins().icmp(IntCC::Equal, then, now);
+        self.need(same, other);
         if write {
             let writable = self.load(I8, globals, at + GlobalLayout::WRITABLE);
             self.need(writable, other);
         }
         Some(self.load(I64, globals, at + GlobalLayout::PLACE))
-    }
-
-    /// Goes to `other` if `object` does not have the shape `want`, which is [`CacheLayout::BARE`] for one without properties.
-    fn has_shape(&mut self, object: Value, want: Value, other: Block) {
-        let (shape, dict) = (self.load(I64, object, Layout::OBJECT_SHAPE), self.load(I64, object, Layout::OBJECT_DICT));
-        let either = self.b.ins().bor(shape, dict);
-        let none = self.b.ins().icmp_imm_s(IntCC::Equal, either, 0);
-        let bare = self.b.ins().iconst(I64, CacheLayout::BARE);
-        let is = self.b.ins().select(none, bare, shape);
-        let same = self.b.ins().icmp(IntCC::Equal, is, want);
-        self.need(same, other);
     }
 
     /// The import that the instruction is for; goes to `ask` if it takes the interpreter to get it.
@@ -4389,11 +5205,18 @@ impl<'a> Script<'a> {
         Some(out)
     }
 
-    /// Calls what was found for `op` and put in its window; from `ask` the interpreter does all of it.
-    fn call_or_ask(&mut self, op: Op, w: Insn, ask: Block) -> Option<()> {
+    /// Calls what was found for `op` and put in its window; from `ask` the interpreter does all of it. Says whether what comes next can be
+    /// reached from here.
+    fn call_or_ask(&mut self, op: Op, w: Insn, ask: Block) -> Option<bool> {
         let next = self.block();
         let win = self.first() + usize::from(w.b());
-        self.merge(win, usize::from(w.a()), win)?;
+        if self.merge_all(win, usize::from(w.a()), win)? {
+            self.b.ins().jump(ask, &[]);
+            self.b.switch_to_block(ask);
+            self.find_window();
+            self.leave(op);
+            return Some(false);
+        }
         self.call_function(w, w.b());
         self.b.ins().jump(next, &[]);
         self.b.switch_to_block(ask);
@@ -4408,7 +5231,7 @@ impl<'a> Script<'a> {
         self.b.switch_to_block(next);
         self.find_window();
         self.forget_from(win, win);
-        Some(())
+        Some(true)
     }
 
     /// Calls what is in the first register of the window of the call `w`, and puts the result in register `ret`.
@@ -4425,12 +5248,19 @@ impl<'a> Script<'a> {
         }
     }
 
-    /// A call whose last argument is spread.
-    fn call_spread(&mut self, w: Insn) {
+    /// A call one of whose arguments is spread, or that passes on arguments of this one.
+    fn call_spread(&mut self, op: Op, w: Insn) {
+        let count = match op {
+            Op::ConstructForward => Helpers::FORWARDS,
+            Op::CallArguments | Op::ConstructArguments => u32::from(w.a()) | Helpers::GIVEN,
+            Op::ApplyArguments => u32::from(w.a()) | Helpers::GIVEN | Helpers::APPLIES,
+            Op::CallSpreadAmid => u32::from(w.a()) | Helpers::AMID,
+            _ => u32::from(w.a()),
+        };
         let (ask, next) = (self.cold(), self.block());
         self.open();
         let helper = self.helper(Helpers::SPREAD);
-        let given = [w.b(), w.a()].map(|n| self.b.ins().iconst(I32, i64::from(n)));
+        let given = [u32::from(w.b()), count].map(|n| self.b.ins().iconst(I32, i64::from(n)));
         let call = self.b.ins().call_indirect(self.leave, helper, &[self.ctx, given[0], given[1]]);
         let argc = self.b.inst_results(call)[0];
         let argc = self.b.ins().ireduce(I32, argc);
@@ -4438,11 +5268,12 @@ impl<'a> Script<'a> {
         let is = self.b.ins().icmp(IntCC::NotEqual, argc, not);
         self.close();
         self.need(is, ask);
-        self.call_given(MachineCtx::CALL, w.b(), argc, w.b(), w.d());
+        let which = if matches!(op, Op::ConstructSpread | Op::ConstructArguments | Op::ConstructForward) { MachineCtx::CONSTRUCT } else { MachineCtx::CALL };
+        self.call_given(which, w.b(), argc, w.b(), w.d());
         self.b.ins().jump(next, &[]);
         self.b.switch_to_block(ask);
         self.find_window();
-        self.step(Op::CallSpread);
+        self.step(op);
         self.b.ins().jump(next, &[]);
         self.b.switch_to_block(next);
         self.find_window();
@@ -4497,6 +5328,13 @@ impl<'a> Script<'a> {
         self.put(d, word, Known { word: Some(word), tag: Some(tag(ValueTag::STRING)), ..Known::default() });
     }
 
+    /// Whether the name of the property that the instruction is for is no element of a typed array, and none that only those have.
+    fn fits_typed(&self) -> bool {
+        let w = self.source.code.insns[self.pc];
+        let name = usize::from(if w.op() == Some(Op::CallNamed) { w.d() } else { w.b() });
+        matches!(w.op(), Some(Op::CallNamed | Op::GetNamed)) && matches!(self.source.code.constants.get(name), Some(Constant::String(s)) if Source::is_common(s))
+    }
+
     fn is_length(source: &Source, name: usize) -> bool {
         matches!(source.code.constants.get(name), Some(Constant::String(s)) if &**s == "length")
     }
@@ -4527,7 +5365,9 @@ impl<'a> Script<'a> {
 
     /// What the call `w` is likely to do, if that is a function of `Math` that can be done here.
     fn of_math(source: &Source, pc: usize, w: Insn) -> Option<Reads> {
-        Reads::of_math(Self::method(source, pc, w)?).filter(|&(_, takes)| takes == w.a()).map(|(what, _)| what)
+        // Other things than `Math` have methods with the names of those that take a call too.
+        let named = Self::method(source, pc, w).and_then(Reads::of_math).filter(|what| what.work().is_none());
+        named.or_else(|| source.native(pc).map(|likely| likely.reads)).filter(|what| what.takes(w.a()))
     }
 
     /// Goes on if `callee` is a function that does what `want` says, else to `other`.
@@ -4569,8 +5409,16 @@ impl<'a> Script<'a> {
             }
         }
         let (&x, &y) = (args.first()?, args.last()?);
+        let work = what.work().map(|which| self.helper(Helpers::WORKS + which * size_of::<usize>()));
         let ins = self.b.ins();
         let made = match what {
+            _ if let Some(work) = work => {
+                let none = ins.f64const(f64::NAN);
+                let given = [0, 1, 2].map(|i| args.get(i).copied().unwrap_or(none));
+                let call = self.b.ins().call_indirect(self.work, work, &given);
+                self.reads(call);
+                self.b.inst_results(call)[0]
+            }
             Reads::Abs => ins.fabs(x),
             Reads::Floor => ins.floor(x),
             Reads::Ceil => ins.ceil(x),
@@ -4590,8 +5438,8 @@ impl<'a> Script<'a> {
                 let single = ins.fdemote(F32, x);
                 self.b.ins().fpromote(F64, single)
             }
-            Reads::Min => ins.fmin(x, y),
-            Reads::Max => ins.fmax(x, y),
+            Reads::Min => args[1..].iter().fold(x, |least, &next| self.b.ins().fmin(least, next)),
+            Reads::Max => args[1..].iter().fold(x, |most, &next| self.b.ins().fmax(most, next)),
             _ => {
                 let product = ins.imul(x, y);
                 self.b.ins().fcvt_from_sint(F64, product)
@@ -4640,11 +5488,8 @@ impl<'a> Script<'a> {
             return;
         }
         // A call that machine code made by itself does not say in the frame where that goes on.
-        let after = self.cold();
-        self.b.ins().brif(number, done, &[BlockArg::Value(made)], after, &[]);
-        self.b.switch_to_block(after);
         let pc = self.b.ins().iconst(I32, i64::try_from(self.pc + 1).unwrap_or(0));
-        self.b.ins().jump(self.stray, &[BlockArg::Value(pc)]);
+        self.b.ins().brif(number, done, &[BlockArg::Value(made)], self.stray, &[BlockArg::Value(pc)]);
     }
 
     /// Calls `callee` if it is that function, the window has a string and one of its units is asked for, and all of them are ASCII; goes to
@@ -4664,12 +5509,14 @@ impl<'a> Script<'a> {
 
     /// Whether the call `w` is likely to be one of a native that may need no call, see [`Native::quick`].
     fn takes_quick(&self, w: Insn) -> bool {
-        (self.inner.is_none() || self.frames) && !self.merged.contains_key(&(self.which, self.pc)) && Self::method(self.source, self.pc, w).is_some_and(|name| Native::QUICK.binary_search(&name).is_ok())
+        (self.inner.is_none() || self.frames) && !self.merged.contains_key(&(self.which, self.pc)) && {
+            Self::method(self.source, self.pc, w).is_some_and(|name| Native::QUICK.binary_search(&name).is_ok()) || self.source.native(self.pc).is_some_and(|likely| likely.quick)
+        }
     }
 
     /// Which method of a map or set the call `w` was always of, if that only looks something up.
     fn only_asks(&self, w: Insn) -> Option<Asks> {
-        self.source.asks(self.pc).filter(|_| w.a() > 0 && !self.is_cold() && self.source.trusts(self.pc) && !self.merged.contains_key(&(self.which, self.pc)))
+        self.source.asks(self.pc).filter(|&asks| w.a() > 0 && (asks != Asks::Push || w.a() == 1 && Layout::PLAIN_WRITES) && !self.is_cold() && self.source.trusts(self.pc) && !self.merged.contains_key(&(self.which, self.pc)))
     }
 
     /// Does what the call `w` is for if `callee` is that method and the answer is there. Else control goes on at `other`. Nothing changes by it.
@@ -4721,6 +5568,18 @@ impl<'a> Script<'a> {
                 self.store(out, self.window, ret * 8);
                 self.goto(self.pc + 1)?;
                 self.b.switch_to_block(slowly);
+            }
+            Asks::Push => {
+                let places = Helpers::set_places(win + 2, win + 1)?;
+                let (places, at) = (self.b.ins().iconst(I32, i64::from(places)), self.b.ins().iconst(I64, MachineCtx::AT_END));
+                let count = self.append(places, at);
+                let slowly = self.cold();
+                self.need(count, slowly);
+                let count = self.b.ins().fcvt_from_uint(F64, count);
+                self.store(count, self.window, ret * 8);
+                self.goto(self.pc + 1)?;
+                self.b.switch_to_block(slowly);
+                return self.quick(w, callee, ret, other);
             }
             Asks::Nothing | Asks::MapGet | Asks::MapHas | Asks::SetHas | Asks::SetAdd => {}
         }
@@ -4909,13 +5768,28 @@ impl<'a> Script<'a> {
         // Read before the common case parts from the others, so that they are there after both.
         let word = self.word(d);
         self.word(x);
+        // What a definition found with a shape is like what it makes, as in a literal whose properties are all there from the start.
         if Layout::PLAIN_WRITES
-            && op != Op::DefineNamed
             && matches!(self.source.hint(self.pc), Hint::Found { above: 0, .. })
             && self.source.shapes(self.pc).is_some_and(|shapes| shapes.data)
             && let Some(at) = self.property(x, ask)
         {
             self.store(word, at, 0);
+            self.forget_globals();
+            return self.word_or_ask(op, None, None, ask);
+        }
+        if Layout::PLAIN_WRITES
+            && op != Op::DefineNamed
+            && self.tag_here().is_some()
+            && let Some(marked) = self.source.marks(self.pc)
+            && let Some(object) = self.marked(x, marked, ask)
+        {
+            let done = self.block();
+            self.at_marks(object, self.seen(x).marks, marked, ask, |s, at| {
+                s.store(word, at, 0);
+                s.b.ins().jump(done, &[]);
+            });
+            self.b.switch_to_block(done);
             self.forget_globals();
             return self.word_or_ask(op, None, None, ask);
         }
@@ -4930,9 +5804,25 @@ impl<'a> Script<'a> {
             self.b.switch_to_block(other);
             self.set_known(x, tag, assign, word, done, ask);
             self.b.switch_to_block(first);
+            if let Some(marked) = self.source.marks(self.pc).filter(|_| assign) {
+                let rest = if marked.whole { other } else { self.block() };
+                let (object, is) = self.address(x, ValueTag::OBJECT);
+                if let Some(is) = is {
+                    self.need(is, other);
+                }
+                self.at_marks(object, None, marked, rest, |s, at| {
+                    s.store(word, at, 0);
+                    s.b.ins().jump(done, &[]);
+                });
+                let rest = if marked.whole { self.cold() } else { rest };
+                self.b.switch_to_block(rest);
+            }
             let written = match self.source.hint(self.pc) {
-                Hint::Adds { depth, slot, bare } => self.add_property(x, word, (depth, slot, bare), assign, other),
+                // Control never comes here.
+                _ if self.source.marks(self.pc).is_some_and(|marked| assign && marked.whole) => None,
+                Hint::Adds { depth, slot, bare, over } => self.add_property(x, word, (depth, slot, bare, over), assign, other),
                 Hint::Found { above: 1.., .. } => None,
+                Hint::Found { .. } => self.write_named(x, word, other),
                 _ if assign => self.write_named(x, word, other),
                 _ => None,
             };
@@ -4941,14 +5831,14 @@ impl<'a> Script<'a> {
             // Both ways come here, and only the first one learned what shape the object has.
             self.restore(before);
             // It may have got the property, and others may be the same object.
-            self.seen.values_mut().for_each(|seen| (seen.shape, seen.store) = (None, None));
+            self.seen.values_mut().for_each(|seen| (seen.shape, seen.store, seen.marks) = (None, None, None));
             self.forget_globals();
             let sure = self.is_plain_after().then_some((x, ValueTag::OBJECT));
             return self.word_or_ask(op, None, sure, ask);
         }
-        if let Hint::Adds { depth, slot, bare } = self.source.hint(self.pc)
+        if let Hint::Adds { depth, slot, bare, over } = self.source.hint(self.pc)
             && Layout::PLAIN_WRITES
-            && self.add_property(x, word, (depth, slot, bare), op != Op::DefineNamed, ask).is_some()
+            && self.add_property(x, word, (depth, slot, bare, over), op != Op::DefineNamed, ask).is_some()
         {
             let sure = Some((x, ValueTag::OBJECT));
             return self.word_or_ask(op, None, sure, ask);
@@ -4986,9 +5876,9 @@ impl<'a> Script<'a> {
 
     /// Gives the object in register `x` the property that the instruction added the last time, with the value `word`; goes to `ask` if that takes more.
     /// None, and nothing is done, if it always does.
-    fn add_property(&mut self, x: usize, word: Value, (depth, slot, bare): (u8, u32, bool), assign: bool, ask: Block) -> Option<()> {
+    fn add_property(&mut self, x: usize, word: Value, (depth, slot, bare, over): (u8, u32, bool, bool), assign: bool, ask: Block) -> Option<()> {
         let index = slot as usize;
-        if depth > ABOVE || index >= Layout::INLINE_PROPS + Layout::LEAF_CELLS {
+        if depth > ABOVE || index >= Layout::INLINE_PROPS + Layout::PROPERTY_CELLS {
             return None;
         }
         let at = self.source.cache(self.pc)? as usize * CacheLayout::PROPERTY;
@@ -4997,7 +5887,9 @@ impl<'a> Script<'a> {
             self.is_open(object, ask);
             if assign {
                 let last = self.above(object, &shapes.chain, ask);
-                self.is_last(last, ask);
+                if !over {
+                    self.is_last(last, ask);
+                }
             }
             let place = self.new_place(object, index, ask)?;
             self.store(word, place, 0);
@@ -5007,7 +5899,7 @@ impl<'a> Script<'a> {
             for seen in self.seen.values_mut().filter(|seen| seen.shape == Some(shapes.own)) {
                 seen.shape = None;
             }
-            self.seen.values_mut().for_each(|seen| seen.store = None);
+            self.seen.values_mut().for_each(|seen| (seen.store, seen.marks) = (None, None));
             let it = self.word(x);
             self.learn(it, shapes, shapes.to);
             self.forget_globals();
@@ -5019,7 +5911,7 @@ impl<'a> Script<'a> {
         }
         let caches = self.caches();
         let place = self.load(I64, caches, at + CacheLayout::PROPERTY_SLOT);
-        let same = self.b.ins().icmp_imm_s(IntCC::Equal, place, CacheLayout::place_of_new(slot, depth).cast_signed());
+        let same = self.b.ins().icmp_imm_s(IntCC::Equal, place, CacheLayout::place_of_new(slot, depth, over).cast_signed());
         self.need(same, ask);
         let shape = self.load(I64, object, Layout::OBJECT_SHAPE);
         let want = self.load(I64, caches, at + CacheLayout::PROPERTY_SHAPE);
@@ -5046,13 +5938,15 @@ impl<'a> Script<'a> {
         }
         if assign {
             let last = self.holder(object, far, depth, ask);
-            self.is_last(last, ask);
+            if !over {
+                self.is_last(last, ask);
+            }
         }
         let place = self.new_place(object, index, ask)?;
         let to = self.load(I64, far, CacheLayout::FAR_TO);
         self.store(word, place, 0);
         self.store(to, object, Layout::OBJECT_SHAPE);
-        self.seen.values_mut().for_each(|seen| (seen.shape, seen.store) = (None, None));
+        self.seen.values_mut().for_each(|seen| (seen.shape, seen.store, seen.marks) = (None, None, None));
         self.forget_globals();
         Some(())
     }
@@ -5073,15 +5967,38 @@ impl<'a> Script<'a> {
         self.need(none, ask);
     }
 
+    /// Where the properties of the object are that are not in itself, in one piece with room for number `cell`; goes to `ask` if that cannot be.
+    fn store_with_room(&mut self, object: Value, cell: Value, ask: Block) -> Value {
+        let (look, full, made) = (self.more(), self.cold(), self.more());
+        let out = self.b.append_block_param(made, I64);
+        let store = self.load(I64, object, Layout::OBJECT_STORE);
+        let store = self.pointer(store);
+        self.b.ins().brif(store, look, &[], full, &[]);
+        self.b.switch_to_block(look);
+        let cells = self.load(I64, store, 0);
+        let leaf = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThanOrEqual, cells, i64::try_from(Layout::PROPERTY_CELLS).expect("offsets are small"));
+        self.need(leaf, ask);
+        let room = self.b.ins().icmp(IntCC::UnsignedGreaterThan, cells, cell);
+        self.b.ins().brif(room, made, &[BlockArg::Value(store)], full, &[]);
+        self.b.switch_to_block(full);
+        let helper = self.helper(Helpers::ROOM);
+        let number = self.b.ins().ireduce(I32, cell);
+        let word = self.b.ins().bor_imm_s(object, (tag(ValueTag::OBJECT) << ValueBits::TAG_SHIFT).cast_signed());
+        let call = self.b.ins().call_indirect(self.next, helper, &[self.ctx, number, word, cell]);
+        let store = self.b.inst_results(call)[0];
+        self.need(store, ask);
+        self.b.ins().jump(made, &[BlockArg::Value(store)]);
+        self.b.switch_to_block(made);
+        out
+    }
+
     /// Where property `index`, which the object is to get, goes; goes to `ask` if there is no room yet.
     fn new_place(&mut self, object: Value, index: usize, ask: Block) -> Option<Value> {
         let place = match index.checked_sub(Layout::INLINE_PROPS) {
             None => self.b.ins().iadd_imm_s(object, i64::try_from(Layout::OBJECT_INLINE + index * Layout::CELL).ok()?),
             Some(cell) => {
-                let store = self.store_of(object, ask);
-                let cells = self.load(I64, store, 0);
-                let room = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, cells, i64::try_from(cell).ok()?);
-                self.need(room, ask);
+                let cell_word = self.b.ins().iconst(I64, i64::try_from(cell).ok()?);
+                let store = self.store_with_room(object, cell_word, ask);
                 self.b.ins().iadd_imm_s(store, i64::try_from(Layout::STORE_CELLS + cell * Layout::CELL).ok()?)
             }
         };
@@ -5095,7 +6012,114 @@ impl<'a> Script<'a> {
 
     /// Whether the object that the property instruction at hand is for is a plain one after it. Typed arrays are found by their shapes too.
     fn is_plain_after(&self) -> bool {
+        if let Hint::Found { above: 1.., bare: true, .. } = self.source.hint(self.pc)
+            && self.fits_typed()
+        {
+            return false;
+        }
         self.finds_plain() && self.source.shapes(self.pc).is_none_or(|shapes| shapes.plain) && self.source.cases(self.pc).iter().all(|case| case.plain)
+    }
+
+    /// What a constructor returns that has `x` as the result and fills the object in register `this`.
+    fn constructed(&mut self, x: usize, this: usize) -> (Value, Known) {
+        let object = tag(ValueTag::OBJECT);
+        let known = self.known(x);
+        if known.tag == Some(object) {
+            return (self.word(x), known);
+        }
+        let receiver = self.word(this);
+        let made = Known { tag: Some(object), ..Known::default() };
+        if known.tag.is_some() || known.number {
+            return (receiver, made);
+        }
+        let word = self.word(x);
+        let kind = self.b.ins().ushr_imm_u(word, i64::from(ValueBits::TAG_SHIFT));
+        let is = self.b.ins().icmp_imm_s(IntCC::Equal, kind, object.cast_signed());
+        (self.b.ins().select(is, word, receiver), made)
+    }
+
+    /// Makes the object for the constructor that the instruction called before, and calls that or has its instructions here. None, and nothing is done, if
+    /// that is not known.
+    fn construct(&mut self, w: Insn) -> Option<()> {
+        if !Layout::PLAIN_WRITES || self.inner.is_some() && !self.frames {
+            return None;
+        }
+        let (at, form) = self.source.image(self.pc)?;
+        let site = u32::try_from(self.pc).ok().and_then(|pc| self.calls.1.binary_search(&(self.which, pc)).ok())?;
+        let first = self.first();
+        let (win, d) = (first + usize::from(w.b()), first + usize::from(w.d()));
+        let (ask, next) = (self.cold(), self.block());
+        let (class, target) = (self.word(win), self.word(win + 1));
+        let images = self.images(at, form, ask);
+        let at = at * size_of::<Image>();
+        let its = self.load(I64, images, at + Image::CLASS);
+        let same = self.b.ins().icmp(IntCC::Equal, its, class);
+        self.need(same, ask);
+        // The parent of a derived one makes the object.
+        let above = form.kind == j8framework::ImageKind::Above;
+        let before = self.state();
+        let callee = form.through.then(|| {
+            // It has no constructor of its own, and still has the parent whose that is.
+            let place = self.load(I64, images, at + Image::PARENT_AT);
+            let (now, then) = (self.load(I64, place, 0), self.load(I64, images, at + Image::PARENT));
+            let same = self.b.ins().icmp(IntCC::Equal, now, then);
+            self.need(same, ask);
+            self.load(I64, images, at + Image::MAKER)
+        });
+        let known = Known { tag: Some(tag(ValueTag::OBJECT)), ..Known::default() };
+        if above {
+            if let Some(callee) = callee {
+                self.put(win, callee, Known { word: Some(callee), ..known });
+            }
+        } else {
+            if class != target {
+                let its = self.load(I64, images, at + Image::TARGET);
+                let same = self.b.ins().icmp(IntCC::Equal, its, target);
+                self.need(same, ask);
+            }
+            let place = self.load(I64, images, at + Image::PROTOTYPE_AT);
+            let (now, then) = (self.load(I64, place, 0), self.load(I64, images, at + Image::PROTOTYPE));
+            let same = self.b.ins().icmp(IntCC::Equal, now, then);
+            self.need(same, ask);
+            let made = self.copy(images, at, form, None, ValueTag::OBJECT, ask)?;
+            self.put(win + 1, made, Known { word: Some(made), ..known });
+            if let Some(callee) = callee {
+                self.put(win, callee, Known { word: Some(callee), ..known });
+            }
+            self.merge(win, usize::from(w.a()), d)?;
+        }
+        // For another function than the last one. No register is in use there, as those of the function called begin with the window.
+        self.store(target, self.window, (win + 2 + usize::from(w.a())) * 8);
+        self.open();
+        let to = self.of_context(I64, MachineCtx::DIRECT);
+        let call = self.bits((self.calls.0 + site * Direct::SIZE) as u64);
+        let call = self.b.ins().call_indirect(self.seeker, to, &[self.ctx, call]);
+        // What it returned is only looked at here, as nothing else knows that it was to construct something.
+        let word = self.b.inst_results(call)[1];
+        self.returned(call, w.b(), w.d());
+        self.find_window();
+        if !above {
+            let (another, done) = (self.block(), self.block());
+            let kind = self.b.ins().ushr_imm_u(word, i64::from(ValueBits::TAG_SHIFT));
+            let is = self.b.ins().icmp_imm_s(IntCC::Equal, kind, tag(ValueTag::OBJECT).cast_signed());
+            self.b.ins().brif(is, done, &[], another, &[]);
+            self.b.switch_to_block(another);
+            let receiver = self.load(I64, self.window, (win + 1) * 8);
+            self.store(receiver, self.window, d * 8);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+        }
+        self.b.ins().jump(next, &[]);
+        self.b.switch_to_block(ask);
+        self.restore(before);
+        self.find_window();
+        self.call_window(MachineCtx::CONSTRUCT, w.b(), w.a(), w.d());
+        self.b.ins().jump(next, &[]);
+        self.b.switch_to_block(next);
+        self.find_window();
+        self.forget_from(win, d);
+        self.known.insert(d, Known { tag: Some(tag(ValueTag::OBJECT)), ..Known::default() });
+        Some(())
     }
 
     /// Makes what the instruction made before, with the tag `t`, in the context in register `x` if it takes one: puts a copy of that in the
@@ -5106,7 +6130,6 @@ impl<'a> Script<'a> {
         }
         let (at, form) = self.source.image(self.pc)?;
         let at = at * size_of::<Image>();
-        let (word, bytes) = (size_of::<u64>(), i64::try_from(form.words() * size_of::<u64>()).ok()?);
         let ask = self.cold();
         let context = form.context().map(|to| (to, self.context(x, ask)));
         if form.is_outer() {
@@ -5116,6 +6139,15 @@ impl<'a> Script<'a> {
             let none = self.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, before, (1_i64 << ValueBits::TAG_SHIFT) - 1);
             self.need(none, ask);
         }
+        let images = self.images(at / size_of::<Image>(), form, ask);
+        let made = self.copy(images, at, form, context, t, ask)?;
+        self.word_or_ask(op, Some((d, made, Some(t))), None, ask);
+        Some(())
+    }
+
+    /// Where the images of the function at hand are, if the one at `at` is good and of the form; goes to `ask` if not.
+    fn images(&mut self, at: usize, form: j8framework::Form, ask: Block) -> Value {
+        let at = at * size_of::<Image>();
         let prepared = self.inner.map_or(self.prepared, |inner| inner.data);
         let images = self.load(I64, prepared, CallLayout::IMAGES);
         let (then, now) = (self.load(I64, images, at + Image::GENERATION), self.of_context(I64, MachineCtx::GENERATION));
@@ -5127,6 +6159,13 @@ impl<'a> Script<'a> {
         let is = self.load(I64, images, at + Image::FORM);
         let same = self.b.ins().icmp_imm_s(IntCC::Equal, is, form.number().cast_signed());
         self.need(same, ask);
+        images
+    }
+
+    /// Puts a copy of that image, which is so many bytes from `images`, in the memory that comes next, and gives it as a value with the tag `t`; goes to `ask`
+    /// if there is no room. `context` goes where that says.
+    fn copy(&mut self, images: Value, at: usize, form: j8framework::Form, context: Option<(usize, Value)>, t: u8, ask: Block) -> Option<Value> {
+        let (word, bytes) = (size_of::<u64>(), i64::try_from(form.words() * size_of::<u64>()).ok()?);
         let room = self.of_context(I64, MachineCtx::ROOM);
         let (start, limit) = (self.load(I64, room, Layout::ROOM_CURSOR), self.load(I64, room, Layout::ROOM_LIMIT));
         let left = self.b.ins().isub(limit, start);
@@ -5174,17 +6213,16 @@ impl<'a> Script<'a> {
             self.store(after, place, Layout::ROOM_STARTS);
         }
         let object = self.b.ins().iadd_imm_s(start, i64::try_from(Layout::ROOM_HEADER).ok()?);
-        let made = self.b.ins().bxor_imm_s(object, (tag(t) << ValueBits::TAG_SHIFT).cast_signed());
-        self.word_or_ask(op, Some((d, made, Some(t))), None, ask);
-        Some(())
+        Some(self.b.ins().bxor_imm_s(object, (tag(t) << ValueBits::TAG_SHIFT).cast_signed()))
     }
 
     /// The address of the context in register `x`; goes to `ask` if there is none.
     fn context(&mut self, x: usize, ask: Block) -> Value {
         let (context, is) = self.address(x, ValueTag::CONTEXT);
-        if let Some(is) = is {
-            self.need(is, ask);
-            let some = self.b.ins().icmp_imm_s(IntCC::NotEqual, context, 0);
+        if is.is_some() {
+            // Neither another kind of value nor zero.
+            let before = self.b.ins().iadd_imm_s(context, -1);
+            let some = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, before, (1 << ValueBits::TAG_SHIFT) - 1);
             self.need(some, ask);
         }
         context
@@ -5269,6 +6307,58 @@ impl<'a> Script<'a> {
                 let float = self.float(x);
                 self.put(d, float, self.known(x));
             }
+            Op::ToString => {
+                // Read before the common case parts from the others.
+                let word = self.word(x);
+                self.common_or_step(op, |s, other| {
+                    // Strings and numbers stay what they are.
+                    let (more, done) = (s.block(), s.block());
+                    let number = s.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, word, ValueBits::BOXED_MIN.cast_signed());
+                    s.b.ins().brif(number, done, &[], more, &[]);
+                    s.b.switch_to_block(more);
+                    let address = s.b.ins().bxor_imm_s(word, (tag(ValueTag::STRING) << ValueBits::TAG_SHIFT).cast_signed());
+                    let is = s.is_address(address);
+                    s.b.ins().brif(is, done, &[], other, &[]);
+                    s.b.switch_to_block(done);
+                    s.store(word, s.window, d * 8);
+                    s.known.remove(&d);
+                });
+            }
+            Op::CallRuntime if Runtime::from_u16(w.d()) == Some(Runtime::ArraysArePlain) => {
+                self.common_or_step(op, |s, other| {
+                    let proto = s.walks_own(other);
+                    s.quiet(other);
+                    s.store(proto, s.window, y * 8);
+                });
+                self.known.remove(&y);
+            }
+            Op::CallRuntime if Runtime::from_u16(w.d()) == Some(Runtime::TakeElements) => {
+                self.word(y);
+                self.common_or_step(op, |s, other| s.take_elements(y, usize::from(w.a()).saturating_sub(1), other));
+            }
+            Op::CallRuntime if Runtime::from_u16(w.d()) == Some(Runtime::JoinTemplate) && w.a() > 1 => self.common_or_step(op, |s, other| {
+                let helper = s.helper(Helpers::JOIN);
+                let count = s.b.ins().iconst(I32, i64::from(w.a()));
+                let parts = s.b.ins().iadd_imm_s(s.window, i64::try_from(y * 8).unwrap_or(0));
+                let word = s.native(s.find, helper, count, Some(parts));
+                let made = s.b.ins().icmp_imm_s(IntCC::NotEqual, word, ValueBits::UNINIT.cast_signed());
+                s.need(made, other);
+                s.store(word, s.window, y * 8);
+                // The parts are not for anything else.
+                s.known.retain(|&r, _| r < y);
+            }),
+            Op::CallRuntime if Runtime::from_u16(w.d()) == Some(Runtime::StepEntry) => self.common_or_step(op, |s, other| {
+                let helper = s.helper(Helpers::ENTRY);
+                let none = s.b.ins().iconst(I32, 0);
+                let parts = s.b.ins().iadd_imm_s(s.window, i64::try_from(y * 8).unwrap_or(0));
+                // Unlike others of its type it writes to registers.
+                let call = s.b.ins().call_indirect(s.find, helper, &[s.ctx, none, parts]);
+                let word = s.b.inst_results(call)[0];
+                let made = s.b.ins().icmp_imm_s(IntCC::NotEqual, word, ValueBits::UNINIT.cast_signed());
+                s.need(made, other);
+                s.store(word, s.window, y * 8);
+                s.known.retain(|&r, _| r < y);
+            }),
             Op::ToNumber if let Some(truth) = self.known(x).truth => {
                 let int = self.b.ins().uextend(I32, truth);
                 let float = self.b.ins().fcvt_from_uint(F64, int);
@@ -5331,18 +6421,28 @@ impl<'a> Script<'a> {
             Op::LoopInc => self.count(x, y, to?)?,
             Op::JumpTable => self.switch(w, x)?,
             Op::Return if let Some(inner) = self.inner => {
-                let word = self.word(x);
+                let (word, known) = if inner.construct { self.constructed(x, inner.win + 1) } else { (self.word(x), self.known(x)) };
                 self.store(word, self.window, inner.ret * 8);
-                self.known.insert(inner.ret, Known { word: Some(word), ..self.known(x) });
+                self.known.insert(inner.ret, Known { word: Some(word), ..known });
                 self.arrive(RETURNED);
                 self.b.ins().jump(inner.end, &[BlockArg::Value(word)]);
                 return Some(false);
             }
             Op::Return => {
                 let word = self.word(x);
+                if self.source.derived && self.known(x).tag != Some(tag(ValueTag::OBJECT)) {
+                    // Nothing else may be returned, and the caller does not look.
+                    let ask = self.cold();
+                    let kind = self.b.ins().ushr_imm_u(word, i64::from(ValueBits::TAG_SHIFT));
+                    let is = self.b.ins().icmp_imm_s(IntCC::Equal, kind, tag(ValueTag::OBJECT).cast_signed());
+                    let next = self.block();
+                    self.b.ins().brif(is, next, &[], ask, &[]);
+                    self.b.switch_to_block(ask);
+                    self.leave(op);
+                    self.b.switch_to_block(next);
+                }
                 let pc = self.b.ins().iconst(I32, i64::try_from(self.pc).ok()?);
-                let from = self.b.ins().iconst(I32, i64::from(w.a()));
-                self.b.ins().jump(self.done, &[pc, from, word].map(BlockArg::Value));
+                self.b.ins().jump(self.done, &[pc, word].map(BlockArg::Value));
                 return Some(false);
             }
             Op::Throw | Op::ReThrow | Op::Unreachable | Op::Abort | Op::StoreModule => {
@@ -5421,7 +6521,7 @@ impl<'a> Script<'a> {
                 self.call_getter(d, x, w.a(), registers, w.d())?;
             }
             Op::GetNamed => self.get_named(d, x, usize::from(w.b())),
-            Op::CallNamed => self.call_named(w)?,
+            Op::CallNamed => return self.call_named(w),
             Op::GetKeyed | Op::SetKeyed | Op::SetKeyedSloppy if let Some(kind) = self.source.kind(self.pc).filter(|&k| Self::numbers(k)) => {
                 if op == Op::GetKeyed {
                     self.get_number(op, d, x, y, kind)?
@@ -5431,7 +6531,7 @@ impl<'a> Script<'a> {
             }
             Op::GetKeyed if self.takes_list(x, y) => {
                 let ask = self.cold();
-                let place = self.element_again(x, y, ask)?;
+                let place = self.element_again(x, y, true, ask)?;
                 let word = self.load(I64, place, Layout::STORE_CELLS);
                 self.word_or_ask(op, Some((d, word, None)), None, ask);
             }
@@ -5440,8 +6540,9 @@ impl<'a> Script<'a> {
                 let out = self.b.append_block_param(found, I64);
                 let object = self.word(x);
                 self.word(y);
-                let place = self.element(x, y, other)?;
+                let (place, list) = self.element_in(x, y, true, other)?;
                 let word = self.load(I64, place, Layout::STORE_CELLS);
+                self.ahead_of(y, place, list);
                 self.b.ins().jump(found, &[BlockArg::Value(word)]);
                 self.b.switch_to_block(other);
                 let tag = self.tag_of(y, unknown);
@@ -5450,7 +6551,11 @@ impl<'a> Script<'a> {
                 self.data(word, unknown);
                 self.b.ins().jump(found, &[BlockArg::Value(word)]);
                 self.b.switch_to_block(unknown);
-                let word = self.character(x, y, ask)?;
+                let far = self.cold();
+                let word = self.character(x, y, far)?;
+                self.b.ins().jump(found, &[BlockArg::Value(word)]);
+                self.b.switch_to_block(far);
+                let word = self.keyed(x, y, ask);
                 self.b.ins().jump(found, &[BlockArg::Value(word)]);
                 self.b.switch_to_block(found);
                 self.word_or_ask(op, Some((d, out, None)), None, ask);
@@ -5458,7 +6563,7 @@ impl<'a> Script<'a> {
             Op::SetKeyed | Op::SetKeyedSloppy if Layout::PLAIN_WRITES && self.takes_list(x, y) => {
                 let ask = self.cold();
                 let word = self.word(d);
-                let place = self.element_again(x, y, ask)?;
+                let place = self.element_again(x, y, false, ask)?;
                 self.store(word, place, Layout::STORE_CELLS);
                 self.word_or_ask(op, None, None, ask);
             }
@@ -5467,7 +6572,7 @@ impl<'a> Script<'a> {
                 let word = self.word(d);
                 self.word(x);
                 self.word(y);
-                let place = self.element(x, y, other)?;
+                let place = self.element(x, y, false, other)?;
                 self.store(word, place, Layout::STORE_CELLS);
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(other);
@@ -5478,6 +6583,7 @@ impl<'a> Script<'a> {
                     let tag = self.b.ins().bxor_imm_s(tag, Places::WRITTEN_KEY.cast_signed());
                     self.write_known(x, tag, Layout::OBJECT_ORDINARY_BIT, word, done, ask);
                 }
+                let ask = self.set_keyed([d, x, y], op == Op::SetInArrayLiteral, ask, done);
                 self.b.switch_to_block(done);
                 self.forget_globals();
                 self.word_or_ask(op, None, None, ask);
@@ -5485,6 +6591,16 @@ impl<'a> Script<'a> {
             Op::IteratorNext => self.iterate(d, x, y)?,
             // Every function begins with one, also those that have no use for it.
             Op::ContextOf if !self.source.code.insns.iter().enumerate().any(|(pc, other)| pc != self.pc && [other.d(), other.a(), other.b()].contains(&w.d())) => {}
+            // The functions of a script have none, and their registers for it are for other things soon.
+            Op::ContextOf if let Some(inner) = self.inner.filter(|inner| inner.win == x) && !matches!(self.next_use(d), Some(Op::LoadContext | Op::StoreContext | Op::ContextUp)) => {
+                let made = self.more();
+                let word = self.b.append_block_param(made, I64);
+                let context = self.load(I64, inner.closure, Layout::CLOSURE_ENV);
+                self.context_or_none(context, made);
+                self.b.switch_to_block(made);
+                self.store(word, self.window, d * 8);
+                self.known.insert(d, Known { word: Some(word), ..Known::default() });
+            }
             Op::ContextOf if let Some(inner) = self.inner.filter(|inner| inner.win == x) => {
                 let ask = self.cold();
                 let context = self.load(I64, inner.closure, Layout::CLOSURE_ENV);
@@ -5513,14 +6629,14 @@ impl<'a> Script<'a> {
                 let closure = self.b.ins().icmp_imm_s(IntCC::Equal, kind, i64::from(Layout::FAST_CLOSURE_TAG));
                 self.need(closure, ask);
                 let context = self.load(I64, call, Layout::FAST_CLOSURE + Layout::CLOSURE_ENV);
-                let some = self.b.ins().icmp_imm_s(IntCC::NotEqual, context, 0);
-                self.need(some, ask);
-                let word = self.b.ins().bxor_imm_s(context, (tag(ValueTag::CONTEXT) << ValueBits::TAG_SHIFT).cast_signed());
-                self.b.ins().jump(made, &[BlockArg::Value(word)]);
-                self.b.switch_to_block(made);
-                let word = out;
                 // What is done with a context throws without one.
                 let sure = matches!(self.next_use(d), Some(Op::LoadContext | Op::StoreContext | Op::ContextUp)).then_some((d, ValueTag::CONTEXT));
+                if sure.is_some() {
+                    self.need(context, ask);
+                }
+                self.context_or_none(context, made);
+                self.b.switch_to_block(made);
+                let word = out;
                 self.word_or_ask(op, Some((d, word, None)), sure, ask);
             }
             Op::LoadModule if w.imm32().cast_signed() < 0 => {
@@ -5538,7 +6654,7 @@ impl<'a> Script<'a> {
                 let word = self.global(ask);
                 self.put(y, word, Known { word: Some(word), ..Known::default() });
                 self.put_constant(y + 1, ValueBits::UNDEFINED);
-                self.call_or_ask(op, w, ask)?;
+                return self.call_or_ask(op, w, ask);
             }
             Op::LooseEq => self.loosely_equal(op, d, x, y),
             Op::TypeOf => self.type_of(d, x),
@@ -5574,12 +6690,41 @@ impl<'a> Script<'a> {
                     self.find_window();
                     self.restore(before);
                 }
-                self.merge(y, usize::from(w.a()), d)?;
+                if self.merge_all(y, usize::from(w.a()), d)? {
+                    self.find_window();
+                    self.leave(op);
+                    return Some(false);
+                }
                 self.call_function(w, w.d());
                 self.find_window();
                 self.forget_from(y, d);
             }
-            Op::CallSpread => self.call_spread(w),
+            Op::CallSpread | Op::CallSpreadAmid | Op::CallArguments | Op::ApplyArguments | Op::ConstructSpread | Op::ConstructArguments | Op::ConstructForward => self.call_spread(op, w),
+            Op::ArgumentsLength => {
+                let frame = self.of_context(I64, MachineCtx::FRAME);
+                let given = self.load(I64, frame, CallLayout::ARGC);
+                let from = self.b.ins().iconst(I64, i64::from(w.b().cast_signed().max(0)));
+                let more = self.b.ins().umax(given, from);
+                let left = self.b.ins().isub(more, from);
+                let left = self.b.ins().ireduce(I32, left);
+                self.integers(op, d, (left, left), None, true, |_, n, _| n);
+            }
+            Op::ArgumentsAt => {
+                let ask = self.cold();
+                let key = self.word(x);
+                let from = self.b.ins().iconst(I64, i64::from(w.b().cast_signed()));
+                let helper = self.helper(Helpers::ARGUMENT);
+                let word = self.native(self.answer, helper, from, Some(key));
+                let there = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, ValueBits::UNINIT.cast_signed());
+                self.need(there, ask);
+                self.word_or_ask(op, Some((d, word, None)), None, ask);
+            }
+            // The interpreter has it there too in a frame with a header.
+            Op::LoadNewTarget if self.source.derived => {
+                let word = self.word(1);
+                self.put(d, word, Known { word: Some(word), ..Known::default() });
+            }
+            Op::CheckSuperNotCalled if self.known(d).constant == Some(ValueBits::UNINIT) => {}
             Op::CheckSuperNotCalled => {
                 let word = self.word(d);
                 let hole = self.b.ins().icmp_imm_s(IntCC::Equal, word, ValueBits::UNINIT.cast_signed());
@@ -5615,7 +6760,9 @@ impl<'a> Script<'a> {
                     s.store(above, s.window, (d + 1) * 8);
                 });
                 self.forget();
+                self.put_constant(d, ValueBits::FALSE);
             }
+            Op::Construct if self.construct(w).is_some() => {}
             Op::Construct => {
                 self.call_other(MachineCtx::CONSTRUCT, w.b(), w.a(), w.d());
             }
@@ -5634,7 +6781,7 @@ impl<'a> Script<'a> {
                 let code = &self.source.code;
                 let (registers, unread) = (code.registers.max(code.params.checked_add(2)?), code.unread());
                 self.merge_getter(self.first() + usize::from(unread), x, self.first() + usize::from(registers), Some(d))?;
-                self.set_named(op, d, x);
+                self.call_setter(d, x, w.a(), registers, unread);
             }
             Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed => self.set_named(op, d, x),
             Op::LoadContext => {
@@ -5683,7 +6830,20 @@ impl<'a> Script<'a> {
                 let a = self.float(x);
                 self.arithmetic(op, d, a, a, |s, a, _| s.b.ins().fmul(a, a));
             }
-            Op::LoadGlobalTypeof | Op::LoadModule | Op::Exp | Op::TestTypeOf | Op::NewFunctionContext | Op::NewBlockContext | Op::NewCatchContext | Op::NewWithContext => {
+            Op::Exp => {
+                let (a, b) = (self.float(x), self.float(y));
+                self.arithmetic(op, d, a, b, |s, a, b| {
+                    let work = s.helper(Helpers::WORKS + Reads::Pow.work().unwrap_or(0) * size_of::<usize>());
+                    let none = s.b.ins().f64const(f64::NAN);
+                    let call = s.b.ins().call_indirect(s.work, work, &[a, b, none]);
+                    s.reads(call);
+                    let made = s.b.inst_results(call)[0];
+                    // Anything to the power of 0 is 1, also what is no number.
+                    let is = s.ordered(a);
+                    s.b.ins().select(is, made, a)
+                });
+            }
+            Op::LoadGlobalTypeof | Op::LoadModule | Op::TestTypeOf | Op::NewFunctionContext | Op::NewBlockContext | Op::NewCatchContext | Op::NewWithContext => {
                 self.hand_over_for(op, d);
             }
             Op::StoreGlobal | Op::StoreGlobalSloppy if Layout::PLAIN_WRITES => {
@@ -5691,10 +6851,6 @@ impl<'a> Script<'a> {
                 let word = self.word(d);
                 let prepared = self.inner.map_or(self.prepared, |inner| inner.data);
                 let place = self.global_place(prepared, true, ask)?;
-                let old = self.load(I64, place, 0);
-                self.data(old, ask);
-                let there = self.b.ins().icmp_imm_s(IntCC::NotEqual, old, ValueBits::UNINIT.cast_signed());
-                self.need(there, ask);
                 self.store(word, place, 0);
                 self.forget_globals();
                 self.word_or_ask(op, None, None, ask);
@@ -5738,11 +6894,37 @@ impl<'a> Script<'a> {
                 self.restore(before);
                 self.word_or_ask(op, Some((d, out, Some(ValueTag::BOOL))), None, ask);
             }
+            Op::ToObject => {
+                let ask = self.cold();
+                let word = self.word(x);
+                if let (_, Some(is)) = self.address(x, ValueTag::OBJECT) {
+                    self.need(is, ask);
+                }
+                self.word_or_ask(op, Some((d, word, Some(ValueTag::OBJECT))), None, ask);
+            }
+            // The names are in an array that no script has seen.
+            Op::ForInPrepare => {
+                let ask = self.cold();
+                let names = self.word(x);
+                let (object, is) = self.address(x, ValueTag::OBJECT);
+                if let Some(is) = is {
+                    self.need(is, ask);
+                }
+                self.class(object, Layout::OBJECT_ARRAY_BIT, ask);
+                let many = self.load(I32, object, Layout::ARRAY_LEN);
+                let many = self.b.ins().fcvt_from_uint(F64, many);
+                self.store(names, self.window, (d + 1) * 8);
+                self.store(many, self.window, (d + 2) * 8);
+                for r in [d + 1, d + 2] {
+                    self.known.remove(&r);
+                }
+                self.word_or_ask(op, Some((d, names, None)), None, ask);
+            }
             // The name is one of those that the loop goes through, if the object still has it.
             Op::ForInNext => {
                 let ask = self.cold();
                 let object = self.word(x);
-                let place = self.element(y + 1, y + 3, ask)?;
+                let place = self.element(y + 1, y + 3, false, ask)?;
                 let name = self.load(I64, place, Layout::STORE_CELLS);
                 self.place_of(object, name, Layout::OBJECT_ORDINARY_BIT, false, ask);
                 self.word_or_ask(op, Some((d, name, None)), None, ask);
@@ -5801,11 +6983,15 @@ impl<'a> Script<'a> {
         let (a, limit) = (self.float(x), self.float(y));
         let one = self.b.ins().f64const(1.0);
         let next = self.b.ins().fadd(a, one);
-        let ordered = self.b.ins().fcmp(FloatCC::Ordered, next, limit);
-        let (fast, again, on) = (self.block(), self.block(), self.block());
-        self.unless(ordered, fast);
-        self.step_branch(Op::LoopInc, to, on)?;
-        self.b.switch_to_block(fast);
+        let (again, on) = (self.block(), self.block());
+        // A limit that is no number is not reached, but one that is an object may have to be asked.
+        if self.fact(x) < Fact::Count || !self.known(y).number {
+            let ordered = self.b.ins().fcmp(FloatCC::Ordered, next, limit);
+            let fast = self.block();
+            self.unless(ordered, fast);
+            self.step_branch(Op::LoopInc, to, on)?;
+            self.b.switch_to_block(fast);
+        }
         self.store(next, self.window, x * 8);
         let less = self.b.ins().fcmp(FloatCC::LessThan, next, limit);
         self.b.ins().brif(less, again, &[], on, &[]);

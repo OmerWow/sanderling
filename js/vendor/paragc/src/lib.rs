@@ -16,10 +16,10 @@ mod sync;
 pub use handle::{Brand, Far, Handle, HandleSlot, RAW_TAG, ScopeGlobal, ScopeLocal, Slot, WORD_PAYLOAD, WORD_POINTER_MIN, Weak, WeakId, WordSlot, word_pointer};
 #[cfg(crossheap)]
 pub use handle::{CrossHeapBrand, CrossHeapGlobal, CrossHeapLocal, CrossHeapRef, CrossHeapSlot, CrossHeapWeak, EdgeMap, SIGNATURE_BYTES, Shared, Signature};
-pub use heap::{AllocError, CollectionKind, EachInPlace, ExternalCharge, GroupMember, Heap, Places, Scope, Stats, Tlab, YoungEvacuation};
+pub use heap::{AllocError, CollectionKind, EachInPlace, ExternalCharge, GroupMember, Heap, Places, Scope, Stats, Tlab, YoungEvacuation, report_collections};
 #[cfg(crossheap)]
 pub use heap::{CrossHeap, CrossHeapScope, CrossHeapStats, HeapDead};
-pub use layout::MAX_OBJECT;
+pub use layout::{BLOCK, MAX_OBJECT};
 /// The bytes from what the first word of a handle's entry points to, to the object.
 pub const HANDLE_TO_DATA: usize = layout::HEADER;
 pub use mark::{Ephemerons, Trace, Tracer, WeakEdge};

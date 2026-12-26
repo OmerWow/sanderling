@@ -300,7 +300,7 @@ impl<'scope> Scope<'scope, '_> {
         if let (ValueKind::Object(o), ValueKind::Number(x)) = (target.kind(), key.kind())
             && o.is_array()
             && let Some(i) = index_of_number(x)
-            && let Some(v) = o.elements().get(i as usize)
+            && let Some(v) = o.elements().get(i as usize).or_else(|| o.between_gaps(i))
         {
             return Ok(v);
         }
@@ -459,7 +459,7 @@ impl<'scope> Scope<'scope, '_> {
         if let Some(x) = o.as_object()
             && x.is_array()
             && let Some(n) = index_of_number(i)
-            && let Some(v) = x.elements().get(n as usize)
+            && let Some(v) = x.elements().get(n as usize).or_else(|| x.between_gaps(n))
         {
             return Ok(v);
         }
@@ -480,7 +480,7 @@ impl<'scope> Scope<'scope, '_> {
     pub fn has_index(&mut self, o: JsObject<'scope>, i: f64) -> Result<bool, Error> {
         if o.is_array()
             && let Some(n) = index_of_number(i)
-            && (n as usize) < o.elements().len()
+            && ((n as usize) < o.elements().len() || o.between_gaps(n).is_some())
         {
             return Ok(true);
         }
@@ -491,7 +491,7 @@ impl<'scope> Scope<'scope, '_> {
     pub fn present_index(&mut self, o: JsObject<'scope>, i: f64) -> Result<Option<Value<'scope>>, Error> {
         if o.is_array()
             && let Some(n) = index_of_number(i)
-            && let Some(v) = o.elements().get(n as usize)
+            && let Some(v) = o.elements().get(n as usize).or_else(|| o.between_gaps(n))
         {
             return Ok(Some(v));
         }

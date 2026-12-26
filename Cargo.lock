@@ -3576,6 +3576,7 @@ dependencies = [
  "j8framework",
  "libc",
  "region",
+ "rustc-hash 2.1.5",
  "sha2 0.10.9",
 ]
 

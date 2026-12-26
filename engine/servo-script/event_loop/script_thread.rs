@@ -167,7 +167,7 @@ use crate::dom::windowproxy::{CreatorBrowsingContextInfo, WindowProxy};
 use crate::event_loop::devtools::{self, DevtoolsState};
 use crate::event_loop::document_collection::DocumentCollection;
 use crate::event_loop::document_loader::DocumentLoader;
-use crate::event_loop::known_cookies;
+use crate::event_loop::{known_cookies, known_storage};
 use crate::event_loop::script_mutation_observers::ScriptMutationObservers;
 use crate::event_loop::script_window_proxies::ScriptWindowProxies;
 use crate::event_loop::slow_steps::Step;
@@ -187,7 +187,7 @@ use crate::runtime::script_runtime::{
 };
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::script_execution::{RethrowErrors, ScriptOptions};
-use crate::tasks::task_queue::TaskQueue;
+use crate::tasks::task_queue::{QueuedTask, TaskQueue};
 
 thread_local!(static SCRIPT_THREAD_ROOT: Cell<Option<*const ScriptThread>> = const { Cell::new(None) });
 
@@ -355,6 +355,11 @@ pub struct ScriptThread {
 
     /// The window proxies known by this thread
     window_proxies: Rc<ScriptWindowProxies>,
+
+    /// Added for Sanderling: documents that a new one, which is the key, has replaced and stopped,
+    /// until the constellation says the same. See `stop_replaced_document`.
+    #[no_trace]
+    stopped_early: DomRefCell<FxHashMap<PipelineId, Vec<PipelineId>>>,
 
     /// A list of data pertaining to loads that have not yet received a network response
     incomplete_loads: DomRefCell<Vec<InProgressLoad>>,
@@ -1103,6 +1108,7 @@ impl ScriptThread {
                     last_render_opportunity_time: Default::default(),
                     last_rendering_duration: Default::default(),
                     window_proxies: Default::default(),
+                    stopped_early: Default::default(),
                     incomplete_loads: DomRefCell::new(vec![]),
                     incomplete_parser_contexts: IncompleteParserContexts(RefCell::new(vec![])),
                     senders,
@@ -1962,6 +1968,7 @@ impl ScriptThread {
     fn handle_message(&self, cx: &mut JSContext, message: MixedMessage) -> ControlFlow<()> {
         debug!("Processing: {message:?}");
         known_cookies::forget();
+        known_storage::forget();
 
         // If we've received the closed signal from the BHM, only handle exit messages.
         if self.closing.load(Ordering::SeqCst) {
@@ -2613,7 +2620,28 @@ impl ScriptThread {
 
     fn handle_msg_from_script(&self, cx: &mut JSContext, msg: MainThreadScriptMsg) {
         match msg {
-            MainThreadScriptMsg::Common(CommonScriptMsg::Task(_, task, pipeline_id, _)) => {
+            MainThreadScriptMsg::Common(CommonScriptMsg::Task(
+                event_category,
+                task,
+                pipeline_id,
+                task_source,
+            )) => {
+                // Added for Sanderling: the page can have been left since the task was taken from the
+                // queue. Its scripts would find the next page behind `window`, and leave functions
+                // there that keep the page they are from in memory.
+                if let Some(id) = pipeline_id &&
+                    let Some(document) = self.documents.borrow().find_document(id) &&
+                    !document.is_fully_active()
+                {
+                    let task = QueuedTask {
+                        worker: None,
+                        event_category,
+                        task,
+                        pipeline_id,
+                        task_source,
+                    };
+                    return self.task_queue.hold_back(task, &id);
+                }
                 let global_scope =
                     pipeline_id.and_then(|id| self.documents.borrow().find_global(id));
                 self.task_queue
@@ -3434,8 +3462,21 @@ impl ScriptThread {
         // receive another event, we make sure the event loop has an event waiting.
         let _ = self.senders.self_sender.send(MainThreadScriptMsg::Inactive);
 
+        // The constellation knows of the change that stopped this document early.
+        self.stopped_early
+            .borrow_mut()
+            .retain(|_, stopped| stopped.first() != Some(&id));
+
         let document = self.documents.borrow().find_document(id);
         if let Some(document) = document {
+            if activity == DocumentActivity::FullyActive &&
+                let Some(window_proxy) = document.window().undiscarded_window_proxy()
+            {
+                // A document that has loaded since, and that the constellation does not know of
+                // yet, must not go on without its window.
+                self.stop_replaced_document(cx, &window_proxy, id);
+                self.stopped_early.borrow_mut().remove(&id);
+            }
             document.set_activity(cx, activity);
             return;
         }
@@ -3619,6 +3660,67 @@ impl ScriptThread {
                     pipeline_id
                 ),
             };
+        }
+    }
+
+    /// Added for Sanderling: the document `pipeline_id` is about to be what `window_proxy` leads
+    /// to, so the one before it unloads and stops now. The constellation asks for that too, but
+    /// later. Until then the old scripts would find the new page behind `window`, and leave
+    /// functions there that keep the old page in memory for as long as the new one is.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#update-document-for-history-step-application>
+    fn stop_replaced_document(
+        &self,
+        cx: &mut JSContext,
+        window_proxy: &WindowProxy,
+        pipeline_id: PipelineId,
+    ) {
+        let Some(old) = window_proxy
+            .currently_active()
+            .filter(|old| *old != pipeline_id)
+            .and_then(|old| self.documents.borrow().find_document(old))
+            .filter(|old| old.is_fully_active())
+        else {
+            return;
+        };
+        old.unload(cx, false);
+
+        // The frames in it stay the active ones of their places, but are not fully active.
+        let mut stopped = vec![];
+        let mut documents = vec![(old, DocumentActivity::Inactive)];
+        while let Some((document, activity)) = documents.pop() {
+            if !document.is_fully_active() {
+                continue;
+            }
+            for iframe in document.iframes().iter() {
+                if let Some(inner) = iframe
+                    .pipeline_id()
+                    .and_then(|id| self.documents.borrow().find_document(id))
+                {
+                    documents.push((inner, DocumentActivity::Active));
+                }
+            }
+            stopped.push(document.window().pipeline_id());
+            document.set_activity(cx, activity);
+        }
+        // If the constellation does not know of the old document either, it still means the one
+        // before that.
+        let mut stopped_early = self.stopped_early.borrow_mut();
+        let stopped = stopped_early.remove(&stopped[0]).unwrap_or(stopped);
+        stopped_early.insert(pipeline_id, stopped);
+    }
+
+    /// Added for Sanderling: if the new document `pipeline_id` goes away without ever having been
+    /// the constellation's choice, the one that it replaced goes on.
+    fn resume_replaced_document(&self, cx: &mut JSContext, pipeline_id: PipelineId) {
+        let Some(stopped) = self.stopped_early.borrow_mut().remove(&pipeline_id) else {
+            return;
+        };
+        for id in stopped {
+            let document = self.documents.borrow().find_document(id);
+            if let Some(document) = document {
+                document.set_activity(cx, DocumentActivity::FullyActive);
+            }
         }
     }
 
@@ -3825,6 +3927,8 @@ impl ScriptThread {
                     self.window_proxies.remove(browsing_context_id);
                 }
 
+                self.window_proxies.remove_frames_of(window);
+
                 // Clear the image cache now, instead of waiting for the Window to be
                 // garbage collected. See servo/servo#45239.
                 window.image_cache().clear();
@@ -3837,6 +3941,8 @@ impl ScriptThread {
                 window.clear_js_runtime();
             }
         }
+
+        self.resume_replaced_document(cx, pipeline_id);
 
         // Prevent any further work for this Pipeline.
         self.task_queue
@@ -4480,6 +4586,7 @@ impl ScriptThread {
         }
 
         if incomplete.activity == DocumentActivity::FullyActive {
+            self.stop_replaced_document(cx, &window_proxy, incomplete.pipeline_id);
             window.resume(cx);
         } else {
             window.suspend(cx);

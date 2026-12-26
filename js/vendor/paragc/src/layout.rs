@@ -147,6 +147,8 @@ struct Methods {
     visit: unsafe fn(*mut u8, &mut Tracer<'_>),
     /// Finalizes the object's data; None when the type needs no destructor
     drop: Option<unsafe fn(*mut u8)>,
+    /// Whether the destructor does anything for the object: [`Trace::owns`]
+    owns: unsafe fn(*const u8) -> bool,
 }
 
 /// Header size in bytes; the object data follows it
@@ -174,7 +176,7 @@ impl core::ops::Deref for Header {
 impl Header {
     /// `mark`: the initial mark epoch.
     pub fn new<T: Trace>(bytes: usize, large: bool, mark: u32) -> Self {
-        let methods = const { &Methods { visit: Self::visit_as::<T>, drop: if needs_drop::<T>() { Some(Self::drop_as::<T>) } else { None } } };
+        let methods = const { &Methods { visit: Self::visit_as::<T>, drop: if needs_drop::<T>() { Some(Self::drop_as::<T>) } else { None }, owns: Self::owns_as::<T> } };
         Self {
             core: Core::new(bytes, large, mark),
             methods,
@@ -188,7 +190,7 @@ impl Header {
     #[cfg(crossheap)]
     pub fn new_shared<T: Trace + crate::Shared>(bytes: usize, large: bool, mark: u32) -> Self {
         const { assert!(!needs_drop::<T>(), "shareable objects must not have destructors") };
-        Self { core: Core::new(bytes, large, mark), methods: const { &Methods { visit: Self::visit_shared_as::<T>, drop: None } }, moved_to: core::ptr::null() }
+        Self { core: Core::new(bytes, large, mark), methods: const { &Methods { visit: Self::visit_shared_as::<T>, drop: None, owns: Self::owns_as::<T> } }, moved_to: core::ptr::null() }
     }
 
     /// As [`Header::visit_as`]; when the collector asks for the type ([`Tracer::asking`]) it answers `T` if the object is [`crate::Shared::shareable`] now. SAFETY as for [`Header::visit_as`]
@@ -225,6 +227,12 @@ impl Header {
     unsafe fn drop_as<T>(data: *mut u8) {
         // SAFETY: see above
         unsafe { data.cast::<T>().drop_in_place() };
+    }
+
+    /// SAFETY (caller): `data` points at a `T` that was not finalized
+    unsafe fn owns_as<T: Trace>(data: *const u8) -> bool {
+        // SAFETY: see above
+        unsafe { &*data.cast::<T>() }.owns()
     }
 
     /// The data pointer (after the header).
@@ -439,13 +447,19 @@ struct Meta {
     evacuate: AtomicBool,
     /// On the available queue (keeps a block from being queued twice)
     listed: AtomicBool,
+    /// An object with a destructor may be in it, so that sweeping has to look at each dead one
+    drops: AtomicBool,
 }
 
 /// How sweeping finalizes dead objects: the private heap calls the object's own destructor, public heap objects have none.
 pub trait Finalize {
-    /// Whether [`Finalize::finalize`] does anything for the object, for `sweep` to leave out the others.
+    /// Whether [`Finalize::finalize`] may ever do anything for objects of this type.
     /// SAFETY (caller): `object` is the header of an object that was not finalized yet.
     unsafe fn has_destructor(object: *const Core) -> bool;
+
+    /// Whether [`Finalize::finalize`] does anything for this object now, for `sweep` to leave out the others. Of a live object the answer may change.
+    /// SAFETY (caller): `object` is the header of a dead object that was not finalized yet.
+    unsafe fn is_to_finalize(object: *const Core) -> bool;
 
     /// SAFETY (caller): `object` is the header of a dead object that is never used again.
     unsafe fn finalize(object: *const Core);
@@ -453,8 +467,16 @@ pub trait Finalize {
 
 impl Finalize for Header {
     unsafe fn has_destructor(object: *const Core) -> bool {
-        // SAFETY: as below, and nothing has moved it, as it is dead
+        // SAFETY: as below
         unsafe { (*object.cast::<Header>()).methods.drop.is_some() }
+    }
+
+    unsafe fn is_to_finalize(object: *const Core) -> bool {
+        // SAFETY: as below, and nothing has moved it, as it is dead
+        unsafe {
+            let methods = (*object.cast::<Header>()).methods;
+            methods.drop.is_some() && (methods.owns)(Header::data(object.cast()))
+        }
     }
 
     unsafe fn finalize(object: *const Core) {
@@ -633,6 +655,20 @@ impl Block {
         }
     }
 
+    /// An object with a destructor is made in this block. Machine code, which copies objects, does not say so: it may only copy such whose destructor
+    /// does nothing, as it would run for each copy.
+    #[inline]
+    pub fn note_drops(self) {
+        self.meta().drops.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a live object may start at one of the granules of word `w` of the start bitmap: live objects mark the lines they span.
+    fn may_live(self, w: usize, epoch: u32) -> bool {
+        /// Lines per word
+        const LINES_EACH: usize = BITS * GRANULE / LINE;
+        self.meta().lines[w * LINES_EACH..(w + 1) * LINES_EACH].iter().any(|l| l.load(Ordering::Relaxed) == epoch)
+    }
+
     /// The object that `p`, an address in this block, is in or right behind the start of. Only when no object of the block is dead and still there.
     pub fn object_at(self, p: *const u8) -> Option<*const Core> {
         let g = self.offset(p) / GRANULE;
@@ -701,13 +737,15 @@ impl Block {
     /// Prefetch the cache lines holding each object header in the block (sweeping reads headers one by one and the block is usually not cached: without prefetching every object is a miss,
     /// and the next header's address depends on the next bit in the bitmap, so out-of-order execution cannot overlap them).
     #[cfg_attr(not(target_arch = "x86_64"), expect(clippy::unused_self, reason = "prefetches only on x86-64"))]
-    fn prefetch_headers(self) {
+    ///
+    /// Only for the words of the start bitmap that `wanted` says.
+    fn prefetch_headers(self, wanted: impl Fn(usize) -> bool) {
         #[cfg(target_arch = "x86_64")]
         {
             /// Cache line
             const LINE_BYTES: usize = 64;
             let mut last = usize::MAX;
-            for (w, word) in self.meta().starts.iter().enumerate() {
+            for (w, word) in self.meta().starts.iter().enumerate().filter(|&(w, _)| wanted(w)) {
                 let mut bits = word.load(Ordering::Relaxed);
                 while bits != 0 {
                     let bit = bits.trailing_zeros() as usize;
@@ -738,9 +776,22 @@ impl Block {
     /// SAFETY (caller): marking is done and no mutator uses this block; the block's object headers are of the kind `K` knows.
     pub unsafe fn sweep<K: Finalize>(self, epoch: u32, mut deferred: Option<&mut Vec<usize>>) -> (State, usize) {
         let mut live = 0;
-        self.prefetch_headers();
+        // Without destructors there is nothing to do for the dead: where only such are, their headers need not be read, which are no longer in the cache.
+        let drops = self.meta().drops.load(Ordering::Relaxed);
+        let mut drops_left = false;
+        let used = self.meta().lines[Self::FIRST_LINE..].iter().map(|l| usize::from(l.load(Ordering::Relaxed) == epoch)).sum();
+        if drops || used > 0 {
+            self.prefetch_headers(|w| drops || self.may_live(w, epoch));
+        }
         for (w, word) in self.meta().starts.iter().enumerate() {
             let mut bits = word.load(Ordering::Relaxed);
+            if !drops && bits != 0 && (used == 0 || !self.may_live(w, epoch)) {
+                #[cfg(debug_assertions)]
+                self.check_dead(w, bits, epoch);
+                // Nobody else sets bits meanwhile, and these were all.
+                word.store(0, Ordering::Relaxed);
+                continue;
+            }
             let mut dead = 0u64;
             while bits != 0 {
                 let bit = bits.trailing_zeros() as usize;
@@ -753,16 +804,16 @@ impl Block {
                     dead |= 1 << bit;
                 } else if h.is_marked(epoch) {
                     live += h.bytes();
+                    // SAFETY: a live object, which is not finalized
+                    drops_left |= drops && unsafe { K::has_destructor(header) };
                 } else {
-                    match deferred.as_deref_mut() {
-                        // SAFETY: as below; most objects have no destructor, and the caller's thread need not touch them
-                        Some(list) => {
-                            if unsafe { K::has_destructor(header) } {
-                                list.push(header.expose_provenance());
-                            }
+                    // SAFETY: not marked ⇒ unreachable from the roots, nobody uses it again. Most objects have nothing to finalize, and the caller's thread need not touch them
+                    if unsafe { K::is_to_finalize(header) } {
+                        match deferred.as_deref_mut() {
+                            Some(list) => list.push(header.expose_provenance()),
+                            // SAFETY: as above
+                            None => unsafe { K::finalize(header) },
                         }
-                        // SAFETY: not marked ⇒ unreachable from the roots, nobody uses it again
-                        None => unsafe { K::finalize(header) },
                     }
                     dead |= 1 << bit;
                 }
@@ -772,7 +823,6 @@ impl Block {
             }
         }
         let lines = &self.meta().lines[Self::FIRST_LINE..];
-        let used = lines.iter().filter(|l| l.load(Ordering::Relaxed) == epoch).count();
         let state = match used {
             0 => State::Empty,
             n if n == lines.len() => State::Full,
@@ -794,7 +844,21 @@ impl Block {
         }
         self.meta().live.store(u32::try_from(live).unwrap_or(REUSED - 1), Ordering::Relaxed);
         self.meta().evacuate.store(false, Ordering::Relaxed);
+        self.meta().drops.store(drops_left, Ordering::Relaxed);
         (state, live)
+    }
+
+    /// The objects that start at `bits` of word `w` of the start bitmap are all dead or moved.
+    #[cfg(debug_assertions)]
+    fn check_dead(self, w: usize, mut bits: u64, epoch: u32) {
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let header = self.base().wrapping_add((w * BITS + bit) * GRANULE).cast::<Core>().cast_const();
+            // SAFETY: every place marked in the start bitmap is an initialized object
+            let h = unsafe { &*header };
+            assert!(h.is_forwarded() || !h.is_marked(epoch), "sweeping leaves out a live object");
+        }
     }
 }
 
@@ -827,7 +891,7 @@ const PAGE_READWRITE: u32 = 4;
 /// Linux and macOS: mmap chunks of our own ([`CHUNK`]) and cut them into [`BLOCK`]-aligned blocks for a free pool (bypassing the system allocator: aligned allocation costs extra,
 /// and memory freed to glibc or to macOS's malloc stays resident in its regions). Returned blocks go to the warm pool first and keep their memory (the next round probably needs as
 /// many blocks, so `madvise` and faulting back in would be wasted); only when the warm pool is full (cap: see [`Pages::set_warm_cap`]) is the physical memory given back, with the
-/// address going to the cold pool for reuse: `madvise(MADV_DONTNEED)` on Linux; on macOS, where that frees nothing, `madvise(MADV_FREE_REUSABLE)`, which takes the pages off the
+/// address going to the cold pool for reuse ([`Pages::settle`], many at once and on a thread of their own): `madvise(MADV_DONTNEED)` on Linux; on macOS, where that frees nothing, `madvise(MADV_FREE_REUSABLE)`, which takes the pages off the
 /// process's footprint at once (the kernel reclaims them under pressure; resident size falls then) and is undone with `MADV_FREE_REUSE` when the block is taken again, as macOS's
 /// malloc does. The mapped chunks are unmapped together when the heap is dropped, which returns everything at once.
 ///
@@ -839,9 +903,11 @@ const PAGE_READWRITE: u32 = 4;
 pub struct Pages {
     /// Blocks handed out and not given back ([`Pages::held`])
     held: core::sync::atomic::AtomicUsize,
-    /// Free blocks (addresses) without physical memory (newly cut or discarded)
+    /// Free blocks (addresses) that are to give their memory back ([`Pages::settle`]), and still have it
     #[cfg(all(mapped, not(miri)))]
-    free: Injector<usize>,
+    leaving: Injector<usize>,
+    #[cfg(all(mapped, not(miri)))]
+    chunks: std::sync::Arc<Chunks>,
     /// Free blocks (addresses) whose memory is kept
     #[cfg(all(mapped, not(miri)))]
     warm: Injector<usize>,
@@ -851,9 +917,103 @@ pub struct Pages {
     /// At most this many blocks kept warm
     #[cfg(all(mapped, not(miri)))]
     warm_cap: core::sync::atomic::AtomicUsize,
-    /// Mapped chunks (start addresses), unmapped on drop
-    #[cfg(all(mapped, not(miri)))]
-    chunks: Injector<usize>,
+}
+
+/// The mapped chunks of a [`Pages`], and which blocks in them have no memory. The thread that gives memory back holds on to them while it does.
+#[cfg(all(mapped, not(miri)))]
+#[derive(Default)]
+struct Chunks {
+    /// Start addresses, unmapped on drop
+    all: std::sync::Mutex<Vec<usize>>,
+    /// Free blocks (addresses) without physical memory (newly cut or discarded)
+    free: Injector<usize>,
+}
+
+#[cfg(all(mapped, not(miri)))]
+impl Chunks {
+    /// From this many blocks on (2 MiB), another thread gives the memory back: that takes the system a tenth of a millisecond for each MiB, and longer on some.
+    const MANY: usize = 64;
+
+    fn all(&self) -> std::sync::MutexGuard<'_, Vec<usize>> {
+        self.all.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Give the physical memory of `blocks` back to the system and make them free. SAFETY (caller): they are blocks of these chunks that nobody uses or gets before.
+    unsafe fn discard(self: std::sync::Arc<Self>, blocks: Vec<usize>) {
+        use std::sync::mpsc::{Sender, channel};
+        type Job = (std::sync::Arc<Chunks>, Vec<usize>);
+        static THREAD: std::sync::OnceLock<Option<Sender<Job>>> = std::sync::OnceLock::new();
+        if blocks.len() < Self::MANY {
+            // SAFETY: see above
+            return unsafe { self.discard_here(blocks) };
+        }
+        let thread = THREAD.get_or_init(|| {
+            let (sender, jobs) = channel::<Job>();
+            let work = move || {
+                for (chunks, blocks) in jobs {
+                    // SAFETY: whoever sent them promised it
+                    unsafe { chunks.discard_here(blocks) };
+                }
+            };
+            std::thread::Builder::new().name("paragc-give".into()).stack_size(1 << 17).spawn(work).ok().map(|_| sender)
+        });
+        let job = (self, blocks);
+        let left = match thread {
+            Some(thread) => thread.send(job).err().map(|e| e.0),
+            None => Some(job),
+        };
+        if let Some((chunks, blocks)) = left {
+            // SAFETY: see above
+            unsafe { chunks.discard_here(blocks) };
+        }
+    }
+
+    /// [`Chunks::discard`] on this thread, with one call for all blocks that lie one after the other. SAFETY (caller): the same.
+    unsafe fn discard_here(&self, mut blocks: Vec<usize>) {
+        #[cfg(target_os = "linux")]
+        const ADVICE: libc::c_int = libc::MADV_DONTNEED;
+        #[cfg(target_os = "macos")]
+        const ADVICE: libc::c_int = libc::MADV_FREE_REUSABLE;
+        blocks.sort_unstable();
+        // Two chunks may lie next to each other, but the system takes back parts of one only
+        let starts = {
+            let mut all = self.all().clone();
+            all.sort_unstable();
+            all
+        };
+        let chunk = |block: usize| starts.partition_point(|&start| start <= block);
+        for run in blocks.chunk_by(|&a, &b| a + BLOCK == b && chunk(a) == chunk(b)) {
+            let (p, bytes) = (core::ptr::with_exposed_provenance_mut::<core::ffi::c_void>(run[0]), run.len() * BLOCK);
+            // SAFETY: the blocks lie in a chunk mapped for this object; the advice only drops the contents (blocks never rely on them), the addresses stay usable
+            #[cfg(unix)]
+            unsafe {
+                libc::madvise(p, bytes, ADVICE)
+            };
+            // SAFETY: as above, and `take` commits them again
+            #[cfg(windows)]
+            unsafe {
+                VirtualFree(p, bytes, MEM_DECOMMIT)
+            };
+        }
+        for block in blocks {
+            self.free.push(block);
+        }
+    }
+}
+
+#[cfg(all(mapped, not(miri)))]
+impl Drop for Chunks {
+    fn drop(&mut self) {
+        for &addr in &*self.all() {
+            // SAFETY: the chunk is CHUNK bytes mapped by map_chunk; every block was returned when the heap was dropped, nobody uses them
+            unsafe {
+                #[cfg(unix)]
+                libc::munmap(core::ptr::with_exposed_provenance_mut::<libc::c_void>(addr), CHUNK);
+                #[cfg(windows)]
+                VirtualFree(core::ptr::with_exposed_provenance_mut(addr), 0, MEM_RELEASE);
+            }
+        }
+    }
 }
 
 impl Pages {
@@ -876,7 +1036,7 @@ impl Pages {
         }
     }
 
-    /// Keep at most `cap` blocks warm; the excess goes back to the system now. `usize::MAX`: give nothing back (when the whole chunk is about to be unmapped).
+    /// Keep at most `cap` blocks warm; the excess goes back to the system with the next [`Pages::settle`]. `usize::MAX`: give nothing back (when the whole chunk is about to be unmapped).
     #[cfg(all(mapped, not(miri)))]
     pub fn set_warm_cap(&self, cap: usize) {
         self.warm_cap.store(cap, Ordering::Relaxed);
@@ -885,10 +1045,29 @@ impl Pages {
                 break;
             };
             self.warm_len.fetch_sub(1, Ordering::Relaxed);
-            // SAFETY: blocks in the warm pool are unused
-            unsafe { self.discard(p) };
+            self.leaving.push(p.as_ptr().expose_provenance());
         }
     }
+
+    /// Give the memory of the blocks back to the system that came back since the last time and are not kept warm, and were not taken again.
+    #[cfg(all(mapped, not(miri)))]
+    pub fn settle(&self) {
+        /// 32 MiB. The list of them is freed on the other thread, and what holds native memory while it is searched for addresses (`Held` in `j8platform`) does
+        /// not know of that. The allocator keeps the memory of a short list, but gives that of a long one back to the system at once.
+        const MOST: usize = 1024;
+        loop {
+            let blocks: Vec<usize> = core::iter::from_fn(|| Self::steal(&self.leaving)).take(MOST).map(|p| p.as_ptr().expose_provenance()).collect();
+            if blocks.is_empty() {
+                return;
+            }
+            // SAFETY: free blocks, and no longer in a pool that `take` looks at
+            unsafe { self.chunks.clone().discard(blocks) };
+        }
+    }
+
+    #[cfg(any(not(mapped), miri))]
+    #[expect(clippy::unused_self, reason = "same signature as the mapped version")]
+    pub fn settle(&self) {}
 
     #[cfg(any(not(mapped), miri))]
     #[expect(clippy::unused_self, reason = "same signature as the mapped version")]
@@ -900,7 +1079,10 @@ impl Pages {
             self.warm_len.fetch_sub(1, Ordering::Relaxed);
             return p;
         }
-        if let Some(p) = Self::steal(&self.free) {
+        if let Some(p) = Self::steal(&self.leaving) {
+            return p;
+        }
+        if let Some(p) = Self::steal(&self.chunks.free) {
             // SAFETY: the block lies in a chunk mapped by this object and is unused; REUSE only counts its pages in the footprint again (harmless for a block never discarded)
             #[cfg(target_os = "macos")]
             unsafe {
@@ -913,7 +1095,7 @@ impl Pages {
         let base = self.map_chunk();
         // Keep the first block, pool the rest
         for i in 1..CHUNK / BLOCK {
-            self.free.push(base.wrapping_add(i * BLOCK).expose_provenance());
+            self.chunks.free.push(base.wrapping_add(i * BLOCK).expose_provenance());
         }
         #[cfg(windows)]
         Self::commit(base);
@@ -930,7 +1112,7 @@ impl Pages {
             handle_alloc_error(Block::LAYOUT);
         }
         debug_assert!(base.addr().is_multiple_of(BLOCK));
-        self.chunks.push(base.expose_provenance());
+        self.chunks.all().push(base.expose_provenance());
         base
     }
 
@@ -965,7 +1147,7 @@ impl Pages {
                 libc::munmap(base.wrapping_add(CHUNK).cast(), tail);
             }
         }
-        self.chunks.push(base.expose_provenance());
+        self.chunks.all().push(base.expose_provenance());
         base
     }
 
@@ -977,28 +1159,7 @@ impl Pages {
             return;
         }
         self.warm_len.fetch_sub(1, Ordering::Relaxed);
-        // SAFETY: see above
-        unsafe { self.discard(p) };
-    }
-
-    /// Give the physical memory back to the system and put the block in the cold pool. SAFETY (caller): as for [`Pages::give`].
-    #[cfg(all(mapped, not(miri)))]
-    unsafe fn discard(&self, p: NonNull<Meta>) {
-        #[cfg(target_os = "linux")]
-        const ADVICE: libc::c_int = libc::MADV_DONTNEED;
-        #[cfg(target_os = "macos")]
-        const ADVICE: libc::c_int = libc::MADV_FREE_REUSABLE;
-        // SAFETY: the block lies in a chunk mapped by this object; the advice only drops the contents (blocks never rely on them), the address stays usable
-        #[cfg(unix)]
-        unsafe {
-            libc::madvise(p.as_ptr().cast(), BLOCK, ADVICE)
-        };
-        // SAFETY: as above, and `take` commits it again
-        #[cfg(windows)]
-        unsafe {
-            VirtualFree(p.as_ptr().cast(), BLOCK, MEM_DECOMMIT)
-        };
-        self.free.push(p.as_ptr().expose_provenance());
+        self.leaving.push(p.as_ptr().expose_provenance());
     }
 
     #[cfg(any(not(mapped), miri))]
@@ -1014,25 +1175,6 @@ impl Pages {
     unsafe fn give(&self, p: NonNull<Meta>) {
         // SAFETY: from take, with the same LAYOUT
         unsafe { dealloc(p.as_ptr().cast(), Block::LAYOUT) };
-    }
-}
-
-#[cfg(all(mapped, not(miri)))]
-impl Drop for Pages {
-    fn drop(&mut self) {
-        loop {
-            match self.chunks.steal() {
-                // SAFETY: the chunk is CHUNK bytes mapped by map_chunk; every block was returned when the heap was dropped, nobody uses them
-                Steal::Success(addr) => unsafe {
-                    #[cfg(unix)]
-                    libc::munmap(core::ptr::with_exposed_provenance_mut::<libc::c_void>(addr), CHUNK);
-                    #[cfg(windows)]
-                    VirtualFree(core::ptr::with_exposed_provenance_mut(addr), 0, MEM_RELEASE);
-                },
-                Steal::Retry => {}
-                Steal::Empty => return,
-            }
-        }
     }
 }
 
@@ -1333,6 +1475,10 @@ impl PHeader {
 #[cfg(crossheap)]
 impl Finalize for PHeader {
     unsafe fn has_destructor(_: *const Core) -> bool {
+        false
+    }
+
+    unsafe fn is_to_finalize(_: *const Core) -> bool {
         false
     }
 

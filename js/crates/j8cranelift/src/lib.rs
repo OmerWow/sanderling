@@ -4,7 +4,6 @@
 //! code from then on. That code never has to be given up: the types of WebAssembly are known, and that of JavaScript tests
 //! them where it goes.
 
-use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -22,7 +21,9 @@ mod kept;
 mod script;
 mod simd;
 mod sink;
+mod tidy;
 mod translate;
+mod whole;
 mod window;
 
 use executable::Executable;
@@ -36,15 +37,23 @@ pub struct Cranelift {
     patience: u32,
     /// Whether the caller waits for the machine code.
     waits: bool,
+    /// Whether what it compiles can wait for that of others.
+    behind: bool,
 }
 
 impl Default for Cranelift {
     fn default() -> Self {
-        Self { threshold: 400, patience: 1000, waits: false }
+        Self { threshold: 400, patience: 1000, waits: false, behind: false }
     }
 }
 
 impl Cranelift {
+    /// For a thread that nobody waits for at once, as a page's workers: the functions of others are compiled before its own.
+    #[must_use]
+    pub fn behind(self) -> Self {
+        Self { behind: true, ..self }
+    }
+
     /// Compiles every function before its first call, for tests.
     pub fn eager() -> Self {
         Self::after(0)
@@ -56,7 +65,7 @@ impl Cranelift {
         if std::env::var_os("J8_OPT").is_some_and(|v| v == "0") {
             j8executor::set_trusts(false);
         }
-        Self { threshold, patience: 0, waits: true }
+        Self { threshold, patience: 0, waits: true, behind: false }
     }
 }
 
@@ -85,7 +94,7 @@ impl Tier for Cranelift {
                 Some(codes) => batch.add(codes, move |at, memory| f.install(Some(wasm_machine(at, memory)))),
                 None => f.install(None),
             });
-            return if Workers::take(0, job) { Compiled::Coming } else { Compiled::Never };
+            return if Workers::take(Waiting::new(0, 0, job)) { Compiled::Coming } else { Compiled::Never };
         }
         let made = Compiler::default().compile(isa, f).and_then(|codes| {
             let sizes = [codes[0].len(), codes[1].len()];
@@ -110,7 +119,11 @@ impl Tier for Cranelift {
             return false;
         }
         let Some(isa) = isa(true) else { return false };
+        /// What matters less counts as so many times as much work: that of a thread nobody waits for, and better code for what has some.
+        const LATER: usize = 4;
         let key = job.key();
+        let insns = job.source.code.insns.len() + job.callees.iter().map(|c| c.source.code.insns.len()).sum::<usize>();
+        let work = insns * if self.behind { LATER } else { 1 } * if job.again { LATER } else { 1 };
         let job: Job = Box::new(move |c: &mut Compiler, batch: &mut Batch| match c.script(isa, &job) {
             Some((code, entries)) => {
                 let size = code.len();
@@ -118,7 +131,7 @@ impl Tier for Cranelift {
                     if let Some(shelf) = job.shelf.clone().and_then(|s| s.as_any().downcast::<Kept>().ok()) {
                         shelf.keep(&job.source.code, &entries, job.sites, &script::merged(&job), &memory, at[0] - memory.base(), size);
                     }
-                    let sites = script::merged(&job).iter().map(|m| Site::new(m.called.pc, Arc::clone(&m.called.source.code), &m.caller.code, m.up)).collect();
+                    let sites = script::merged(&job).iter().map(|m| Site::new(m.called.pc, Arc::clone(&m.called.source.code), m.up)).collect();
                     // SAFETY: the code is a function of that kind, and `Script` keeps to the rules.
                     job.install(launcher().and_then(|launcher| unsafe { Machine::new(launcher, at[0], &entries, sites, Box::new(memory)) }));
                 });
@@ -131,13 +144,12 @@ impl Tier for Cranelift {
             batch.publish();
             return true;
         }
-        Workers::take(key, job)
+        Workers::take(Waiting::new(key, work, job))
     }
 
     fn hurry(&self, key: usize) {
-        let jobs = &mut Workers::get().jobs;
-        if let Some(job) = jobs.iter().position(|&(k, _)| k == key).filter(|&i| i > 0).and_then(|i| jobs.remove(i)) {
-            jobs.push_front(job);
+        if let Some(job) = Workers::get().jobs.iter_mut().find(|job| job.key == key) {
+            job.work /= 4;
         }
     }
 }
@@ -192,24 +204,48 @@ impl Batch {
     }
 }
 
+/// A function that is to be compiled.
+struct Waiting {
+    /// See [`MachineJob::key`], or 0.
+    key: usize,
+    /// How much there is to do, in instructions, and the more the less it matters that it is done soon.
+    work: usize,
+    since: Instant,
+    job: Job,
+}
+
+impl Waiting {
+    fn new(key: usize, work: usize, job: Job) -> Self {
+        Self { key, work, since: Instant::now(), job }
+    }
+
+    /// The least of all is the next one. A page that loads has hundreds of functions here: what is short goes first, so that few wait for long ones, and
+    /// what has waited long goes before what has not, so that nothing waits for ever.
+    fn rank(&self, now: Instant) -> i64 {
+        /// So many milliseconds of waiting count for an instruction less.
+        const EACH: i64 = 32;
+        let waited = i64::try_from(now.duration_since(self.since).as_millis()).unwrap_or(i64::MAX);
+        i64::try_from(self.work).unwrap_or(i64::MAX).saturating_sub(waited / EACH)
+    }
+}
+
 /// The threads that compile, for the whole process. They end when there was nothing to do for a while: Cranelift leaves them with
 /// megabytes that the allocator keeps for a thread as long as it is there.
 #[derive(Default)]
 struct Workers {
-    /// Each with its [`MachineJob::key`], or 0.
-    jobs: VecDeque<(usize, Job)>,
+    jobs: Vec<Waiting>,
     threads: usize,
     /// Those without a job.
     idle: usize,
 }
 
-static WORKERS: Mutex<Workers> = Mutex::new(Workers { jobs: VecDeque::new(), threads: 0, idle: 0 });
+static WORKERS: Mutex<Workers> = Mutex::new(Workers { jobs: Vec::new(), threads: 0, idle: 0 });
 
 /// There are more jobs.
 static MORE: Condvar = Condvar::new();
 
 impl Workers {
-    const MOST: usize = 4;
+    const MOST: usize = 8;
 
     /// How long a thread waits for a job.
     const STAY: Duration = Duration::from_millis(500);
@@ -219,9 +255,9 @@ impl Workers {
     }
 
     /// Takes a job on, unless there are no threads.
-    fn take(key: usize, job: Job) -> bool {
+    fn take(job: Waiting) -> bool {
         let mut workers = Self::get();
-        workers.jobs.push_back((key, job));
+        workers.jobs.push(job);
         if workers.jobs.len() <= workers.idle {
             MORE.notify_one();
             return true;
@@ -236,17 +272,24 @@ impl Workers {
         workers.threads > 0
     }
 
+    /// The job to do first. Of those that are as good it is the oldest.
+    fn first(&mut self) -> Option<Job> {
+        let now = Instant::now();
+        let (i, _) = self.jobs.iter().enumerate().min_by_key(|(_, job)| job.rank(now))?;
+        Some(self.jobs.remove(i).job)
+    }
+
     /// The next job, if one comes soon. Without, the thread is no longer counted.
     fn next() -> Option<Job> {
         let mut workers = Self::get();
         workers.idle += 1;
         let (mut workers, _) = MORE.wait_timeout_while(workers, Self::STAY, |w| w.jobs.is_empty()).unwrap_or_else(PoisonError::into_inner);
         workers.idle -= 1;
-        let job = workers.jobs.pop_front();
+        let job = workers.first();
         if job.is_none() {
             workers.threads -= 1;
         }
-        job.map(|(_, job)| job)
+        job
     }
 
     fn serve() {
@@ -259,7 +302,7 @@ impl Workers {
                 began = Instant::now();
                 job
             } else {
-                let next = if batch.size < Batch::FULL && began.elapsed() < Batch::SOON { Self::get().jobs.pop_front().map(|(_, job)| job) } else { None };
+                let next = if batch.size < Batch::FULL && began.elapsed() < Batch::SOON { Self::get().first() } else { None };
                 let Some(job) = next else {
                     batch.publish();
                     continue;
@@ -310,7 +353,7 @@ fn launcher() -> Option<&'static Launcher> {
             build(&mut context.func, &mut FunctionBuilderContext::new(), convention(isa), isa.frontend_config());
             Compiler::finish(isa, &mut context)
         };
-        let codes = [make(script::launch)?, make(script::careful)?, make(script::call)?, make(script::construct)?, make(script::getter)?, make(script::direct)?, make(script::direct_far)?, make(script::open_merged)?];
+        let codes = [make(script::launch)?, make(script::careful)?, make(script::call)?, make(script::construct)?, make(script::getter)?, make(script::direct)?, make(script::direct_far)?, make(script::append)?, make(script::reach)?];
         let memory = Executable::new(&codes.each_ref().map(|c| &c[..]))?;
         let mut at = memory.base();
         let places = codes.map(|c| {
@@ -364,8 +407,12 @@ impl Compiler {
             self.frontend = FunctionBuilderContext::new();
             return None;
         };
-        window::carry(&mut context.func);
+        tidy::shorten(&mut context.func);
+        let counts = window::carry(&mut context.func, &marks.counts, &marks.reads);
         sink::sink(&mut context.func, &marks);
+        whole::whole(&mut context.func, counts);
+        tidy::tidy(&mut context.func);
+        tidy::unload(&mut context.func);
         Some((Self::finish(isa, &mut context)?, entries))
     }
 

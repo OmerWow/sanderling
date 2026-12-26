@@ -137,6 +137,8 @@ pub struct Context<'scope> {
     pub fast_builtins: Cow<'scope, crate::Static<FastTable>>,
     /// `Array.prototype[Symbol.iterator]` as it was made.
     pub array_values: Cow<'scope, Option<JsObject<'scope>>>,
+    /// An array of the functions of scripts that do what a [`crate::Twin`] stands for, once they are of use.
+    pub twins: Cow<'scope, Option<JsObject<'scope>>>,
     /// The constructor `Array` and its getter `[Symbol.species]`.
     pub array_makers: Cow<'scope, Option<[JsObject<'scope>; 2]>>,
     /// `TypedArray.prototype[Symbol.iterator]` as it was made, and the getter `TypedArray[Symbol.species]`.
@@ -564,6 +566,7 @@ impl<'scope> Context<'scope> {
             regexp_literal: Cow::new(mc, crate::Static(None)),
             fast_builtins: Cow::new(mc, crate::Static(FastTable::default())),
             array_values: Cow::new(mc, None),
+            twins: Cow::new(mc, None),
             array_makers: Cow::new(mc, None),
             typed_makers: Cow::new(mc, None),
             thrower: Cow::new(mc, None),
@@ -671,6 +674,11 @@ impl<'scope> Context<'scope> {
 
     pub fn indexed_cache_addr(&self) -> u64 {
         u64::try_from(core::ptr::from_ref(&self.indexed_cache).addr()).expect("a context field address fits in a machine word")
+    }
+
+    /// Where the number is that [`Self::indexed_fast`] goes by.
+    pub fn indexed_stamps() -> *const u64 {
+        crate::storage::INDEXED_STAMP.as_ptr()
     }
 
     pub fn indexed_fast(&self) -> bool {

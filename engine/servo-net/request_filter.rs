@@ -98,6 +98,17 @@ pub trait RequestFilter: Send + Sync {
     /// name cannot mean something else a moment later. Not called when a proxy looks up the names.
     fn check_addresses(&self, _host: &str, _addresses: &mut Vec<SocketAddr>) {}
 
+    /// Whether what came from a host may be kept on the disk, for after the next start.
+    fn may_keep(&self, _host: &str) -> bool {
+        true
+    }
+
+    /// Called before something from the disk stands for the answer of a host, for which nobody
+    /// looks up its name then. If this returns false, the host is asked.
+    fn check_kept(&self, _host: &str) -> bool {
+        true
+    }
+
     /// The same for a page which is fetched before anybody has opened it. The tab still shows
     /// another page, and may never go to this one.
     fn check_early_page(&self, request: &Request) -> Verdict;
@@ -149,6 +160,19 @@ pub(crate) fn check(request: &Request) -> Verdict {
             }
         })
         .unwrap_or_default()
+}
+
+/// Whether the answer of this address may be kept on the disk.
+pub(crate) fn may_keep(url: &ServoUrl) -> bool {
+    let filter = FILTER.read().unwrap_or_else(PoisonError::into_inner);
+    (filter.as_ref()).is_none_or(|filter| url.host_str().is_none_or(|host| filter.may_keep(host)))
+}
+
+/// Whether what the disk has for this address may be used.
+pub(crate) fn check_kept(url: &ServoUrl) -> bool {
+    let filter = FILTER.read().unwrap_or_else(PoisonError::into_inner);
+    (filter.as_ref())
+        .is_none_or(|filter| url.host_str().is_none_or(|host| filter.check_kept(host)))
 }
 
 /// Leaves only the addresses that the filter allows for a host.

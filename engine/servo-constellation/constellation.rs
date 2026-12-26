@@ -5097,6 +5097,18 @@ where
                 {
                     load_data.url = url.clone();
                 }
+                // Added for Sanderling: a page that is still on its way here is not wanted any
+                // more. It would take the place of the one that the user went to.
+                let superseded = self
+                    .webviews
+                    .get_mut(&webview_id)
+                    .map(|webview| {
+                        webview.remove_pending_changes_for_browsing_context_id(browsing_context_id)
+                    })
+                    .unwrap_or_default();
+                for change in superseded {
+                    self.close_pipeline(change.new_pipeline_id, DiscardBrowsingContext::No);
+                }
                 self.activate_history_entry_in_browsing_context(
                     browsing_context_id,
                     pipeline_reloader,

@@ -1,5 +1,5 @@
-//! Checks that going somewhere else works while a slow server has not answered yet. All in one
-//! test, because a process can have only one Servo.
+//! Checks that going somewhere else, also back, works while a slow server has not answered yet, or
+//! answers at that moment. All in one test, because a process can have only one Servo.
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
@@ -19,6 +19,46 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The title is the path. `slow` never gets an answer.
 const LINKS: &str = r#"<a id="slow" href="/slow">a</a><a id="other" href="/other">b</a>"#;
+
+/// Goes on counting in its title, which shows that it still runs.
+const COUNTING: &str = r#"<script>
+let count = 0;
+setInterval(() => document.title = `${location.pathname} ${count++}`, 20);
+</script>"#;
+
+/// Asks for a page that takes a while, and is busy when the answer comes. So the answer is only
+/// looked at when the page has already been left another way.
+const BUSY: &str = r#"<script>
+setTimeout(() => {
+    location.href = "/late";
+    setTimeout(() => {
+        document.title = "busy";
+        const start = Date.now();
+        while (Date.now() - start < 500);
+    }, 50);
+}, 100);
+</script>"#;
+
+/// The same in a frame, which is sent somewhere else while the answer for it waits. That place
+/// takes longer, and until then the first page in the frame has to go on.
+const FRAMES: &str = r#"<iframe src="/ticking"></iframe><script>
+const frame = document.querySelector("iframe");
+let ticks = 0;
+let isSent = false;
+onmessage = event => {
+    if (event.data === "tick" && ++ticks === 5) {
+        frame.src = "/late";
+        setTimeout(() => {
+            const start = Date.now();
+            while (Date.now() - start < 500);
+            frame.src = "/later";
+            setTimeout(() => { ticks = 10; isSent = true; }, 300);
+        }, 50);
+    } else if (event.data === "later") {
+        document.title = isSent && ticks > 15 ? "went on" : `stopped after ${ticks}`;
+    }
+};
+</script>"#;
 
 #[derive(Default)]
 struct Page {
@@ -50,7 +90,22 @@ fn answer(mut stream: TcpStream) -> std::io::Result<()> {
     if path == "/slow" {
         thread::sleep(3 * TIMEOUT);
     }
-    let page = format!("<!DOCTYPE html><title>{path}</title>{LINKS}");
+    let content = match path.as_str() {
+        "/counting" => COUNTING,
+        "/busy" => BUSY,
+        "/frames" => FRAMES,
+        "/ticking" => "<script>setInterval(() => parent.postMessage('tick', '*'), 20)</script>",
+        "/late" => {
+            thread::sleep(Duration::from_millis(250));
+            COUNTING
+        },
+        "/later" => {
+            thread::sleep(Duration::from_millis(1500));
+            "<script>parent.postMessage('later', '*')</script>"
+        },
+        _ => LINKS,
+    };
+    let page = format!("<!DOCTYPE html><title>{path}</title>{content}");
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{page}",
@@ -69,7 +124,11 @@ fn wait_for(servo: &Servo, page: &Page, title: &str) {
 
 /// Long enough for a request to be on its way.
 fn wait_a_little(servo: &Servo) {
-    let end = Instant::now() + Duration::from_millis(300);
+    wait_milliseconds(servo, 300);
+}
+
+fn wait_milliseconds(servo: &Servo, milliseconds: u64) {
+    let end = Instant::now() + Duration::from_millis(milliseconds);
     while Instant::now() < end {
         servo.spin_event_loop();
         thread::sleep(Duration::from_millis(1));
@@ -128,4 +187,27 @@ fn the_latest_navigation_wins() {
     wait_for(&servo, &page, "/three");
     wait_a_little(&servo);
     wait_for(&servo, &page, "/three");
+
+    // Going back just before and just after the answer for another page comes. The page that
+    // was gone back to has to stay, and to run.
+    for milliseconds in [20, 350] {
+        webview.load(at("counting"));
+        wait_for(&servo, &page, "/counting 3");
+        webview.load(at("busy"));
+        wait_for(&servo, &page, "busy");
+        wait_milliseconds(&servo, milliseconds);
+        webview.go_back(1);
+        wait_milliseconds(&servo, 1500);
+        page.titles.borrow_mut().clear();
+        wait_a_little(&servo);
+        let titles = page.titles.borrow();
+        assert!(
+            titles.len() > 3 && titles.iter().all(|title| title.starts_with("/counting")),
+            "after {milliseconds} ms: {titles:?}"
+        );
+        assert_eq!(webview.url(), Some(at("counting")));
+    }
+
+    webview.load(at("frames"));
+    wait_for(&servo, &page, "went on");
 }

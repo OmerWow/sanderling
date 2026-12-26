@@ -3,7 +3,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use j8bytecode::{Arg, Constant, Fmt, Insn, Op};
+use j8bytecode::{Amid, Arg, Constant, Fmt, Insn, Op, Runtime};
 
 use crate::unit::Unit;
 
@@ -108,8 +108,12 @@ impl UseDef {
                 u.uses.extend([a, b]);
                 u.defs.push(a);
             }
-            Op::Call | Op::Construct | Op::CallSpread | Op::ConstructSpread => {
+            Op::Call | Op::Construct | Op::CallSpread | Op::CallArguments | Op::ApplyArguments | Op::ConstructSpread => {
                 u.uses.extend(range(b, 2 + a));
+                u.defs.push(d);
+            }
+            Op::CallSpreadAmid => {
+                u.uses.extend(range(b, 2 + Amid::of(w.a()).count));
                 u.defs.push(d);
             }
             Op::CallNamed | Op::CallGlobal => {
@@ -121,6 +125,7 @@ impl UseDef {
                 u.defs.push(d);
                 u.all = true;
             }
+            Op::CallRuntime if Runtime::from_u16(w.d()) == Some(Runtime::ListAmid) => u.uses.extend(range(b, Amid::of(w.a()).count)),
             Op::CallRuntime | Op::CallIntrinsic | Op::CallJsRuntime => u.uses.extend(range(b, a)),
             Op::ForInPrepare => {
                 u.uses.push(a);

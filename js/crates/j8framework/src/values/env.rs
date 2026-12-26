@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 pub type JsEnv<'scope> = ScopeLocal<'scope, Env<'scope>>;
 
 #[derive(Debug, Collect)]
-#[collect(no_drop)]
+#[collect(no_drop, owns = has_box)]
 pub struct Env<'scope> {
     slots: EnvSlots<'scope>,
     pub parent: Option<JsEnv<'scope>>,
@@ -85,6 +85,11 @@ impl<'scope> Env<'scope> {
     pub(crate) const INLINE_SLOTS: usize = INLINE_SLOTS;
     pub(crate) const SLOTS_OFFSET: usize = core::mem::offset_of!(Env<'static>, slots);
     pub(crate) const PARENT_OFFSET: usize = core::mem::offset_of!(Env<'static>, parent);
+
+    /// Whether there is anything to give back when it goes. Most have none, and one goes with nearly every call.
+    fn has_box(&self) -> bool {
+        matches!(self.slots, EnvSlots::Boxed(_))
+    }
 
     pub fn new(slots: Vec<Value<'scope>>, parent: Option<JsEnv<'scope>>) -> Self {
         let n = slots.len();

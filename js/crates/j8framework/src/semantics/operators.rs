@@ -165,7 +165,7 @@ impl<'scope> Scope<'scope, '_> {
             CompareOp::Lt | CompareOp::Gt | CompareOp::Le | CompareOp::Ge => {
                 let (l, r) = (self.to_primitive(lhs, Hint::Number)?, self.to_primitive(rhs, Hint::Number)?);
                 if let (ValueKind::String(a), ValueKind::String(b)) = (l.kind(), r.kind()) {
-                    let ord = a.encode_utf16().cmp(b.encode_utf16());
+                    let ord = a.order(&b);
                     return Ok(match op {
                         CompareOp::Lt => ord.is_lt(),
                         CompareOp::Gt => ord.is_gt(),

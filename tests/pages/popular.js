@@ -148,6 +148,15 @@ function table() {
   check("middle of a cell that changed", middle());
 }
 
+async function compressed() {
+  for (const path of ["/raw", "/zlib"]) {
+    const answer = await fetch(path)
+      .then((response) => response.json())
+      .catch(String);
+    check(`${path} ${answer}`, answer.code === 401);
+  }
+}
+
 async function run() {
   try {
     at("the missing picture");
@@ -160,6 +169,8 @@ async function run() {
     words();
     at("a table");
     table();
+    at("compressed answers");
+    await compressed();
     at("frames");
     await frames();
     await animations();

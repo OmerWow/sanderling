@@ -36,7 +36,11 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn get_iterator(&mut self, v: Value<'scope>) -> Result<IterRecord<'scope>, Error> {
-        let iterator = self.iterator_object(v)?;
+        self.get_iterator_or(v, || None)
+    }
+
+    fn get_iterator_or(&mut self, v: Value<'scope>, name: impl FnOnce() -> Option<alloc::string::String>) -> Result<IterRecord<'scope>, Error> {
+        let iterator = self.iterator_object_or(v, name)?;
         let next = self.get_named(iterator, "next")?;
         Ok(IterRecord { iterator, next })
     }
@@ -162,7 +166,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     /// As [`Scope::iterates_plainly`], for an array without anything of its own.
-    fn walks_arrays(&self) -> bool {
+    pub fn walks_arrays(&self) -> bool {
         let c = self.context;
         self.starts_with(c.array_proto, *c.array_values.get()) && self.steps_plainly()
     }
@@ -222,10 +226,16 @@ impl<'scope> Scope<'scope, '_> {
         self.context.known_shapes.none_returns(self.mc, first, none)
     }
 
-    /// The prototype of arrays, if nothing would show that a new array is taken apart without an iterator.
-    pub fn arrays_are_plain(&self) -> Option<JsObject<'scope>> {
+    /// The prototype of arrays, if nothing would show that a new array is taken apart without an iterator. `walk` knows from now on that it is so.
+    pub fn arrays_are_plain(&self, walk: &crate::Walk) -> Option<JsObject<'scope>> {
         let proto = self.context.array_proto;
-        (self.walks_arrays() && self.none_returns()).then_some(proto)
+        if !walk.holds(proto) {
+            if !self.walks_arrays() || !self.none_returns() {
+                return None;
+            }
+            walk.keep_quiet(proto, self.context.array_iterator_proto);
+        }
+        Some(proto)
     }
 
     /// The prototype of arrays, if nothing would show that the loop over a new one goes without an iterator, until it is left early. `walk` knows from
@@ -239,11 +249,13 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     /// Puts the first elements of `of` into `to`, and undefined where it has none. False if something could show that no iterator did it.
-    pub fn take_elements(&self, of: Value<'scope>, to: &mut [Value<'scope>]) -> bool {
+    /// `walk` knows from now on if nothing could.
+    pub fn take_elements(&self, of: Value<'scope>, to: &mut [Value<'scope>], walk: &crate::Walk) -> bool {
         let Some(o) = of.as_object().filter(|o| o.is_array() && o.sparse_length() == 0) else { return false };
-        if !self.iterates_plainly(of) || !self.none_returns() {
+        if !self.walks_plainly(of, walk) || !self.none_returns() {
             return false;
         }
+        walk.keep_quiet(self.context.array_proto, self.context.array_iterator_proto);
         let elements = o.elements();
         for (i, to) in to.iter_mut().enumerate() {
             *to = elements.get(i).unwrap_or_default();
@@ -307,13 +319,13 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     /// The next entry, or that there is none, if the iterator is a built-in one of entries and nothing would show that they are no arrays.
-    pub fn step_entry(&mut self, iterator: Value<'scope>, next: Value<'scope>) -> Result<Option<Option<[Value<'scope>; 2]>>, Error> {
+    pub fn step_entry(&mut self, iterator: Value<'scope>, next: Value<'scope>, walk: &crate::Walk) -> Result<Option<Option<[Value<'scope>; 2]>>, Error> {
         let Some((n, o)) = next.as_object().zip(iterator.as_object()) else { return Ok(None) };
         if !matches!(o.borrow().kind, ObjectKind::CollectionIterator { kind: IterKind::Entries, .. }) {
             return Ok(None);
         }
         let known = self.context.builtin_nexts.get().iter().flatten().find(|b| ScopeLocal::ptr_eq(b.next, n)).and_then(|b| b.entry);
-        match known.filter(|_| self.arrays_are_plain().is_some()) {
+        match known.filter(|_| self.arrays_are_plain(walk).is_some()) {
             Some(entry) => entry(self, o).map(Some),
             None => Ok(None),
         }
@@ -394,10 +406,15 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn to_list(&mut self, v: Value<'scope>) -> Result<Vec<Value<'scope>>, Error> {
+        self.to_list_or(v, || None)
+    }
+
+    /// As [`Self::to_list`]; `name` says what the source calls `v`, for an error.
+    pub fn to_list_or(&mut self, v: Value<'scope>, name: impl FnOnce() -> Option<alloc::string::String>) -> Result<Vec<Value<'scope>>, Error> {
         if let Some(list) = self.plain_list(v) {
             return Ok(list);
         }
-        let it = self.get_iterator(v)?;
+        let it = self.get_iterator_or(v, name)?;
         let mut out = Vec::new();
         while let Some(x) = self.iterator_step(it)? {
             out.push(x);
@@ -417,7 +434,7 @@ impl<'scope> Scope<'scope, '_> {
             if self.context.known_shapes.is_quiet(self.mc, p) {
                 return Ok(false);
             }
-            if !(p.has_ordinary_properties() || p.is_array() && p.elements().len() == 0) || p.props().any_enumerable() {
+            if !(p.has_ordinary_properties() || p.is_array() && p.elements().len() == 0 && !p.has_gaps()) || p.props().any_enumerable() {
                 return Ok(true);
             }
             cur = self.get_prototype_of(p)?;

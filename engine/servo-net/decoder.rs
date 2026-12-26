@@ -21,7 +21,9 @@ use std::fmt;
 use std::io::{self};
 use std::pin::Pin;
 
-use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZlibDecoder, ZstdDecoder};
+use async_compression::tokio::bufread::{
+    BrotliDecoder, DeflateDecoder, GzipDecoder, ZlibDecoder, ZstdDecoder,
+};
 use bytes::Bytes;
 use futures::stream::Peekable;
 use futures::task::{Context, Poll};
@@ -98,6 +100,8 @@ enum Inner {
     Gzip(FramedRead<GzipDecoder<StreamReader<Peekable<BodyStream>, Bytes>>, BytesCodec>),
     /// A `Delfate` decoder will uncompress the inflated response content before returning it.
     Deflate(FramedRead<ZlibDecoder<StreamReader<Peekable<BodyStream>, Bytes>>, BytesCodec>),
+    /// Sanderling: the same for content without the header and checksum of zlib, see `has_zlib_header`.
+    RawDeflate(FramedRead<DeflateDecoder<StreamReader<Peekable<BodyStream>, Bytes>>, BytesCodec>),
     /// A `Brotli` decoder will uncompress the brotli-encoded response content before returning it.
     Brotli(FramedRead<BrotliDecoder<StreamReader<Peekable<BodyStream>, Bytes>>, BytesCodec>),
     /// A `Zstd` decoder will uncompress the zstd-encoded response content before returning it.
@@ -229,6 +233,13 @@ impl Stream for Decoder {
                     None => Poll::Ready(None),
                 }
             },
+            Inner::RawDeflate(ref mut decoder) => {
+                match futures_core::ready!(Pin::new(decoder).poll_next(cx)) {
+                    Some(Ok(bytes)) => Poll::Ready(Some(Ok(bytes.freeze()))),
+                    Some(Err(err)) => Poll::Ready(Some(Err(map_decode_error(err)))),
+                    None => Poll::Ready(None),
+                }
+            },
             Inner::Zstd(ref mut decoder) => {
                 match futures_core::ready!(Pin::new(decoder).poll_next(cx)) {
                     Some(Ok(bytes)) => Poll::Ready(Some(Ok(bytes.freeze()))),
@@ -240,14 +251,20 @@ impl Stream for Decoder {
     }
 }
 
+/// Sanderling: whether content that is said to be `deflate` has the zlib header that the standard asks
+/// for. Some servers leave it out, such as PlayFab's, and every browser reads that too. The first byte
+/// is enough: its lower half names the method, which is always 8. Without a header, an 8 there would
+/// be a block that is stored as it is, with a bit set where compressors only leave zeros.
+fn has_zlib_header(first_byte: Option<u8>) -> bool {
+    first_byte.is_none_or(|byte| byte & 0x0f == 8)
+}
+
 impl Future for Pending {
     type Output = Result<Inner, io::Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match futures_core::ready!(Pin::new(&mut self.body).poll_peek(cx)) {
-            Some(Ok(_)) => {
-                // fallthrough
-            },
+        let first_byte = match futures_core::ready!(Pin::new(&mut self.body).poll_peek(cx)) {
+            Some(Ok(bytes)) => bytes.first().copied(),
             Some(Err(_e)) => {
                 // error was just a ref, so we need to really poll to move it
                 return Poll::Ready(Err(futures_core::ready!(
@@ -272,6 +289,13 @@ impl Future for Pending {
                 BytesCodec::new(),
                 DECODER_BUFFER_SIZE,
             )))),
+            DecoderType::Deflate if !has_zlib_header(first_byte) => {
+                Poll::Ready(Ok(Inner::RawDeflate(FramedRead::with_capacity(
+                    DeflateDecoder::new(StreamReader::new(body)),
+                    BytesCodec::new(),
+                    DECODER_BUFFER_SIZE,
+                ))))
+            },
             DecoderType::Deflate => Poll::Ready(Ok(Inner::Deflate(FramedRead::with_capacity(
                 ZlibDecoder::new(StreamReader::new(body)),
                 BytesCodec::new(),

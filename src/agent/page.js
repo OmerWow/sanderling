@@ -14,6 +14,8 @@
   const SMALLEST_FRAME = 50;
   /** In front of the name of a frame, where its text belongs. The browser puts it in. No other text has this character. */
   const MARK = "\u0000";
+  /** Stands for `](` behind the name of a control until its line is done, as pages can write that too. */
+  const NUMBER = "\u0001";
 
   const SKIPPED = new Set([
     "SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "HEAD", "LINK", "META", "OBJECT", "EMBED", "AUDIO", "DATALIST",
@@ -165,10 +167,13 @@
     let prefix = "";
     let hidden = 0;
 
+    /** Leaves only real controls with a number. */
+    const finish = (text) => text.replace(/\]\((?=\s*\d+\s*\))/g, "] (").replaceAll(NUMBER, "](");
+
     function end() {
       const text = line.replace(/[ \t]+/g, " ").trim();
       if (text) {
-        const full = prefix + text;
+        const full = prefix + finish(text);
         // Pages often have the same text twice in a row, for wide and narrow windows.
         if (lines.at(-1) !== full || text.length < 20) lines.push(full);
         prefix = "";
@@ -217,7 +222,7 @@
         const parts = content.split("\n");
         parts.forEach((part, index) => {
           if (index) {
-            if (line.trim()) lines.push(prefix + line.trimEnd());
+            if (line.trim()) lines.push(prefix + finish(line.trimEnd()));
             line = "";
           }
           line += part;
@@ -228,7 +233,7 @@
     }
 
     function put(description, element) {
-      line += `${line && !/\s$/.test(line) ? " " : ""}[${description}](${number(element)}) `;
+      line += `${line && !/\s$/.test(line) ? " " : ""}[${description}${NUMBER}${number(element)}) `;
     }
 
     function visit(element, parent) {
@@ -493,7 +498,9 @@
         cover ??= hit;
       }
     }
-    return { error: cover ? `${describe(cover)} covers this element. Close that first.` : "This element is not in view and cannot be scrolled to." };
+    return cover
+      ? { error: "Something else covers this element. Close that first. It is:", about: describe(cover) }
+      : { error: "This element is not in view and cannot be scrolled to." };
   }
 
   /** Where a frame's page starts in this one. */
@@ -535,7 +542,7 @@
           options.find((option) => text(option).includes(small));
       });
       if (chosen.includes(undefined)) {
-        return { error: `There is no such option. There are: ${options.slice(0, 100).map((option) => squeeze(option.label || option.text)).join(" | ")}` };
+        return { error: "There is no such option. There are:", about: options.slice(0, 100).map((option) => squeeze(option.label || option.text)).join(" | ") };
       }
       for (const option of options) if (element.multiple) option.selected = chosen.includes(option);
       if (!element.multiple) element.selectedIndex = options.indexOf(chosen[0]);
@@ -552,7 +559,7 @@
       element.focus();
       element.value = wanted;
       tell(element);
-      if (element.value !== wanted) return { error: `This ${element.type} field does not take ${quote(wanted)}. It holds ${quote(element.value)} now.` };
+      if (element.value !== wanted) return { error: `This ${element.type} field does not take ${quote(wanted)}. It holds this now:`, about: quote(element.value) };
       return { done: true };
     }
     const isField = element.localName === "textarea" || element.localName === "input" || element.isContentEditable || TEXT_ROLES.has(role) || role === "combobox";
@@ -641,7 +648,7 @@
     try {
       value = await commands[command](options);
     } catch (error) {
-      value = { error: `The page could not be used: ${error?.message ?? error}` };
+      value = { error: "The page could not be used:", about: clean(error?.message ?? error) };
     }
     return { value, next };
   }

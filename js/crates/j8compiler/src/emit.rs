@@ -356,7 +356,13 @@ impl Emitter {
                 | Op::Call
                 | Op::Construct
                 | Op::CallSpread
+                | Op::CallArguments
+                | Op::ApplyArguments
+                | Op::CallSpreadAmid
+                | Op::ArgumentsLength
+                | Op::ArgumentsAt
                 | Op::ConstructSpread
+                | Op::ConstructArguments
                 | Op::DeleteStrict
                 | Op::DeleteSloppy
                 | Op::DeleteLookup

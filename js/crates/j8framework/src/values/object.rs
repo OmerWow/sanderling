@@ -270,6 +270,7 @@ impl<'scope> ObjectData<'scope> {
 }
 
 #[derive(Default, Collect)]
+#[collect(owns = has_memory)]
 pub struct ObjectState<'scope> {
     pub kind: ObjectKind<'scope>,
     pub symbols: Few<(JsSymbol<'scope>, Property<'scope>)>,
@@ -284,6 +285,24 @@ impl ObjectKind<'_> {
 }
 
 impl<'scope> ObjectState<'scope> {
+    /// Whether there is anything to give back when it goes.
+    fn has_memory(&self) -> bool {
+        fn is_plain<T>(_: &T) -> bool {
+            !core::mem::needs_drop::<T>()
+        }
+        let is_plain = match &self.kind {
+            ObjectKind::Ordinary | ObjectKind::Array | ObjectKind::Hosting | ObjectKind::Date(_) => true,
+            ObjectKind::Function(f) => is_plain(f),
+            ObjectKind::Native(f) => is_plain(f),
+            ObjectKind::Primitive(v) => is_plain(v),
+            ObjectKind::Iterator(i) => is_plain(i),
+            ObjectKind::TypedArray(_, v) | ObjectKind::DataView(v) => is_plain(v),
+            ObjectKind::Promise { state, reactions, .. } => is_plain(state) && reactions.capacity() == 0,
+            _ => false,
+        };
+        !is_plain || self.symbols.0.is_some() || self.privates.0.is_some()
+    }
+
     pub fn get_own_symbol(&self, key: JsSymbol<'scope>) -> Option<Property<'scope>> {
         self.symbols.iter().find_map(|&(k, p)| ScopeLocal::ptr_eq(k, key).then_some(p))
     }
@@ -712,6 +731,39 @@ impl<'scope> Object<'scope> {
         unsafe { ScopeLocal::from_raw(o.as_ptr().cast()) }
     }
 
+    /// Has the first elements of this array on their way to the processor, if they are objects. A loop over them mostly looks at objects that nobody
+    /// looked at for a while, one after the other, and each would be waited for alone: this way the waits overlap.
+    pub fn ahead(&self) {
+        /// More would push each other out again.
+        const MOST: usize = 64;
+        let first = self.elements.piece(0);
+        let first = &first[..first.len().min(MOST)];
+        if first.len() < 2 {
+            return;
+        }
+        let objects = || first.iter().map_while(|cell| cell.get().as_object());
+        for o in objects() {
+            let at = ScopeLocal::as_ptr(o).cast::<u8>();
+            crate::storage::ahead(at.wrapping_add(Self::PROPS_OFFSET));
+        }
+        for o in objects() {
+            if let Some(at) = o.props.store_address() {
+                crate::storage::ahead(at);
+            }
+        }
+    }
+
+    /// The same for the objects after the first of `elements`, which a loop has come to: it looks at the one after the next first of all at the object
+    /// itself, whose properties come once that is there.
+    pub fn ahead_of(elements: &[Value<'_>]) {
+        if let Some(o) = elements.get(2).and_then(|v| v.as_object()) {
+            crate::storage::ahead(ScopeLocal::as_ptr(o).cast::<u8>().wrapping_add(Self::PROPS_OFFSET));
+        }
+        if let Some(at) = elements.get(1).and_then(|v| v.as_object()).and_then(|o| o.props.store_address()) {
+            crate::storage::ahead(at);
+        }
+    }
+
     #[inline]
     pub fn is_hosting(&self) -> bool {
         self.flags() & Self::FLAG_HOSTING != 0
@@ -939,9 +991,14 @@ impl<'scope> Object<'scope> {
     pub(crate) const FLAG_DIGIT: u8 = 1;
     pub(crate) const FLAG_WATCHED: u8 = 2;
     pub(crate) const FLAG_NON_EXTENSIBLE: u8 = 4;
-    const FLAG_LENGTH_READONLY: u8 = 8;
+    pub(crate) const FLAG_LENGTH_READONLY: u8 = 8;
     /// Set for good when the object is made, see [`Object::hosting`].
     const FLAG_HOSTING: u8 = 16;
+    /// See [`Object::watch_global`].
+    pub(crate) const FLAG_GLOBAL: u8 = 32;
+    /// An array with gaps between its elements, which are plain. It has [`Self::FLAG_DIGIT`] and a sparse length too, but none of the names of its
+    /// properties is an index.
+    pub(crate) const FLAG_GAPS: u8 = 64;
     pub(crate) const SPARSE_OFFSET: usize = core::mem::offset_of!(Object<'static>, sparse_length);
     pub(crate) const ELEMENTS_OFFSET: usize = core::mem::offset_of!(Object<'static>, elements);
 
@@ -1010,9 +1067,24 @@ impl<'scope> Object<'scope> {
     /// The object has another shape or prototype now, or its properties are not where those of an ordinary one are.
     #[inline]
     fn note_change(&self) {
+        if self.flags() & (Self::FLAG_WATCHED | Self::FLAG_GLOBAL) != 0 {
+            self.noted();
+        }
+    }
+
+    #[cold]
+    fn noted(&self) {
         if self.watched() {
             super::changed();
         }
+        if self.flags() & Self::FLAG_GLOBAL != 0 {
+            super::globals_changed();
+        }
+    }
+
+    /// As [`Self::watch`] for an object that has global variables, which gets new ones all the time: see [`crate::globals`].
+    pub fn watch_global(&self) {
+        self.flags.set(self.flags() | Self::FLAG_GLOBAL);
     }
 
     fn note_digit(&self) {
@@ -1083,6 +1155,88 @@ impl<'scope> Object<'scope> {
         self.is_array().then(|| u32::try_from(self.elements.len()).unwrap_or(u32::MAX).max(self.sparse_length()))
     }
 
+    #[inline]
+    pub(crate) fn has_gaps(&self) -> bool {
+        self.flags() & Self::FLAG_GAPS != 0
+    }
+
+    /// The element `i`, if there is one and it is between gaps.
+    #[inline]
+    pub fn between_gaps(&self, i: u32) -> Option<Value<'scope>> {
+        if self.has_gaps() { self.elements.between_gaps(i as usize).map(crate::ValueCell::get) } else { None }
+    }
+
+    /// The element `i`, if this is an array that has it.
+    #[inline]
+    pub fn element(&self, i: Value<'scope>) -> Option<Value<'scope>> {
+        let i = i.as_number().filter(|_| self.is_array()).and_then(crate::index_of_number)?;
+        self.elements.get(i as usize).or_else(|| self.between_gaps(i))
+    }
+
+    /// The indices of the elements between gaps.
+    pub fn indices_between_gaps(&self) -> Vec<u32> {
+        if self.has_gaps() { self.elements.all_between_gaps().into_iter().map(|(i, _)| i).collect() } else { Vec::new() }
+    }
+
+    /// Lets this array have gaps, if it can. Those that others inherit from had better not.
+    fn open_gaps(&self, mc: &Mutation<'scope>) -> bool {
+        if self.has_gaps() {
+            return true;
+        }
+        if !self.is_array() || self.digit_keys() || self.watched() {
+            return false;
+        }
+        let n = self.array_length().unwrap_or(0);
+        self.elements.open_gaps(mc);
+        self.flags.set(self.flags() | Self::FLAG_DIGIT | Self::FLAG_GAPS);
+        self.sparse_length.set(n);
+        true
+    }
+
+    /// Puts an element where there is none, if this array has gaps or gets them, and few enough for that to be worth it.
+    fn fill_gap(&self, mc: &Mutation<'scope>, i: u32, value: Value<'scope>) -> bool {
+        /// Up to so many elements an array may be said to have before it has them.
+        const SAID: u32 = 1 << 25;
+        const GAP: u32 = 1024;
+        let n = self.array_length().unwrap_or(0);
+        let worth = if i < n { n <= SAID } else { i - n < GAP };
+        if worth && self.open_gaps(mc) && self.elements.fill_gap(mc, i as usize, value) {
+            self.sparse_length.set(n.max(i + 1));
+            self.close_gaps(mc);
+            return true;
+        }
+        self.leave_gaps(mc);
+        false
+    }
+
+    /// If all are filled this is an array like others again.
+    fn close_gaps(&self, mc: &Mutation<'scope>) {
+        let n = self.sparse_length();
+        if self.elements.among_gaps() == n as usize {
+            self.elements.close_gaps(mc, n as usize);
+            self.sparse_length.set(0);
+            self.flags.set(self.flags() & !(Self::FLAG_DIGIT | Self::FLAG_GAPS));
+            self.bump_if_watched();
+        }
+    }
+
+    /// The elements between gaps become properties like others.
+    #[cold]
+    fn leave_gaps(&self, mc: &Mutation<'scope>) {
+        if !self.has_gaps() {
+            return;
+        }
+        // Those at the start stay elements.
+        let mut all = self.elements.all_between_gaps();
+        let first = all.iter().zip(0..).take_while(|((i, _), k)| i == k).count();
+        self.elements.truncate_gaps(mc, first);
+        self.elements.close_gaps(mc, first);
+        self.set_flag(Self::FLAG_GAPS, false);
+        for (i, v) in all.drain(first..) {
+            self.push_prop(mc, &alloc::format!("{i}"), Property::data(v));
+        }
+    }
+
     pub(crate) fn write_index(&self, mc: &Mutation<'scope>, i: u32, value: Value<'scope>) -> bool {
         if !self.is_array() {
             return false;
@@ -1096,7 +1250,16 @@ impl<'scope> Object<'scope> {
             self.elements.push(mc, value);
             return true;
         }
-        false
+        if self.has_gaps() {
+            if let Some(cell) = self.elements.between_gaps(at) {
+                cell.set(mc, value);
+                return true;
+            }
+        } else if at == n || self.digit_keys() {
+            return false;
+        }
+        let may = !self.non_extensible() && (!self.length_readonly() || i < self.array_length().unwrap_or(0)) && i != u32::MAX;
+        may && self.no_indexed_protos() && self.fill_gap(mc, i, value)
     }
 
     /// Does `list[i] = value` for a list that has this element or gets it as its last one; false, and nothing done, if it takes more.
@@ -1105,11 +1268,28 @@ impl<'scope> Object<'scope> {
         self.is_array() && i.as_number().and_then(crate::index_of_number).is_some_and(|i| self.write_index(mc, i, value))
     }
 
+    /// As [`Self::put_element`] for the most common way that a list gets one more element: it is one of `context`'s arrays, whose prototypes are as they were
+    /// made as far as elements go.
+    #[inline]
+    pub fn put_next_element(&self, mc: &Mutation<'scope>, context: &crate::Context<'scope>, i: Value<'scope>, value: Value<'scope>) -> bool {
+        const NOT: u8 = Object::FLAG_NON_EXTENSIBLE | Object::FLAG_LENGTH_READONLY | Object::FLAG_DIGIT;
+        #[expect(clippy::cast_precision_loss, reason = "arrays are far shorter than 2^53")]
+        let next = self.is_array() && i.as_number() == Some(self.elements.len() as f64) && self.elements.len() < u32::MAX as usize;
+        let plain = next && self.flags() & NOT == 0 && self.sparse_length() == 0 && self.proto().is_some_and(|p| ScopeLocal::ptr_eq(p, context.array_proto));
+        if !plain || !context.indexed_fast() || !context.array_proto.elements().is_empty() {
+            return false;
+        }
+        self.elements.push(mc, value);
+        true
+    }
+
     /// Whether this is an array for which there is nothing at `i`, neither in it nor in what it inherits from.
     #[inline]
     pub fn lacks_element(&self, i: Value<'scope>) -> bool {
         self.is_array()
-            && i.as_number().and_then(crate::index_of_number).is_some_and(|i| i as usize >= self.elements.len() && self.sparse_length() == 0 && !self.digit_keys())
+            && i.as_number().and_then(crate::index_of_number).is_some_and(|i| {
+                i as usize >= self.elements.len() && if self.has_gaps() { self.between_gaps(i).is_none() } else { !self.digit_keys() }
+            })
             && self.no_indexed_protos()
     }
 
@@ -1212,6 +1392,11 @@ impl<'scope> Object<'scope> {
             return;
         }
         let len = n as usize;
+        if self.has_gaps() {
+            self.elements.truncate_gaps(mc, len);
+            self.sparse_length.set(n);
+            return self.close_gaps(mc);
+        }
         self.elements.truncate(mc, len);
         let dense = self.elements.len();
         if self.sparse_length() > 0 {
@@ -1229,7 +1414,7 @@ impl<'scope> Object<'scope> {
     pub(crate) fn own_str(&self, mc: &Mutation<'scope>, k: &str) -> Option<Property<'scope>> {
         if self.is_array()
             && let Some(i) = crate::index_of_str(k)
-            && let Some(v) = self.elements.get(i as usize)
+            && let Some(v) = self.elements.get(i as usize).or_else(|| self.between_gaps(i))
         {
             return Some(Property::data(v));
         }
@@ -1266,11 +1451,20 @@ impl<'scope> Object<'scope> {
         let plain = prop.enumerable && prop.writable && prop.configurable;
         let index = if self.is_array() { crate::index_of_str(k) } else { None };
         if let Some(i) = index {
-            let (at, n) = (i as usize, self.elements.len());
+            let at = i as usize;
+            if self.has_gaps() {
+                match (prop.slot, plain, self.elements.between_gaps(at)) {
+                    (Slot::Data(v), true, Some(cell)) => return cell.set(mc, v),
+                    (Slot::Data(v), true, None) if self.fill_gap(mc, i, v) => return,
+                    _ => self.leave_gaps(mc),
+                }
+            }
+            let n = self.elements.len();
             let stored = self.get_own(mc, k).is_some();
             match (prop.slot, plain) {
                 (Slot::Data(v), true) if at < n => return self.elements.set(mc, at, v),
                 (Slot::Data(v), true) if at == n && !stored => return self.elements.push(mc, v),
+                (Slot::Data(v), true) if at > n && !self.digit_keys() && self.fill_gap(mc, i, v) => return,
                 _ if at < n => self.spill(mc, at),
                 _ => {}
             }
@@ -1284,9 +1478,17 @@ impl<'scope> Object<'scope> {
     pub(crate) fn unstore_str(&self, mc: &Mutation<'scope>, k: &str) {
         if self.is_array()
             && let Some(i) = crate::index_of_str(k)
-            && (i as usize) < self.elements.len()
+            && ((i as usize) < self.elements.len() || self.has_gaps())
         {
-            self.spill(mc, i as usize);
+            let (at, n) = (i as usize, self.elements.len());
+            if at + 1 == n {
+                self.elements.truncate(mc, at);
+                return self.raise_sparse_length(u32::try_from(n).unwrap_or(u32::MAX));
+            }
+            if self.open_gaps(mc) {
+                return self.elements.make_gap(mc, at);
+            }
+            self.spill(mc, at);
         }
         if let Some(i) = self.position(k) {
             self.props.remove(mc, i, self.is_wide());
@@ -1340,15 +1542,21 @@ impl<'scope> Object<'scope> {
         let mut next = Some(self);
         while let Some(o) = next.filter(|o| !o.is_wide()) {
             o.widen();
-            o.props.settle(mc);
+            o.props.settle(mc, 0);
             o.note_change();
             next = o.proto().map(|p| p.get());
         }
     }
 
     /// This object, a dictionary, gets a shape of its own, as it is read much more often than it loses properties.
+    /// That says what the prototype is, as those of others do, for machine code to find the properties by.
     pub fn settle_alone(&self, mc: &Mutation<'scope>) {
-        self.props.settle(mc);
+        let root = match self.root(mc) {
+            crate::Root::Of(root) => root.id(),
+            crate::Root::Nobody => crate::Shape::NOBODY,
+            crate::Root::Alone => 0,
+        };
+        self.props.settle(mc, root);
         self.note_change();
     }
 
@@ -1402,6 +1610,15 @@ impl<'scope> Object<'scope> {
             return true;
         }
         self.is_plain() && !self.props.is_dict() && self.root_id() == Some(to.get().get().root())
+    }
+
+    /// Where the properties are that are not in the object itself, with room for number `i` of them, if they can be in one piece. Nothing that a script can
+    /// see changes. Only for an object that nobody watches: others know where its properties are.
+    pub fn make_room(&self, mc: &Mutation<'scope>, i: usize) -> Option<*const u8> {
+        if self.flags() & (Self::FLAG_WATCHED | Self::FLAG_GLOBAL) != 0 {
+            return None;
+        }
+        self.props.make_room(mc, i)
     }
 
     pub fn push_to(&self, mc: &Mutation<'scope>, to: crate::ShapeRef<'scope>, slot: Slot<'scope>) {

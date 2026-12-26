@@ -15,13 +15,13 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::cell::Cell;
 
-use j8bytecode::{Code, Insn, Op, Table};
+use j8bytecode::{Amid, Code, Insn, Op, Table};
 use j8framework::{Error, JsObject, Places, Scope, ValueBits, ValueKind};
 use j8lockfree::OnceBox;
 
 use crate::bindings;
 use crate::jit::Shelf;
-use crate::lookups::Found;
+use crate::lookups::{Found, Name};
 use crate::{Budget, ExecutionData, Executor, Flow, Frame, Loaded, NO_IC, State, ic, interp};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -41,6 +41,8 @@ native! { type Leave = fn(*mut MachineCtx, u32, u32) -> usize; }
 native! { type Find = fn(*mut MachineCtx, u32, u64) -> u64; }
 native! { type Answer = fn(*mut MachineCtx, u64, u64) -> u64; }
 native! { type Import = fn(*mut MachineCtx, u32) -> u64; }
+native! { type Work = fn(f64, f64, f64) -> f64; }
+native! { type Next = fn(*mut MachineCtx, u32, u64, u64) -> u64; }
 native! { type SameText = fn(*const (), *const ()) -> u32; }
 native! { type Launch = fn(*mut MachineCtx, *mut u64, u32, *const ExecutionData, Enter) -> (); }
 
@@ -74,7 +76,8 @@ pub struct MachineCtx {
     getter: usize,
     direct: usize,
     direct_far: usize,
-    open: usize,
+    append: usize,
+    reach: usize,
     /// By operation code: see [`Executor::machine_step`].
     steps: *const Step,
     helpers: *const Helpers,
@@ -108,9 +111,13 @@ pub struct MachineCtx {
     text: *const j8framework::JsObject<'static>,
     /// That of arrays.
     list: *const j8framework::JsObject<'static>,
-    /// The objects with the variables of scripts, and with the other global ones.
+    /// Where it is noted that this has no elements and inherits none, and the number that it is to have for that but for its sign.
+    plain: *const u64,
+    stamp: *const u64,
+    /// The object with the variables of scripts.
     scope: *const j8framework::JsObject<'static>,
-    global: *const j8framework::JsObject<'static>,
+    /// See [`j8framework::globals`].
+    globals: *const u64,
     /// Where the registers of a frame may end: see [`Self::MERGED`].
     limit: *const u64,
     /// What a call goes to: by which number to enter that, and its data.
@@ -152,9 +159,17 @@ impl MachineCtx {
     pub const TEXT: usize = core::mem::offset_of!(Self, text);
     /// Where that of arrays is.
     pub const LIST: usize = core::mem::offset_of!(Self, list);
+    pub const PLAIN: usize = core::mem::offset_of!(Self, plain);
+    pub const STAMP: usize = core::mem::offset_of!(Self, stamp);
+    /// Where the address of the machine code is that puts a value at the end of an array: at the place that a register says, or at whatever is its end if that is
+    /// [`Self::AT_END`].
+    pub const APPEND: usize = core::mem::offset_of!(Self, append);
+    pub const AT_END: i64 = -1;
+    /// Where that of the one is that finds elements of arrays between gaps, or beneath several levels.
+    pub const REACH: usize = core::mem::offset_of!(Self, reach);
     /// Where the addresses of the objects with the global variables are.
     pub const SCOPE: usize = core::mem::offset_of!(Self, scope);
-    pub const GLOBAL: usize = core::mem::offset_of!(Self, global);
+    pub const GLOBALS: usize = core::mem::offset_of!(Self, globals);
     pub const LIMIT: usize = core::mem::offset_of!(Self, limit);
     /// So many registers there are after those of each frame that machine code runs in, for the functions that were merged into that.
     pub const MERGED: usize = 512;
@@ -165,7 +180,6 @@ impl MachineCtx {
     pub const GETTER: usize = core::mem::offset_of!(Self, getter);
     pub const DIRECT: usize = core::mem::offset_of!(Self, direct);
     pub const DIRECT_FAR: usize = core::mem::offset_of!(Self, direct_far);
-    pub const OPEN: usize = core::mem::offset_of!(Self, open);
     /// The strings "undefined", "boolean", "number", "string", "symbol", "bigint", "function" and "object".
     pub const TYPES: usize = core::mem::offset_of!(Self, types);
     /// Where the address of the strings of one ASCII character is.
@@ -198,7 +212,8 @@ impl MachineCtx {
             getter: launcher.getter,
             direct: launcher.direct,
             direct_far: launcher.direct_far,
-            open: launcher.open,
+            append: launcher.append,
+            reach: launcher.reach,
             steps: STEPS.as_ptr(),
             helpers: &raw const HELPERS,
             careful: launcher.careful,
@@ -207,8 +222,10 @@ impl MachineCtx {
             chars: a.context.chars.as_ptr().cast(),
             text: (&raw const a.context.string_proto).cast(),
             list: (&raw const a.context.array_proto).cast(),
+            plain: a.context.indexed_cache.as_ptr(),
+            stamp: j8framework::Context::indexed_stamps(),
             scope: (&raw const a.context.script_scope).cast(),
-            global: (&raw const a.context.global).cast(),
+            globals: j8framework::globals(),
             views: &raw const *exe.views,
             places: exe.lookups.places(),
             changes: Places::changes(),
@@ -232,7 +249,7 @@ impl MachineCtx {
     }
 
     /// So many frames there is always room for after the last one: those of the functions merged into the one that runs, each into the next.
-    pub const SPARE: usize = 4;
+    pub const SPARE: usize = 6;
     /// What a call or a return counts for in the budget.
     const TURN: isize = 8;
     /// The most of the native stack that calls take before they begin anew, and how much is left of it for others at the least.
@@ -243,7 +260,7 @@ impl MachineCtx {
     #[inline]
     fn turn(&mut self, exe: &Executor<'_>, a: &Scope<'_, '_>, st: &mut State<'_>, budget: &mut Budget<'_>) -> bool {
         budget.tick -= Self::TURN;
-        if !exe.goes_on(budget) || a.mc.generation() != self.generation {
+        if !exe.goes_on(a, st, budget) || a.mc.generation() != self.generation {
             return false;
         }
         let f = st.f_mut();
@@ -263,10 +280,11 @@ impl MachineCtx {
     unsafe fn state<'a, 'scope>(&self) -> &'a mut State<'scope> {
         // SAFETY: the caller's. All frames and registers up to the last ones are written.
         unsafe {
+            self.settle();
             let st = &mut *self.st.cast::<State<'scope>>();
             let frames = self.frame.offset_from_unsigned(st.frames.as_ptr()) + 1;
             st.frames.set_len(frames);
-            st.regs.set_len(self.top.cast_const().offset_from_unsigned(self.regs));
+            st.regs.set_len(self.top.cast_const().offset_from_unsigned(self.regs).max((*self.frame).top()));
             st
         }
     }
@@ -275,7 +293,7 @@ impl MachineCtx {
     #[inline]
     fn follows(&mut self, st: &mut State<'_>) -> bool {
         // SAFETY: there are as many registers.
-        let used = unsafe { self.top.cast_const().offset_from_unsigned(self.regs) };
+        let used = unsafe { self.top.cast_const().offset_from_unsigned(self.regs) }.max(st.f().top());
         if st.regs.len() < used {
             st.regs.resize(used, j8framework::Value::Undefined);
         }
@@ -303,11 +321,100 @@ impl MachineCtx {
         st.regs.capacity() - Self::MERGED
     }
 
+    /// Completes the frames that machine code opened with no more than a word: how, [`Frame::note`] says. Whoever looks at frames has to call this first.
+    ///
+    /// # Safety
+    /// Machine code runs, or did, in the last frame.
+    #[inline]
+    unsafe fn settle(&self) {
+        // SAFETY: the caller's.
+        unsafe {
+            if (*self.frame).note > Frame::PLAIN {
+                self.settle_all();
+            }
+        }
+    }
+
+    /// # Safety
+    /// As for [`Self::settle`].
+    #[inline(never)]
+    unsafe fn settle_all(&self) {
+        /// The frame after `f` for the function in register `win` of that, which made the call `pc`.
+        ///
+        /// # Safety
+        /// There is room for it, and the function is there, with machine code.
+        unsafe fn above(regs: *const j8framework::Value<'_>, f: *mut Frame, pc: u32, [win, argc, ret]: [usize; 3], [merged, construct]: [bool; 2]) -> *mut Frame {
+            // SAFETY: the caller's.
+            unsafe {
+                (*f).insn = pc as usize;
+                (*f).pc = pc as usize + 1;
+                let base = (*f).base + win;
+                let closure = (*regs.add(base)).as_object().and_then(|o| o.closure()).expect("a function");
+                let loaded = crate::LoadedRef(closure.code.expect("it has machine code"));
+                let prepared = loaded.get().prepared();
+                let registers = if merged { usize::from(prepared.registers).max(2 + usize::from(prepared.params)) } else { prepared.heat.registers.get().into() };
+                let next = f.add(1);
+                next.write(Frame { loaded, func: closure.func, construct, side: Frame::NO_HEADER, argc, registers, ret, pc: Frame::ENTERED[0], insn: Frame::ENTERED[1], base, note: Frame::noted(construct) });
+                next
+            }
+        }
+        let regs = self.regs.cast::<j8framework::Value<'_>>();
+        // SAFETY: each frame above one that is complete says how many it is for. The first two registers of a frame are the function and the receiver, which
+        // are there before the call and stay, and the function has machine code. `pc` of a frame is only of use once the one above it is written, so
+        // that it can say how far that is until then.
+        unsafe {
+            let mut f = self.frame;
+            while (*f).note > Frame::PLAIN {
+                let note = (*f).note;
+                let up = if note & Frame::KINDS == Frame::MERGED { (note as usize & 0xFF) >> Frame::KINDS.count_ones() } else { 1 };
+                f = f.sub(up);
+                (*f).pc = up;
+            }
+            while f != self.frame {
+                let last = f.add((*f).pc);
+                let (note, up) = ((*last).note, (*last).pc);
+                match note & Frame::KINDS {
+                    Frame::MERGED => {
+                        let sites = (*f).loaded.get().prepared().heat.sites.get();
+                        let mut chain = [(note >> Frame::SITE_SHIFT) as usize; MachineCtx::SPARE];
+                        for i in 1..(*f).pc {
+                            chain[i] = chain[i - 1] - (*sites.add(chain[i - 1])).up as usize;
+                        }
+                        for &number in chain[..(*f).pc].iter().rev() {
+                            let pc = (*sites.add(number)).pc;
+                            let code = (*f).loaded.get().bytecode();
+                            let window = Site::window(code, pc);
+                            f = above(regs, f, pc, window.map(|n| n as usize), [true, code.insns[pc as usize].op() == Some(Op::Construct)]);
+                        }
+                    }
+                    Frame::OVER => {
+                        let pc = (note >> Frame::OVER_SHIFT) as usize;
+                        (*f).insn = pc;
+                        (*f).pc = pc + 1;
+                        (*last).base += (*f).base;
+                        ((*last).pc, (*last).insn, (*last).note) = (Frame::ENTERED[0], Frame::ENTERED[1], Frame::PLAIN);
+                        f = last;
+                    }
+                    _ => {
+                        let call = &*core::ptr::with_exposed_provenance::<Direct>(note as usize);
+                        f = above(regs, f, call.pc, [call.win, call.argc, call.ret].map(usize::from), [false, call.construct]);
+                    }
+                }
+                if f != self.frame {
+                    (*f).pc = up;
+                }
+            }
+        }
+    }
+
     /// The function that runs.
     #[inline]
     fn running<'a>(&self) -> (&'a Loaded, &'a ExecutionData) {
         // SAFETY: a frame's code lives as long as the frame.
-        let loaded: &Loaded = unsafe { (*self.frame).loaded.get() };
+        let loaded: &Loaded = unsafe {
+            self.settle();
+            (*self.frame).loaded.get()
+        };
         (loaded, loaded.prepared())
     }
 
@@ -328,6 +435,7 @@ impl MachineCtx {
             self.frames = frames.add(if own { room } else { 0 });
             self.frame = frames.add(st.frames.len() - 1);
             self.floor = self.frame;
+            (*self.frame).note = Frame::SLOW;
             let (here, left) = a.stack_left();
             self.stack = here - (left / Self::SHARE).min(Self::STACK_ROOM);
             let limit = Self::limit(st);
@@ -362,7 +470,7 @@ pub struct Helpers {
     find: Find,
     /// The import that an [`Op::LoadModule`] is for, or [`ValueBits::UNINIT`].
     import: Import,
-    /// Returns what is in a register: given the instruction and the register. Gives [`MachineCtx::NEXT`] if that is to machine code, and then
+    /// Returns what is in a register: given the instruction, twice. Gives [`MachineCtx::NEXT`] if that is to machine code, and then
     /// what is returned is at [`MachineCtx::CAME`].
     leave: Leave,
     /// The global variable that an [`Op::LoadGlobal`] or [`Op::CallGlobal`] is for, or [`ValueBits::UNINIT`] if it takes more to find.
@@ -389,12 +497,38 @@ pub struct Helpers {
     /// What the [`j8framework::QuickFn`] gives of the native function in the first register of a call's window, given the number of arguments and
     /// that register's address; [`ValueBits::UNINIT`] if the call has to be made.
     quick: Find,
+    /// Does an [`Op::IteratorNext`] for the iterators of maps and sets and for typed arrays, given [`Self::next_places`], the address of the window and the
+    /// register with the iterator: 1, or 0 if the interpreter is to run the instruction.
+    next: Next,
+    /// The parts of a template as one string, given how many there are and the address of the first one; [`ValueBits::UNINIT`] if that is not a short one.
+    join: Find,
+    /// Does a call of [`j8bytecode::v8::Runtime::StepEntry`] with the registers at the address that is given, as that does; [`ValueBits::UNINIT`] if the interpreter is to.
+    entry: Find,
+    /// The element or property of an object for a key, both given as values, for [`Op::GetKeyed`]; [`ValueBits::UNINIT`] if it takes more to find.
+    keyed: Answer,
+    /// What [`Op::ArgumentsAt`] gives for its number and a key; [`ValueBits::UNINIT`] if it takes more to find.
+    argument: Answer,
+    /// As `keyed`, but not for typed arrays: the instruction met none yet, and is to know of them.
+    keyed_other: Answer,
+    /// Does an [`Op::SetKeyed`] if that calls nothing, given [`Self::set_places`], the address of the window and the register with the key: 1, or 0 if the
+    /// interpreter is to run the instruction.
+    set_keyed: Next,
+    /// Gives an object room for a property more: takes the number of its place outside the object, and the object. Returns where these are, or 0 if it takes more.
+    room: Next,
     /// What each of [`j8framework::Asks`] gives for a map or set and a key; [`ValueBits::UNINIT`] if the call has to be made.
     answers: [Answer; j8framework::Asks::ALL.len()],
     /// Looks for what [`ic::Reaches`] is about again, given the address of the table; what it gives means nothing.
     reach: Find,
     /// Looks at the function that a [`Direct`] is to go to, given the first register of its window and the address of the call. As [`Self::reach`].
     direct: Find,
+    /// Has the memory of the objects in an array on its way before a loop looks at them, given the array's address. As [`Self::reach`].
+    ahead: Find,
+    /// Does so for the next few from one on, given how many there are at most and where the one is, for a loop that counts. As [`Self::reach`].
+    ahead_of: Find,
+    /// Finds a typed array, given as a value, a place among [`j8framework::Views`]; 0 if it is none, or one that has to be asked for each element.
+    view: Answer,
+    /// [`j8framework::Reads::WORKS`].
+    works: [Work; j8framework::Reads::WORKS.len()],
 }
 
 impl Helpers {
@@ -417,13 +551,42 @@ impl Helpers {
     pub const LENGTH: usize = core::mem::offset_of!(Self, length);
     pub const SPREAD: usize = core::mem::offset_of!(Self, spread);
     pub const QUICK: usize = core::mem::offset_of!(Self, quick);
+    pub const NEXT: usize = core::mem::offset_of!(Self, next);
+    pub const JOIN: usize = core::mem::offset_of!(Self, join);
+    pub const ENTRY: usize = core::mem::offset_of!(Self, entry);
+    pub const KEYED: usize = core::mem::offset_of!(Self, keyed);
+    pub const KEYED_OTHER: usize = core::mem::offset_of!(Self, keyed_other);
+    pub const SET_KEYED: usize = core::mem::offset_of!(Self, set_keyed);
+    pub const ROOM: usize = core::mem::offset_of!(Self, room);
     pub const ANSWERS: usize = core::mem::offset_of!(Self, answers);
     pub const DIRECT: usize = core::mem::offset_of!(Self, direct);
     pub const REACH: usize = core::mem::offset_of!(Self, reach);
+    pub const AHEAD: usize = core::mem::offset_of!(Self, ahead);
+    pub const AHEAD_OF: usize = core::mem::offset_of!(Self, ahead_of);
+    pub const VIEW: usize = core::mem::offset_of!(Self, view);
+    pub const WORKS: usize = core::mem::offset_of!(Self, works);
+    pub const ARGUMENT: usize = core::mem::offset_of!(Self, argument);
     pub const NOT_SPREAD: u32 = u32::MAX;
+    /// With the number of arguments for [`Self::spread`]: it is for an [`Op::CallArguments`], or with the other an [`Op::ApplyArguments`].
+    pub const GIVEN: u32 = 1 << 31;
+    pub const APPLIES: u32 = 1 << 30;
+    /// With that in place of the number of arguments: for an [`Op::ConstructForward`].
+    pub const FORWARDS: u32 = 1 << 29;
+    /// In place of the number it is an [`j8bytecode::Amid`].
+    pub const AMID: u32 = 1 << 28;
+
+    /// Where [`Self::next`] puts the value and whether there is none, of registers from the first of the window: None if they are too far.
+    pub fn next_places(value: usize, done: usize) -> Option<u32> {
+        Some(u32::from(u16::try_from(value).ok()?) | u32::from(u16::try_from(done).ok()?) << 16)
+    }
+
+    /// The registers with the value and the object of an [`Op::SetKeyed`], for [`Self::set_keyed`].
+    pub fn set_places(value: usize, object: usize) -> Option<u32> {
+        Self::next_places(value, object)
+    }
 }
 
-static HELPERS: Helpers = Helpers { same_text, call: Executor::machine_call, construct: Executor::machine_construct, getter: Executor::machine_getter, find: Executor::machine_find, import, leave: Executor::machine_return, global, global_of, site: Executor::machine_site, apart: Executor::machine_apart, stray: Executor::machine_stray, missed: Executor::machine_missed, misses: Executor::machine_misses, length: Executor::machine_length, spread: Executor::machine_spread, quick: Executor::machine_quick, answers: [answer::<0>, answer::<1>, answer::<2>, answer::<3>, answer::<4>, answer::<5>, answer::<6>, answer::<7>, answer::<8>], reach, direct };
+static HELPERS: Helpers = Helpers { same_text, call: Executor::machine_call, construct: Executor::machine_construct, getter: Executor::machine_getter, find: Executor::machine_find, import, leave: Executor::machine_return, global, global_of, site: Executor::machine_site, apart: Executor::machine_apart, stray: Executor::machine_stray, missed: Executor::machine_missed, misses: Executor::machine_misses, length: Executor::machine_length, spread: Executor::machine_spread, quick: Executor::machine_quick, next: Executor::machine_next, join, entry, keyed: Executor::machine_keyed::<true>, keyed_other: Executor::machine_keyed::<false>, argument: Executor::machine_argument, set_keyed: Executor::machine_set_keyed, room: Executor::machine_room, answers: [answer::<0>, answer::<1>, answer::<2>, answer::<3>, answer::<4>, answer::<5>, answer::<6>, answer::<7>, answer::<8>, answer::<9>], reach, direct, ahead, ahead_of, view, works: [work::<0>, work::<1>, work::<2>, work::<3>, work::<4>, work::<5>, work::<6>, work::<7>, work::<8>, work::<9>, work::<10>, work::<11>, work::<12>, work::<13>, work::<14>, work::<15>] };
 
 native! {
     /// See [`Helpers::answers`]: the one with number `WHICH`. It runs no script, collects nothing and changes nothing that a script can see.
@@ -436,10 +599,42 @@ native! {
 
 
 native! {
+    /// See [`Helpers::join`].
+    fn join[](ctx: *mut MachineCtx, count: u32, parts: u64) -> u64 {
+        // SAFETY: the machine code's, whose registers have that many. Nothing here runs a script or collects.
+        let (a, parts) = unsafe {
+            let parts = core::ptr::with_exposed_provenance::<j8framework::Value<'_>>(usize::try_from(parts).unwrap_or(0));
+            (&*(*ctx).a.cast::<Scope<'_, '_>>(), core::slice::from_raw_parts(parts, count as usize))
+        };
+        a.join_short(parts).map_or(ValueBits::UNINIT, |text| j8framework::Value::from(text).bits())
+    }
+}
+
+native! {
+    /// See [`Helpers::entry`].
+    fn entry[](ctx: *mut MachineCtx, _none: u32, parts: u64) -> u64 {
+        // SAFETY: the machine code's, whose registers have three there. What steps such an iterator runs no script, so that they stay where they are.
+        unsafe {
+            let parts = core::ptr::with_exposed_provenance_mut::<[j8framework::Value<'_>; 3]>(usize::try_from(parts).unwrap_or(0));
+            let [iterator, next, _] = *parts;
+            let step = (*(*ctx).a.cast::<Scope<'_, '_>>()).step_entry(iterator, next, &(*(*ctx).exe.cast::<Executor<'_>>()).lookups.walk);
+            match step {
+                Ok(Some(Some([key, value]))) => {
+                    parts.write([iterator, key, value]);
+                    ValueBits::FALSE
+                }
+                Ok(Some(None)) => ValueBits::TRUE,
+                Ok(None) | Err(_) => ValueBits::UNINIT,
+            }
+        }
+    }
+}
+
+native! {
     fn global[](ctx: *mut MachineCtx, pc: u32) -> u64 {
         // SAFETY: the machine code's.
         let (a, (_, prepared)) = unsafe { (&*(*ctx).a.cast::<Scope<'_, '_>>(), (*ctx).running()) };
-        prepared.global_ic(pc as usize).find(a.mc, a.context.script_scope, a.context.global).map_or(ValueBits::UNINIT, j8framework::Value::bits)
+        prepared.global_ic(pc as usize).find(a.mc, &a.context.script_scope, a.context.global).map_or(ValueBits::UNINIT, j8framework::Value::bits)
     }
 }
 
@@ -452,10 +647,35 @@ native! {
 }
 
 native! {
+    fn ahead[](_ctx: *mut MachineCtx, _pc: u32, array: u64) -> u64 {
+        // SAFETY: the machine code's, which has looked: it is an array, and nothing is collected meanwhile.
+        unsafe { &*core::ptr::with_exposed_provenance::<j8framework::Object<'_>>(array as usize) }.ahead();
+        0
+    }
+}
+
+native! {
+    fn ahead_of[](_ctx: *mut MachineCtx, left: u32, place: u64) -> u64 {
+        // SAFETY: the machine code's: so many elements of an array follow one another from there on, and nothing is collected meanwhile.
+        j8framework::Object::ahead_of(unsafe { core::slice::from_raw_parts(core::ptr::with_exposed_provenance::<j8framework::Value<'_>>(place as usize), left as usize) });
+        0
+    }
+}
+
+native! {
+    fn view[](ctx: *mut MachineCtx, of: u64, _none: u64) -> u64 {
+        // SAFETY: the machine code's, which gives a value.
+        let (exe, of) = unsafe { (&*(*ctx).exe.cast::<Executor<'_>>(), j8framework::Value::from_bits(of)) };
+        of.as_object().and_then(|o| exe.views.keep(o, false)).is_some().into()
+    }
+}
+
+native! {
     fn direct[](ctx: *mut MachineCtx, win: u32, call: u64) -> u64 {
         // SAFETY: the machine code's: the call is one of its own, and the window, a register of the last frame's, has a function in it.
         unsafe {
             let ctx = &*ctx;
+            ctx.settle();
             let callee = *ctx.regs.add((*ctx.frame).base + win as usize).cast::<j8framework::Value<'_>>();
             (*core::ptr::with_exposed_provenance::<Direct>(call as usize)).look(&*ctx.exe.cast::<Executor<'_>>(), callee);
         }
@@ -467,7 +687,7 @@ native! {
     fn global_of[](ctx: *mut MachineCtx, pc: u32, prepared: u64) -> u64 {
         // SAFETY: the machine code's, which got the address from the site of the function.
         let (a, prepared) = unsafe { (&*(*ctx).a.cast::<Scope<'_, '_>>(), &*core::ptr::with_exposed_provenance::<ExecutionData>(prepared as usize)) };
-        prepared.global_ic(pc as usize).find(a.mc, a.context.script_scope, a.context.global).map_or(ValueBits::UNINIT, j8framework::Value::bits)
+        prepared.global_ic(pc as usize).find(a.mc, &a.context.script_scope, a.context.global).map_or(ValueBits::UNINIT, j8framework::Value::bits)
     }
 }
 
@@ -477,6 +697,13 @@ native! {
         let (exe, a, (loaded, prepared)) = unsafe { (&*(*ctx).exe.cast::<Executor<'_>>(), &*(*ctx).a.cast::<Scope<'_, '_>>(), (*ctx).running()) };
         let index = !loaded.bytecode().insns[pc as usize].imm32();
         exe.bindings.import(a, prepared, pc as usize, index as usize).map_or(ValueBits::UNINIT, j8framework::Value::bits)
+    }
+}
+
+native! {
+    fn work[const N: usize](x: f64, y: f64, z: f64) -> f64 {
+        let made = const { j8framework::Reads::WORKS[N] }(x, y, z);
+        if made.is_nan() { f64::from_bits(ValueBits::CANONICAL_NAN) } else { made }
     }
 }
 
@@ -502,19 +729,21 @@ pub struct Launcher {
     direct: usize,
     /// Does so when it is not as the last time.
     direct_far: usize,
-    /// Opens the frame of a merged function, given the address of its [`Site`]. The window is that function's then.
-    open: usize,
+    /// Puts a value at the end of an array: see [`MachineCtx::APPEND`].
+    append: usize,
+    /// Finds an element of an array: see [`MachineCtx::REACH`].
+    reach: usize,
 }
 
 impl Launcher {
     /// How many functions there are.
-    pub const CODES: usize = 8;
+    pub const CODES: usize = 9;
 
     /// # Safety
     /// They are the addresses of what the fields of this say, in that order, and are there for good.
-    pub unsafe fn new([launch, careful, call, construct, getter, direct, direct_far, open]: [usize; Self::CODES]) -> Self {
+    pub unsafe fn new([launch, careful, call, construct, getter, direct, direct_far, append, reach]: [usize; Self::CODES]) -> Self {
         // SAFETY: the caller's.
-        Self { launch: unsafe { core::mem::transmute::<usize, Launch>(launch) }, careful, call, construct, getter, direct, direct_far, open }
+        Self { launch: unsafe { core::mem::transmute::<usize, Launch>(launch) }, careful, call, construct, getter, direct, direct_far, append, reach }
     }
 }
 
@@ -533,6 +762,14 @@ impl Machine {
     const NO_ENTRY: u16 = u16::MAX;
     /// In place of the number of an entry: the function begins, and its registers but the parameters it was given hold anything.
     pub const CALLED: u32 = 0;
+    /// The same with fewer arguments than parameters: with this bit, the number of them.
+    pub const FEW: u32 = 1 << 31;
+
+    /// By which number to enter a function with so many parameters, called with `argc` arguments.
+    fn called(argc: usize, params: usize) -> u32 {
+        // They are in registers, of which there are fewer.
+        if argc < params { Self::FEW | argc as u32 } else { Self::CALLED }
+    }
 
     /// `entries`: the instructions it can be entered at, sorted; it is told which by its place there, from 1. `sites`: the calls that it has the callee's
     /// code for, by the number it knows them by. None if there are too many entries.
@@ -571,7 +808,6 @@ pub struct Site {
     /// The call, and which site before this one the function was merged at that makes it; 0 if it is the one that has the machine code.
     pc: u32,
     up: u32,
-    opens: Opens,
     /// The bytecode that was merged, once it is known.
     merged: OnceBox<Arc<Code>>,
     /// The last function that was found to have `code`, as a value, and where what it is made up of is; [`Callee::NONE`] since the last collection.
@@ -594,20 +830,12 @@ impl Site {
     pub const DATA: usize = core::mem::offset_of!(Self, data);
     pub const CALLEE: usize = core::mem::offset_of!(Self, callee);
     pub const CLOSURE: usize = core::mem::offset_of!(Self, closure);
-    pub const UP: usize = core::mem::offset_of!(Self, up);
-    /// As for [`Direct`].
-    pub const CALLER: usize = core::mem::offset_of!(Self, opens) + Opens::AFTER;
-    pub const HEADER: usize = core::mem::offset_of!(Self, opens) + Opens::SIDE;
-    pub const WIN: usize = core::mem::offset_of!(Self, opens) + Opens::WIN;
-    pub const END: usize = core::mem::offset_of!(Self, opens) + Opens::END;
-    pub const RET: usize = core::mem::offset_of!(Self, opens) + Opens::RET;
-
     /// Leaving takes longer than calling: after so many times that is over.
     const LEAVES: u32 = 500;
     /// The other functions to see before the right one is no longer waited for.
     const OTHERS: u32 = 16;
 
-    fn with(pc: u32, merged: OnceBox<Arc<Code>>, same: Option<Same>, up: u32, opens: Opens) -> Self {
+    fn with(pc: u32, merged: OnceBox<Arc<Code>>, same: Option<Same>, up: u32) -> Self {
         Self {
             code: Cell::new(None),
             generation: Cell::new(u64::MAX),
@@ -618,7 +846,6 @@ impl Site {
             others: Cell::new(0),
             pc,
             up,
-            opens,
             merged,
             callee: Cell::new(Callee::NONE),
             closure: Cell::new(0),
@@ -627,11 +854,10 @@ impl Site {
     }
 
     /// For the call `pc` of a function with the bytecode `code`, in that with `caller`, which was merged at the site `up` before this one unless that is 0.
-    pub fn new(pc: u32, code: Arc<Code>, caller: &Code, up: u32) -> Self {
-        let opens = Opens::new(pc, Self::window(caller, pc), u32::try_from(Executor::getter_window(&code)).unwrap_or(0));
+    pub fn new(pc: u32, code: Arc<Code>, up: u32) -> Self {
         let merged = OnceBox::default();
         merged.get_or_init(|| code);
-        Self::with(pc, merged, None, up, opens)
+        Self::with(pc, merged, None, up)
     }
 
     /// The first register of the window of the call `pc`, the number of arguments and the register for the result.
@@ -641,14 +867,14 @@ impl Site {
         match call.op() {
             Some(Op::GetNamed) => [u32::try_from(Executor::getter_window(caller)).unwrap_or(0), 0, d],
             Some(Op::SetNamed | Op::SetNamedSloppy) => [u32::try_from(Executor::getter_window(caller)).unwrap_or(0), 1, u32::from(caller.unread())],
-            Some(Op::Call) => [win, argc, d],
+            Some(Op::Call | Op::Construct) => [win, argc, d],
             _ => [win, argc, win],
         }
     }
 
     /// For a function whose bytecode is only known when it is called: `same` says whether it is the one.
     pub fn later(pc: u32, same: Same) -> Self {
-        Self::with(pc, OnceBox::default(), Some(same), 0, Opens::new(pc, [0; 3], 0))
+        Self::with(pc, OnceBox::default(), Some(same), 0)
     }
 
     /// The same call for newer machine code of the function.
@@ -657,7 +883,7 @@ impl Site {
         if let Some(code) = self.merged.get() {
             merged.get_or_init(|| Arc::clone(code));
         }
-        Self::with(self.pc, merged, self.same.clone(), self.up, self.opens.clone())
+        Self::with(self.pc, merged, self.same.clone(), self.up)
     }
 
     fn is_for(&self, code: &Arc<Code>) -> bool {
@@ -679,6 +905,7 @@ impl CallLayout {
     pub const DATA: usize = core::mem::offset_of!(Loaded, prepared);
     /// Of the data: how many registers there are, the address of the first cache, of the number of the name that the first is for, of the first string and [`bindings::Import`], and that of the first [`Site`].
     pub const REGISTERS: usize = core::mem::offset_of!(ExecutionData, heat) + core::mem::offset_of!(Heat, registers);
+    pub const PARAMS: usize = core::mem::offset_of!(ExecutionData, params);
     pub const ICS: usize = core::mem::offset_of!(ExecutionData, ics) + Table::<ic::Ic>::START;
     pub const NAMES: usize = core::mem::offset_of!(ExecutionData, names) + Table::<Cell<crate::lookups::Name>>::START;
     pub const STRINGS: usize = core::mem::offset_of!(ExecutionData, strings) + Table::<j8framework::KeptString>::START;
@@ -697,6 +924,7 @@ impl CallLayout {
     pub const CALLEE_CODE: usize = core::mem::offset_of!(Callee, code);
     pub const CALLEE_FUNC: usize = core::mem::offset_of!(Callee, func);
     pub const CALLEE_REGISTERS: usize = core::mem::offset_of!(Callee, registers);
+    pub const CALLEE_PARAMS: usize = core::mem::offset_of!(Callee, params);
     pub const CALLEE_WRAPS_THIS: usize = core::mem::offset_of!(Callee, wraps_this);
     pub const CALLEE_KNOWN: usize = core::mem::offset_of!(Callee, known);
 
@@ -706,8 +934,19 @@ impl CallLayout {
     pub const LOADED: usize = core::mem::offset_of!(Frame, loaded);
     pub const PC: usize = core::mem::offset_of!(Frame, pc);
     pub const INSN: usize = core::mem::offset_of!(Frame, insn);
+    /// See [`Frame::NOWHERE`].
+    pub const NOWHERE: i64 = Frame::NOWHERE as i64;
     pub const BASE: usize = core::mem::offset_of!(Frame, base);
-    pub const TOP: usize = core::mem::offset_of!(Frame, top);
+    pub const COUNT: usize = core::mem::offset_of!(Frame, registers);
+    pub const NOTE: usize = core::mem::offset_of!(Frame, note);
+    /// What is there: see [`Frame::SLOW`] and those after it.
+    pub const NOTE_SLOW: i64 = Frame::SLOW.cast_signed();
+    pub const NOTE_OVER: i64 = Frame::OVER.cast_signed();
+    pub const NOTE_OVER_SHIFT: i64 = Frame::OVER_SHIFT as i64;
+    /// The same for so many merged functions, the last one's site being the one with this number.
+    pub const fn note_merged(site: usize, depth: usize) -> i64 {
+        ((site as u64) << Frame::SITE_SHIFT | (depth as u64) << Frame::KINDS.count_ones() | Frame::MERGED).cast_signed()
+    }
     pub const RET: usize = core::mem::offset_of!(Frame, ret);
     pub const SIDE: usize = core::mem::offset_of!(Frame, side);
     pub const ARGC: usize = core::mem::offset_of!(Frame, argc);
@@ -716,11 +955,9 @@ impl CallLayout {
     pub const NO_HEADER: usize = Frame::NO_HEADER;
 }
 
-/// These are next to each other in [`Opens`] too, and whether a frame constructs is above the function's number in one word.
-const _: () = assert!(size_of::<Callee>() == 64 && size_of::<Direct>() == 128 && size_of::<InContext>() == 16);
-const _: () = assert!(
-    CallLayout::INSN == CallLayout::PC + 8 && CallLayout::ARGC == CallLayout::SIDE + 8 && CallLayout::CONSTRUCT == CallLayout::FUNC + 4 && CallLayout::FRAME == CallLayout::FUNC + 8,
-);
+const _: () = assert!(size_of::<Callee>() == 64 && size_of::<Direct>() == 64 && size_of::<InContext>() == 16);
+/// The two are written at once, and whether a frame is of a constructor is above the function's number in one word. In [`Callee`] it is the same.
+const _: () = assert!(CallLayout::INSN == CallLayout::PC + 8 && CallLayout::FUNC == CallLayout::LOADED + 8);
 
 /// A function, as a value, or [`Callee::NONE`], and the context it was made in, as a value too: every function begins with a look for that, which
 /// would be three places in memory one after the other. It is copied as one from what is known of a call, so that it takes a store more for each.
@@ -750,8 +987,9 @@ struct Callee {
     direct: u64,
     data: u64,
     code: u64,
-    func: u32,
+    func: u64,
     registers: u16,
+    params: u16,
     wraps_this: bool,
     known: InContext,
 }
@@ -769,45 +1007,22 @@ pub struct Direct {
     /// As in [`Callee`].
     enter: Cell<usize>,
     data: Cell<*const ExecutionData>,
-    code: Cell<Option<j8framework::Code>>,
-    /// As a whole word, so that it is at once that a frame does not construct.
-    func: Cell<u64>,
-    /// How often it was another function since the last collection.
-    others: Cell<u32>,
+    /// Where the function's registers end, from the first one of the caller, and by which number to enter it.
+    end: Cell<u32>,
+    number: Cell<u32>,
     known: Cell<InContext>,
-    opens: Opens,
-}
-
-/// What of a call goes into the frame that it opens, as that has it: see [`Direct::CALLER`] and [`Direct::HEADER`].
-#[repr(C)]
-#[derive(Clone)]
-struct Opens {
-    /// The instruction after the call, and the call.
-    after: u64,
-    pc: u64,
-    /// [`Frame::NO_HEADER`], and the number of arguments.
-    side: u64,
-    argc: u64,
-    /// From the first register of the caller: where the window starts, where the callee's registers end, and where the result goes.
-    win: u64,
-    end: Cell<u64>,
-    ret: u64,
-}
-
-impl Opens {
-    const AFTER: usize = core::mem::offset_of!(Self, after);
-    const PC: usize = core::mem::offset_of!(Self, pc);
-    const SIDE: usize = core::mem::offset_of!(Self, side);
-    const ARGC: usize = core::mem::offset_of!(Self, argc);
-    const WIN: usize = core::mem::offset_of!(Self, win);
-    const END: usize = core::mem::offset_of!(Self, end);
-    const RET: usize = core::mem::offset_of!(Self, ret);
-
-    /// For a callee with so many registers.
-    fn new(pc: u32, [win, argc, ret]: [u32; 3], registers: u32) -> Self {
-        let [pc, win, argc, ret, registers] = [pc, win, argc, ret, registers].map(u64::from);
-        Self { after: pc + 1, pc, side: Frame::NO_HEADER as u64, argc, win, end: Cell::new(win + registers), ret }
-    }
+    /// The call; where its window starts, the number of arguments and where the result goes.
+    pc: u32,
+    win: u16,
+    argc: u16,
+    ret: u16,
+    /// How often it was another function since the last collection.
+    others: Cell<u16>,
+    /// The function takes only objects as they are for `this`.
+    wraps_this: Cell<bool>,
+    /// It is an [`Op::Construct`], and the caller has made the object, or left `new.target` in its place for a derived constructor. That is also in the register
+    /// after the arguments.
+    construct: bool,
 }
 
 // SAFETY: as for `Site`.
@@ -818,28 +1033,26 @@ impl Direct {
     pub const WORD: usize = core::mem::offset_of!(Self, word);
     pub const ENTER: usize = core::mem::offset_of!(Self, enter);
     pub const DATA: usize = core::mem::offset_of!(Self, data);
-    pub const CODE: usize = core::mem::offset_of!(Self, code);
-    pub const FUNC: usize = core::mem::offset_of!(Self, func);
-    /// Where the call has what is copied to a frame two words at a time, and the words of it.
-    pub const CALLER: usize = core::mem::offset_of!(Self, opens) + Opens::AFTER;
-    pub const HEADER: usize = core::mem::offset_of!(Self, opens) + Opens::SIDE;
-    pub const PC: usize = core::mem::offset_of!(Self, opens) + Opens::PC;
-    pub const ARGC: usize = core::mem::offset_of!(Self, opens) + Opens::ARGC;
-    pub const WIN: usize = core::mem::offset_of!(Self, opens) + Opens::WIN;
-    pub const END: usize = core::mem::offset_of!(Self, opens) + Opens::END;
-    pub const RET: usize = core::mem::offset_of!(Self, opens) + Opens::RET;
+    pub const END: usize = core::mem::offset_of!(Self, end);
+    pub const NUMBER: usize = core::mem::offset_of!(Self, number);
+    pub const PC: usize = core::mem::offset_of!(Self, pc);
+    pub const WIN: usize = core::mem::offset_of!(Self, win);
+    pub const ARGC: usize = core::mem::offset_of!(Self, argc);
+    pub const RET: usize = core::mem::offset_of!(Self, ret);
     pub const OTHERS: usize = core::mem::offset_of!(Self, others);
     pub const KNOWN: usize = core::mem::offset_of!(Self, known);
+    pub const WRAPS_THIS: usize = core::mem::offset_of!(Self, wraps_this);
+    pub const CONSTRUCT: usize = core::mem::offset_of!(Self, construct);
     pub const SIZE: usize = size_of::<Self>();
     /// So many others are looked at before it is taken to be a call of many functions.
-    pub const MANY: u32 = 16;
+    pub const MANY: u16 = 16;
 
     fn new(pc: u32, w: Insn) -> Self {
-        let [win, argc] = [w.b(), w.a()].map(u32::from);
-        let (enter, data, code, func, others) = (Cell::new(0), Cell::new(core::ptr::null()), Cell::new(None), Cell::new(0), Cell::new(0));
+        let (win, argc) = (w.b(), w.a());
         // A method's result takes its place.
-        let ret = if w.op() == Some(Op::Call) { u32::from(w.d()) } else { win };
-        Self { word: Cell::new(Callee::NONE), enter, data, code, func, others, known: Cell::new(InContext::NONE), opens: Opens::new(pc, [win, argc, ret], 0) }
+        let ret = if matches!(w.op(), Some(Op::Call | Op::Construct)) { w.d() } else { win };
+        let (enter, data, end, number, others) = (Cell::new(0), Cell::new(core::ptr::null()), Cell::new(0), Cell::new(0), Cell::new(0));
+        Self { word: Cell::new(Callee::NONE), enter, data, end, number, known: Cell::new(InContext::NONE), pc, win, argc, ret, others, wraps_this: Cell::new(false), construct: w.op() == Some(Op::Construct) }
     }
 
     fn forget(&self) {
@@ -853,15 +1066,21 @@ impl Direct {
         self.others.set(self.others.get() + 1);
         let Some(closure) = callee.as_object().and_then(|o| o.closure()) else { return };
         let loaded = exe.code(&closure);
-        let (Some(enter), Some(prepared)) = (loaded.direct.get().filter(|_| !loaded.wraps_this.get()), loaded.prepared.get()) else { return };
+        let Some(prepared) = loaded.prepared.get() else { return };
+        let enter = if self.construct {
+            prepared.heat.enter.get().filter(|_| prepared.heat.registers.get() > 0 && loaded.constructs_lean(prepared))
+        } else {
+            loaded.direct.get()
+        };
+        let Some(enter) = enter else { return };
         // Machine code that is still called is to stay, though nobody but this sees it.
         prepared.heat.used.set(true);
         self.enter.set(enter.0.get());
+        self.wraps_this.set(loaded.wraps_this.get());
         self.data.set(core::ptr::from_ref(prepared));
-        self.code.set(closure.code);
-        self.func.set(closure.func.0.into());
         self.known.set(InContext::of(callee, &closure));
-        self.opens.end.set(self.opens.win + u64::from(prepared.heat.registers.get()));
+        self.number.set(Machine::called(self.argc.into(), prepared.params.into()));
+        self.end.set(u32::from(self.win) + u32::from(prepared.heat.registers.get()));
         self.word.set(callee.bits());
     }
 }
@@ -876,7 +1095,9 @@ pub(crate) struct Callees {
 }
 
 impl Callees {
-    const SIZE: usize = 1 << 10;
+    /// Few enough for all to stay near the processor: functions that are called only once for each object go through here too, and a look at a place
+    /// that is far away costs as much as one at the function.
+    const SIZE: usize = 1 << 8;
 
     /// The table for `generation`.
     fn of(&self, generation: u64) -> *const Callee {
@@ -902,7 +1123,7 @@ impl Callees {
     }
 
     fn none() -> Callee {
-        Callee { word: Callee::NONE, direct: 0, data: 0, code: 0, func: 0, registers: 0, wraps_this: false, known: InContext::NONE }
+        Callee { word: Callee::NONE, direct: 0, data: 0, code: 0, func: 0, registers: 0, params: 0, wraps_this: false, known: InContext::NONE }
     }
 }
 
@@ -913,8 +1134,9 @@ pub enum Hint {
     None,
     /// Data property `slot` of the object or of the prototype so many steps `above` it. `bare` if the object itself had no properties at all, as most arrays, maps and sets.
     Found { above: u8, slot: u32, bare: bool },
-    /// A store added data property `slot`. If it was an assignment, there was none with the name in the `depth` prototypes of the object. `bare` as before.
-    Adds { depth: u8, slot: u32, bare: bool },
+    /// A store added data property `slot`. If it was an assignment, there was none with the name in the `depth` prototypes of the object, or with `over`
+    /// only in the last of these, where it may be written. `bare` as before.
+    Adds { depth: u8, slot: u32, bare: bool, over: bool },
     /// Data property `slot` of the prototype of strings, for a string.
     Text { slot: u32 },
     /// A getter or setter, in `slot` of the object or of the prototype so many steps `above` it.
@@ -949,9 +1171,15 @@ pub struct MachineJob {
     pub sites: usize,
     /// The address of what it finds in prototypes, see [`ic::Reaches`], or 0.
     pub reaches: usize,
+    /// The address of [`Places`], which stay where they are, if the machine code may have it in it, or 0.
+    pub places: usize,
+    /// The address of [`Places::changes`], as with `places`.
+    pub changes: usize,
     /// The address of the calls it makes by itself, each a [`Direct`], and which these are, sorted: the function, 0 for this one and else the place
     /// among `callees` and one, and the instruction.
     pub calls: (usize, Vec<(u32, u32)>),
+    /// Whether the function has machine code already.
+    pub again: bool,
     made: Arc<OnceBox<Option<Machine>>>,
 }
 
@@ -968,6 +1196,10 @@ pub struct Called {
 /// The bytecode of a function, and what its instructions found when they ran.
 pub struct Source {
     pub code: Arc<Code>,
+    /// The function takes only objects as they are for `this`.
+    pub wraps_this: bool,
+    /// It is a constructor whose parent makes the object.
+    pub derived: bool,
     /// By instruction: its place among the caches of its kind, or `u32::MAX`.
     pub caches: Box<[u32]>,
     /// By place among the property caches.
@@ -982,8 +1214,10 @@ pub struct Source {
     pub idle: Box<[u32]>,
     /// The numbers of the names of the properties that instructions read, if the machine code is for this run only.
     names: Box<[(u32, crate::lookups::Name)]>,
-    /// The calls that so far went to one method of a map or set that only looks something up, by instruction.
-    asks: Box<[(u32, j8framework::Asks)]>,
+    /// The calls that so far went to one native function, by instruction.
+    natives: Box<[(u32, ic::Likely)]>,
+    /// By place among the property instructions: the number of the name of each that ran, or 0; none if the machine code is for other runs too.
+    numbers: Box<[u32]>,
     /// The instructions that have not run, sorted.
     unrun: Box<[u32]>,
     /// By place among the property caches: what the machine code can go by, if it may take for granted that things stay as they were and leave if not.
@@ -992,6 +1226,8 @@ pub struct Source {
     cases: Box<[Vec<ic::Case>]>,
     /// See [`ic::Ic::is_varied`].
     varied: Box<[bool]>,
+    /// By instruction, sorted: see [`Self::marks`].
+    marks: Box<[(u32, Marked)]>,
     /// Whether it may, and the instructions for which it was wrong, sorted.
     trusts: bool,
     missed: Box<[u32]>,
@@ -1005,18 +1241,26 @@ pub fn set_trusts(yes: bool) {
     TRUSTS.store(yes, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// A property that an instruction finds in objects of many shapes, by the marks that these have.
+#[derive(Clone, Debug)]
+pub struct Marked {
+    /// The mark of its name, see [`j8framework::ShapeMarks`].
+    pub mark: u16,
+    /// The places in the object itself to look for it at, one after the other.
+    pub at: Vec<usize>,
+    /// Whether the instruction found nothing else so far.
+    pub whole: bool,
+}
+
 impl Source {
     /// `kept`: where the function that is compiled keeps what its machine code has in it, if that may be anything of this heap.
     fn new(exe: &Executor<'_>, loaded: &Loaded, prepared: &ExecutionData, kept: Option<&mut crate::Relied>) -> Self {
         let trusts = kept.is_some();
+        let is_property = |pc: u32| matches!(loaded.bytecode().insns[pc as usize].op(), Some(Op::GetNamed | Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed | Op::CallNamed));
+        let all_missed: Box<[u32]> = prepared.heat.missed.borrow_mut().given_up(is_property);
         let (mut shapes, mut cases) = (Vec::new(), Vec::new());
         if let Some(kept) = kept {
-            let mut missed = alloc::collections::BTreeSet::new();
-            for &pc in prepared.heat.missed.borrow().iter() {
-                if matches!(loaded.bytecode().insns[pc as usize].op(), Some(Op::GetNamed | Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed | Op::CallNamed)) {
-                    missed.insert(prepared.feedback[pc as usize]);
-                }
-            }
+            let missed: alloc::collections::BTreeSet<_> = all_missed.iter().filter(|&&pc| is_property(pc)).map(|&pc| prepared.feedback[pc as usize]).collect();
             let calls: alloc::collections::BTreeMap<_, _> = prepared.calls.get().into_iter().flatten().filter(|(pc, _)| loaded.bytecode().insns[*pc as usize].op() == Some(Op::CallNamed)).map(|(pc, seen)| (prepared.feedback[*pc as usize], seen.asks())).collect();
             for (ic, i) in prepared.ics.iter().zip(0..) {
                 let one = ic.shapes(kept, calls.get(&i).copied()).filter(|_| !missed.contains(&i));
@@ -1024,12 +1268,16 @@ impl Source {
                 shapes.push(one);
             }
         }
+        let marks = if trusts { Self::find_marks(exe, loaded, prepared, &shapes) } else { Box::default() };
         Self {
+            wraps_this: loaded.wraps_this.get(),
+            derived: loaded.derived,
+            marks,
             shapes: shapes.into(),
             cases: cases.into(),
             varied: prepared.ics.iter().map(ic::Ic::is_varied).collect(),
             trusts,
-            missed: prepared.heat.missed.borrow().iter().copied().collect(),
+            missed: all_missed,
             code: loaded.shared_bytecode(),
             caches: prepared.feedback.iter().copied().collect(),
             hints: prepared.ics.iter().map(ic::Ic::hint).collect(),
@@ -1038,9 +1286,42 @@ impl Source {
             images: prepared.images.iter().map(j8framework::Image::form).collect(),
             idle: prepared.calls.get().into_iter().flatten().filter(|(_, seen)| seen.seen() == ic::CallSeen::None).map(|(pc, _)| *pc).collect(),
             names: if trusts { Self::names(exe, loaded) } else { Box::default() },
-            asks: prepared.calls.get().into_iter().flatten().filter_map(|(pc, seen)| Some((*pc, seen.asks()?))).collect(),
+            natives: prepared.calls.get().into_iter().flatten().filter_map(|(pc, seen)| Some((*pc, seen.likely()?))).collect(),
+            numbers: if trusts { prepared.names.iter().map(|name| name.get().0).collect() } else { Box::default() },
             unrun: prepared.unrun().collect(),
         }
+    }
+
+    /// See [`Self::marks`]: for all instructions that met objects of several shapes.
+    fn find_marks(exe: &Executor<'_>, loaded: &Loaded, prepared: &ExecutionData, shapes: &[Option<ic::Shapes>]) -> Box<[(u32, Marked)]> {
+        let places = exe.lookups.places();
+        let insns = loaded.bytecode().insns.iter().zip(0..);
+        let reads = insns.filter_map(|(w, pc)| {
+            let at = prepared.feedback[pc as usize] as usize;
+            let (name, writes) = match w.op()? {
+                Op::GetNamed => (w.b(), false),
+                Op::CallNamed => (w.d(), false),
+                Op::SetNamed | Op::SetNamedSloppy => (w.b(), true),
+                _ => return None,
+            };
+            if shapes.get(at).is_none_or(Option::is_some) {
+                return None;
+            }
+            let text = Executor::name_at(loaded, usize::from(name));
+            let (slots, whole) = prepared.ics.get(at)?.common();
+            let number = exe.lookups.name(text).0;
+            if slots.is_empty() || number == 0 || number >= j8framework::Shared::NAMES || text == "length" {
+                return None;
+            }
+            Some((pc, Marked { mark: places.mark(number, text, writes)?, at: slots, whole }))
+        });
+        reads.collect()
+    }
+
+    /// The marks by which the instruction at `pc` finds its property, if objects of several shapes that came to it have it at the same place.
+    pub fn marks(&self, pc: usize) -> Option<&Marked> {
+        let pc = u32::try_from(pc).ok()?;
+        self.marks.binary_search_by_key(&pc, |&(pc, _)| pc).ok().map(|i| &self.marks[i].1)
     }
 
     /// Whether the global variable that the instruction at `pc` is for was found where machine code finds it.
@@ -1079,6 +1360,11 @@ impl Source {
         insns.filter_map(|(w, pc)| Some((pc, exe.lookups.name(Executor::name_at(loaded, Self::name_read(*w)?))))).collect()
     }
 
+    /// The number of the name that the property instruction at `pc` is for, if it is known: it stays the same for as long as the engine runs.
+    pub fn number(&self, pc: usize) -> Option<u32> {
+        self.numbers.get(self.cache(pc)? as usize).copied().filter(|&number| number != 0)
+    }
+
     /// The constant with the name of the property that `w` reads.
     fn name_read(w: Insn) -> Option<usize> {
         match w.op()? {
@@ -1098,8 +1384,18 @@ impl Source {
 
     /// What the call at `pc`, so far always the same method of a map or set, only looks up.
     pub fn asks(&self, pc: usize) -> Option<j8framework::Asks> {
+        self.native(pc).map(|likely| likely.asks).filter(|&asks| asks != j8framework::Asks::Nothing)
+    }
+
+    /// The native function that the call at `pc` has always been of.
+    pub fn native(&self, pc: usize) -> Option<ic::Likely> {
         let pc = u32::try_from(pc).ok()?;
-        self.asks.binary_search_by_key(&pc, |&(pc, _)| pc).ok().map(|i| self.asks[i].1)
+        self.natives.binary_search_by_key(&pc, |&(pc, _)| pc).ok().map(|i| self.natives[i].1)
+    }
+
+    /// Whether typed arrays, too, have a property called `name` where ordinary objects do.
+    pub fn is_common(name: &str) -> bool {
+        ic::Ic::name_ok(name)
     }
 
     /// Whether the instruction at `pc` has not run, though the interpreter has run the function for a while: then it is not worth compiling.
@@ -1176,9 +1472,7 @@ pub(crate) struct Heat {
     kept: core::cell::RefCell<crate::Relied>,
     reaches: core::cell::RefCell<Vec<Box<ic::Reaches>>>,
     calls: core::cell::RefCell<Vec<Arc<[Direct]>>>,
-    /// The instructions for which machine code expected something else than it met, and how many of these there were when it was asked for.
-    missed: core::cell::RefCell<alloc::collections::BTreeSet<u32>>,
-    missed_then: Cell<usize>,
+    missed: core::cell::RefCell<Missed>,
     /// How often that was since then.
     misses: Cell<u32>,
     /// Whether that was so in a function that is merged into this one.
@@ -1191,6 +1485,9 @@ pub(crate) struct Heat {
     held: Cell<bool>,
     /// How often code went without that this ran since the time before.
     rests: Cell<u8>,
+    /// Whether its last machine code is the first and has no others merged into it, and how often it was seen to run since then.
+    simple: Cell<bool>,
+    samples: Cell<u32>,
     /// All sites, if they are of more than one.
     all_sites: core::cell::RefCell<Box<[Site]>>,
 }
@@ -1198,15 +1495,54 @@ pub(crate) struct Heat {
 impl Default for Heat {
     fn default() -> Self {
         // The first call is the first look.
-        Self { count: Cell::new(u32::MAX - 1), waits: Cell::new(0), looks: Cell::new(0), stage: core::cell::RefCell::default(), enter: Cell::new(None), registers: Cell::new(0), entries: Cell::new(&[]), sites: Cell::new(core::ptr::null()), strays: Cell::new(0), unrun: Cell::new(0), used: Cell::new(false), seen: Cell::new(0), all: core::cell::RefCell::default(), all_sites: core::cell::RefCell::default(), kept: core::cell::RefCell::default(), reaches: core::cell::RefCell::default(), calls: core::cell::RefCell::default(), missed: core::cell::RefCell::default(), missed_then: Cell::new(0), misses: Cell::new(0), apart: Cell::new(false), guesses: Cell::new(false), merged: core::cell::RefCell::default(), held: Cell::new(false), rests: Cell::new(0) }
+        Self { count: Cell::new(u32::MAX - 1), waits: Cell::new(0), looks: Cell::new(0), stage: core::cell::RefCell::default(), enter: Cell::new(None), registers: Cell::new(0), entries: Cell::new(&[]), sites: Cell::new(core::ptr::null()), strays: Cell::new(0), unrun: Cell::new(0), used: Cell::new(false), seen: Cell::new(0), all: core::cell::RefCell::default(), all_sites: core::cell::RefCell::default(), kept: core::cell::RefCell::default(), reaches: core::cell::RefCell::default(), calls: core::cell::RefCell::default(), missed: core::cell::RefCell::default(), misses: Cell::new(0), apart: Cell::new(false), guesses: Cell::new(false), merged: core::cell::RefCell::default(), held: Cell::new(false), rests: Cell::new(0), simple: Cell::new(false), samples: Cell::new(0) }
     }
 }
 
 impl Loaded {
+    /// Whether it is a constructor that is given the object it fills, and does not ask what else it was called for.
+    pub(crate) fn constructs_plainly(&self, prepared: &ExecutionData) -> bool {
+        (self.constructs || self.class_constructor) && !self.derived && !prepared.keeps_args && !prepared.asks_target
+    }
+
+    /// Whether it is a constructor whose frame needs no header: one as above, or a derived one, which finds `new.target` in the place of `this`.
+    pub(crate) fn constructs_lean(&self, prepared: &ExecutionData) -> bool {
+        self.constructs_plainly(prepared) || self.derived && !prepared.keeps_args
+    }
+
     /// Lets machine code call the function's without asking, where nothing else is to be done.
     fn lead_there(&self, prepared: &ExecutionData) {
         let heat = &prepared.heat;
         self.direct.set(heat.enter.get().filter(|_| heat.registers.get() > 0 && !prepared.keeps_args && !self.class_constructor));
+    }
+}
+
+/// The instructions for which machine code expected something else than it met.
+#[derive(Default)]
+struct Missed {
+    /// By instruction: for how much of the machine code that was, and the number of the last of it.
+    of: alloc::collections::BTreeMap<u32, (u8, u32)>,
+    /// How often the function was compiled, also as a part of others.
+    times: u32,
+    /// Whether there are any that the function's own machine code does not know of.
+    new: bool,
+}
+
+impl Missed {
+    /// The caches of properties know what was met then, so the next machine code is made for that too. After so many times it expects nothing any more.
+    const CHANCES: u8 = 3;
+
+    fn note(&mut self, pc: u32) {
+        let (count, last) = self.of.entry(pc).or_insert((0, 0));
+        if *count == 0 || *last != self.times {
+            (*count, *last, self.new) = (count.saturating_add(1), self.times, true);
+        }
+    }
+
+    /// The instructions that new machine code is to expect nothing for.
+    fn given_up(&mut self, is_property: impl Fn(u32) -> bool) -> Box<[u32]> {
+        self.times = self.times.wrapping_add(1);
+        self.of.iter().filter(|&(&pc, &(count, _))| count >= if is_property(pc) { Self::CHANCES } else { 1 }).map(|(&pc, _)| pc).collect()
     }
 }
 
@@ -1227,7 +1563,7 @@ impl Heat {
 
     /// The machine code met something else at instruction `pc` than it is made for.
     fn misses(&self, pc: u32) {
-        self.missed.borrow_mut().insert(pc);
+        self.missed.borrow_mut().note(pc);
         self.misses.set(self.misses.get() + 1);
     }
 
@@ -1352,10 +1688,10 @@ impl Executor<'_> {
         }
         heat.strays.set(heat.strays.get() + 1);
         /// So often it is worth compiling a function anew for what it was wrong about.
-        const MISSES: u32 = 50;
+        const MISSES: u32 = 200;
         // What a new one gains is the less the more there were.
-        let misses = MISSES << (heat.all.borrow().len() / 3).min(8);
-        let wrong = (heat.missed.borrow().len() > heat.missed_then.get() || heat.apart.get()) && heat.misses.get() >= misses;
+        let misses = MISSES << heat.all.borrow().len().min(8);
+        let wrong = (heat.missed.borrow().new || heat.apart.get()) && heat.misses.get() >= misses;
         if !wrong && heat.strays.get() < self.worth(prepared) || !matches!(*heat.stage.borrow(), Stage::Made) {
             return;
         }
@@ -1366,13 +1702,58 @@ impl Executor<'_> {
         }
     }
 
+    /// Whether the first machine code of a function is to have no others merged into it. While a page loads, hundreds of functions wait to be compiled,
+    /// and most do not run for long: that takes a third of the time so, and the code is a third as large. Tests that compile early want all there is.
+    fn begins_simple(&self, loaded: &Loaded) -> bool {
+        const LEAST: u32 = 100;
+        self.machine_threshold.0 >= LEAST && self.shelf_of(loaded).is_none()
+    }
+
+    /// The execution has used up what it was granted, some thousand instructions: looks which functions run now. Those with simple machine code that are
+    /// seen again and again get better one.
+    #[cold]
+    pub(crate) fn sample(&self, st: &State<'_>) {
+        /// So many frames are looked at: what runs may be merged into what called it.
+        const DEEP: usize = 3;
+        /// A million steps, some milliseconds. With 16 times as many, the most of a game's functions kept their simple code for minutes, and a frame took
+        /// twice as long.
+        const SEEN: u32 = 32;
+        for f in st.frames.iter().rev().take(DEEP) {
+            // SAFETY: a frame's code lives as long as the frame.
+            let loaded: &Loaded = unsafe { f.loaded.get() };
+            let Some(prepared) = loaded.prepared.get() else { continue };
+            let heat = &prepared.heat;
+            if heat.is_made() && matches!(*heat.stage.borrow(), Stage::Asked(_)) {
+                self.take_up(loaded, prepared);
+            } else if heat.simple.get() && matches!(*heat.stage.borrow(), Stage::Made) {
+                heat.samples.set(heat.samples.get() + 1);
+                if heat.samples.get() < SEEN {
+                    continue;
+                }
+                heat.simple.set(false);
+                let mut callees = Vec::new();
+                self.callees(&mut callees, &mut Vec::new(), (None, 0), (&loaded.bytecode().insns, prepared), Some(&mut crate::Relied::default()));
+                // Else there is nothing that the first left out.
+                if !callees.is_empty() {
+                    self.ask(loaded, prepared);
+                }
+            }
+        }
+    }
+
     /// How often a function with machine code has to stray before it is compiled again: that takes the longer the longer it is, and what is left
     /// to find is the rarer the more often it was compiled.
+    ///
+    /// While a page loads, long functions run once, one loop after the other, and each stays with the interpreter until this is reached. That
+    /// is some thousand rounds, which take about as long as another thread needs to compile the function.
     fn worth(&self, prepared: &ExecutionData) -> u32 {
-        /// So many instructions count as much as a call.
-        const SHORT: usize = 100;
-        let long = u32::try_from(1 + prepared.handlers.len() / SHORT).unwrap_or(u32::MAX);
-        self.machine_threshold.0.saturating_mul(long).saturating_mul(1 << (prepared.heat.all.borrow().len() - 1).min(8))
+        /// So many instructions count as much as a function itself.
+        const LONG: usize = 300;
+        /// After so many versions it takes twice as long.
+        const PATIENT: usize = 4;
+        let long = u32::try_from(1 + prepared.handlers.len() / LONG).unwrap_or(u32::MAX);
+        let before = prepared.heat.all.borrow().len() - 1;
+        self.machine_threshold.0.div_ceil(2).saturating_mul(long).saturating_mul(1 << (before / PATIENT).min(8))
     }
 
     /// How long before it is compiled a function starts to note whom it calls.
@@ -1386,8 +1767,8 @@ impl Executor<'_> {
     }
 
     /// Whether the calls of a function can go without a frame, as far as that is not up to its instructions.
-    fn merges(loaded: &Loaded, prepared: &ExecutionData) -> bool {
-        !(loaded.class_constructor || loaded.wraps_this.get() || loaded.generator || loaded.asynchronous || prepared.keeps_args)
+    fn merges(loaded: &Loaded, prepared: &ExecutionData, construct: bool) -> bool {
+        (if construct { loaded.constructs_plainly(prepared) } else { !loaded.class_constructor }) && !(loaded.generator || loaded.asynchronous || prepared.keeps_args)
     }
 
     /// The first register of the window for a getter that machine code of a function calls: after the function's own.
@@ -1400,8 +1781,10 @@ impl Executor<'_> {
     fn callees<'l>(&'l self, to: &mut Vec<Called>, all: &mut Vec<(&'l Loaded, &'l ExecutionData)>, (by, more): (Option<usize>, usize), (insns, prepared): (&[Insn], &ExecutionData), mut kept: Option<&mut crate::Relied>) {
         /// The most instructions of one, and of one that is called less often than its caller.
         const SMALL: [usize; 2] = [100, 20];
-        /// The most functions for one.
+        /// The most functions for one, where those that are hardly longer than a call count for a quarter.
         const MOST: usize = 64;
+        const TINY: usize = 12;
+        let weight = |prepared: &ExecutionData| if prepared.handlers.len() <= TINY { 1 } else { 4 };
         let often = self.last_look() / 2;
         // What is kept for another run has one function for each call.
         let several = kept.is_some();
@@ -1411,7 +1794,7 @@ impl Executor<'_> {
         for (pc, func, bound, seldom) in calls.chain(getters.filter_map(|(pc, ic)| Some((pc, ic.called()?, false, false)))) {
             let Some(loaded) = self.live_function(func) else { continue };
             let most = SMALL[usize::from(seldom)];
-            let Some(prepared) = loaded.prepared.get().filter(|p| p.handlers.len() <= most && Self::merges(loaded, p)) else { continue };
+            let Some(prepared) = loaded.prepared.get().filter(|p| p.handlers.len() <= most && Self::merges(loaded, p, insns[pc as usize].op() == Some(Op::Construct))) else { continue };
             // One that calls itself would come up again and again.
             let mut above = by;
             let twice = loop {
@@ -1421,7 +1804,7 @@ impl Executor<'_> {
                 }
                 above = to[i].by;
             };
-            if twice || to.len() >= MOST {
+            if twice || all.iter().map(|(_, prepared)| weight(prepared)).sum::<usize>() >= MOST * 4 {
                 continue;
             }
             to.push(Called { pc, by, bound, source: Source::new(self, loaded, prepared, kept.as_deref_mut()) });
@@ -1486,7 +1869,11 @@ impl Executor<'_> {
         let (mut callees, mut all) = (Vec::new(), Vec::new());
         // Each level is a frame that may have to be opened.
         let more = if trusts { MachineCtx::SPARE - 2 } else { 0 };
-        self.callees(&mut callees, &mut all, (None, more), (&loaded.bytecode().insns, prepared), kept.as_mut());
+        heat.simple.set(heat.all.borrow().is_empty() && self.begins_simple(loaded));
+        heat.samples.set(0);
+        if !heat.simple.get() {
+            self.callees(&mut callees, &mut all, (None, more), (&loaded.bytecode().insns, prepared), kept.as_mut());
+        }
         let mut reaches = 0;
         let mut calls = (0, Vec::new());
         if let Some(kept) = kept {
@@ -1496,7 +1883,7 @@ impl Executor<'_> {
                 let insns = &loaded.bytecode().insns;
                 for (pc, seen) in prepared.calls.get().into_iter().flatten() {
                     let w = insns[*pc as usize];
-                    if matches!(seen.seen(), ic::CallSeen::Function(_) | ic::CallSeen::Bound(_)) && matches!(w.op(), Some(Op::Call | Op::CallNamed)) {
+                    if matches!(seen.seen(), ic::CallSeen::Function(_) | ic::CallSeen::Bound(_)) && matches!(w.op(), Some(Op::Call | Op::CallNamed | Op::Construct)) {
                         calls.1.push((which, *pc));
                         records.push(Direct::new(*pc, w));
                     }
@@ -1514,15 +1901,23 @@ impl Executor<'_> {
                 heat.reaches.borrow_mut().push(new);
             }
             let mut all = heat.kept.borrow_mut();
-            all.shapes.extend(kept.shapes);
+            let mut shapes = kept.shapes;
+            shapes.sort_unstable_by_key(|shape| shape.id());
+            shapes.dedup();
+            // SAFETY: what was found in the caches is there, and so is what these come from.
+            shapes.iter().for_each(|shape| all.shapes.extend(unsafe { shape.shape() }.before()));
+            all.shapes.extend(shapes);
+            all.shapes.sort_unstable_by_key(|shape| shape.id());
+            all.shapes.dedup();
             all.codes.extend(kept.codes);
         }
         heat.unrun.set(source.unrun.len());
-        heat.missed_then.set(source.missed.len());
+        heat.missed.borrow_mut().new = false;
         heat.misses.set(0);
         heat.apart.set(false);
         heat.guesses.set(trusts);
-        let job = MachineJob { shelf: self.shelf_of(loaded).cloned(), source, callees, sites, reaches, calls, made: Arc::clone(&made) };
+        let (places, changes) = if source.guesses() { (core::ptr::from_ref(self.lookups.places()).expose_provenance(), Places::changes().expose_provenance()) } else { (0, 0) };
+        let job = MachineJob { shelf: self.shelf_of(loaded).cloned(), source, callees, sites, reaches, places, changes, calls, again: heat.is_made(), made: Arc::clone(&made) };
         heat.stage.replace(match self.wasm_tier.as_ref().filter(|_| self.debug.is_none()) {
             Some(t) if t.script(job) => Stage::Asked(made),
             _ => Stage::Never,
@@ -1559,6 +1954,9 @@ impl Executor<'_> {
                 self.launcher.set(Some(machine.launcher));
                 let registers = prepared.params.checked_add(2).map(|n| n.max(prepared.registers));
                 heat.registers.set(registers.unwrap_or(0));
+                // Those since it was asked for are of the older code, and say nothing of this.
+                heat.misses.set(0);
+                heat.strays.set(0);
                 loaded.lead_there(prepared);
                 heat.entries.set(&raw const *machine.entries);
                 let mut all = heat.all.borrow_mut();
@@ -1592,11 +1990,16 @@ impl Executor<'_> {
         let same = unsafe {
             while let Some(next) = ctx.next.take() {
                 let a = &*ctx.a.cast::<Scope<'_, '_>>();
+                if cfg!(debug_assertions) {
+                    let f = (*ctx.st.cast::<State<'scope>>()).f_mut();
+                    (f.pc, f.insn) = (Frame::NOWHERE, Frame::NOWHERE);
+                }
                 ctx.launch(self, a, launcher, next);
             }
             let st = &mut *ctx.st.cast::<State<'scope>>();
+            debug_assert!(st.frames.iter().rev().take(64).all(|f| f.pc != Frame::NOWHERE && f.insn != Frame::NOWHERE), "machine code left without saying where to go on");
             // All in between used what they needed.
-            let top = st.frames.last().map_or(0, |f| f.top);
+            let top = st.frames.last().map_or(0, Frame::top);
             st.regs.resize(top, j8framework::Value::Undefined);
             st.frames.last().is_some_and(|f| core::ptr::eq::<Loaded>(f.loaded.get(), loaded))
         };
@@ -1696,13 +2099,14 @@ impl Executor<'_> {
         let closure = callee.as_object()?.closure()?;
         let loaded = exe.code(&closure);
         let prepared: &ExecutionData = loaded.prepared.get()?;
+        // First, as it may give the function better machine code.
+        exe.top_up(a, st, budget);
         let enter = prepared.heat.enter.get()?;
         if !prepared.heat.used.replace(true) {
             loaded.lead_there(prepared);
         }
         let registers = usize::from(prepared.heat.registers.get());
         let top = base + registers;
-        budget.charge(exe.owed.take());
         // SAFETY: the frames' room is one.
         let common = unsafe { ctx.frame.add(1) }.cast_const() < ctx.frames && budget.tick > 0 && !budget.interrupted;
         let fits = registers > 0 && (NEW || !loaded.class_constructor && !(loaded.wraps_this.get() && this.as_object().is_none() && !this.is_nullish()));
@@ -1735,14 +2139,14 @@ impl Executor<'_> {
         unsafe {
             let f = &mut *ctx.frame;
             (f.insn, f.pc) = (pc, pc + 1);
+            let before = f.base;
             let window = st.regs.as_mut_ptr().add(base);
             window.write(callee);
-            window.add(1).write(receiver);
+            window.add(1).write(if NEW && loaded.derived { this } else { receiver });
             ctx.frame = ctx.frame.add(1);
-            ctx.frame.write(Frame { func: closure.func, loaded: loaded.into(), pc: 1, insn: 0, base, top, ret, side, argc, construct: NEW });
-            ctx.top = ctx.top.max(window.add(registers).cast());
+            ctx.frame.write(Frame { func: closure.func, loaded: loaded.into(), pc: Frame::ENTERED[0], insn: Frame::ENTERED[1], base, registers, ret: ret - before, side, argc, note: if side == Frame::NO_HEADER { Frame::PLAIN } else { Frame::SLOW }, construct: NEW });
         }
-        (ctx.number, ctx.prepared) = (Machine::CALLED, prepared);
+        (ctx.number, ctx.prepared) = (Machine::called(argc, prepared.params.into()), prepared);
         Some(enter)
     }
 
@@ -1771,6 +2175,7 @@ impl Executor<'_> {
     unsafe fn callee<'scope>(ctx: &MachineCtx, win: usize) -> (usize, [j8framework::Value<'scope>; 2]) {
         // SAFETY: the caller's. Machine code runs in a frame, whose registers these are.
         unsafe {
+            ctx.settle();
             let base = (*ctx.frame).base;
             let window = ctx.regs.add(base + win).cast::<j8framework::Value<'scope>>();
             (base, [*window, *window.add(1)])
@@ -1796,7 +2201,16 @@ impl Executor<'_> {
             return None;
         }
         let made = match o.native() {
-            Some(native) if native.forward == j8framework::Forward::No => exe.native_at(a, level, j8framework::Value::Undefined, |a| (native.f)(a, this, &st.regs[args])),
+            // The interpreter opens the twin's frame, until that has machine code.
+            Some(native) if native.twin.is_some_and(|twin| exe.interprets_twin(a, twin, &st.regs[args.clone()])) => return None,
+            // As in `machine_quick`: it runs no script, or says so.
+            Some(native) if let Some(v) = native.quick.and_then(|quick| quick(a, this, &st.regs[args.clone()])) => Ok(v),
+            Some(native) if native.forward == j8framework::Forward::No => exe.native_at(a, level, j8framework::Value::Undefined, |a| {
+                if native.twin.is_some() {
+                    exe.want_twins(a, &st.regs[args.clone()]);
+                }
+                (native.f)(a, this, &st.regs[args])
+            }),
             Some(_) => return None,
             None if o.closure().is_some() => return None,
             None => {
@@ -1804,6 +2218,28 @@ impl Executor<'_> {
                 exe.native_at(a, level, j8framework::Value::Undefined, |a| f(a, o, this, &st.regs[args]))
             }
         };
+        // SAFETY: the caller's.
+        Some(unsafe { Self::native_done(ctx, pc, made, ret) })
+    }
+
+    /// As [`Self::call_native`] for a constructor.
+    ///
+    /// # Safety
+    /// As for [`Self::for_machine`].
+    #[inline]
+    unsafe fn construct_native(ctx: &mut MachineCtx, pc: usize, win: usize, argc: usize, ret: usize) -> Option<usize> {
+        // SAFETY: the caller's.
+        let (exe, a, st) = unsafe { (&*ctx.exe.cast::<Executor<'_>>(), &mut *ctx.a.cast::<Scope<'_, '_>>(), ctx.state()) };
+        let level = st.level() + 1;
+        let f = st.f_mut();
+        let (base, ret) = (f.base + win, f.base + ret);
+        (f.insn, f.pc) = (pc, pc + 1);
+        let (callee, new_target) = (st.regs[base], st.regs[base + 1]);
+        let native = callee.as_object()?.native().filter(|native| native.constructor && native.forward == j8framework::Forward::No)?;
+        if level >= crate::STACK_LIMIT {
+            return None;
+        }
+        let made = exe.native_at(a, level, new_target, |a| (native.f)(a, j8framework::Value::Undefined, &st.regs[base + 2..base + 2 + argc]));
         // SAFETY: the caller's.
         Some(unsafe { Self::native_done(ctx, pc, made, ret) })
     }
@@ -1839,6 +2275,16 @@ impl Executor<'_> {
             None => self.lookups.constant(a.mc.generation(), o, getter).or_else(|| self.given(a, getter, o)),
         };
         v.map_or(ValueBits::UNINIT, j8framework::Value::bits)
+    }
+
+    /// As [`Self::without_call`], for the accessor `text`, which machine code finds by itself from now on if it can.
+    #[inline]
+    fn find_given<'scope>(&self, a: &Scope<'scope, '_>, o: JsObject<'scope>, getter: JsObject<'scope>, name: Name, text: &str) -> u64 {
+        let v = self.without_call(a, o, getter);
+        if v != ValueBits::UNINIT {
+            self.share_given(getter, o, name, text);
+        }
+        v
     }
 
     /// What instruction `pc` of the running function, a [`Op::GetNamed`], is for in `o`, if that is known.
@@ -1886,12 +2332,75 @@ impl Executor<'_> {
         }
     }
 
+    /// As [`Self::open_known`] for a call of `Function.prototype.call`, whose window becomes that of the function it calls: what the most calls that come here
+    /// are of. If that is not for machine code, the window is as it was.
+    ///
+    /// # Safety
+    /// As for [`Self::for_machine`].
+    #[inline]
+    unsafe fn open_forwarded(ctx: &mut MachineCtx, pc: usize, win: usize, argc: usize, ret: usize) -> Option<Enter> {
+        // SAFETY: the caller's, whose window has the callee, the receiver and that many arguments.
+        unsafe {
+            let (base, [through, target]) = Self::callee(ctx, win);
+            if argc == 0 || through.as_object()?.native()?.forward != j8framework::Forward::Call || target.as_object()?.closure().is_none() {
+                return None;
+            }
+            let window = ctx.regs.add(base + win).cast::<j8framework::Value<'_>>().cast_mut();
+            let this = *window.add(2);
+            core::ptr::copy(window.add(1), window, 1 + argc);
+            // One less fills the last place no more, and the function writes what it reads there.
+            if let Some(enter) = Self::open_known::<false>(ctx, pc, base + win, [target, this], argc - 1, base + ret) {
+                return Some(enter);
+            }
+            core::ptr::copy(window, window.add(1), 1 + argc);
+            window.write(through);
+            None
+        }
+    }
+
+    /// As [`Self::open_known`] for a call of a native function that has a twin with machine code, which is called instead. If it has none, the window is as it
+    /// was.
+    ///
+    /// # Safety
+    /// As for [`Self::for_machine`].
+    #[inline]
+    unsafe fn open_twin(ctx: &mut MachineCtx, pc: usize, win: usize, argc: usize, ret: usize) -> Option<Enter> {
+        // SAFETY: the caller's, whose window has the callee, the receiver and that many arguments.
+        unsafe {
+            let (base, [callee, this]) = Self::callee(ctx, win);
+            let twin = callee.as_object()?.native()?.twin?;
+            let (exe, a, st) = (&*ctx.exe.cast::<Executor<'_>>(), &mut *ctx.a.cast::<Scope<'_, '_>>(), ctx.state());
+            let first = base + win + 2;
+            if st.regs.capacity() < first + j8framework::Twin::ARGUMENTS {
+                return None;
+            }
+            let window = st.regs.as_mut_ptr().add(first);
+            let (function, given) = exe.twin_for(a, twin, this, core::slice::from_raw_parts(window, argc))?;
+            // The twin would only be interpreted.
+            exe.code(&function.as_object()?.closure()?).prepared.get()?.heat.enter.get()?;
+            let window = window.cast::<[j8framework::Value<'_>; j8framework::Twin::ARGUMENTS]>();
+            let was = window.read();
+            window.write(given);
+            let enter = Self::open_known::<false>(ctx, pc, base + win, [function, this], given.len(), base + ret);
+            if enter.is_none() {
+                window.write(was);
+            }
+            enter
+        }
+    }
+
     native! {
         /// See [`Helpers::call`].
         fn machine_call[](ctx: *mut MachineCtx, pc: u32, win: u32, argc: u32, ret: u32) -> usize {
             let (win, mut argc, ret) = (win as usize, argc as usize, ret as usize);
             // SAFETY: the machine code's.
             unsafe {
+                if let Some(enter) = Self::open_forwarded(&mut *ctx, pc as usize, win, argc, ret) {
+                    return enter.0.get();
+                }
+                if let Some(enter) = Self::open_twin(&mut *ctx, pc as usize, win, argc, ret) {
+                    return enter.0.get();
+                }
                 if let Some(status) = Self::call_native(&mut *ctx, pc as usize, win, argc, ret) {
                     return status;
                 }
@@ -1920,10 +2429,73 @@ impl Executor<'_> {
             let (win, argc, ret) = (win as usize, argc as usize, ret as usize);
             // SAFETY: the machine code's.
             unsafe {
-                let (base, callee) = Self::callee(&*ctx, win);
-                match Self::open_known::<true>(&mut *ctx, pc as usize, base + win, callee, argc, base + ret) {
-                    Some(enter) => enter.0.get(),
-                    None => Self::for_call(ctx, pc, &mut |exe, a, st, loaded, prepared, w, budget| exe.step_op::<{ Op::Construct.code() }, false>(a, st, loaded, prepared, w, budget)),
+                let (base, [class, target]) = Self::callee(&*ctx, win);
+                let callee = (*(*ctx).exe.cast::<Executor<'_>>()).maker(class);
+                let window = (*ctx).regs.add(base + win).cast::<j8framework::Value<'_>>().cast_mut();
+                window.write(callee);
+                match Self::open_known::<true>(&mut *ctx, pc as usize, base + win, [callee, target], argc, base + ret) {
+                    Some(enter) => {
+                        // Who has the instruction.
+                        let by = (*(*ctx).frame.sub(1)).loaded.get();
+                        let (loaded, prepared) = ((*(*ctx).frame).loaded.get(), &*(*ctx).prepared);
+                        if by.bytecode().insns[pc as usize].op() == Some(Op::Construct) && loaded.constructs_lean(prepared) {
+                            let made = Some(window.add(1).read()).filter(|_| !loaded.derived);
+                            by.prepared().image(pc as usize).note_new(&*(*ctx).a.cast::<Scope<'_, '_>>(), made, [class, target], callee);
+                        }
+                        enter.0.get()
+                    }
+                    None if let Some(status) = Self::construct_native(&mut *ctx, pc as usize, win, argc, ret) => status,
+                    None => Self::for_call(ctx, pc, &mut |exe, a, st, loaded, prepared, w, budget| {
+                        if w.op() == Some(Op::Construct) {
+                            // It keeps what `class` was, which the window has no more.
+                            return exe.step_op::<{ Op::Construct.code() }, false>(a, st, loaded, prepared, w, budget);
+                        }
+                        let (callee, target) = (st.regs[base + win], st.regs[base + win + 1]);
+                        Self::served(budget, exe.construct_from(a, st, callee, crate::Args::Regs { first: base + win + 2, count: argc }, target, base + win, base + ret))
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Has instruction `pc`, of operation `op`, write to a property of `of` what is in register `d` of the frame at `base`: opens the frame of the setter
+    /// at `top`, if it is one of a script. As [`Self::machine_getter`].
+    ///
+    /// # Safety
+    /// As for [`Self::for_machine`].
+    unsafe fn call_setter<'scope>(ctx: *mut MachineCtx, (pc, op, d): (u32, Op, usize), of: j8framework::Value<'scope>, (base, top): (usize, usize), ret: usize) -> usize {
+        // SAFETY: the caller's.
+        unsafe {
+            let (exe, a, (loaded, prepared)) = (&*(*ctx).exe.cast::<Executor<'_>>(), &*(*ctx).a.cast::<Scope<'scope, '_>>(), (*ctx).running());
+            let setter = of.as_object().and_then(|o| {
+                let ic = prepared.property_ic(pc as usize);
+                if ic.is_new() {
+                    return None;
+                }
+                let found = ic.accessor(o).and_then(|found| found.set);
+                let name = || prepared.property_name(exe, pc as usize, Self::name_at(loaded, loaded.bytecode().insns[pc as usize].b().into()));
+                found.or_else(|| exe.lookups.setter(a.mc, o, name())).filter(|setter| setter.closure().is_some())
+            });
+            let Some(setter) = setter else {
+                return if op == Op::SetNamed {
+                    Self::for_machine(ctx, pc, false, |exe, a, st, loaded, prepared, w, budget| exe.step_op::<{ Op::SetNamed.code() }, false>(a, st, loaded, prepared, w, budget)) as usize
+                } else {
+                    Self::for_machine(ctx, pc, false, |exe, a, st, loaded, prepared, w, budget| exe.step_op::<{ Op::SetNamedSloppy.code() }, false>(a, st, loaded, prepared, w, budget)) as usize
+                };
+            };
+            // There is room for a window after each frame's: see `MachineCtx::MERGED`.
+            let st = (*ctx).state();
+            let given = st.regs[base + d];
+            st.regs.as_mut_ptr().add(top + 2).write(given);
+            match Self::open_known::<false>(&mut *ctx, pc as usize, top, [setter.into(), of], 1, ret) {
+                Some(enter) => enter.0.get(),
+                None => {
+                    let [setter, of, given] = [setter.into(), of, given].map(j8framework::Value::bits);
+                    // The values are of the scope that runs.
+                    Self::for_call(ctx, pc, &mut |exe, a, st, _, _, _, budget| {
+                        let [setter, of, given] = [setter, of, given].map(|v| j8framework::Value::from_bits(v));
+                        Self::served(budget, exe.call_from(a, st, setter, of, crate::Args::Values(&[given]), top, ret))
+                    })
                 }
             }
         }
@@ -1936,6 +2508,10 @@ impl Executor<'_> {
             unsafe {
                 let (base, [of, _]) = Self::callee(&*ctx, (x & !Helpers::IN_PLACE) as usize);
                 let top = base + registers as usize;
+                let w = (*ctx).running().0.bytecode().insns[pc as usize];
+                if let Some(op @ (Op::SetNamed | Op::SetNamedSloppy)) = w.op() {
+                    return Self::call_setter(ctx, (pc, op, w.d().into()), of, (base, top), base + ret as usize);
+                }
                 let getter = match of.as_object().and_then(|o| Self::found_at(&*ctx, o, pc)) {
                     Some(Found::Getter(getter)) => Some(getter),
                     Some(Found::Value(v)) => {
@@ -1992,7 +2568,7 @@ impl Executor<'_> {
                         exe.lookups.share(o, number, name);
                         v.bits()
                     }
-                    Found::Getter(getter) => exe.without_call(a, o, getter),
+                    Found::Getter(getter) => exe.find_given(a, o, getter, number, name),
                 };
             }
             let o = match of.kind() {
@@ -2007,8 +2583,10 @@ impl Executor<'_> {
                 return v.bits();
             }
             if let Some(v) = ic.get(o) {
-                exe.lookups.keep_found(ic, o, number);
-                exe.lookups.share(o, number, name);
+                if o.get().is_plain() {
+                    exe.lookups.keep_found(ic, o, number);
+                    exe.lookups.share(o, number, name);
+                }
                 return v.bits();
             }
             if ic.absent(o) {
@@ -2017,14 +2595,14 @@ impl Executor<'_> {
                 return ValueBits::UNDEFINED;
             }
             if let Some(getter) = ic.accessor(o).and_then(|found| found.get) {
-                return exe.without_call(a, o, getter);
+                return exe.find_given(a, o, getter, number, name);
             }
             match exe.lookups.get(a, ic, o, number) {
                 Some(Found::Value(v)) => {
                     exe.lookups.share(o, number, name);
                     v.bits()
                 }
-                Some(Found::Getter(getter)) => exe.without_call(a, o, getter),
+                Some(Found::Getter(getter)) => exe.find_given(a, o, getter, number, name),
                 None => ValueBits::UNINIT,
             }
         }
@@ -2051,6 +2629,110 @@ impl Executor<'_> {
     }
 
     native! {
+        /// See [`Helpers::next`].
+        #[expect(clippy::cast_precision_loss, reason = "the length is far below 2^53")]
+        fn machine_next[](ctx: *mut MachineCtx, places: u32, window: u64, of: u64) -> u64 {
+            // SAFETY: the machine code's, whose window has these registers. What steps such an iterator runs no script, so that they stay where they are.
+            unsafe {
+                let window = core::ptr::with_exposed_provenance_mut::<j8framework::Value<'_>>(usize::try_from(window).unwrap_or(0));
+                let [iterator, next] = [0, 1].map(|i| *window.add(of as usize + i));
+                let index = window.add(of as usize + 3);
+                if let Some(i) = (*index).as_number() {
+                    // A typed array that is walked without an iterator.
+                    let Some(o) = iterator.as_object() else { return 0 };
+                    let n = Scope::typed_number(o, i);
+                    if n.is_none() && !Scope::typed_array(o).and_then(|(kind, view)| Scope::view_length(&view, kind.size())).is_some_and(|length| i >= length as f64) {
+                        return 0;
+                    }
+                    window.add(places as usize & 0xFFFF).write(n.map_or(j8framework::Value::Undefined, j8framework::Value::Number));
+                    window.add(places as usize >> 16).write(n.is_none().into());
+                    index.write((i + 1.0).into());
+                    return 1;
+                }
+                if !iterator.as_object().is_some_and(|o| matches!(o.borrow().kind, j8framework::ObjectKind::CollectionIterator { .. })) {
+                    return 0;
+                }
+                let a = &mut *(*ctx).a.cast::<Scope<'_, '_>>();
+                let Some(Ok(step)) = a.builtin_step(iterator, next) else { return 0 };
+                window.add(places as usize & 0xFFFF).write(step.unwrap_or_default());
+                window.add(places as usize >> 16).write(step.is_none().into());
+                1
+            }
+        }
+    }
+
+    native! {
+        /// See [`Helpers::argument`].
+        fn machine_argument[](ctx: *mut MachineCtx, from: u64, key: u64) -> u64 {
+            // SAFETY: the machine code's, which runs in the frame of the function that has the arguments.
+            unsafe {
+                let ctx = &mut *ctx;
+                let from = i32::try_from(from.cast_signed()).unwrap_or(0);
+                let found = crate::Frame::given_at((*ctx.frame).given(&ctx.state().side, from), j8framework::Value::from_bits(key));
+                found.map_or(ValueBits::UNINIT, j8framework::Value::bits)
+            }
+        }
+    }
+
+    native! {
+        /// See [`Helpers::keyed`].
+        fn machine_keyed[const TYPED: bool](ctx: *mut MachineCtx, of: u64, key: u64) -> u64 {
+            // SAFETY: the machine code's, which gives values.
+            let (exe, a, of, key) = unsafe {
+                let ctx = &*ctx;
+                (&*ctx.exe.cast::<Executor<'_>>(), &*ctx.a.cast::<Scope<'_, '_>>(), j8framework::Value::from_bits(of), j8framework::Value::from_bits(key))
+            };
+            let Some(o) = of.as_object() else { return ValueBits::UNINIT };
+            let found = if let Some(n) = key.as_number().and_then(|i| Scope::typed_number(o, i)) {
+                if !TYPED {
+                    return ValueBits::UNINIT;
+                }
+                exe.views.keep(o, false);
+                Some(n.into())
+            } else if let Some(v) = o.element(key) {
+                Some(v)
+            } else if let Some(v) = Scope::private_field(of, key) {
+                Some(v)
+            } else if let Some(Found::Value(v)) = exe.lookups.get_keyed(a, of, key) {
+                Some(v)
+            } else {
+                None
+            };
+            found.map_or(ValueBits::UNINIT, j8framework::Value::bits)
+        }
+    }
+
+    native! {
+        /// See [`Helpers::set_keyed`].
+        fn machine_set_keyed[](ctx: *mut MachineCtx, places: u32, window: u64, key: u64) -> u64 {
+            // SAFETY: the machine code's, whose window has these registers. Nothing here runs a script, so that they stay where they are.
+            let (exe, a, [value, of, key]) = unsafe {
+                let window = core::ptr::with_exposed_provenance::<j8framework::Value<'_>>(usize::try_from(window).unwrap_or(0));
+                let ctx = &*ctx;
+                (&*ctx.exe.cast::<Executor<'_>>(), &*ctx.a.cast::<Scope<'_, '_>>(), [places as usize & 0xFFFF, places as usize >> 16, key as usize].map(|r| *window.add(r)))
+            };
+            let Some(o) = of.as_object() else { return 0 };
+            if o.put_next_element(a.mc, &a.context, key, value) || o.put_element(a.mc, key, value) || a.set_private_field(of, key, value) {
+                return 1;
+            }
+            if a.typed_set_number(of, key, value) {
+                exe.views.keep(o, false);
+                return 1;
+            }
+            exe.lookups.set_keyed(a, of, key, value).into()
+        }
+    }
+
+    native! {
+        /// See [`Helpers::room`].
+        fn machine_room[](ctx: *mut MachineCtx, cell: u32, object: u64, _none: u64) -> u64 {
+            // SAFETY: the machine code's, which gives an object as a value.
+            let (a, of) = unsafe { (&*(*ctx).a.cast::<Scope<'_, '_>>(), j8framework::Value::from_bits(object)) };
+            of.as_object().and_then(|o| o.get().make_room(a.mc, cell as usize)).map_or(0, |store| store.expose_provenance() as u64)
+        }
+    }
+
+    native! {
         /// See [`Helpers::length`].
         fn machine_length[](ctx: *mut MachineCtx, pc: u32, of: u64) -> u64 {
             // SAFETY: the machine code's, which gives a value.
@@ -2059,10 +2741,11 @@ impl Executor<'_> {
                 (&*ctx.exe.cast::<Executor<'_>>(), ctx.running().1, j8framework::Value::from_bits(of))
             };
             let Some(o) = of.as_object() else { return 0 };
-            if !prepared.property_ic(pc as usize).reads_length(o) && !ic::Ic::has_plain_length(o) {
+            let plain = ic::Ic::has_plain_length(o);
+            if !plain && !prepared.property_ic(pc as usize).reads_length(o) {
                 return 0;
             }
-            exe.views.keep(o).map_or(0, |view| view.expose_provenance() as u64)
+            exe.views.keep(o, plain).map_or(0, |view| view.expose_provenance() as u64)
         }
     }
 
@@ -2083,14 +2766,15 @@ impl Executor<'_> {
                 let (loaded, _) = ctx.running();
                 match v.as_object() {
                     None => {
-                        v = f.constructed(&st.side);
+                        v = f.constructed(&st.side, &st.regs);
                         loaded.note_instance(v.as_object().filter(|_| !loaded.derived)?);
                     }
                     Some(o) if loaded.derived => loaded.note_instance(o),
                     Some(_) => {}
                 }
             }
-            st.regs[f.ret] = v;
+            let to = if ctx.frame.cast_const() == ctx.bottom { 0 } else { (*ctx.frame.sub(1)).base };
+            st.regs[to + f.ret] = v;
             st.side.truncate(f.side);
             ctx.came = v.bits();
             ctx.frame = ctx.frame.sub(1);
@@ -2107,6 +2791,7 @@ impl Executor<'_> {
         // SAFETY: the caller's.
         unsafe {
             let here = &mut *ctx;
+            here.settle();
             let f = *here.frame;
             // What a native function called.
             if here.frame.cast_const() == here.bottom && !f.construct {
@@ -2123,9 +2808,10 @@ impl Executor<'_> {
 
     native! {
         /// See [`Helpers::leave`].
-        fn machine_return[](ctx: *mut MachineCtx, pc: u32, from: u32) -> usize {
+        fn machine_return[](ctx: *mut MachineCtx, pc: u32, _: u32) -> usize {
             // SAFETY: the machine code's.
             unsafe {
+                let from = (*ctx).running().0.bytecode().insns[pc as usize].a().into();
                 match Self::return_known(&mut *ctx, from as usize) {
                     Some(()) => MachineCtx::NEXT as usize,
                     None => Self::return_slowly(ctx, pc, from),
@@ -2140,12 +2826,16 @@ impl Executor<'_> {
             // SAFETY: the machine code's, which has a site of that number.
             unsafe {
                 let ctx = &*ctx;
-                let site = &*ctx.running().1.heat.sites.get().add(number as usize);
+                let (outer, prepared) = ctx.running();
+                let sites = prepared.heat.sites.get();
+                let site = &*sites.add(number as usize);
+                let op = |code: &Code| code.insns[site.pc as usize].op();
+                let op = if site.up == 0 { op(outer.bytecode()) } else { (*sites.add((number - site.up) as usize)).merged.get().and_then(|code| op(code)) };
                 let exe = &*ctx.exe.cast::<Executor<'_>>();
                 let (_, [callee, _]) = Self::callee(ctx, win as usize);
                 let closure = callee.as_object().and_then(|o| o.closure());
                 let loaded = closure.map(|c| exe.code(&c));
-                let merged = loaded.and_then(|l| Some((l, l.prepared.get().filter(|p| Self::merges(l, p))?))).filter(|(l, _)| site.is_for(l.body().code.get().expect("it is prepared")));
+                let merged = loaded.and_then(|l| Some((l, l.prepared.get().filter(|p| Self::merges(l, p, op == Some(Op::Construct)))?))).filter(|(l, _)| site.is_for(l.body().code.get().expect("it is prepared")));
                 site.code.set(None);
                 site.callee.set(Callee::NONE);
                 match (closure, merged) {
@@ -2182,9 +2872,18 @@ impl Executor<'_> {
             unsafe {
                 let ctx = &mut *ctx;
                 let (a, st) = (&*ctx.a.cast::<Scope<'_, '_>>(), ctx.state());
-                let first = (*ctx.frame).base + win as usize + 2;
+                let win = (*ctx.frame).base + win as usize;
                 let limit = st.regs.capacity();
-                let placed = Self::spread_in_place(a, &mut st.regs, first, argc as usize, limit);
+                let count = (argc & !(Helpers::GIVEN | Helpers::APPLIES)) as usize;
+                let placed = if argc == Helpers::FORWARDS {
+                    Self::forward(&*ctx.frame, st, win, limit)
+                } else if argc & Helpers::AMID != 0 {
+                    Self::spread_amid(a, &mut st.regs, win + 2, Amid::of(argc as u16), limit)
+                } else if argc & Helpers::GIVEN == 0 {
+                    Self::spread_in_place(a, &mut st.regs, win + 2, count, limit)
+                } else {
+                    Self::pass_on(a, &*ctx.frame, st, win, count, argc & Helpers::APPLIES != 0, limit)
+                };
                 ctx.top = ctx.top.max(st.regs.as_mut_ptr_range().end.cast());
                 placed.unwrap_or(Helpers::NOT_SPREAD as usize)
             }
@@ -2211,15 +2910,16 @@ impl Executor<'_> {
                 for &number in chain[..levels].iter().rev() {
                     let site = &*sites.add(number as usize);
                     let [win, argc, ret] = Site::window(st.f().loaded.get().bytecode(), site.pc);
+                    let construct = st.f().loaded.get().bytecode().insns[site.pc as usize].op() == Some(Op::Construct);
                     let f = st.f_mut();
                     (f.insn, f.pc) = (site.pc as usize, site.pc as usize + 1);
-                    let (base, ret) = (f.base + win as usize, f.base + ret as usize);
+                    let base = f.base + win as usize;
                     let closure = (*st.regs.as_ptr().add(base)).as_object().and_then(|o| o.closure()).expect("the site's function");
                     let loaded = exe.code(&closure);
                     callee = loaded.prepared();
                     let top = base + usize::from(callee.registers).max(2 + usize::from(callee.params));
                     st.regs.set_len(top.max(st.regs.len()));
-                    st.frames.push(Frame { func: closure.func, loaded: loaded.into(), pc: 0, insn: 0, base, top, ret, side: Frame::NO_HEADER, argc: argc as usize, construct: false });
+                    st.frames.push(Frame { func: closure.func, loaded: loaded.into(), pc: 0, insn: 0, base, registers: top - base, ret: ret as usize, side: Frame::NO_HEADER, argc: argc as usize, note: Frame::noted(construct), construct });
                 }
                 let f = st.f_mut();
                 (f.insn, f.pc) = (pc as usize, pc as usize);
@@ -2231,7 +2931,7 @@ impl Executor<'_> {
                 if prepared.heat.guesses.get() {
                     // The next machine code is to know, unless the instruction never ran: then it is known when it has.
                     if callee.handlers[pc as usize].get() != interp::HandlerIndex::UNRUN {
-                        callee.heat.missed.borrow_mut().insert(pc);
+                        callee.heat.missed.borrow_mut().note(pc);
                     }
                     prepared.heat.apart.set(true);
                     prepared.heat.misses.set(prepared.heat.misses.get() + 1);
@@ -2349,9 +3049,8 @@ pub struct GlobalLayout;
 
 impl GlobalLayout {
     pub const SIZE: usize = ic::GlobalIc::SIZE;
-    pub const SCOPE: usize = ic::GlobalIc::SCOPE;
-    pub const GLOBAL: usize = ic::GlobalIc::GLOBAL;
-    pub const GENERATION: usize = ic::GlobalIc::GENERATION;
+    pub const NOW: usize = ic::GlobalIc::NOW;
+    pub const REALM: usize = ic::GlobalIc::REALM;
     pub const PLACE: usize = ic::GlobalIc::PLACE;
     pub const WRITABLE: usize = ic::GlobalIc::WRITABLE;
 }
@@ -2364,6 +3063,8 @@ impl CacheLayout {
         ic::Ic::given(above, slot, gives)
     }
 
+    /// The most prototypes that a cache knows.
+    pub const DEPTH: usize = ic::DEPTH;
     pub const PROPERTY: usize = size_of::<ic::Ic>();
     /// Where the shapes of the prototypes are: the address of the memory with them, and where in that.
     pub const PROPERTY_FAR: usize = ic::Ic::FAR_OFFSET;
@@ -2388,8 +3089,8 @@ impl CacheLayout {
     }
 
     /// What is there after a store added a property: see [`Hint::Adds`].
-    pub const fn place_of_new(slot: u32, depth: u8) -> u64 {
-        ic::Ic::place_of_new(slot, depth)
+    pub const fn place_of_new(slot: u32, depth: u8, over: bool) -> u64 {
+        ic::Ic::place_of_new(slot, depth, over)
     }
 
     /// The same if an accessor was found: then the cache has no shape there.

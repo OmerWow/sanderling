@@ -168,7 +168,7 @@ impl Ready {
             st.side.extend_from_slice(args);
         }
         // The result goes to a register as well if the frame is not closed by the machine code.
-        st.frames.push(Frame { func: target.func, loaded: target.loaded, pc: 1, insn: 0, base: 0, top: target.registers, ret: 0, side, argc: args.len(), construct: false });
+        st.frames.push(Frame { func: target.func, loaded: target.loaded, pc: Frame::ENTERED[0], insn: Frame::ENTERED[1], base: 0, registers: target.registers, ret: 0, side, argc: args.len(), note: if target.keeps_args { Frame::SLOW } else { Frame::PLAIN }, construct: false });
         st.outer = level;
         ready.budget = Some(Self::budget(a));
         let around = exe.owed.take();
@@ -184,7 +184,7 @@ impl Ready {
             let running = Running { state: NonNull::from(&*st).cast(), owner: a.mc.owner(), outer: Some(outer) };
             exe.active.0.set(Some(NonNull::from(&running)));
             // SAFETY: it is the function's machine code, whose data that is, and its frame is the last one.
-            let returned = unsafe { ctx.launch_called(target.launcher, target.prepared, target.enter, here, left) };
+            let returned = unsafe { ctx.launch_called(target.launcher, target.prepared, (target.enter, Machine::called(argc, target.params)), here, left) };
             // SAFETY: the caller's.
             let returned = returned.or_else(|| unsafe { Self::go_on(exe, a, cb, target.launcher) });
             exe.active.0.set(Some(outer));
@@ -247,7 +247,6 @@ impl MachineCtx {
         self.types = a.context.type_names.as_ptr().cast();
         self.text = (&raw const a.context.string_proto).cast();
         self.scope = (&raw const a.context.script_scope).cast();
-        self.global = (&raw const a.context.global).cast();
         self.callees = exe.callees.of(generation);
         self.a = core::ptr::from_mut(a).cast();
         self.st = core::ptr::from_mut(st).cast();
@@ -259,7 +258,7 @@ impl MachineCtx {
     /// # Safety
     /// That `enter` is the function's, with its data `prepared`. The scope that [`Self::of_call`] was given is the one of the result.
     #[inline]
-    unsafe fn launch_called<'scope>(&mut self, launcher: &Launcher, prepared: *const ExecutionData, enter: Enter, here: usize, left: usize) -> Option<Value<'scope>> {
+    unsafe fn launch_called<'scope>(&mut self, launcher: &Launcher, prepared: *const ExecutionData, (enter, number): (Enter, u32), here: usize, left: usize) -> Option<Value<'scope>> {
         // SAFETY: the caller's. All that the context refers to lives until this returns and is used by nothing else meanwhile.
         unsafe {
             let st = &mut *self.st.cast::<State<'scope>>();
@@ -276,7 +275,7 @@ impl MachineCtx {
             self.regs = regs.cast_const().cast();
             self.limit = regs.cast_const().add(limit).cast();
             self.top = regs.add(st.regs.len()).cast();
-            (launcher.launch)(self, regs.cast(), Machine::CALLED, prepared, enter);
+            (launcher.launch)(self, regs.cast(), number, prepared, enter);
             (self.frame.cast_const() == bottom.cast_const().wrapping_sub(1)).then(|| Value::from_bits(self.came))
         }
     }
@@ -292,7 +291,7 @@ impl MachineCtx {
                 self.launch(exe, a, launcher, next);
             }
             let st = &mut *self.st.cast::<State<'scope>>();
-            let top = st.frames.last().map_or(0, |f| f.top);
+            let top = st.frames.last().map_or(0, Frame::top);
             st.regs.resize(top, Value::Undefined);
             let left = match self.left.take().unwrap_or(Ok(Flow::Next)) {
                 Ok(Flow::Next) => Ok(Flow::Turn),

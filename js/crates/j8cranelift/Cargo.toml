@@ -13,6 +13,7 @@ j8framework.workspace = true
 cranelift-codegen = { version = "0.139", default-features = false, features = ["std", "host-arch"] }
 cranelift-frontend = { version = "0.139", default-features = false, features = ["std"] }
 cranelift-native = { version = "0.139", default-features = false }
+rustc-hash = { workspace = true, features = ["std"] }
 region.workspace = true
 clear-cache.workspace = true
 sha2 = "0.10"

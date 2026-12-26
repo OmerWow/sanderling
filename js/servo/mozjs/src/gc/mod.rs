@@ -4,6 +4,7 @@ pub use crate::gc::root::*;
 pub use crate::gc::trace::*;
 pub use crate::sys::jsgc::{GCMethods, Initialize, RootKind, Rootable, StackGCVector, ValueArray};
 pub use crate::sys::trace::Traceable;
+pub use paragc::report_collections;
 
 mod collections;
 mod custom;

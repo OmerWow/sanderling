@@ -58,6 +58,12 @@ struct Message {
     is_first: bool,
 }
 
+/// Something that the agent should hear of. What the page has written of it is kept apart.
+pub struct Note {
+    pub text: String,
+    pub page_text: Option<String>,
+}
+
 pub struct Pages {
     this: Weak<Self>,
     servo: Servo,
@@ -77,7 +83,7 @@ pub struct Pages {
     pub next_element: Cell<u64>,
 
     /// What the agent should hear of with the next answer.
-    pub notes: RefCell<Vec<String>>,
+    pub notes: RefCell<Vec<Note>>,
     /// What to answer when a page asks something. None is to cancel.
     pub dialog_answer: RefCell<Option<String>>,
     /// What the agent last did on the active page.
@@ -246,7 +252,16 @@ impl Pages {
         self.page().is_some_and(|page| page.id() == webview.id())
     }
 
-    pub fn note(&self, note: String) {
+    fn note(&self, text: String) {
+        self.add_note(Note { text, page_text: None });
+    }
+
+    /// Notes something with words of the page in it.
+    fn quote(&self, text: String, page_text: String) {
+        self.add_note(Note { text, page_text: Some(page_text) });
+    }
+
+    fn add_note(&self, note: Note) {
         let mut notes = self.notes.borrow_mut();
         if notes.len() < MOST_NOTES {
             notes.push(note);
@@ -428,10 +443,10 @@ impl WebViewDelegate for Pages {
 
     fn request_navigation(&self, _: WebView, request: NavigationRequest) {
         if requests::is_forbidden(&request.url) {
-            self.note(format!(
-                "The page wanted to go to {}, which agents may not open.",
-                request.url
-            ));
+            self.quote(
+                "The page wanted to go to an address that agents may not open:".into(),
+                request.url.to_string(),
+            );
             request.deny();
         } else {
             request.allow();
@@ -446,8 +461,10 @@ impl WebViewDelegate for Pages {
         if !self.is_active(&parent)
             || !(self.gate.borrow_mut()).opens(url, request.has_activation)
         {
-            let to = url.map_or(String::new(), |url| format!(" to {url}"));
-            self.note(format!("A pop-up{to} was blocked."));
+            match url {
+                Some(url) => self.quote("A pop-up was blocked. It was for:".into(), url.to_string()),
+                None => self.note("A pop-up was blocked.".into()),
+            }
             return;
         }
         self.add(
@@ -486,30 +503,29 @@ impl Pages {
         match (dialog, answer) {
             (SimpleDialog::Alert(dialog), _) => {
                 dialog.confirm();
-                self.note(format!("The page showed a message: {message:?}"));
+                self.quote("The page showed a message:".into(), message);
             }
             (SimpleDialog::Confirm(dialog), None) => {
                 dialog.dismiss();
-                self.note(format!(
-                    "The page asked: {message:?} It was cancelled. {HOW}"
-                ));
+                self.quote(format!("The page asked something, which was cancelled. {HOW} It asked:"), message);
             }
             (SimpleDialog::Confirm(dialog), Some(_)) => {
                 dialog.confirm();
-                self.note(format!("The page asked: {message:?} It was accepted."));
+                self.quote("The page asked something, which was accepted:".into(), message);
             }
             (SimpleDialog::Prompt(dialog), None) => {
                 dialog.dismiss();
-                self.note(format!(
-                    "The page asked for a text: {message:?} It was cancelled. {HOW} Any other value of `dialog` is the text."
-                ));
+                self.quote(
+                    format!("The page asked for a text, which was cancelled. {HOW} Any other value of `dialog` is the text. It asked:"),
+                    message,
+                );
             }
             (SimpleDialog::Prompt(mut dialog), Some(answer)) => {
                 if answer != "accept" {
                     dialog.set_current_value(&answer);
                 }
                 dialog.confirm();
-                self.note(format!("The page asked for a text: {message:?} It got one."));
+                self.quote("The page asked for a text, and got one:".into(), message);
             }
         }
     }

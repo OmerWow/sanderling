@@ -4,6 +4,7 @@ use j8bytecode::{Insn, Op};
 use j8framework::{JsObject, Scope, Value, ValueKind};
 
 use crate::ic::Ic;
+use crate::lookups::Name;
 use crate::machine::{Gives, Hint};
 use crate::{Executor, Loaded};
 
@@ -85,12 +86,35 @@ impl Executor<'_> {
                     None => {
                         let pc = usize::from(pc);
                         let name = prepared.property_name(self, pc, Self::name_at(loaded, usize::from(loaded.bytecode().insns.get(pc)?.b())));
-                        self.lookups.find(a, ic, of, name)?.value()?
+                        match self.lookups.find(a, ic, of, name) {
+                            Some(found) => found.value()?,
+                            // Machine code of the getter may find it without a word to the tables.
+                            None => Self::own_value(of, Self::name_at(loaded, usize::from(loaded.bytecode().insns.get(pc)?.b())))?,
+                        }
                     }
                 }
             }
         };
         (!matches!(value.kind(), ValueKind::Uninit)).then_some(value)
+    }
+
+    /// The value that `o`, an ordinary object with a shape, has itself for `name`.
+    fn own_value<'scope>(o: JsObject<'scope>, name: &str) -> Option<Value<'scope>> {
+        let d = o.get();
+        if !d.is_plain() || d.props().is_dict() {
+            return None;
+        }
+        d.props().read_data(d.props().position(name)?)
+    }
+
+    /// Has machine code read what `getter`, an accessor `text` above `this` that [`Self::given`] is good for, returns by itself, if that is a property of
+    /// `this`.
+    pub(crate) fn share_given(&self, getter: JsObject<'_>, this: JsObject<'_>, name: Name, text: &str) {
+        let Some(closure) = getter.closure() else { return };
+        let loaded: &Loaded = self.code(&closure);
+        let Some(Some(Given { from: From::This, property: Some(pc) })) = loaded.prepared.get().and_then(|prepared| prepared.given.get().copied()) else { return };
+        let Some(w) = loaded.bytecode().insns.get(usize::from(pc)) else { return };
+        self.lookups.share_given(this, name, text, getter, Self::name_at(loaded, usize::from(w.b())));
     }
 
     /// `ic` found `getter` for `this`, which only gives something: from now on machine code does that itself, or asks for it before it calls.

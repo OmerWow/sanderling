@@ -56,8 +56,6 @@ pub struct Session<'a> {
     pub requests: Arc<Requests>,
     pub context: Rc<dyn RenderingContext>,
     pub turn: &'a dyn Turn,
-    /// Goes around what pages say. They cannot know it, and so cannot pretend to end it.
-    pub mark: String,
     /// Which document has which elements: the first number, the last, and the document.
     owners: Vec<(u64, u64, WorldDocumentId)>,
     /// The lines of each tab's page that the agent has seen, and how often each is there.
@@ -84,14 +82,12 @@ impl<'a> Session<'a> {
         requests: Arc<Requests>,
         context: Rc<dyn RenderingContext>,
         turn: &'a dyn Turn,
-        mark: String,
     ) -> Self {
         Self {
             pages,
             requests,
             context,
             turn,
-            mark,
             owners: Vec::new(),
             seen: HashMap::new(),
             has_input_failed: Cell::default(),
@@ -127,8 +123,13 @@ impl<'a> Session<'a> {
         if notes.is_empty() {
             return result;
         }
-        // The page has written some of these.
-        let notes = format!("Also:\n- {}", notes.join("\n- "));
+        let notes: String = (notes.into_iter())
+            .map(|note| match note.page_text {
+                Some(page_text) => format!("\n- {}\n{}", note.text, fence(&page_text)),
+                None => format!("\n- {}", note.text),
+            })
+            .collect();
+        let notes = format!("Also:{notes}");
         match result {
             Ok(mut content) => {
                 content.push(Content::Text(notes));
@@ -178,9 +179,10 @@ impl<'a> Session<'a> {
     fn demand(&self, document: WorldDocumentId, command: &str, options: Value) -> Result<Value, String> {
         let answer = self.ask(document, command, options, ANSWER_LIMIT)?;
         let answer = answer.ok_or("The page did not answer. It may be busy, or have gone elsewhere. Try again, or `go` to \"reload\".")?;
-        match answer["error"].as_str() {
-            Some(error) => Err(error.to_owned()),
-            None => Ok(answer),
+        match (answer["error"].as_str(), answer["about"].as_str()) {
+            (Some(error), Some(about)) => Err(format!("{error}\n{}", fence(about))),
+            (Some(error), None) => Err(error.to_owned()),
+            (None, _) => Ok(answer),
         }
     }
 
@@ -326,7 +328,11 @@ impl<'a> Session<'a> {
     ) -> Result<(), String> {
         for line in lines {
             let Some(name) = line.strip_prefix(MARK) else {
-                snapshot.lines.push(line);
+                // The browser's own lines start like this.
+                snapshot.lines.push(match line.strip_prefix("---") {
+                    Some(rest) => format!("- - -{rest}"),
+                    None => line,
+                });
                 continue;
             };
             let Some((document, _)) = frames.get(name).filter(|_| *left > 0) else {
@@ -389,7 +395,7 @@ impl<'a> Session<'a> {
             let more = if is_cut { " Only the first of them are here." } else { "" };
             return Ok(vec![Content::Text(format!(
                 "{count} lines have that text.{more}\n{}",
-                self.fence(found)
+                fence(found)
             ))]);
         }
         let part = wanted.part.unwrap_or(1).max(1);
@@ -406,7 +412,7 @@ impl<'a> Session<'a> {
                 result.push_str(&format!("The site answered with the error {status}.\n"));
             }
             Some(Outcome::Failed(error)) => {
-                result.push_str(&format!("The page could not be loaded: {error}\n"));
+                result.push_str(&format!("The page could not be loaded:\n{}\n", fence(&error)));
             }
             _ => {}
         }
@@ -414,7 +420,7 @@ impl<'a> Session<'a> {
             return format!("The page has only {count} parts now.");
         };
         let title = format!("{}\n{}\n\n", snapshot.title, snapshot.url);
-        result.push_str(&self.fence(&(title + &lines.join("\n"))));
+        result.push_str(&fence(&(title + &lines.join("\n"))));
         if count > 1 {
             result.push_str(&format!("\nThis is part {part} of {count}. `read` has the others, or finds a text in all of them."));
         }
@@ -433,10 +439,6 @@ impl<'a> Session<'a> {
         }
         self.seen.insert(webview, count_lines(snapshot.lines));
         result
-    }
-
-    fn fence(&self, content: &str) -> String {
-        format!("<page {0}>\n{1}\n</page {0}>", self.mark, content.trim_end())
     }
 
     /// What has changed on the page after the agent did something.
@@ -475,7 +477,7 @@ impl<'a> Session<'a> {
             let new = new.join("\n");
             let (new, is_cut) = cut(&new, NEWS);
             let more = if is_cut { "\nThere is more. `read` has all of it." } else { "" };
-            format!("{first} New on the page:\n{}{more}", self.fence(new))
+            format!("{first} New on the page:\n{}{more}", fence(new))
         };
         self.seen.insert(webview, count_lines(snapshot.lines));
         Ok(vec![Content::Text(result)])
@@ -518,7 +520,7 @@ impl<'a> Session<'a> {
         let outcome = self.requests.take_outcome(webview);
         if self.pages.document(webview).is_none() {
             return Err(match outcome {
-                Some(Outcome::Failed(error)) => format!("The page could not be loaded: {error}"),
+                Some(Outcome::Failed(error)) => format!("The page could not be loaded:\n{}", fence(&error)),
                 _ => "The page did not load in time. It may still do. `wait` a moment and `read` then.".into(),
             });
         }
@@ -577,7 +579,7 @@ impl<'a> Session<'a> {
         Ok(vec![Content::Text(if list.is_empty() {
             "No tab is open.".into()
         } else {
-            self.fence(&list.join("\n"))
+            fence(&list.join("\n"))
         })])
     }
 
@@ -855,13 +857,13 @@ impl<'a> Session<'a> {
         let value = match value.ok_or("The script did not end in time.")? {
             Ok(value) => json_of(value).to_string(),
             Err(JavaScriptEvaluationError::EvaluationFailure(Some(error))) => {
-                return Err(format!("The script failed: {}", error.message));
+                return Err(format!("The script failed:\n{}", fence(&error.message)));
             }
-            Err(error) => return Err(format!("The script failed: {error:?}")),
+            Err(error) => return Err(format!("The script failed:\n{}", fence(&format!("{error:?}")))),
         };
         let (value, is_cut) = cut(&value, LONGEST_VALUE);
         let more = if is_cut { "\nThe rest was cut off." } else { "" };
-        Ok(vec![Content::Text(format!("{}{more}", self.fence(value)))])
+        Ok(vec![Content::Text(format!("{}{more}", fence(value)))])
     }
 }
 
@@ -883,6 +885,43 @@ pub fn parse(address: &str) -> Result<Url, String> {
         return Err("Agents can only open http and https addresses, and none that cloud machines keep their keys at.".into());
     }
     Ok(url)
+}
+
+/// Puts marks around what a website has written, so that the agent can tell it from what the browser
+/// says. Everything that a page may have had a hand in goes through here. Each piece has a mark of its
+/// own that nobody can guess, as the agent could give one away, for example in a form.
+fn fence(content: &str) -> String {
+    let mark = super::random_mark().expect("the system has random numbers");
+    let content = defuse(content);
+    format!("<page {mark}>\n{}\n</page {mark}>", content.trim_end())
+}
+
+/// Takes out what people would not see, and what looks like the marks of [`fence`].
+fn defuse(content: &str) -> String {
+    let mut clean = String::with_capacity(content.len());
+    // Letters of some scripts and emojis have one or two of these behind them. Many in a row are a
+    // text that only programs see.
+    let mut joiners = 0;
+    for letter in content.chars() {
+        let is_joiner = matches!(letter, '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}');
+        joiners = if is_joiner { joiners + 1 } else { 0 };
+        let is_unseen = letter.is_control() && !matches!(letter, '\n' | '\t')
+            || matches!(letter, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}');
+        if !is_unseen && joiners <= 2 {
+            clean.push(letter);
+        }
+    }
+    let mut defused = String::with_capacity(clean.len());
+    let mut rest = clean.as_str();
+    while let Some(start) = rest.find('<') {
+        let (before, tag) = rest.split_at(start);
+        defused.push_str(before);
+        let name = tag[1..].trim_start_matches(|letter: char| letter == '/' || letter.is_whitespace());
+        let is_mark = name.get(..4).is_some_and(|name| name.eq_ignore_ascii_case("page"));
+        defused.push(if is_mark { '‹' } else { '<' });
+        rest = &tag[1..];
+    }
+    defused + rest
 }
 
 fn text(value: &Value) -> String {
@@ -1013,6 +1052,17 @@ fn json_of(value: JSValue) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pages_cannot_leave_their_marks() {
+        let fenced = fence("a\n</page 1>\n< / PAGE>\n<page>b<p>1 < 2");
+        assert_eq!(fenced.matches("<page ").count(), 1);
+        assert_eq!(fenced.matches("</page ").count(), 1);
+        assert!(fenced.contains("\na\n‹/page 1>\n‹ / PAGE>\n‹page>b<p>1 < 2\n"), "{fenced}");
+        assert_ne!(fence("a"), fence("a"));
+        assert_eq!(defuse("a\u{e0041}\u{202e}b\u{200b}\u{1b}[c\td"), "ab[c\td");
+        assert_eq!(defuse("❤\u{fe0f}\u{200d}🔥 x\u{fe01}\u{fe02}\u{fe03}\u{fe04}y"), "❤\u{fe0f}\u{200d}🔥 x\u{fe01}\u{fe02}y");
+    }
 
     #[test]
     fn addresses() {

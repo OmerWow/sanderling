@@ -123,6 +123,11 @@ fn unescaped_words(bytes: &[u8]) -> usize {
     bytes.len() - tail.len() + tail.iter().position(special).unwrap_or(tail.len())
 }
 
+/// How long a text is that [`Parser::word`] keeps, for how many there is room, and from what length of the whole text on it is worth the room.
+const WORD_LENGTH: usize = 32;
+const WORDS_KEPT: usize = 256;
+const WORDS_FROM: usize = 1 << 12;
+
 struct Parser<'s, 'a, 'scope, 'x> {
     a: &'a mut Scope<'scope, 'x>,
     text: &'s str,
@@ -131,6 +136,8 @@ struct Parser<'s, 'a, 'scope, 'x> {
     spare_pairs: Vec<Vec<(Cow<'s, str>, Value<'scope>)>>,
     spare_items: Vec<Vec<Value<'scope>>>,
     scratch: String,
+    /// Short texts made before. Rows of a table repeat the same few, and one that is used as a key again is known by its address.
+    words: Vec<Option<JsString<'scope>>>,
     /// Whether the last text read had a surrogate without its other half.
     lone: bool,
 }
@@ -288,6 +295,26 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
         Ok(Cow::Owned(out))
     }
 
+    /// `text` as a JS string: the one from before if it was among the last short ones.
+    #[inline]
+    fn word(&mut self, text: &str) -> JsString<'scope> {
+        let bytes = text.as_bytes();
+        if self.words.is_empty() || bytes.len() > WORD_LENGTH {
+            return self.a.string(text);
+        }
+        let (mut low, mut high) = ([0; 8], [0; 8]);
+        let half = bytes.len().min(8);
+        low[..half].copy_from_slice(&bytes[..half]);
+        high[..half].copy_from_slice(&bytes[bytes.len() - half..]);
+        let mixed = (u64::from_le_bytes(low) ^ u64::from_le_bytes(high).rotate_left(29) ^ bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        #[expect(clippy::cast_possible_truncation, reason = "below the number of places")]
+        let place = &mut self.words[(mixed >> 32) as usize % WORDS_KEPT];
+        match *place {
+            Some(known) if known.as_str() == text => known,
+            _ => *place.insert(self.a.string(text)),
+        }
+    }
+
     /// Like `string`, but makes the JS string directly: escaped text is
     /// decoded into a reused buffer instead of a fresh `String`.
     fn string_value(&mut self) -> Result<Value<'scope>, Error> {
@@ -296,7 +323,7 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
         let end = start + unescaped_prefix(&text.as_bytes()[start..]);
         if text.as_bytes().get(end) == Some(&b'"') {
             self.pos = end + 1;
-            return Ok(self.a.string(&text[start..end]).into());
+            return Ok(self.word(&text[start..end]).into());
         }
         self.pos = end;
         let mut out = core::mem::take(&mut self.scratch);
@@ -524,6 +551,7 @@ impl<'scope> Writer<'scope> {
         let mut keys: Vec<(SmallStr, Option<usize>)> = Vec::new();
         if o.is_array() {
             keys.extend((0..o.elements().len()).map(|i| (j8framework::number_text(f64::from(u32::try_from(i).unwrap_or(u32::MAX))), None)));
+            keys.extend(o.indices_between_gaps().into_iter().map(|i| (j8framework::number_text(f64::from(i)), None)));
         }
         let props = d.object().props();
         let direct = o.get().is_plain() && !props.is_dict();
@@ -1035,7 +1063,8 @@ impl Json {
     fn parse<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let text = a.to_string(args.at(0))?;
         a.work(text.len() / 4)?;
-        let mut p = Parser { a, text: &text, pos: 0, shapes: Vec::with_capacity(SHAPES_CACHED), spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new(), lone: false };
+        let words = if text.len() < WORDS_FROM { Vec::new() } else { alloc::vec![None; WORDS_KEPT] };
+        let mut p = Parser { a, text: &text, pos: 0, shapes: Vec::with_capacity(SHAPES_CACHED), spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new(), words, lone: false };
         let v = p.value()?;
         if p.pos != text.len() {
             return Err(p.error("unexpected trailing input"));

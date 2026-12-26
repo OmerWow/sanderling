@@ -109,7 +109,8 @@ impl From<ShapeRef<'_>> for ShapeKey {
 
 paragc::brand!(pub ShapeBrand = for<'heap, 'scope> Shape<'scope>);
 
-type Transition<'scope> = (SmallStr, Attrs, Weak<'scope, ShapeBrand>);
+/// With the shape that it leads to, if that is still there, and the key of it.
+type Transition<'scope> = (SmallStr, Attrs, Weak<'scope, ShapeBrand>, ShapeKey);
 
 /// Where to look for a transition. Objects that start empty can go on with thousands of keys.
 fn transition_hash(key: &str, attrs: Attrs) -> u64 {
@@ -170,6 +171,57 @@ pub struct Shape<'scope> {
     root: usize,
 }
 
+std::thread_local! {
+    /// The numbers of names, and whether an instruction that writes asked for them.
+    static MARKS: core::cell::RefCell<hashbrown::HashMap<SmallStr, (u16, bool)>> = core::cell::RefCell::new(hashbrown::HashMap::new());
+}
+
+/// What a shape says of each of its properties for machine code to look at: the number of its name, if that is known to be always a value that may be replaced,
+/// all objects with the shape are plain ones, and what is not in the object itself is in one piece; else 0. Objects of many shapes often have a property at the
+/// same place, as when their classes have a base class that makes it. The numbers stay the same for the thread, which is where the shapes stay too.
+pub struct ShapeMarks;
+
+impl ShapeMarks {
+    /// Where in a shape is how many properties it has, in 32 bits, and where the mark of the first one is, if it has one. Each has 16.
+    pub const LEN: usize = core::mem::offset_of!(Shape<'static>, len);
+    pub const FIRST: usize = core::mem::size_of::<Shape<'static>>();
+    pub const SIZE: usize = core::mem::size_of::<u16>();
+    /// For so many properties there is always a mark, which is 0 where a shape has fewer: nobody need ask then how many it has.
+    pub const ALWAYS: usize = 24;
+
+    /// Whether property `slot` of `shape` is always a value that may be replaced: never an accessor or one that is made only when somebody asks for it.
+    pub fn always_data(shape: &Shape<'_>, slot: usize) -> bool {
+        shape.attrs(slot).writable() && !crate::Lazy::possible(shape.key(slot))
+    }
+
+    /// The number of the name `text`, and whether it is asked for the first time, by an instruction that `writes` or by any. None if there are too many, or
+    /// shapes are for several threads.
+    pub(crate) fn number(text: &str, writes: bool) -> Option<(u16, bool)> {
+        if cfg!(feature = "crossheap") {
+            return None;
+        }
+        MARKS.with_borrow_mut(|all| {
+            let next = u16::try_from(all.len() + 1).ok();
+            if let Some((mark, written)) = all.get_mut(text) {
+                let first = writes && !core::mem::replace(written, *written || writes);
+                return Some((*mark, first));
+            }
+            all.insert(SmallStr::from(text), (next?, writes));
+            Some((next?, true))
+        })
+    }
+
+    /// Marks property `slot` of `shape`, if its name has a number and it is what that is to say.
+    pub(crate) fn note(shape: &Shape<'_>, slot: usize) {
+        if slot >= shape.len() || shape.marks()[slot].get() != 0 || shape.len() > INLINE + Store::WIDE || !shape.is_of_plain() || !Self::always_data(shape, slot) {
+            return;
+        }
+        if let Some((mark, _)) = MARKS.with_borrow(|all| all.get(shape.key(slot)).copied()) {
+            shape.marks()[slot].set(mark);
+        }
+    }
+}
+
 /// Where the first property of an object starts from: all objects of a shape are plain ones with the same prototype, or none is a plain one.
 pub enum Root<'scope> {
     /// The shape that the prototype has for that.
@@ -214,19 +266,38 @@ impl<'scope> Shape<'scope> {
         (&raw const *self).wrapping_add(1).cast()
     }
 
-    fn ends(&self) -> &[u32] {
+    /// How many bytes at the start of the tail the marks of `len` keys take, so that the ends come at a boundary of theirs.
+    const fn marked(len: usize) -> usize {
+        let len = if len < ShapeMarks::ALWAYS { ShapeMarks::ALWAYS } else { len };
+        (ShapeMarks::SIZE * len).next_multiple_of(KEY_END)
+    }
+
+    /// See [`ShapeMarks`].
+    fn marks(&self) -> &[IsoCell<u16>] {
         #[expect(clippy::cast_ptr_alignment, reason = "the tail starts at an 8-byte boundary")]
         unsafe {
-            core::slice::from_raw_parts(self.tail().cast::<u32>(), self.len as usize)
+            core::slice::from_raw_parts(self.tail().cast(), self.len as usize)
+        }
+    }
+
+    /// What of the tail comes after the marks: `len` ends, `len` attributes and `bytes` of text.
+    fn table(&self) -> *const u8 {
+        self.tail().wrapping_add(Self::marked(self.len as usize))
+    }
+
+    fn ends(&self) -> &[u32] {
+        #[expect(clippy::cast_ptr_alignment, reason = "the marks end at a 4-byte boundary")]
+        unsafe {
+            core::slice::from_raw_parts(self.table().cast::<u32>(), self.len as usize)
         }
     }
 
     fn attr_bytes(&self) -> &[u8] {
-        unsafe { core::slice::from_raw_parts(self.tail().add(KEY_END * self.len as usize), self.len as usize) }
+        unsafe { core::slice::from_raw_parts(self.table().add(KEY_END * self.len as usize), self.len as usize) }
     }
 
     fn text(&self) -> &[u8] {
-        unsafe { core::slice::from_raw_parts(self.tail().add((KEY_END + 1) * self.len as usize), self.bytes as usize) }
+        unsafe { core::slice::from_raw_parts(self.table().add((KEY_END + 1) * self.len as usize), self.bytes as usize) }
     }
 
     /// What [`Shape::root`] is for objects without a prototype. No shape is there.
@@ -256,11 +327,13 @@ impl<'scope> Shape<'scope> {
         let n = |x: usize| u32::try_from(x).expect("a shape is smaller than 4 GiB");
         let (len, bytes) = (self.len(), self.bytes as usize);
         let end = n(bytes + key.len());
+        // With one more, the store may be in more than one piece.
+        let marks: &[IsoCell<u16>] = if len < INLINE + Store::WIDE { self.marks() } else { &[] };
         let digit_keys = self.digit_keys | u32::from(key.as_bytes().first().is_some_and(u8::is_ascii_digit));
         let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: n(len + 1), bytes: end, searches: IsoCell::new(0), digit_keys, root: self.root() };
-        // SAFETY: the tail is `len` ends, `len` attributes and `bytes` of text, see `ends`.
-        let ends = unsafe { core::slice::from_raw_parts(self.tail(), KEY_END * len) };
-        Self::alloc(mc, s, |t| {
+        // SAFETY: see `table`.
+        let ends = unsafe { core::slice::from_raw_parts(self.table(), KEY_END * len) };
+        Self::alloc_marked(mc, s, marks, |t| {
             let mut at = 0;
             for part in [ends, &end.to_ne_bytes(), self.attr_bytes(), &[attrs.0], self.text(), key.as_bytes()] {
                 t[at..at + part.len()].write_copy_of_slice(part);
@@ -278,8 +351,8 @@ impl<'scope> Shape<'scope> {
     fn alone(&self, mc: &Mutation<'scope>, other: Option<(usize, Attrs)>) -> ShapeRef<'scope> {
         let len = self.len();
         let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: self.len, bytes: self.bytes, searches: IsoCell::new(self.searches.get()), digit_keys: self.digit_keys, root: 0 };
-        // SAFETY: the tail is `len` ends, `len` attributes and `bytes` of text, see `ends`.
-        let tail = unsafe { core::slice::from_raw_parts(self.tail(), (KEY_END + 1) * len + self.bytes as usize) };
+        // SAFETY: see `table`.
+        let tail = unsafe { core::slice::from_raw_parts(self.table(), (KEY_END + 1) * len + self.bytes as usize) };
         let new = Self::alloc(mc, s, |t| {
             t.write_copy_of_slice(tail);
             if let Some((i, attrs)) = other {
@@ -294,8 +367,21 @@ impl<'scope> Shape<'scope> {
 
     /// Allocates `s` with the key table `fill` writes.
     fn alloc(mc: &Mutation<'scope>, s: Self, fill: impl FnOnce(&mut [core::mem::MaybeUninit<u8>])) -> ShapeRef<'scope> {
+        Self::alloc_marked(mc, s, &[], fill)
+    }
+
+    /// As [`Self::alloc`]; the first keys have `marks`.
+    fn alloc_marked(mc: &Mutation<'scope>, s: Self, marks: &[IsoCell<u16>], fill: impl FnOnce(&mut [core::mem::MaybeUninit<u8>])) -> ShapeRef<'scope> {
         let len = s.len();
-        let tail = (KEY_END + 1) * len + s.bytes as usize;
+        let tail = Self::marked(len) + (KEY_END + 1) * len + s.bytes as usize;
+        let fill = |t: &mut [core::mem::MaybeUninit<u8>]| {
+            let (all, rest) = t.split_at_mut(Self::marked(len));
+            all.fill(core::mem::MaybeUninit::new(0));
+            for (to, mark) in all.chunks_exact_mut(ShapeMarks::SIZE).zip(marks) {
+                to.write_copy_of_slice(&mark.get().to_ne_bytes());
+            }
+            fill(rest);
+        };
         #[cfg(all(target_os = "linux", feature = "crossheap"))]
         let h = mc.gc_scope().alloc_shared_handle_tail(s, tail, fill);
         #[cfg(not(all(target_os = "linux", feature = "crossheap")))]
@@ -426,6 +512,30 @@ impl<'scope> Shape<'scope> {
         self.next(mc, key, attrs, || self.extend(mc, key, attrs))
     }
 
+    /// The shapes that an object has had before it has this one, if each of its first properties was added to the one before. As long as these are kept,
+    /// objects that are made in the same way have this shape too: else the first of them would go with the last object that is being made, and all that
+    /// come after it would be others.
+    pub fn before(&self) -> impl Iterator<Item = ShapeKey> {
+        /// Those with more take too much memory, as each has all names.
+        const MOST: usize = 32;
+        let root = (self.root > Self::NOBODY && self.len() <= MOST).then(|| {
+            // SAFETY: this shape keeps that one.
+            unsafe { ShapeKey::from_id(self.root) }
+        });
+        core::iter::successors(root, |at| {
+            // SAFETY: this shape keeps the first, and nothing is collected meanwhile.
+            let at = unsafe { at.shape() };
+            // The last one leads to this.
+            if at.len() + 1 >= self.len() {
+                return None;
+            }
+            let (key, attrs) = (self.key(at.len()), self.attrs(at.len()));
+            let ts = at.side()?.transitions.borrow();
+            let next = ts.find(transition_hash(key, attrs), |(k, a, ..)| *a == attrs && **k == *key)?;
+            (!next.2.is_cleared()).then_some(next.3)
+        })
+    }
+
     /// The root for objects that have the prototype that this is the root for, and are no plain ones.
     pub(crate) fn unplain(&self, mc: &Mutation<'scope>) -> ShapeRef<'scope> {
         self.next(mc, "", Self::UNPLAIN, || Self::empty(mc))
@@ -437,7 +547,7 @@ impl<'scope> Shape<'scope> {
     fn next(&self, mc: &Mutation<'scope>, key: &str, attrs: Attrs, make: impl FnOnce() -> ShapeRef<'scope>) -> ShapeRef<'scope> {
         let mut ts = self.side_or_new(mc).transitions.borrow_mut();
         let hash = transition_hash(key, attrs);
-        if let Ok(found) = ts.find_entry(hash, |(k, a, _)| *a == attrs && **k == *key) {
+        if let Ok(found) = ts.find_entry(hash, |(k, a, ..)| *a == attrs && **k == *key) {
             if let Some(child) = mc.upgrade(&found.get().2) {
                 return child.get().handle(mc);
             }
@@ -445,13 +555,13 @@ impl<'scope> Shape<'scope> {
         }
         // Only grow when every slot is live. Churn can then reuse the existing capacity.
         if ts.len() == ts.capacity() {
-            ts.retain(|(_, _, weak)| !weak.is_cleared());
+            ts.retain(|(_, _, weak, _)| !weak.is_cleared());
             // Those that went leave marks, which would count as taken.
-            ts.shrink_to_fit(|(k, a, _)| transition_hash(k, *a));
+            ts.shrink_to_fit(|(k, a, ..)| transition_hash(k, *a));
         }
         let child = make();
-        let next = (SmallStr::from(key), attrs, mc.weak::<ShapeBrand>(child.get()));
-        ts.insert_unique(hash, next, |(k, a, _)| transition_hash(k, *a));
+        let next = (SmallStr::from(key), attrs, mc.weak::<ShapeBrand>(child.get()), ShapeKey::from(child));
+        ts.insert_unique(hash, next, |(k, a, ..)| transition_hash(k, *a));
         child
     }
 }
@@ -519,7 +629,7 @@ impl<'scope> Props<'scope> {
 
     /// With room for `n` properties, but in one piece: machine code takes the store of an object for that if its shape has no more than fit there.
     pub fn with_capacity(mc: &Mutation<'scope>, n: usize) -> Self {
-        let store = (n > INLINE).then(|| Store::reserve(mc, (n - INLINE).min(Store::LEAF)).gc());
+        let store = (n > INLINE).then(|| Store::reserve_wide(mc, (n - INLINE).min(Store::WIDE)).gc());
         Self { store: GcSlot::from(store), ..Self::default() }
     }
 
@@ -529,6 +639,11 @@ impl<'scope> Props<'scope> {
 
     fn store(&self) -> Option<Store<'scope>> {
         self.store.get().map(|g| unsafe { Store::from_gc(g) })
+    }
+
+    /// Where the store is, without a look at it.
+    pub(crate) fn store_address(&self) -> Option<*const u8> {
+        self.store.get().map(|store| ScopeLocal::as_ptr(store).cast())
     }
 
     /// The store, if there is one: None if that is more than one piece.
@@ -757,6 +872,16 @@ impl<'scope> Props<'scope> {
         f(&mut self.dict_cell().expect("just converted").borrow_mut(mc));
     }
 
+    /// The store with room for cell `i`, if it is in one piece and not that of a dictionary, for machine code to put a new property there.
+    pub(crate) fn make_room(&self, mc: &Mutation<'scope>, i: usize) -> Option<*const u8> {
+        if self.is_dict() {
+            return None;
+        }
+        let store = Store::with_room(self.store(), mc, i)?;
+        self.store.set(mc.gc_scope(), Some(store.gc()));
+        self.store_address()
+    }
+
     fn advance(&self, mc: &Mutation<'scope>, from: Option<ShapeRef<'scope>>, to: ShapeRef<'scope>, slot: Slot<'scope>) -> bool {
         let n = to.len() - 1;
         let v = slot.encode(mc);
@@ -840,11 +965,12 @@ impl<'scope> Props<'scope> {
     }
 
     /// The object holds just `props`, under a shape no other object has: what was cached for the old one is not found again.
-    fn reshape(&self, mc: &Mutation<'scope>, props: impl Iterator<Item = (SmallStr, Attrs, Slot<'scope>)>) {
+    /// `root` is the [`Shape::root`] of what else is like it, or 0.
+    fn reshape(&self, mc: &Mutation<'scope>, root: usize, props: impl Iterator<Item = (SmallStr, Attrs, Slot<'scope>)>) {
         let (keys, slots): (Vec<_>, Vec<_>) = props.map(|(k, a, s)| ((k, a), s)).unzip();
-        let to = Shape::rooted(mc, 0, &keys);
+        let to = Shape::rooted(mc, root, &keys);
         self.shape.set(None);
-        let store = (slots.len() > INLINE).then(|| Store::reserve(mc, slots.len() - INLINE).gc());
+        let store = (slots.len() > INLINE).then(|| Store::reserve_wide(mc, slots.len() - INLINE).gc());
         self.store.set(mc.gc_scope(), store);
         for cell in &self.inline {
             cell.set(mc, Value::Undefined);
@@ -870,12 +996,12 @@ impl<'scope> Props<'scope> {
         self.shape.set(Some(to));
     }
 
-    /// Turns a dictionary back into a shape, unless it is a very large one.
-    pub(crate) fn settle(&self, mc: &Mutation<'scope>) {
+    /// Turns a dictionary back into a shape, unless it is a very large one. `root` is as for [`Self::reshape`].
+    pub(crate) fn settle(&self, mc: &Mutation<'scope>, root: usize) {
         if self.is_dict() && self.len() <= MAX_WIDE {
             let all = self.all();
             self.dict.set(mc.gc_scope(), None);
-            self.reshape(mc, all.into_iter());
+            self.reshape(mc, root, all.into_iter());
         }
     }
 
@@ -904,7 +1030,7 @@ impl<'scope> Props<'scope> {
         if self.reshapes(wide) {
             let mut all = self.all();
             all.remove(i);
-            return self.reshape(mc, all.into_iter());
+            return self.reshape(mc, 0, all.into_iter());
         }
         self.with_dict(mc, |d| {
             d.keys.remove(i);
@@ -930,9 +1056,42 @@ impl<'scope> Props<'scope> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Attrs, Shape, ShapeBrand};
+    use super::{Attrs, Shape, ShapeBrand, ShapeKey};
     use crate::{Heap, Mutation};
     use core::num::NonZeroUsize;
+
+    /// The shapes that adding three names gives, one after another.
+    fn path<'scope>(mc: &Mutation<'scope>, root: &Shape<'scope>) -> [usize; 3] {
+        let mut at = root.handle(mc);
+        ["a", "b", "c"].map(|key| {
+            at = at.get().get().child(mc, key, Attrs(0));
+            at.id()
+        })
+    }
+
+    #[test]
+    fn shapes_kept_with_those_before_are_found_again() {
+        Heap::new(NonZeroUsize::MIN, |mut heap| {
+            let (root, kept, ids) = heap.scope(|m| {
+                let mc = unsafe { Mutation::new(crate::rebrand_ref(&*m), 0) };
+                let root = Shape::empty(&mc);
+                let ids = path(&mc, root.get().get());
+                // SAFETY: as above.
+                let last = unsafe { ShapeKey::from_id(ids[2]).handle() };
+                let before: alloc::vec::Vec<_> = last.get().get().before().collect();
+                assert_eq!(before.iter().map(|k| k.id()).collect::<alloc::vec::Vec<_>>(), [root.id(), ids[0], ids[1]]);
+                // SAFETY: as above.
+                let kept = before.iter().map(|k| mc.stash::<ShapeBrand>(unsafe { k.handle() }.get())).chain([mc.stash::<ShapeBrand>(last.get())]).collect::<alloc::vec::Vec<_>>();
+                (mc.stash::<ShapeBrand>(root.get()), kept, ids)
+            });
+            heap.collect();
+            heap.scope(|m| {
+                let mc = unsafe { Mutation::new(crate::rebrand_ref(&*m), 1) };
+                assert_eq!(path(&mc, mc.fetch(&root).get()), ids);
+            });
+            drop(kept);
+        });
+    }
 
     #[test]
     fn transitions_reuse_live_shapes_and_reclaim_dead_branches() {

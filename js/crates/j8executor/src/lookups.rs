@@ -81,6 +81,8 @@ pub struct Stored {
     /// The shapes of all prototypes, which have no such property, and 0 after the last. Of those there is only the first if nothing was added.
     pub chain: [usize; Lookup::DEPTH],
     pub slot: u32,
+    /// The last of these prototypes is not that of all, but has such a property, as data that may be written.
+    pub over: bool,
 }
 
 /// What a getter that always gives the same gave for an object.
@@ -151,7 +153,7 @@ impl Lookups {
     /// So many names are kept when the code with some goes.
     const NAMES: usize = 1 << 16;
     /// The most properties of a dictionary that gets a shape again.
-    const MOST: usize = 256;
+    const MOST: usize = 2048;
     /// The `depth` of a lookup that was not done yet.
     const MARK: u8 = u8::MAX;
 
@@ -268,6 +270,13 @@ impl Lookups {
     pub fn share(&self, o: JsObject<'_>, name: Name, text: &str) {
         if let Some(places) = self.places.get() {
             places.shared.look(o, name.0, text);
+        }
+    }
+
+    /// As [`Self::share`], for an accessor above `o` whose `getter` only returns property `inner` of the object.
+    pub fn share_given(&self, o: JsObject<'_>, name: Name, text: &str, getter: JsObject<'_>, inner: &str) {
+        if let Some(places) = self.places.get() {
+            places.shared.look_given(o, name.0, text, getter, inner);
         }
     }
 

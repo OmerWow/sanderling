@@ -349,15 +349,7 @@ fn test_clear_data_for_sites(test: WebStorageTest, storage_type: WebStorageType)
 
     // There should now be no descriptors.
     let descriptors = threads.webstorage_origins(storage_type);
-    match storage_type {
-        WebStorageType::Session => assert_eq!(descriptors.len(), 0),
-        WebStorageType::Local =>
-        // TODO: Fix localStorage to not create origin descriptors for
-        // read only operations (the length check above).
-        {
-            assert_eq!(descriptors.len(), 1)
-        },
-    }
+    assert_eq!(descriptors.len(), 0);
 
     // Restart storage threads.
     let test = test.restart();
@@ -369,15 +361,7 @@ fn test_clear_data_for_sites(test: WebStorageTest, storage_type: WebStorageType)
 
     // There should still be no descriptors.
     let descriptors = threads.webstorage_origins(storage_type);
-    match storage_type {
-        WebStorageType::Session => assert_eq!(descriptors.len(), 0),
-        WebStorageType::Local =>
-        // TODO: Fix localStorage to not create origin descriptors for
-        // read only operations (the length check above).
-        {
-            assert_eq!(descriptors.len(), 1)
-        },
-    }
+    assert_eq!(descriptors.len(), 0);
 
     // Set a different value.
     let _ = test.set_item(storage_type, &url.origin(), "foo2", "bar2");
@@ -432,4 +416,31 @@ fn no_storage_type_conflict() {
     // Get session storage item.
     let result = test.get_item(WebStorageType::Session, &url.origin(), "key".into());
     assert_eq!(result, None);
+}
+
+#[test]
+fn only_storing_makes_a_file() {
+    let test = WebStorageTest::new();
+    let origin = ServoUrl::parse("https://example.com").unwrap().origin();
+    let folder = test
+        .tmp_dir
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("webstorage");
+    let local = WebStorageType::Local;
+
+    assert_eq!(test.get_item(local, &origin, "foo"), None);
+    assert_eq!(test.remove_item(local, &origin, "foo"), None);
+    assert!(!test.clear(local, &origin));
+    assert!(!folder.exists());
+
+    let _ = test.set_item(local, &origin, "foo", "1");
+    let _ = test.set_item(local, &origin, "bar", "2");
+    let _ = test.set_item(local, &origin, "foo", "3");
+    let _ = test.remove_item(local, &origin, "bar");
+    let test = test.restart();
+    assert!(folder.exists());
+    assert_eq!(test.get_item(local, &origin, "foo"), Some("3".into()));
+    assert_eq!(test.keys(local, &origin), ["foo"]);
 }

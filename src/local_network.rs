@@ -4,8 +4,11 @@
 //! What the user opens may be anywhere, and a page there may use everything. A page on the internet
 //! can still lead to a local address as a whole page, which is how programs finish a sign-in in the
 //! browser, but cannot load anything from there or send anything there behind the user's back.
+//!
+//! What a page may do hangs on where its host was found to be. Nobody looks that up for a page from
+//! the disk, so only what came from the internet is kept there, and using it says so.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -18,6 +21,9 @@ use crate::extensions::SCHEME;
 #[derive(Default)]
 pub struct LocalNetwork {
     names: Mutex<HashMap<String, Standing>>,
+    /// Hosts from the internet that were then found in the local network, such as those of an office.
+    /// What the disk has from them is of no use after the next start.
+    moved: Mutex<HashSet<String>>,
     /// The sites that may reach the local network anyway, such as `example.com`.
     allowed_on: OnceLock<Vec<String>>,
 }
@@ -136,7 +142,11 @@ impl LocalNetwork {
         if has_public || !matches!(standing, Some(Standing::Open | Standing::Local)) {
             addresses.retain(|address| !is_local(address.ip()));
         }
-        if !addresses.is_empty() {
+        if addresses.is_empty() {
+            if standing == Some(Standing::Public) {
+                lock(&self.moved).insert(name_of(host));
+            }
+        } else {
             let standing = if has_public {
                 Standing::Public
             } else {
@@ -146,9 +156,32 @@ impl LocalNetwork {
         }
     }
 
-    fn names(&self) -> MutexGuard<'_, HashMap<String, Standing>> {
-        self.names.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Whether what came from a host may be kept on the disk.
+    pub fn may_keep(&self, host: &str) -> bool {
+        !self.is_local_name(host) && !lock(&self.moved).contains(&name_of(host))
     }
+
+    /// Whether what the disk has from a host may be used. If so, the host counts as one on the
+    /// internet from now on, as if its name had been looked up.
+    pub fn check_kept(&self, host: &str) -> bool {
+        if self.is_local_name(host) {
+            return false;
+        }
+        self.names().insert(name_of(host), Standing::Public);
+        true
+    }
+
+    fn is_local_name(&self, host: &str) -> bool {
+        Host::parse(host).is_ok_and(|host| self.is_local_host(&host))
+    }
+
+    fn names(&self) -> MutexGuard<'_, HashMap<String, Standing>> {
+        lock(&self.names)
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub fn name_of(host: &str) -> String {
@@ -215,5 +248,29 @@ mod tests {
         network.allow("evil.test");
         assert_eq!(look_up("evil.test", &["::ffff:127.0.0.1"]), "");
         assert_eq!(look_up("localhost", &["127.0.0.1"]), "127.0.0.1");
+    }
+
+    #[test]
+    fn pages_from_the_disk() {
+        let network = LocalNetwork::default();
+        let may_be_local = |host: &str| {
+            let mut addresses = vec![SocketAddr::new("192.168.0.2".parse().unwrap(), 80)];
+            network.check_addresses(host, &mut addresses);
+            !addresses.is_empty()
+        };
+        // The user opens a page after a start, and it comes from the disk. Its host then moves.
+        network.allow("evil.test");
+        assert!(network.check_kept("evil.test"));
+        assert!(!may_be_local("evil.test") && !may_be_local("EVIL.test."));
+        // Not even the disk has it the next time, so that a host that really moved works again.
+        assert!(!network.may_keep("evil.test"));
+        // What is in the local network is neither kept nor taken from the disk.
+        network.allow("nas.test");
+        assert!(network.may_keep("nas.test") && may_be_local("nas.test"));
+        for host in ["nas.test", "localhost", "127.0.0.1", "192.168.0.1", "[::1]"] {
+            assert!(!network.may_keep(host) && !network.check_kept(host), "{host}");
+        }
+        assert!(may_be_local("nas.test"));
+        assert!(network.may_keep("example.com") && network.may_keep("1.1.1.1"));
     }
 }

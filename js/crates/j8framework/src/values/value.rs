@@ -260,6 +260,11 @@ impl<'scope> Value<'scope> {
     pub const LAZY_TAG: u64 = ValueBits::boxed(ValueTag::LAZY, 0) >> ValueBits::TAG_SHIFT;
 
     #[inline]
+    pub(crate) fn is_uninit(self) -> bool {
+        self.bits() == ValueBits::UNINIT
+    }
+
+    #[inline]
     pub fn as_lazy(self) -> Option<crate::Lazy> {
         (self.bits >> ValueBits::TAG_SHIFT == Self::LAZY_TAG).then(|| crate::Lazy::try_from(self.bits & ValueBits::PAYLOAD).ok()).flatten()
     }

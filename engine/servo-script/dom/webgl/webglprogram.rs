@@ -112,18 +112,19 @@ impl DroppableWebGLProgram {
         Ok(shader)
     }
 
+    /// Also when the collector frees the program, which may be after the WebGL thread has ended.
     fn detach_shaders(&mut self) {
         if let Some(ref mut shader) = self.fragment_shader {
             if let Some(root) = shader.root() {
                 root.decrement_attached_counter();
-                self.send_command(WebGLCommand::DetachShader(self.id, root.id()));
+                self.send_with_fallibility(WebGLCommand::DetachShader(self.id, root.id()), Operation::Fallible);
             }
             self.fragment_shader = None;
         }
         if let Some(ref mut shader) = self.vertex_shader {
             if let Some(root) = shader.root() {
                 root.decrement_attached_counter();
-                self.send_command(WebGLCommand::DetachShader(self.id, root.id()));
+                self.send_with_fallibility(WebGLCommand::DetachShader(self.id, root.id()), Operation::Fallible);
             }
             self.vertex_shader = None;
         }

@@ -42,6 +42,8 @@ impl Held {
     #[inline(never)]
     pub fn words(is_heap: &dyn Fn(usize) -> bool) -> Option<Vec<usize>> {
         let stack = Stack::here().filter(|_| Search::is_allocator())?;
+        // The allocator is asked about blocks that this thread does not own.
+        let _kept = j8framework::keep_buffers();
         let mut registers = [0usize; Registers::COUNT];
         // SAFETY: there is room for all of them.
         unsafe { Registers::save(registers.as_mut_ptr()) };

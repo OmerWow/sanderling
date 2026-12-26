@@ -8,12 +8,14 @@
 //! Whoever looks finds the same in all registers of use as without this. In the others there is what was there before: a value too, as only what comes
 //! after the function's first instruction waits. Those before fill all of its registers.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::types::{F64, I64, I64X2};
 use cranelift_codegen::ir::{Block, BlockArg, Function, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, Type, Value};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::window::{Does, Window, order};
 
@@ -24,8 +26,12 @@ pub struct Marks {
     pub start: usize,
     /// Blocks at whose start all registers from the first place on are of no use to anybody, but the one at the second.
     pub over: Vec<(Block, i32, i32)>,
+    /// Blocks at whose start these registers are of no use to anybody.
+    pub unused: Vec<(Block, Vec<i32>)>,
     /// The block with the return after which nobody looks at the function's registers.
     pub done: Option<Block>,
+    /// The registers with a [`Fact::Count`](crate::facts::Fact::Count) where these blocks start, by their place.
+    pub counts: HashMap<Block, Rc<[i32]>>,
     /// The calls that write to no register.
     pub reads: HashSet<Inst>,
 }
@@ -55,6 +61,8 @@ enum Step {
     Look(Inst, bool),
     /// The registers from here on are of no use but one.
     Over(i32, i32),
+    /// These are of no use.
+    Unused(Vec<usize>),
 }
 
 struct Part {
@@ -67,6 +75,8 @@ struct Part {
     last: Vec<Now>,
     /// Whether somebody may look at what is in memory at the start before it is written.
     live: Vec<bool>,
+    /// Whether one of those before it ended with something new since it was gone through, or one after it began so.
+    stale: bool,
 }
 
 /// Has the writes of `func` wait.
@@ -78,7 +88,7 @@ pub fn sink(func: &mut Function, marks: &Marks) {
     let Some(entry) = func.layout.entry_block() else { return };
     let order = order(&cfg, entry);
     let window = Window::new(func, &order);
-    let mut sink = Sink { window, places: Vec::new(), numbers: HashMap::new(), given: HashMap::new() };
+    let mut sink = Sink { window, places: Vec::new(), numbers: HashMap::default(), given: HashMap::default(), read: RefCell::default() };
     let mut parts = sink.parts(&cfg, &order, marks);
     if sink.places.len() * order.len() > MOST || !parts.iter().flat_map(|part| &part.steps).any(|step| matches!(step, Step::Late(..))) {
         return;
@@ -98,6 +108,8 @@ struct Sink<'f> {
     numbers: HashMap<i32, usize>,
     /// By block: the parameters, and what each way there gives for them by the block that it comes from. None if one comes from there twice.
     given: HashMap<Block, (Vec<Value>, HashMap<Block, Option<Vec<Value>>>)>,
+    /// What was known of a register when it was read, by what the read gives: the same.
+    read: RefCell<HashMap<Value, Has>>,
 }
 
 impl Sink<'_> {
@@ -114,6 +126,9 @@ impl Sink<'_> {
         let v = dfg.resolve_aliases(v);
         match dfg.value_def(v).inst().map(|made| dfg.insts[made]) {
             Some(InstructionData::UnaryImm { opcode: Opcode::Iconst, imm }) if dfg.value_type(v) == I64 => Has::Bits(imm.bits().cast_unsigned()),
+            Some(InstructionData::UnaryIeee64 { opcode: Opcode::F64const, imm }) => Has::Bits(imm.bits()),
+            // The same word as a number, or the other way round.
+            Some(InstructionData::LoadNoOffset { opcode: Opcode::Bitcast, arg, .. }) if matches!(dfg.value_type(arg), I64 | F64) => self.has(arg),
             _ => Has::Value(v),
         }
     }
@@ -166,7 +181,13 @@ impl Sink<'_> {
                 }
             }
             own.push(here);
-            parts.push(Part { block, before, after, steps, first: None, last: Vec::new(), live: Vec::new() });
+            parts.push(Part { block, before, after, steps, first: None, last: Vec::new(), live: Vec::new(), stale: true });
+        }
+        for (block, unused) in &marks.unused {
+            if let Some(&i) = number.get(block) {
+                // Nobody asks for those that nothing is written to or read from.
+                parts[i].steps.insert(0, Step::Unused(unused.iter().filter_map(|at| self.numbers.get(at).copied()).collect()));
+            }
         }
         parts
     }
@@ -176,7 +197,7 @@ impl Sink<'_> {
         for &block in order {
             let params = dfg.block_params(block);
             if !params.is_empty() {
-                self.given.insert(block, (params.to_vec(), HashMap::new()));
+                self.given.insert(block, (params.to_vec(), HashMap::default()));
             }
         }
         for &block in order {
@@ -193,6 +214,10 @@ impl Sink<'_> {
     fn know(&self, parts: &mut [Part]) -> bool {
         let mut new = false;
         for i in 0..parts.len() {
+            // What parameters are given may be known better without that anything before is.
+            if !core::mem::take(&mut parts[i].stale) && !self.given.contains_key(&parts[i].block) {
+                continue;
+            }
             let first = self.first(parts, i);
             if parts[i].first.as_ref() == Some(&first) {
                 continue;
@@ -201,6 +226,12 @@ impl Sink<'_> {
             let mut now = first.clone();
             for step in &parts[i].steps {
                 self.pass(step, &mut now);
+            }
+            if parts[i].first.is_none() || parts[i].last != now {
+                for n in 0..parts[i].after.len() {
+                    let to = parts[i].after[n];
+                    parts[to].stale = true;
+                }
             }
             parts[i].first = Some(first);
             parts[i].last = now;
@@ -228,15 +259,18 @@ impl Sink<'_> {
             if others.iter().any(|part| part.last[r].has.is_none()) {
                 continue;
             }
-            let same = others.iter().all(|part| part.last[r].has == Some(has));
-            let param = given.iter().find(|(_, given)| before.iter().zip(given).all(|(part, &v)| part.last[r].has == Some(v)));
-            let has = match param {
-                // A constant is better as such.
-                Some(&(param, _)) if !(same && matches!(has, Has::Bits(_))) => Has::Value(param),
-                _ if same => has,
-                _ => continue,
-            };
-            *now = Now { has: Some(has), waits: before.iter().any(|part| part.last[r].waits) };
+            let waits = before.iter().any(|part| part.last[r].waits);
+            // What is the same is so further on too, for what else is given the value itself.
+            if others.iter().all(|part| part.last[r].has == Some(has)) {
+                *now = Now { has: Some(has), waits };
+                continue;
+            }
+            let is = |has: Option<Has>, v: Has| has == Some(v) || matches!(v, Has::Value(v) if self.read.borrow().get(&v).copied() == has);
+            // What each gives as a parameter.
+            let param = given.iter().find(|(_, given)| before.iter().zip(given).all(|(part, &v)| is(part.last[r].has, v)));
+            if let Some(&(param, _)) = param {
+                *now = Now { has: Some(Has::Value(param)), waits };
+            }
         }
         first
     }
@@ -246,8 +280,13 @@ impl Sink<'_> {
             Step::Late(_, r, v) => now[r] = Now { has: Some(v), waits: true },
             Step::Write(r, v) => now[r] = Now { has: Some(v), waits: false },
             Step::Read(inst, r, _) => {
-                if now[r].has.is_none() {
-                    now[r].has = Some(Has::Value(self.window.func.dfg.first_result(inst)));
+                let read = self.window.func.dfg.first_result(inst);
+                match now[r].has {
+                    Some(has) => _ = self.read.borrow_mut().insert(read, has),
+                    None => {
+                        self.read.borrow_mut().remove(&read);
+                        now[r].has = Some(Has::Value(read));
+                    }
                 }
             }
             Step::Look(_, writes) => {
@@ -258,6 +297,7 @@ impl Sink<'_> {
                     }
                 }
             }
+            Step::Unused(ref all) => all.iter().for_each(|&r| now[r] = Now::default()),
             Step::Over(from, but) => {
                 for (now, &at) in now.iter_mut().zip(&self.places) {
                     if at >= from && at != but {
@@ -271,12 +311,18 @@ impl Sink<'_> {
     fn live(&self, parts: &mut [Part]) {
         for part in &mut *parts {
             part.live = vec![false; self.places.len()];
+            part.stale = true;
         }
+        let mut live = Vec::new();
         let mut more = true;
         while more {
             more = false;
             for i in (0..parts.len()).rev() {
-                let mut live = vec![false; self.places.len()];
+                if !core::mem::take(&mut parts[i].stale) {
+                    continue;
+                }
+                live.clear();
+                live.resize(self.places.len(), false);
                 for &to in &parts[i].after {
                     live.iter_mut().zip(&parts[to].live).for_each(|(live, &there)| *live |= there);
                 }
@@ -285,11 +331,16 @@ impl Sink<'_> {
                         Step::Late(_, r, _) | Step::Write(r, _) => live[r] = false,
                         Step::Read(_, r, _) => live[r] = true,
                         Step::Look(..) => live.fill(true),
+                        Step::Unused(ref all) => all.iter().for_each(|&r| live[r] = false),
                         Step::Over(from, but) => live.iter_mut().zip(&self.places).filter(|&(_, &at)| at >= from && at != but).for_each(|(live, _)| *live = false),
                     }
                 }
                 if live != parts[i].live {
-                    parts[i].live = live;
+                    core::mem::swap(&mut parts[i].live, &mut live);
+                    for n in 0..parts[i].before.len() {
+                        let from = parts[i].before[n];
+                        parts[from].stale = true;
+                    }
                     more = true;
                 }
             }
@@ -298,7 +349,7 @@ impl Sink<'_> {
 
     /// Puts the writes where they are to be, and takes them from where they were.
     fn write(&mut self, parts: &[Part]) {
-        let mut gone = HashSet::new();
+        let mut gone = HashSet::default();
         let mut dropped = Vec::new();
         for part in parts {
             let mut now = part.first.clone().unwrap_or_default();
@@ -328,7 +379,7 @@ impl Sink<'_> {
                         self.window.func.dfg.change_to_alias(read, v);
                         self.window.func.layout.remove_inst(inst);
                     }
-                    Step::Read(..) | Step::Write(..) | Step::Over(..) => {}
+                    Step::Read(..) | Step::Write(..) | Step::Over(..) | Step::Unused(_) => {}
                 }
                 self.pass_read(step, &mut now);
             }
@@ -337,7 +388,7 @@ impl Sink<'_> {
             self.window.func.layout.remove_inst(inst);
         }
         // Then the ways where nothing waits any more, though it did before.
-        let mut there: HashMap<(Block, Vec<BlockArg>, Vec<(usize, Has)>), Block> = HashMap::new();
+        let mut there: HashMap<(Block, Vec<BlockArg>, Vec<(usize, Has)>), Block> = HashMap::default();
         for part in parts {
             let Some(last) = self.window.func.layout.last_inst(part.block) else { continue };
             let dfg = &self.window.func.dfg;

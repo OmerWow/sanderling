@@ -3,11 +3,14 @@
 use servo::UserAgentPlatform;
 
 /// Servo's user agent with this browser's own name in it, so that sites can recognize it. It keeps
-/// "Firefox", which Servo has there because many sites look for a name that they know.
+/// "Firefox", which Servo has there because many sites look for a name that they know. Some servers
+/// refuse "Firefox" without "Gecko" as malformed (PlayFab, which signs players in to games), so that
+/// is there too, with the date that never changes.
 pub fn user_agent() -> String {
     let name = concat!("Sanderling/", env!("CARGO_PKG_VERSION"), " Firefox/");
     UserAgentPlatform::default()
         .to_user_agent_string()
+        .replace("Servo/", "Gecko/20100101 Servo/")
         .replace("Firefox/", name)
 }
 
@@ -23,6 +26,9 @@ mod tests {
             .filter_map(|part| part.split_once('/'))
             .map(|(name, _)| name)
             .collect();
-        assert_eq!(names, ["Mozilla", "Servo", "Sanderling", "Firefox"]);
+        assert_eq!(
+            names,
+            ["Mozilla", "Gecko", "Servo", "Sanderling", "Firefox"]
+        );
     }
 }

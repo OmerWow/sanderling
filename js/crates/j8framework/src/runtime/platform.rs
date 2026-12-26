@@ -127,6 +127,11 @@ pub trait Platform: Sync + Pool {
         None
     }
 
+    /// Whether that is `known`: sorting asks for each pair, so it should not take a copy.
+    fn is_locale(&self, known: Option<&str>) -> bool {
+        self.locale().as_deref() == known
+    }
+
     fn time_zone(&self) -> Option<alloc::string::String> {
         None
     }

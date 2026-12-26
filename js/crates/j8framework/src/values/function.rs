@@ -104,6 +104,21 @@ pub struct Native {
     pub reads: Reads,
     pub quick: Option<QuickFn>,
     pub asks: Asks,
+    pub twin: Option<&'static Twin>,
+}
+
+/// A native function that calls another one for each element, and can be done by a function of a script instead: machine code calls that and its callback
+/// without the engine in between. The executor has them.
+#[derive(Clone, Copy)]
+pub struct Twin {
+    /// Which of them it is.
+    pub which: u8,
+    /// What it gets for `this` and these arguments, the first of which is a function of a script. None if it cannot do that. Runs no script and does not collect.
+    pub ready: for<'scope> fn(&mut Scope<'scope, '_>, Value<'scope>, &[Value<'scope>]) -> Option<[Value<'scope>; Twin::ARGUMENTS]>,
+}
+
+impl Twin {
+    pub const ARGUMENTS: usize = 4;
 }
 
 /// What a method of a map or set only looks up, for machine code to ask for with nothing but the map and the key.
@@ -123,10 +138,12 @@ pub enum Asks {
     SetAdd,
     /// Whether the key is an array: that is `Array.isArray`, and the map says nothing.
     IsArray,
+    /// It is `Array.prototype.push`, which machine code does by itself for the most part, and this gives no answers for.
+    Push,
 }
 
 impl Asks {
-    pub const ALL: [Self; 9] = [Self::Nothing, Self::WeakGet, Self::WeakMapHas, Self::WeakSetHas, Self::MapGet, Self::MapHas, Self::SetHas, Self::SetAdd, Self::IsArray];
+    pub const ALL: [Self; 10] = [Self::Nothing, Self::WeakGet, Self::WeakMapHas, Self::WeakSetHas, Self::MapGet, Self::MapHas, Self::SetHas, Self::SetAdd, Self::IsArray, Self::Push];
 
     /// The answer, unless `this` is something else or has to change first.
     #[inline]
@@ -152,7 +169,7 @@ impl Asks {
             return None;
         }
         match self {
-            Self::Nothing | Self::IsArray => None,
+            Self::Nothing | Self::IsArray | Self::Push => None,
             Self::WeakGet => c.weak_entries()?.peek(key).map(Option::unwrap_or_default),
             Self::WeakMapHas | Self::WeakSetHas => c.weak_entries()?.peek(key).map(|found| found.is_some().into()),
             _ if c.weak => None,
@@ -193,25 +210,123 @@ pub enum Reads {
     Min,
     Max,
     Imul,
+    // Those from here on are worked out by the functions of [`Self::WORKS`].
+    Cbrt,
+    Exp,
+    Expm1,
+    Log,
+    Log2,
+    Log10,
+    Log1p,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+    Pow,
+    Hypot,
 }
 
 impl Reads {
-    /// The function `name` of `Math`, if it is one of these, and how many arguments it takes.
-    pub fn of_math(name: &str) -> Option<(Self, u16)> {
+    /// The function `name` of `Math`, if it is one of these.
+    pub fn of_math(name: &str) -> Option<Self> {
         Some(match name {
-            "abs" => (Self::Abs, 1),
-            "floor" => (Self::Floor, 1),
-            "ceil" => (Self::Ceil, 1),
-            "trunc" => (Self::Trunc, 1),
-            "round" => (Self::Round, 1),
-            "sqrt" => (Self::Sqrt, 1),
-            "fround" => (Self::Fround, 1),
-            "min" => (Self::Min, 2),
-            "max" => (Self::Max, 2),
-            "imul" => (Self::Imul, 2),
+            "abs" => Self::Abs,
+            "floor" => Self::Floor,
+            "ceil" => Self::Ceil,
+            "trunc" => Self::Trunc,
+            "round" => Self::Round,
+            "sqrt" => Self::Sqrt,
+            "fround" => Self::Fround,
+            "min" => Self::Min,
+            "max" => Self::Max,
+            "imul" => Self::Imul,
+            "cbrt" => Self::Cbrt,
+            "exp" => Self::Exp,
+            "expm1" => Self::Expm1,
+            "log" => Self::Log,
+            "log2" => Self::Log2,
+            "log10" => Self::Log10,
+            "log1p" => Self::Log1p,
+            "sin" => Self::Sin,
+            "cos" => Self::Cos,
+            "tan" => Self::Tan,
+            "asin" => Self::Asin,
+            "acos" => Self::Acos,
+            "atan" => Self::Atan,
+            "atan2" => Self::Atan2,
+            "pow" => Self::Pow,
+            "hypot" => Self::Hypot,
             _ => return None,
         })
     }
+
+    /// Whether it is a function of `Math` that machine code does by itself if it gets `count` arguments, all numbers.
+    pub fn takes(self, count: u16) -> bool {
+        match self {
+            Self::Abs | Self::Floor | Self::Ceil | Self::Trunc | Self::Round | Self::Sqrt | Self::Fround => count == 1,
+            Self::Min | Self::Max => (2..=Self::MOST).contains(&count),
+            Self::Imul | Self::Atan2 | Self::Pow => count == 2,
+            Self::Hypot => count == 2 || count == 3,
+            Self::Nothing | Self::Given | Self::Constant | Self::TypedArrayLength | Self::MapSize | Self::SetSize | Self::CharCodeAt => false,
+            _ => self.work().is_some() && count == 1,
+        }
+    }
+
+    /// What works out each of the functions of `Math` that take more than a few instructions, of numbers. Those that are not given are NaN.
+    pub const WORKS: [fn(f64, f64, f64) -> f64; 16] = [
+        |x, _, _| libm::cbrt(x),
+        |x, _, _| libm::exp(x),
+        |x, _, _| libm::expm1(x),
+        |x, _, _| libm::log(x),
+        |x, _, _| libm::log2(x),
+        |x, _, _| libm::log10(x),
+        |x, _, _| libm::log1p(x),
+        |x, _, _| libm::sin(x),
+        |x, _, _| libm::cos(x),
+        |x, _, _| libm::tan(x),
+        |x, _, _| libm::asin(x),
+        |x, _, _| libm::acos(x),
+        |x, _, _| libm::atan(x),
+        |y, x, _| libm::atan2(y, x),
+        |x, y, _| crate::semantics::numbers::pow(x, y),
+        |x, y, z| if z.is_nan() { Self::hypot([x, y].map(libm::fabs)) } else { Self::hypot([x, y, z].map(libm::fabs)) },
+    ];
+
+    /// Which of [`Self::WORKS`] it is.
+    pub fn work(self) -> Option<usize> {
+        (self as usize).checked_sub(Self::Cbrt as usize)
+    }
+
+    /// `Math.hypot` of the lengths of these sides.
+    pub fn hypot(sides: impl IntoIterator<Item = f64, IntoIter: Clone>) -> f64 {
+        let sides = sides.into_iter();
+        if sides.clone().any(|x| x == f64::INFINITY) {
+            return f64::INFINITY;
+        }
+        if sides.clone().any(f64::is_nan) {
+            return f64::NAN;
+        }
+        let longest = sides.clone().fold(0.0, f64::max);
+        if longest == 0.0 {
+            return 0.0;
+        }
+        // Measured against the longest side, so that no square overflows, and summed with what each addition rounds away.
+        let (mut sum, mut lost) = (0.0, 0.0);
+        for x in sides {
+            let part = x / longest;
+            let next = part * part - lost;
+            let total = sum + next;
+            lost = (total - sum) - next;
+            sum = total;
+        }
+        libm::sqrt(sum) * longest
+    }
+
+    /// So many numbers at most are compared without a call.
+    const MOST: u16 = 6;
 
     /// What the getter gives for `o`, unless that is to throw.
     pub fn of(self, o: JsObject<'_>) -> Option<f64> {
@@ -238,17 +353,18 @@ pub enum Forward {
 
 impl Native {
     /// The names of the functions that have a [`Self::quick`].
-    pub const QUICK: [&'static str; 39] = [
-        "acos", "add", "asin", "at", "atan", "atan2", "cbrt", "charAt", "codePointAt", "cos", "delete", "endsWith", "exp", "expm1", "fromCharCode", "get", "has", "hasOwnProperty", "hypot", "includes",
-        "indexOf", "isArray", "lastIndexOf", "log", "log10", "log1p", "log2", "pop", "pow", "push", "set", "sign", "sin", "slice", "startsWith", "substring", "tan", "test", "toLowerCase",
+    pub const QUICK: [&'static str; 45] = [
+        "Number", "String", "acos", "add", "asin", "at", "atan", "atan2", "cbrt", "charAt", "codePointAt", "cos", "delete", "endsWith", "exp", "expm1", "fromCharCode", "get", "has", "hasOwnProperty",
+        "hypot", "includes", "indexOf", "isArray", "isFinite", "isInteger", "isNaN", "lastIndexOf", "localeCompare", "log", "log10", "log1p", "log2", "pop", "pow", "push", "set", "sign", "sin", "slice",
+        "startsWith", "substring", "tan", "test", "toLowerCase",
     ];
 
     pub fn function(f: NativeFn) -> Self {
-        Self { f, constructor: false, forward: Forward::No, reads: Reads::Nothing, quick: None, asks: Asks::Nothing }
+        Self { f, constructor: false, forward: Forward::No, reads: Reads::Nothing, quick: None, asks: Asks::Nothing, twin: None }
     }
 
     pub fn constructor(f: NativeFn) -> Self {
-        Self { f, constructor: true, forward: Forward::No, reads: Reads::Nothing, quick: None, asks: Asks::Nothing }
+        Self { f, constructor: true, forward: Forward::No, reads: Reads::Nothing, quick: None, asks: Asks::Nothing, twin: None }
     }
 }
 

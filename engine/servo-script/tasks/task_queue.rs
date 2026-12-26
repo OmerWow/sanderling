@@ -96,14 +96,11 @@ impl<T: QueuedTaskConversion> TaskQueue<T> {
     /// Hold back tasks for currently not fully-active documents.
     /// <https://html.spec.whatwg.org/multipage/#event-loop-processing-model:fully-active>
     fn store_task_for_inactive_pipeline(&self, msg: T, pipeline_id: &PipelineId) {
-        if !self.is_pipeline_closed(pipeline_id) {
-            let mut inactive = self.inactive.borrow_mut();
-            let inactive_queue = inactive.entry(*pipeline_id).or_default();
-            inactive_queue.push_back(
-                msg.into_queued_task()
-                    .expect("Incoming messages should always be convertible into queued tasks"),
-            );
-        }
+        self.hold_back(
+            msg.into_queued_task()
+                .expect("Incoming messages should always be convertible into queued tasks"),
+            pipeline_id,
+        );
 
         let mut msg_queue = self.msg_queue.borrow_mut();
         if msg_queue.is_empty() {
@@ -112,6 +109,17 @@ impl<T: QueuedTaskConversion> TaskQueue<T> {
             // was the first and last of this iteration,
             // it will result in a spurious wake-up of the event-loop.
             msg_queue.push_back(T::inactive_msg());
+        }
+    }
+
+    /// Added for Sanderling: keeps `task` until the document of the pipeline is fully active again.
+    pub(crate) fn hold_back(&self, task: QueuedTask, pipeline_id: &PipelineId) {
+        if !self.is_pipeline_closed(pipeline_id) {
+            self.inactive
+                .borrow_mut()
+                .entry(*pipeline_id)
+                .or_default()
+                .push_back(task);
         }
     }
 

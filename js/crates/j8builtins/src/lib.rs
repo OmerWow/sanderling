@@ -132,6 +132,23 @@ impl<'scope> Installer<'_, 'scope> {
         }
     }
 
+    /// As [`Self::quick`], for calls of `function` itself without `new`.
+    fn quick_call(&self, function: JsObject<'scope>, f: j8framework::QuickFn) {
+        if let j8framework::ObjectKind::Native(native) = &mut function.borrow_mut(self.mc).kind {
+            native.quick = Some(f);
+        }
+    }
+
+    /// Says that the method `name` of `target` has a twin.
+    fn twin(&self, target: JsObject<'scope>, name: &str, twin: &'static j8framework::Twin) {
+        let found = target.get_own(self.mc, name).and_then(|p| p.value()?.as_object());
+        if let Some(method) = found
+            && let j8framework::ObjectKind::Native(native) = &mut method.borrow_mut(self.mc).kind
+        {
+            native.twin = Some(twin);
+        }
+    }
+
     /// Says what the quick native `name` of `target` only looks up.
     fn asking(&self, target: JsObject<'scope>, name: &str, asks: j8framework::Asks) {
         let found = target.get_own(self.mc, name).and_then(|p| p.value()?.as_object());

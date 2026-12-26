@@ -33,6 +33,10 @@ impl f::Platform for HostPlatform {
         self.0.locale()
     }
 
+    fn is_locale(&self, known: Option<&str>) -> bool {
+        self.0.is_locale(known)
+    }
+
     fn time_zone(&self) -> Option<String> {
         self.0.time_zone()
     }
@@ -110,16 +114,20 @@ pub(crate) unsafe fn JS_ShutDown() {}
 
 pub(crate) unsafe fn JS_NewContext(
     _maxbytes: u32,
-    _parentRuntime: *mut root::JSRuntime,
+    parentRuntime: *mut root::JSRuntime,
 ) -> *mut root::JSContext {
     let platform = Box::into_raw(Box::new(HostPlatform::default()));
     let params = f::CreateParams {
-        // Rust's tracing hooks run on this thread only (see `leave_to_caller`).
-        collector_threads: std::num::NonZeroUsize::new((f::Pool::threads(&*platform) / 2).clamp(1, 4)),
+        // Rust's tracing hooks run on this thread only (see `leave_to_caller`). The page stands still while these mark,
+        // and with twice as many it does for little more than half as long.
+        collector_threads: std::num::NonZeroUsize::new((f::Pool::threads(&*platform) / 2).clamp(1, 8)),
         ..Default::default()
     };
     let isolate = Box::into_raw(Box::new(f::Isolate::new(&*platform, params)));
-    let executor = Box::into_raw(Box::new(Executor::default().with_wasm_tier(j8::cranelift::Cranelift::default())));
+    // Somebody looks at a page, its workers are behind it.
+    let tier = j8::cranelift::Cranelift::default();
+    let tier = if parentRuntime.is_null() { tier } else { tier.behind() };
+    let executor = Box::into_raw(Box::new(Executor::default().with_wasm_tier(tier)));
     // Servo's allocator is mimalloc, on Linux, Windows and macOS.
     (*executor).held_words.set(Some(j8::platform::Held::words));
     let context = (*isolate).create_context(&intrinsics());

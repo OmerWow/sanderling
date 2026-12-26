@@ -214,6 +214,106 @@ strip = "symbols"
 inherits = "release"
 lto = "thin"
 codegen-units = 1
+# With the packages below, 126.4 MB on Linux instead of 132.1, and pages load as fast. With
+# `servo-script` at "s" it is 118 MB, but pages full of scripts take up to 11 % longer.
+opt-level = 2
+
+[profile.preview.package]
+# What pages wait for: JavaScript, style, layout, drawing, pictures, sound and encryption.
+aes = { opt-level = 3 }
+aes-gcm = { opt-level = 3 }
+aho-corasick = { opt-level = 3 }
+chacha20 = { opt-level = 3 }
+cranelift-codegen = { opt-level = 3 }
+crypto-bigint = { opt-level = 3 }
+cssparser = { opt-level = 3 }
+curve25519-dalek = { opt-level = 3 }
+encoding_rs = { opt-level = 3 }
+fdeflate = { opt-level = 3 }
+fearless_simd = { opt-level = 3 }
+ghash = { opt-level = 3 }
+harfrust = { opt-level = 3 }
+hashbrown = { opt-level = 3 }
+html5ever = { opt-level = 3 }
+image = { opt-level = 3 }
+image-webp = { opt-level = 3 }
+j8 = { opt-level = 3 }
+j8binding = { opt-level = 3 }
+j8builtins = { opt-level = 3 }
+j8bytecode = { opt-level = 3 }
+j8compiler = { opt-level = 3 }
+j8cranelift = { opt-level = 3 }
+j8executor = { opt-level = 3 }
+j8framework = { opt-level = 3 }
+j8lockfree = { opt-level = 3 }
+j8platform = { opt-level = 3 }
+j8taskqueue = { opt-level = 3 }
+markup5ever = { opt-level = 3 }
+memchr = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
+moxcms = { opt-level = 3 }
+mozjs = { opt-level = 3 }
+oxc_allocator = { opt-level = 3 }
+oxc_parser = { opt-level = 3 }
+paragc = { opt-level = 3 }
+png = { opt-level = 3 }
+poly1305 = { opt-level = 3 }
+polyval = { opt-level = 3 }
+read-fonts = { opt-level = 3 }
+regalloc2 = { opt-level = 3 }
+regex-automata = { opt-level = 3 }
+regress = { opt-level = 3 }
+rustfft = { opt-level = 3 }
+sanderling-media = { opt-level = 3 }
+sanderling-picture = { opt-level = 3 }
+sanderling-webgl = { opt-level = 3 }
+selectors = { opt-level = 3 }
+servo-canvas = { opt-level = 3 }
+servo-fonts = { opt-level = 3 }
+servo-layout = { opt-level = 3 }
+servo-paint = { opt-level = 3 }
+servo-script = { opt-level = 3 }
+servo-script-bindings = { opt-level = 3 }
+servo_arc = { opt-level = 3 }
+"sha1@0.11.0" = { opt-level = 3 }
+"sha2@0.10.9" = { opt-level = 3 }
+"sha2@0.11.3" = { opt-level = 3 }
+simdutf8 = { opt-level = 3 }
+skrifa = { opt-level = 3 }
+smallvec = { opt-level = 3 }
+stylo = { opt-level = 3 }
+symphonia-bundle-mp3 = { opt-level = 3 }
+symphonia-codec-vorbis = { opt-level = 3 }
+symphonia-core = { opt-level = 3 }
+taffy = { opt-level = 3 }
+tendril = { opt-level = 3 }
+tiny-skia = { opt-level = 3 }
+vello_common = { opt-level = 3 }
+vello_cpu = { opt-level = 3 }
+webrender = { opt-level = 3 }
+webrender_api = { opt-level = 3 }
+wr_glyph_rasterizer = { opt-level = 3 }
+zune-jpeg = { opt-level = 3 }
+# Seldom runs, or waits for something else.
+arboard = { opt-level = "s" }
+gleam = { opt-level = "s" }
+regex-syntax = { opt-level = "s" }
+rfd = { opt-level = "s" }
+rusqlite = { opt-level = "s" }
+sanderling-passkeys = { opt-level = "s" }
+sanderling-updater = { opt-level = "s" }
+sea-query = { opt-level = "s" }
+sea-query-rusqlite = { opt-level = "s" }
+servo-config = { opt-level = "s" }
+servo-constellation = { opt-level = "s" }
+servo-constellation-traits = { opt-level = "s" }
+servo-embedder-traits = { opt-level = "s" }
+servo-script-webcrypto = { opt-level = "s" }
+servo-storage = { opt-level = "s" }
+servo-storage-traits = { opt-level = "s" }
+urlpattern = { opt-level = "s" }
+webdriver = { opt-level = "s" }
+winit = { opt-level = "s" }
 
 # Slow to build. For numbers that are meant to be compared with other browsers.
 [profile.dist]

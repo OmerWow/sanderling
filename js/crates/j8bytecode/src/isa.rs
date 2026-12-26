@@ -784,6 +784,25 @@ pub enum Op {
     /// `a + 1` is a number, that many registers before the record have the elements of the array.
     #[op(code = 0x265, fmt = R, ext = J, safepoint, asm = "iter.return", args = [reg, reg, none])]
     IteratorReturn,
+    /// `d = ` how many arguments the function was given, from the one of number `b` on, or all if that is negative: what the compiler made of the
+    /// `length` of a rest parameter, or of `arguments`, which there is no object for.
+    #[op(code = 0x266, fmt = R, ext = J, asm = "args.length", args = [reg, none, imm])]
+    ArgumentsLength,
+    /// `d = ` the element for the key `a` of the same.
+    #[op(code = 0x267, fmt = R, ext = J, safepoint, asm = "args.at", args = [reg, reg, imm])]
+    ArgumentsAt,
+    /// `d = base(base + 1, args…)`, the last argument being the number for [`Self::ArgumentsLength`], which is replaced with those arguments.
+    #[op(code = 0x268, fmt = R, ext = J, safepoint, asm = "call.args", args = [reg, count, reg])]
+    CallArguments,
+    /// `d = base(base + 1, args…)`, as [`Self::CallArguments`], but `base` is what `base + 1` has as its `apply`, which gets a list.
+    #[op(code = 0x269, fmt = R, ext = J, safepoint, asm = "apply.args", args = [reg, count, reg])]
+    ApplyArguments,
+    /// `d = new base(args…)` with `base + 1` as `new.target`, as [`Self::CallArguments`].
+    #[op(code = 0x26a, fmt = R, ext = J, safepoint, asm = "new.args", args = [reg, count, reg])]
+    ConstructArguments,
+    /// `d = base(base + 1, args…)`, one of the arguments being spread: `a` is an [`Amid`].
+    #[op(code = 0x26b, fmt = R, ext = J, safepoint, asm = "call.spread.amid", args = [reg, imm, reg])]
+    CallSpreadAmid,
     // ---- F: f64: guarded speculates numbers (the next step after int32), raw is f64 ----
     /// `d = a + b`.
     #[op(code = 0x600, fmt = R, ext = F, wasm = 0xa0, asm = "fadd")]

@@ -17,7 +17,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::crew;
 use crate::early::{Place, Supers};
 use crate::js::{STACK_BASE, STACK_PER_LEVEL, stack_address};
-use crate::scope::{Key, Level, Resolver};
+use crate::scope::{Given, Key, Level, Resolver};
 
 /// A part of the program to go over.
 pub(crate) enum Work<'a> {
@@ -48,7 +48,11 @@ pub(crate) struct Found {
     pub captured: HashSet<Key>,
     pub suspends: HashMap<u32, u32>,
     pub writes: HashMap<Key, u32>,
-    pub arguments: Vec<(Key, Vec<Key>)>,
+    pub arguments: Vec<Given>,
+    pub whole: HashSet<Key>,
+    pub applied: HashSet<Key>,
+    pub set: HashSet<Key>,
+    pub lean: HashSet<Key>,
     pub suspend_count: u32,
     pub eval_fns: HashMap<u32, bool>,
     pub eval_this: HashSet<Key>,

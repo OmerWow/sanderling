@@ -169,7 +169,7 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
         current: RefCell::default(),
         is_stopped: Cell::default(),
     };
-    let session = Session::new(pages.clone(), requests, context, &engine, random_mark()?);
+    let session = Session::new(pages.clone(), requests, context, &engine);
     let result = match options.job {
         Job::Serve => serve(&engine, session, &input, &mut output),
         Job::Read(address) => print(session, &address, &mut output),

@@ -6,14 +6,16 @@ use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::thread::LocalKey;
 
-use crate::{JsObject, Layout, Object, Value, ValueBits, ValueCell, ValueKind, ValueTag};
+use crate::{JsObject, Layout, ShapeMarks, Object, ShapeKey, Value, ValueBits, ValueCell, ValueKind, ValueTag};
 
 std::thread_local! {
     /// Changes whenever objects may have moved or gone, and whenever a watched one (see [`Object::watch`]) gets other properties or another prototype.
     /// Every isolate stays on its thread, and what others do says nothing about its objects: with one number for all, each collection of a
     /// worker would empty the tables of the page.
     static CHANGES: Cell<u64> = const { Cell::new(1) };
-    /// What is to be 0 when that changes. See [`Current`].
+    /// Changes whenever a global variable that [`globals`] is asked for may be elsewhere or something else than a value.
+    static GLOBALS: Cell<u64> = const { Cell::new(1) };
+    /// What is to be 0 when `CHANGES` changes. See [`Current`].
     static CURRENT: RefCell<Vec<*const Cell<usize>>> = const { RefCell::new(Vec::new()) };
     /// The tables that have something in them, which is to go when that changes.
     static SHARED: RefCell<Vec<*const Shared>> = const { RefCell::new(Vec::new()) };
@@ -23,6 +25,17 @@ std::thread_local! {
 pub(crate) fn renumber(number: &'static LocalKey<Cell<u64>>) {
     static LAST: AtomicU64 = AtomicU64::new(1);
     number.set(LAST.fetch_add(1, Ordering::Relaxed) + 1);
+}
+
+/// See [`GLOBALS`].
+pub(crate) fn globals_changed() {
+    renumber(&GLOBALS);
+}
+
+/// The number that changes whenever an object that is watched with [`Object::watch_global`] gets, loses or changes a property in another way than by a
+/// new value, and whenever objects may have moved. It is of this thread, for as long as that runs.
+pub fn globals() -> *const u64 {
+    GLOBALS.with(Cell::as_ptr).cast_const().cast()
 }
 
 /// See [`CHANGES`].
@@ -111,7 +124,7 @@ impl Place {
     }
 }
 
-const _: () = assert!(Layout::STORE_CELLS + Layout::LEAF_CELLS * Layout::CELL < 1 << Place::AT_BITS && Layout::OBJECT_INLINE + Layout::INLINE_PROPS * Layout::CELL < 1 << Place::AT_BITS);
+const _: () = assert!(Layout::STORE_CELLS + Layout::PROPERTY_CELLS * Layout::CELL < 1 << Place::AT_BITS && Layout::OBJECT_INLINE + Layout::INLINE_PROPS * Layout::CELL < 1 << Place::AT_BITS);
 
 /// What makes the loop over an array one over its elements, for machine code to see that by itself: arrays without symbols of their own whose
 /// prototype is `proto` have the usual iterator, as long as `changes` is [`Places::changes`] and there is `next` in `cell`.
@@ -122,6 +135,8 @@ pub struct Walk {
     changes: Cell<u64>,
     cell: Cell<usize>,
     next: Cell<u64>,
+    /// `changes` too, if besides nothing has a `return` to call when a loop is left early.
+    quiet: Cell<u64>,
 }
 
 impl Walk {
@@ -129,6 +144,7 @@ impl Walk {
     pub const CHANGES: usize = core::mem::offset_of!(Self, changes);
     pub const CELL: usize = core::mem::offset_of!(Self, cell);
     pub const NEXT: usize = core::mem::offset_of!(Self, next);
+    pub const QUIET: usize = core::mem::offset_of!(Self, quiet);
 
     /// Notes that this is so now, with `steps`, the prototype of the iterators, whose `next` is the usual one.
     pub(crate) fn keep(&self, proto: JsObject<'_>, steps: JsObject<'_>) {
@@ -143,8 +159,29 @@ impl Walk {
         self.proto.set(proto.as_ptr().addr());
         self.changes.set(changes);
         self.cell.set(cell.expose_provenance());
+        // That was said of the arrays of another page.
+        self.quiet.set(0);
         // SAFETY: it is a cell of the object.
         self.next.set(unsafe { &*cell }.get().bits());
+    }
+
+    /// Whether arrays with the prototype `proto` are taken apart without an iterator, as far as this knows.
+    pub(crate) fn holds(&self, proto: JsObject<'_>) -> bool {
+        let changes = CHANGES.get();
+        // SAFETY: as nothing changed, the cell is one of the object that it was of.
+        (self.proto.get(), self.changes.get(), self.quiet.get()) == (proto.as_ptr().addr(), changes, changes)
+            && unsafe { &*core::ptr::with_exposed_provenance::<ValueCell<'_>>(self.cell.get()) }.get().bits() == self.next.get()
+    }
+
+    /// As [`Self::keep`], and that neither `steps` nor what it inherits from has a `return`.
+    pub(crate) fn keep_quiet(&self, proto: JsObject<'_>, steps: JsObject<'_>) {
+        self.keep(proto, steps);
+        let changes = CHANGES.get();
+        // What is kept may still be for another page, if this one's could not be.
+        if (self.proto.get(), self.changes.get()) == (proto.as_ptr().addr(), changes) && self.quiet.get() != changes {
+            core::iter::successors(Some(steps), |p| p.proto()).for_each(|p| p.get().watch());
+            self.quiet.set(changes);
+        }
     }
 }
 
@@ -157,6 +194,35 @@ struct Common {
     /// The address of the cell with the value if the property is not the object's own. Else the first bit is set, the next one if the cell is in the
     /// object's store, and the lower half says how many bytes from the start of the object or of that it is.
     at: u64,
+}
+
+/// Where [`Shared::search`] found a property.
+enum Spot<'scope> {
+    Own(usize),
+    Above(JsObject<'scope>, usize),
+    Nowhere,
+}
+
+impl Spot<'_> {
+    /// What [`Common::at`] is for that in `o`, if it is a value.
+    fn at(self, o: JsObject<'_>) -> Option<u64> {
+        match self {
+            Self::Own(slot) => {
+                let props = o.get().props();
+                props.read_data(slot)?;
+                let Some(cell) = slot.checked_sub(Layout::INLINE_PROPS) else { return Some(Shared::OWN | (Layout::OBJECT_INLINE + slot * Layout::CELL) as u64) };
+                // All objects of the shape have a store of one piece then, if they have one.
+                let whole = props.len() <= Layout::INLINE_PROPS + Layout::PROPERTY_CELLS && matches!(props.leaf(), Some(Some(_)));
+                whole.then_some(Shared::OWN | 1 << Shared::IN_STORE | (Layout::STORE_CELLS + cell * Layout::CELL) as u64)
+            }
+            Self::Above(holder, slot) => {
+                let props = holder.get().props();
+                props.read_data(slot)?;
+                Some(props.place(slot)?.expose_provenance() as u64)
+            }
+            Self::Nowhere => Some((&raw const NOTHING).expose_provenance() as u64),
+        }
+    }
 }
 
 /// Properties of names in plain objects, for machine code to find with as little as possible. What is here holds, but the cells may have
@@ -202,58 +268,86 @@ impl Shared {
     /// Finds property `text`, whose number is `name`, for `o` and all of its shape, if it is a value in `o`, or no object has it. Says whether it is here
     /// now.
     pub fn look(&self, o: JsObject<'_>, name: u32, text: &str) -> bool {
-        /// So many prototypes to look at.
-        const MOST: usize = 16;
-        let d = o.get();
-        if text == "length" || name == 0 || name >= Self::NAMES || d.props().is_dict() || !d.is_plain() {
-            return false;
+        let Some(id) = Self::id(o, name) else { return false };
+        let Some(found) = Self::search(o, text) else { return false };
+        let own = if let Spot::Own(slot) = found { Some(slot) } else { None };
+        let Some(at) = found.at(o) else { return false };
+        if let (Some(shape), Some(slot)) = (o.get().props().shape_ref(), own) {
+            ShapeMarks::note(shape, slot);
         }
-        let shape = d.props().shape_ref();
-        let id = match (shape, d.proto()) {
-            (Some(shape), _) if shape.is_of_plain() => shape.id(),
-            (None, Some(proto)) => proto.as_ptr().addr(),
-            _ => return false,
-        };
-        debug_assert!(d.fits_shape());
-        let at = if let Some((shape, slot)) = shape.and_then(|shape| Some((shape, shape.find(text)?))) {
-            // All objects of the shape have a store of one piece then, if they have one.
-            if d.props().read_data(slot).is_none() || slot >= Layout::INLINE_PROPS && !(shape.len() <= Layout::INLINE_PROPS + Layout::LEAF_CELLS && matches!(d.props().leaf(), Some(Some(_)))) {
-                return false;
-            }
-            Self::OWN
-                | match slot.checked_sub(Layout::INLINE_PROPS) {
-                    None => (Layout::OBJECT_INLINE + slot * Layout::CELL) as u64,
-                    Some(cell) => 1 << Self::IN_STORE | (Layout::STORE_CELLS + cell * Layout::CELL) as u64,
-                }
-        } else {
-            let (mut above, mut found) = (d.proto(), None);
-            for _ in 0..MOST {
-                let Some(p) = above else { break };
-                let holder = p.get();
-                // Whatever it is now, it is to be known when that changes.
-                holder.watch();
-                if !holder.is_plain() || holder.props().is_dict() {
-                    return false;
-                }
-                if let Some(of) = holder.props().shape_ref()
-                    && let Some(slot) = of.find(text)
-                {
-                    found = holder.props().place(slot).filter(|_| holder.props().read_data(slot).is_some());
-                    if found.is_none() {
-                        return false;
-                    }
-                    break;
-                }
-                above = holder.proto();
-            }
-            match (found, above) {
-                (Some(cell), _) => cell.expose_provenance() as u64,
-                (None, None) => (&raw const NOTHING).expose_provenance() as u64,
-                (None, Some(_)) => return false,
-            }
-        };
         self.keep(id, name, at);
         true
+    }
+
+    /// As [`Self::look`], if an object above `o` has `getter` as property `text`, which returns property `inner` of the object and does nothing else:
+    /// that is what is here for `text` then.
+    pub fn look_given(&self, o: JsObject<'_>, name: u32, text: &str, getter: JsObject<'_>, inner: &str) -> bool {
+        let Some(id) = Self::id(o, name) else { return false };
+        let Some(Spot::Above(holder, slot)) = Self::search(o, text) else { return false };
+        if !matches!(holder.get().props().slot(slot), crate::Slot::Accessor { get: Some(get), .. } if get.as_ptr().addr() == getter.as_ptr().addr()) {
+            return false;
+        }
+        let Some(at) = Self::search(o, inner).and_then(|found| found.at(o)) else { return false };
+        self.keep(id, name, at);
+        true
+    }
+
+    /// What `o` is known by here, if it can be.
+    fn id(o: JsObject<'_>, name: u32) -> Option<usize> {
+        let d = o.get();
+        if name == 0 || name >= Self::NAMES || d.props().is_dict() || !d.is_plain() {
+            return None;
+        }
+        match (d.props().shape_ref(), d.proto()) {
+            (Some(shape), _) if shape.is_of_plain() => Some(shape.id()),
+            (None, Some(proto)) => Some(proto.as_ptr().addr()),
+            _ => None,
+        }
+    }
+
+    /// Where property `text` of `o`, for which there is [`Self::id`], is as long as [`Places::changes`] stays the same.
+    fn search<'scope>(o: JsObject<'scope>, text: &str) -> Option<Spot<'scope>> {
+        /// So many prototypes to look at.
+        const MOST: usize = 16;
+        if text == "length" {
+            return None;
+        }
+        let d = o.get();
+        debug_assert!(d.fits_shape());
+        if let Some(slot) = d.props().shape_ref().and_then(|shape| shape.find(text)) {
+            return Some(Spot::Own(slot));
+        }
+        let mut above = d.proto();
+        for _ in 0..MOST {
+            let Some(p) = above else { break };
+            let holder = p.get();
+            // Whatever it is now, it is to be known when that changes.
+            holder.watch();
+            if !holder.is_plain() || holder.props().is_dict() {
+                return None;
+            }
+            if let Some(slot) = holder.props().shape_ref().and_then(|of| of.find(text)) {
+                return Some(Spot::Above(p, slot));
+            }
+            above = holder.proto();
+        }
+        above.is_none().then_some(Spot::Nowhere)
+    }
+
+    /// Marks the shapes that are here for the name with the number `name`: see [`ShapeMarks`].
+    fn mark(&self, name: u32) {
+        for &i in &*self.used.borrow() {
+            for one in &self.pairs[usize::from(i)] {
+                let Common { key, at } = one.get();
+                if key >> Self::NAME_SHIFT == u64::from(name) && at & Self::OWN != 0 {
+                    // SAFETY: what is here is about shapes that are still there: the table is emptied when any may have gone.
+                    let shape = unsafe { ShapeKey::from_id((key & ((1 << Self::NAME_SHIFT) - 1)) as usize).shape() };
+                    let from = at as u32 as usize;
+                    let slot = if at >> Self::IN_STORE & 1 == 0 { (from - Layout::OBJECT_INLINE) / Layout::CELL } else { (from - Layout::STORE_CELLS) / Layout::CELL + Layout::INLINE_PROPS };
+                    ShapeMarks::note(shape, slot);
+                }
+            }
+        }
     }
 
     fn keep(&self, shape: usize, name: u32, at: u64) {
@@ -388,6 +482,19 @@ impl Places {
         &self.pairs.0[(mixed >> (u64::BITS - Self::SIZE.trailing_zeros())) as usize]
     }
 
+    /// The mark of properties called `text`, the name with the number `name`, for an instruction that `writes` one or one that reads: see [`ShapeMarks`].
+    /// Shapes get it when machine code does not find here what it wants, which is so for all from now on that are not marked now.
+    pub fn mark(&self, name: u32, text: &str, writes: bool) -> Option<u16> {
+        let (mark, first) = ShapeMarks::number(text, writes)?;
+        if first {
+            self.shared.mark(name);
+            if writes {
+                self.changes.set(0);
+            }
+        }
+        Some(mark)
+    }
+
     /// Keeps what `cell` and `with` say, see [`Place`], for `tag` and `shape`.
     fn set(&self, shape: usize, tag: u64, cell: u64, with: usize) {
         if self.changes.replace(CHANGES.get()) != CHANGES.get() {
@@ -435,8 +542,11 @@ impl Places {
         let (cell, with);
         if let Some(slot) = slot.filter(|_| above == 0) {
             // All objects of the shape have a store of one piece then, if they have one.
-            if slot >= Layout::INLINE_PROPS && !(d.props().len() <= Layout::INLINE_PROPS + Layout::LEAF_CELLS && matches!(d.props().leaf(), Some(Some(_)))) {
+            if slot >= Layout::INLINE_PROPS && !(d.props().len() <= Layout::INLINE_PROPS + Layout::PROPERTY_CELLS && matches!(d.props().leaf(), Some(Some(_)))) {
                 return;
+            }
+            if let Some(shape) = d.props().shape_ref() {
+                ShapeMarks::note(shape, slot);
             }
             (cell, with) = (Place::own(slot), 0);
         } else {
@@ -462,10 +572,10 @@ impl Places {
     }
 
     /// Keeps for machine code that the instruction with `tag` has just given `o`, for which [`Self::kind`] was `kind`, the property in `slot`. If that was
-    /// an assignment, none of the objects above `o` is anything but plain, or has the property.
+    /// an assignment, none of the objects above `o` is anything but plain, and none has the property, or the first that does has it as data that may be written.
     pub fn keep_added(&self, o: JsObject<'_>, tag: u64, kind: usize, slot: usize) {
         let d = o.get();
-        let (Some(to), true) = (d.props().shape_id(), d.is_plain() && slot < Layout::INLINE_PROPS + Layout::LEAF_CELLS) else { return };
+        let (Some(to), true) = (d.props().shape_id(), d.is_plain() && slot < Layout::INLINE_PROPS + Layout::PROPERTY_CELLS) else { return };
         let mut above = d.proto();
         let proto = above.map_or(0, |p| p.as_ptr().addr());
         while let Some(p) = above {

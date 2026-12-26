@@ -108,26 +108,7 @@ impl Math {
         for &v in args {
             sides.push(libm::fabs(a.to_number(v)?));
         }
-        if sides.contains(&f64::INFINITY) {
-            return Ok(f64::INFINITY.into());
-        }
-        if sides.iter().any(|x| x.is_nan()) {
-            return Ok(f64::NAN.into());
-        }
-        let longest = sides.iter().copied().fold(0.0, f64::max);
-        if longest == 0.0 {
-            return Ok(0.0.into());
-        }
-        // Measured against the longest side, so that no square overflows, and summed with what each addition rounds away.
-        let (mut sum, mut lost) = (0.0, 0.0);
-        for x in sides {
-            let part = x / longest;
-            let next = part * part - lost;
-            let total = sum + next;
-            lost = (total - sum) - next;
-            sum = total;
-        }
-        Ok((libm::sqrt(sum) * longest).into())
+        Ok(j8framework::Reads::hypot(sides).into())
     }
 }
 
@@ -135,7 +116,7 @@ impl<'scope> Installer<'_, 'scope> {
     /// A function of `Math`, which machine code may know what to do for.
     pub(crate) fn math_method(&mut self, math: j8framework::JsObject<'scope>, name: &str, f: j8framework::NativeFn, length: u32) {
         match j8framework::Reads::of_math(name) {
-            Some((reads, _)) => {
+            Some(reads) => {
                 let f = self.context.reading_native(self.mc, f, name, length, reads);
                 math.define(self.mc, name, j8framework::Property::hidden(f.into()));
             }
@@ -174,13 +155,13 @@ impl<'scope> Installer<'_, 'scope> {
         self.direct(Math::unary::<2>, j8framework::FastCall::A1(Math::unary1::<2>), j8framework::FastOut::Number);
         self.direct(Math::unary::<19>, j8framework::FastCall::A1(Math::unary1::<19>), j8framework::FastOut::Number);
         self.direct(Math::unary::<4>, j8framework::FastCall::A1(Math::unary1::<4>), j8framework::FastOut::Number);
-        self.method(m, "pow", Math::pow, 2);
-        self.method(m, "atan2", Math::atan2, 2);
+        self.math_method(m, "pow", Math::pow, 2);
+        self.math_method(m, "atan2", Math::atan2, 2);
         self.math_method(m, "max", Math::max, 2);
         self.math_method(m, "min", Math::min, 2);
         self.direct(Math::max, j8framework::FastCall::A2(Math::max2), j8framework::FastOut::Number);
         self.direct(Math::min, j8framework::FastCall::A2(Math::min2), j8framework::FastOut::Number);
-        self.method(m, "hypot", Math::hypot, 2);
+        self.math_method(m, "hypot", Math::hypot, 2);
         // Without a conversion they run no script.
         macro_rules! quick {
             ($($name:literal $f:expr),*) => {

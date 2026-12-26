@@ -20,9 +20,15 @@ const FAN: usize = 128;
 
 const FAN_BITS: u32 = FAN.trailing_zeros();
 
-const NODE: usize = 1 << 16;
+/// Taken with a sign it is below zero, so that one comparison tells that a place is in a leaf.
+const NODE: usize = 1 << (usize::BITS - 1);
 
 const MIN_LEAF: usize = 2;
+
+/// The most cells of a store of properties that is in one piece. Pieces with others beside them have [`FAN`].
+const WIDE: usize = 1024;
+/// For so many more properties at once room is made: the next ones are likely to come.
+const STEP: usize = 4;
 
 #[repr(C)]
 #[derive(Collect)]
@@ -65,7 +71,10 @@ impl<'scope> Store<'scope> {
             32 => make::<32>(mc, init),
             64 => make::<64>(mc, init),
             128 => make::<128>(mc, init),
-            n => unreachable!("leaves hold at most {FAN} cells, asked for {n}"),
+            256 => make::<256>(mc, init),
+            512 => make::<512>(mc, init),
+            1024 => make::<1024>(mc, init),
+            n => unreachable!("leaves hold at most {WIDE} cells, asked for {n}"),
         })
     }
 
@@ -150,6 +159,7 @@ impl<'scope> Store<'scope> {
     }
 
     pub(crate) const LEAF: usize = FAN;
+    pub(crate) const WIDE: usize = WIDE;
     pub(crate) const NODE_MARK: usize = NODE;
     pub(crate) const TAIL_META: usize = core::mem::offset_of!(Node<'static>, tail_meta);
     pub(crate) const TAIL_SLOT: usize = core::mem::offset_of!(Node<'static>, tail);
@@ -261,11 +271,50 @@ impl<'scope> Store<'scope> {
         if n <= FAN { Self::leaf(mc, n, &[]) } else { Self::leaf(mc, FAN, &[]).grown(mc, n, 0) }
     }
 
+    /// Marks the cells from `from` on as gaps, and says how many pieces the store has. This one starts at `base`.
+    fn mark_gaps(self, mc: &Mutation<'scope>, base: usize, from: usize) -> u64 {
+        if self.is_leaf() {
+            (from.saturating_sub(base)..self.head()).for_each(|i| self.leaf_cell(i).set(mc, Value::Uninit));
+            return 1;
+        }
+        let shift = FAN_BITS as usize * (self.head() - NODE);
+        1 + (0..FAN).filter_map(|k| Some(Self(self.kid(k).get()?).mark_gaps(mc, base + (k << shift), from))).sum::<u64>()
+    }
+
+    /// Calls `f` with the elements between the gaps, in order, and their cells.
+    fn each_between(self, base: usize, f: &mut impl FnMut(usize, &'scope ValueCell<'scope>)) {
+        if self.is_leaf() {
+            return (0..self.head()).map(|i| (i, self.leaf_cell(i))).filter(|(_, cell)| !cell.get().is_uninit()).for_each(|(i, cell)| f(base + i, cell));
+        }
+        let shift = FAN_BITS as usize * (self.head() - NODE);
+        (0..FAN).for_each(|k| {
+            if let Some(kid) = self.kid(k).get() {
+                Self(kid).each_between(base + (k << shift), f);
+            }
+        });
+    }
+
+    /// As [`Self::reserve`] for properties.
+    pub(crate) fn reserve_wide(mc: &Mutation<'scope>, n: usize) -> Self {
+        if n <= WIDE { Self::leaf(mc, n, &[]) } else { Self::reserve(mc, n) }
+    }
+
+    /// For properties: a store in one piece with what `this` has, if anything, and room for cell `i`. None if that takes one of several pieces.
+    pub(crate) fn with_room(this: Option<Self>, mc: &Mutation<'scope>, i: usize) -> Option<Self> {
+        if i >= WIDE || this.is_some_and(|s| !s.is_leaf()) {
+            return None;
+        }
+        if let Some(s) = this.filter(|s| i < s.head()) {
+            return Some(s);
+        }
+        let have: alloc::vec::Vec<Value<'scope>> = this.into_iter().flat_map(|s| (0..s.head()).map(move |k| s.leaf_cell(k).get())).collect();
+        Some(Self::leaf(mc, (i + 1).next_multiple_of(STEP), &have))
+    }
+
+    /// For properties, as elements are in smaller pieces.
     pub fn put(this: Option<Self>, mc: &Mutation<'scope>, len: usize, i: usize, v: Value<'scope>) -> Self {
-        if i < FAN && this.is_none_or(|s| s.is_leaf() && i >= s.head()) {
-            /// Room for so many at once: the next ones are likely to come.
-            const STEP: usize = 4;
-            let room = (i + 1).next_multiple_of(STEP).min(FAN);
+        if i < WIDE && this.is_none_or(|s| s.is_leaf() && i >= s.head()) {
+            let room = (i + 1).next_multiple_of(STEP);
             let (mut few, mut many) = ([Value::Undefined; 4 * STEP], alloc::vec::Vec::new());
             let init = if i < few.len() {
                 &mut few[..=i]
@@ -280,6 +329,10 @@ impl<'scope> Store<'scope> {
             return Self::leaf(mc, room, init);
         }
         let s = match this {
+            Some(s) if s.is_leaf() && s.head() > FAN && i >= s.head() => {
+                let all: Vec<Value<'scope>> = (0..s.head()).map(|k| s.leaf_cell(k).get()).collect();
+                Self::from_values(mc, &all).unwrap_or(s).grown(mc, i + 1, len)
+            }
             Some(s) => s.grown(mc, i + 1, len),
             None => Self::leaf(mc, i + 1, &[]),
         };
@@ -302,6 +355,8 @@ impl<'scope> Store<'scope> {
 pub struct ValueArray<'scope> {
     root: GcSlot<'scope, Erased>,
     len: IsoCell<u32>,
+    /// How many elements there are when there are gaps between them, see [`Self::open_gaps`].
+    among_gaps: IsoCell<u32>,
 }
 
 unsafe impl crate::Trace for ValueArray<'_> {
@@ -388,6 +443,129 @@ impl<'scope> ValueArray<'scope> {
         self.len() == 0
     }
 
+    // An array with gaps has no elements as far as `len` goes, so that nobody takes one of the cells between them for an element who does not ask here.
+    // The cells of the gaps are uninitialized, or not there. Meanwhile the root, if it has pieces below it, has their number where the end is noted
+    // otherwise.
+
+    /// How many elements there are between gaps.
+    pub(crate) fn among_gaps(&self) -> usize {
+        self.among_gaps.get() as usize
+    }
+
+    /// From now on there can be gaps.
+    pub(crate) fn open_gaps(&self, mc: &Mutation<'scope>) {
+        let n = self.len();
+        if let Some(s) = self.store() {
+            let pieces = s.mark_gaps(mc, 0, n);
+            if !s.is_leaf() {
+                s.tail_slot().set(mc.gc_scope(), None);
+                s.tail_meta().set(pieces);
+            }
+        }
+        self.among_gaps.set(self.len.get());
+        self.len.set(0);
+    }
+
+    /// There are no gaps any more, but `n` elements.
+    pub(crate) fn close_gaps(&self, mc: &Mutation<'scope>, n: usize) {
+        debug_assert!(self.among_gaps() == n);
+        if let Some(s) = self.store() {
+            if !s.is_leaf() {
+                s.tail_meta().set(0);
+            }
+            let end = s.capacity().min(n.next_multiple_of(FAN));
+            (n..end).filter_map(|i| s.cell(i)).for_each(|cell| cell.set(mc, Value::Undefined));
+        }
+        self.among_gaps.set(0);
+        self.len.set(u32::try_from(n).expect("array length fits u32"));
+    }
+
+    /// The element `i` of an array with gaps, unless there is one.
+    #[inline]
+    pub(crate) fn between_gaps(&self, i: usize) -> Option<&'scope ValueCell<'scope>> {
+        self.store()?.cell(i).filter(|cell| !cell.get().is_uninit())
+    }
+
+    /// Fills the gap at `i`; false, and nothing done, if that takes too much memory for the elements there are.
+    pub(crate) fn fill_gap(&self, mc: &Mutation<'scope>, i: usize, v: Value<'scope>) -> bool {
+        /// So many pieces are always fine, a megabyte. More must have so many elements each.
+        const PIECES: u64 = 1024;
+        const EACH: u64 = 16;
+        let gaps = [Value::Uninit; FAN];
+        let mut s = match self.store() {
+            Some(s) if !s.is_leaf() || s.head() == FAN || i < s.head() => s,
+            few => {
+                let mut cells = gaps;
+                let old = few.map_or(0, Store::head);
+                (0..old).for_each(|k| cells[k] = few.map_or(Value::Uninit, |s| s.leaf_cell(k).get()));
+                let s = Store::leaf(mc, 0, &cells[..(i + 1).max(MIN_LEAF).next_power_of_two().min(FAN)]);
+                self.root.set(mc.gc_scope(), Some(s.0));
+                s
+            }
+        };
+        let mut pieces = if s.is_leaf() { 1 } else { s.tail_meta().get() };
+        let many = |pieces: u64| pieces > PIECES && pieces > u64::from(self.among_gaps.get()) / EACH;
+        while i >= s.capacity() {
+            if many(pieces) {
+                return false;
+            }
+            s = Store::node(mc, if s.is_leaf() { 1 } else { s.head() - NODE + 1 }, Some(s));
+            pieces += 1;
+            s.tail_meta().set(pieces);
+            self.root.set(mc.gc_scope(), Some(s.0));
+        }
+        let root = s;
+        while !s.is_leaf() {
+            let level = s.head() - NODE;
+            let slot = s.kid((i >> (FAN_BITS as usize * level)) & (FAN - 1));
+            s = match slot.get() {
+                Some(kid) => Store(kid),
+                None if many(pieces) => return false,
+                None => {
+                    let fresh = if level == 1 { Store::leaf(mc, FAN, &gaps) } else { Store::node(mc, level - 1, None) };
+                    slot.set(mc.gc_scope(), Some(fresh.0));
+                    pieces += 1;
+                    root.tail_meta().set(pieces);
+                    fresh
+                }
+            };
+        }
+        s.leaf_cell(if root.is_leaf() { i } else { i & (FAN - 1) }).set(mc, v);
+        self.among_gaps.set(self.among_gaps.get() + 1);
+        true
+    }
+
+    /// Makes a gap where element `i` is.
+    pub(crate) fn make_gap(&self, mc: &Mutation<'scope>, i: usize) {
+        if let Some(cell) = self.between_gaps(i) {
+            cell.set(mc, Value::Uninit);
+            self.among_gaps.set(self.among_gaps.get() - 1);
+        }
+    }
+
+    /// Leaves no elements from `n` on.
+    pub(crate) fn truncate_gaps(&self, mc: &Mutation<'scope>, n: usize) {
+        let mut gone = 0;
+        if let Some(s) = self.store() {
+            s.each_between(0, &mut |i, cell| {
+                if i >= n {
+                    cell.set(mc, Value::Uninit);
+                    gone += 1;
+                }
+            });
+        }
+        self.among_gaps.set(self.among_gaps.get() - gone);
+    }
+
+    /// The elements between the gaps, in order.
+    pub(crate) fn all_between_gaps(&self) -> Vec<(u32, Value<'scope>)> {
+        let mut all = Vec::with_capacity(self.among_gaps());
+        if let Some(s) = self.store() {
+            s.each_between(0, &mut |i, cell| all.extend(u32::try_from(i).ok().map(|i| (i, cell.get()))));
+        }
+        all
+    }
+
     fn store(&self) -> Option<Store<'scope>> {
         self.root.get().map(Store)
     }
@@ -469,7 +647,9 @@ impl<'scope> ValueArray<'scope> {
             self.len.set(u32::try_from(n).expect("array length fits u32"));
             return;
         }
-        self.reserve(mc, n).cell_mut(mc, i).set(mc, v);
+        /// Others follow mostly.
+        const FIRST: usize = 4;
+        self.reserve(mc, n.max(FIRST)).cell_mut(mc, i).set(mc, v);
         if let Some(g) = self.root.get() {
             Store(g).remember(mc, i);
         }
@@ -529,6 +709,11 @@ impl<'scope> ValueArray<'scope> {
                 }
             }
         }
+    }
+
+    /// Makes room for `n` elements in all, if that is known before they come.
+    pub fn expect(&self, mc: &Mutation<'scope>, n: usize) {
+        self.reserve(mc, n.min(FAN));
     }
 
     pub fn clear(&self, mc: &Mutation<'scope>) {
@@ -591,7 +776,7 @@ const _: () = assert!(core::mem::size_of::<ValueArray<'static>>() == 24);
 #[cfg(not(feature = "whole"))]
 const _: () = assert!(ValueArray::ROOT_OFFSET == 0 && ValueArray::LEN_OFFSET == 16);
 const _: () = assert!(Store::TAIL_META == 8 + 128 * size_of::<ValueCell<'static>>() && Store::TAIL_SLOT == Store::TAIL_META + 8);
-const _: () = assert!(Store::NODE_MARK == 1 << 16);
+const _: () = assert!(Store::NODE_MARK.cast_signed() == isize::MIN);
 
 #[cfg(test)]
 mod tests {

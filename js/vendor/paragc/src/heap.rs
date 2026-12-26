@@ -22,7 +22,6 @@ use core::mem::MaybeUninit;
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::ptr::{NonNull, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-#[cfg(crossheap)]
 use core::time::Duration;
 #[cfg(crossheap)]
 use std::fs::File;
@@ -31,6 +30,7 @@ use std::io;
 #[cfg(crossheap)]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Instant;
 
 use crossbeam_deque::{Injector, Steal};
 use crossbeam_utils::{Backoff, CachePadded};
@@ -392,6 +392,15 @@ impl Heap<'_> {
     pub unsafe fn new_unchecked(threads: NonZeroUsize) -> Self {
         Self::build(threads)
     }
+}
+
+/// See [`report_collections`].
+static REPORT: OnceLock<fn(Duration, Duration)> = OnceLock::new();
+
+/// Call `report` after each full collection of any heap, on the thread that collected, with how long marking and sweeping took. It must not use the heap.
+/// For finding out why a program stops for a moment. Only the first call counts.
+pub fn report_collections(report: fn(marking: Duration, sweeping: Duration)) {
+    let _ = REPORT.set(report);
 }
 
 impl<'heap> Heap<'heap> {
@@ -944,11 +953,13 @@ impl<'heap> Heap<'heap> {
     }
 
     /// How much a heap with `live` bytes, whose objects own `external` bytes outside it, may take before the next collection: [`GROWTH`] times as much while it
-    /// is small. Of what goes beyond [`GROWTH_LIVE`] only as much again, so that a large heap at most doubles, and of external bytes beyond [`GROWTH_EXTERNAL`]
-    /// a quarter: a collection only looks at the objects that own them, so it costs little to give those back early, and much memory not to.
+    /// is small. Of what goes beyond [`GROWTH_LIVE`] only as much again, so that a large heap at most doubles. External bytes beyond [`GROWTH_EXTERNAL`] take a quarter
+    /// of theirs from that, at most half of it: a collection only looks at the objects that own them, so it costs little to give those back early, and much memory not to.
+    /// Objects alone get all of it, as each collection has to go through them.
     fn growth(live: usize, external: usize) -> usize {
         let (small, few) = (live.min(GROWTH_LIVE), external.min(GROWTH_EXTERNAL));
-        (small + few) * GROWTH + (live - small) + (external - few) / 4
+        let large = live - small;
+        (small + few) * GROWTH + large - ((external - few) / 4).min(large / 2)
     }
 
     /// The live bytes that the growth policy assumes at least. Little under a low limit, which garbage would otherwise reach before a collection is due.
@@ -1004,6 +1015,7 @@ impl<'heap> Heap<'heap> {
         if swept {
             self.external_live.store(self.external(), Ordering::Relaxed);
         }
+        self.pages.settle();
     }
 
     /// The large object at `p` is written: hand it to sweeping and count it. Not before: sweeping frees a large object with the size its header holds,
@@ -1243,8 +1255,16 @@ impl<'heap> Heap<'heap> {
         if self.cross.is_some() {
             self.collect_young();
         }
+        let Some(report) = REPORT.get() else {
+            self.finish_marking();
+            self.sweep_concurrently();
+            return;
+        };
+        let started = Instant::now();
         self.finish_marking();
+        let marked = started.elapsed();
         self.sweep_concurrently();
+        report(marked, started.elapsed().saturating_sub(marked));
     }
 
     /// Set the cap of the [`Pages`] warm pool before sweeping. The spare empty blocks kept by sweeping follow this round's take; under a growing load (more live data, a higher trigger)
@@ -2111,6 +2131,9 @@ impl<'heap> Scope<'heap, '_> {
         } else {
             (self.alloc_small(bytes), None)
         };
+        if core::mem::needs_drop::<T>() && !large {
+            Block::containing(p).note_drops();
+        }
         // Normally: young (mark 0 ≠ the last completed epoch; it lives in a block swept before being handed out, or a new one, so the sweep in progress never touches it).
         // During concurrent marking: black allocation (marked with this round right away, together with its lines)
         let marking = self.marking.get();

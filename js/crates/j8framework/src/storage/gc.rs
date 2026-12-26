@@ -334,6 +334,10 @@ unsafe impl<T: Trace> Trace for Snap<T> {
             self.data.get_mut().relocate(t);
         }
     }
+
+    fn owns(&self) -> bool {
+        !self.age.moved() && unsafe { &*self.data.get() }.owns()
+    }
 }
 
 const WRITING: usize = 1 << (usize::BITS - 1);

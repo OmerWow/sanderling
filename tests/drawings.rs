@@ -130,6 +130,24 @@ const FILLED_TEXT: &str = "
     document.body.replaceChildren(...texts);
 ";
 
+/// Fields with an "I" in the middle: one whose padding leaves no height for the text, one like it with
+/// a placeholder, one with enough height, and an empty one.
+const FIELDS: &str = "
+    const fields = ['value', 'placeholder', 'value', ''].map((attribute, index) => {
+        const field = document.createElement('input');
+        if (attribute) field.setAttribute(attribute, 'I');
+        field.className = 'square';
+        field.style = `box-sizing: border-box; border: 0; font: bold 40px/60px sans-serif;
+            text-align: center; color: black; background: white;
+            padding: ${index == 2 ? 0 : 49}px 0`;
+        field.style.left = index * 100 + 'px';
+        return field;
+    });
+    const style = document.createElement('style');
+    style.textContent = '::placeholder { color: black; opacity: 1 }';
+    document.body.replaceChildren(style, ...fields);
+";
+
 /// Borders cannot be drawn with a mask themselves. Here they are in a box that has one, where
 /// WebRender finds that `preserve-3d` changes nothing and leaves out pictures.
 const MASKED_IN_3D: &str = "
@@ -402,4 +420,5 @@ fn drawings_and_text_look_right() {
     browser.check(MASKED_IN_3D, [127; 4]);
     browser.check(FILLED_TEXT, [0, 255, 127, 0]);
     browser.check(SHADOWS, [153; 4]);
+    browser.check(FIELDS, [0, 0, 0, 255]);
 }

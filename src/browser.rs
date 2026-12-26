@@ -111,7 +111,10 @@ const SETTLE: Duration = Duration::from_secs(2);
 
 /// The file with what pages have downloaded. Give it another name when Servo's `CachedResource`
 /// changes, because Servo cannot tell.
-const DISK_CACHE: &str = "cache-0.9.0.sqlite3";
+const DISK_CACHE: &str = "cache-0.9.0-2.sqlite3";
+
+/// The one before, which could have pages from the local network in it.
+const OLD_DISK_CACHE: &str = "cache-0.9.0.sqlite3";
 
 /// How much of what pages have downloaded is kept for the next time, in bytes.
 const DISK_CACHE_SIZE: u64 = 256 * 1024 * 1024;
@@ -397,6 +400,8 @@ struct Browser {
     theme: Theme,
     modifiers: ModifiersState,
     cursor: DevicePoint,
+    /// Where the mouse was when it left the window, until it moves in it again.
+    left_from: Option<DevicePoint>,
     is_mouse_on_page: bool,
     pressed: Option<Pressed>,
     /// Whether the left button is down in place of the right one, see `meant_button`.
@@ -655,6 +660,7 @@ impl Browser {
             theme,
             modifiers: ModifiersState::empty(),
             cursor: DevicePoint::zero(),
+            left_from: None,
             is_mouse_on_page: false,
             pressed: None,
             is_control_click: false,
@@ -1426,6 +1432,7 @@ impl Browser {
 
     fn mouse_moved(&mut self, position: PhysicalPosition<f64>) {
         self.cursor = DevicePoint::new(position.x as f32, position.y as f32);
+        self.left_from = None;
         if self.pressed == Some(Pressed::Address) {
             return self.drag_address();
         }
@@ -1549,8 +1556,18 @@ impl Browser {
 
     fn mouse_left(&mut self) {
         if self.pressed.is_none() {
+            self.left_from.get_or_insert(self.cursor);
             // Outside of everything.
             self.cursor = DevicePoint::new(-1.0, -1.0);
+            self.point();
+        }
+    }
+
+    /// Windows can say that the mouse has left when something else was only above the window for a
+    /// moment. A button or the wheel shows that it is still there, also if it has not moved since.
+    fn mouse_is_back(&mut self) {
+        if let Some(place) = self.left_from.take() {
+            self.cursor = place;
             self.point();
         }
     }
@@ -2731,6 +2748,7 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::CursorMoved { position, .. } => browser.mouse_moved(position),
             WindowEvent::CursorLeft { .. } => browser.mouse_left(),
             WindowEvent::MouseInput { state, button, .. } => {
+                browser.mouse_is_back();
                 let button = browser.meant_button(state, button);
                 browser.mouse_button(state, button);
             }
@@ -2745,7 +2763,10 @@ impl ApplicationHandler<Wake> for App {
                     );
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } => browser.scroll(delta),
+            WindowEvent::MouseWheel { delta, .. } => {
+                browser.mouse_is_back();
+                browser.scroll(delta);
+            }
             WindowEvent::DroppedFile(path) => {
                 let mut chosen =
                     (browser.chosen_files.lock()).unwrap_or_else(PoisonError::into_inner);
@@ -2840,6 +2861,10 @@ fn start_engine(
     if let Some(profile) = &profile {
         std::fs::create_dir_all(profile)
             .map_err(|error| format!("could not make {}: {error}", profile.display()))?;
+        for end in ["", "-wal", "-shm"] {
+            // Fails when it is not there.
+            let _ = std::fs::remove_file(profile.join(format!("{OLD_DISK_CACHE}{end}")));
+        }
     }
     // What is in it is for no one else who uses this computer. Windows takes care of that.
     #[cfg(unix)]

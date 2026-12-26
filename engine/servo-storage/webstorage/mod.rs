@@ -168,7 +168,9 @@ impl OriginEntry {
 }
 
 struct WebStorageEnvironment<E: WebStorageEngine> {
-    engine: E,
+    /// Sanderling: only there once something was stored on the disk. Most sites and ads only ask
+    /// whether there is something, and a page waits while a database is made.
+    engine: Option<E>,
     data: OriginEntry,
 }
 
@@ -179,30 +181,35 @@ impl<E: WebStorageEngine> MallocSizeOf for WebStorageEnvironment<E> {
 }
 
 impl<E: WebStorageEngine> WebStorageEnvironment<E> {
-    fn new(engine: E) -> Self {
+    fn new(engine: Option<E>) -> Self {
         WebStorageEnvironment {
-            data: engine.load().unwrap_or_default(),
+            data: engine
+                .as_ref()
+                .and_then(|engine| engine.load().ok())
+                .unwrap_or_default(),
             engine,
         }
     }
 
     fn clear(&mut self) {
         self.data.clear();
-        let _ = self.engine.clear();
+        if let Some(engine) = &mut self.engine {
+            let _ = engine.clear();
+        }
     }
 
     fn delete(&mut self, key: &str) {
-        let _ = self.engine.delete(key);
-    }
-
-    fn set(&mut self, key: &str, value: &str) {
-        let _ = self.engine.set(key, value);
+        if let Some(engine) = &mut self.engine {
+            let _ = engine.delete(key);
+        }
     }
 }
 
 impl<E: WebStorageEngine> Drop for WebStorageEnvironment<E> {
     fn drop(&mut self) {
-        self.engine.save(&self.data);
+        if let Some(engine) = &mut self.engine {
+            engine.save(&self.data);
+        }
     }
 }
 
@@ -342,10 +349,39 @@ impl WebStorageManager {
     fn add_new_environment(&mut self, origin: &ImmutableOrigin) -> Result<(), rusqlite::Error> {
         let origin_location = self.get_origin_location(origin);
 
-        let engine = SqliteEngine::new(&origin_location, self.thread_pool.clone())?;
+        let engine = if SqliteEngine::exists(&origin_location) {
+            Some(SqliteEngine::new(
+                &origin_location,
+                self.thread_pool.clone(),
+            )?)
+        } else {
+            None
+        };
         let environment = WebStorageEnvironment::new(engine);
         self.environments.insert(origin.clone(), environment);
         Ok(())
+    }
+
+    /// Sanderling: writes an item to the disk that is in memory already. Private windows have no
+    /// folder for that.
+    fn save_item(&mut self, origin: &ImmutableOrigin, name: &str, value: &str) {
+        let location = self.get_origin_location(origin);
+        if location.is_none() {
+            return;
+        }
+        let pool = self.thread_pool.clone();
+        let Ok(environment) = self.get_environment_mut(origin) else {
+            return;
+        };
+        if environment.engine.is_none() {
+            match SqliteEngine::new(&location, pool) {
+                Ok(engine) => environment.engine = Some(engine),
+                Err(error) => return warn!("Failed to make a storage database: {error:?}"),
+            }
+        }
+        if let Some(engine) = &mut environment.engine {
+            let _ = engine.set(name, value);
+        }
     }
 
     fn get_environment(
@@ -398,13 +434,6 @@ impl WebStorageManager {
                 .get(&webview_id)
                 .and_then(|origin_map| origin_map.get(&origin)),
             WebStorageType::Local => {
-                // FIXME: Selecting data for read only operations should not
-                // create a new origin descriptor. However, this currently
-                // needs to happen because get_environment always creates an
-                // environment, even for read only operations.
-                if self.local_storage_origins.ensure_origin_descriptor(&origin) {
-                    self.save_local_storage_origins();
-                }
                 match self.get_environment(&origin) {
                     Ok(env) => Some(&env.data),
                     Err(e) => {
@@ -428,13 +457,6 @@ impl WebStorageManager {
                 .get_mut(&webview_id)
                 .and_then(|origin_map| origin_map.get_mut(&origin)),
             WebStorageType::Local => {
-                // FIXME: Selecting data for read only operations should not
-                // create a new origin descriptor. However, this currently
-                // needs to happen because get_environment always creates an
-                // environment, even for read only operations.
-                if self.local_storage_origins.ensure_origin_descriptor(&origin) {
-                    self.save_local_storage_origins();
-                }
                 match self.get_environment_mut(&origin) {
                     Ok(env) => Some(&mut env.data),
                     Err(e) => {
@@ -465,9 +487,6 @@ impl WebStorageManager {
                 )
             },
             WebStorageType::Local => {
-                if self.local_storage_origins.ensure_origin_descriptor(&origin) {
-                    self.save_local_storage_origins();
-                }
                 match self.get_environment_mut(&origin) {
                     Ok(env) => Some(&mut env.data),
                     Err(e) => {
@@ -550,18 +569,19 @@ impl WebStorageManager {
             new_total_size += name.len();
         }
 
-        let message = if new_total_size > QUOTA_SIZE_LIMIT {
-            Err(())
-        } else if storage_type == WebStorageType::Local {
-            let old_value = entry.insert(name.clone(), value.clone());
-            if let Ok(env) = self.get_environment_mut(&origin) {
-                env.set(&name, &value);
+        if new_total_size > QUOTA_SIZE_LIMIT {
+            sender.send(Err(())).unwrap();
+            return;
+        }
+        // Sanderling: the page does not have to wait for the disk, as when it removes something.
+        let old_value = entry.insert(name.clone(), value.clone());
+        sender.send(Ok((true, old_value))).unwrap();
+        if storage_type == WebStorageType::Local {
+            if self.local_storage_origins.ensure_origin_descriptor(&origin) {
+                self.save_local_storage_origins();
             }
-            Ok((true, old_value))
-        } else {
-            Ok((true, entry.insert(name, value)))
-        };
-        sender.send(message).unwrap();
+            self.save_item(&origin, &name, &value);
+        }
     }
 
     fn request_item(

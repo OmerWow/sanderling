@@ -79,7 +79,7 @@ use crate::dom::workerglobalscope::WorkerGlobalScope;
 use crate::dom::xmlhttprequesteventtarget::XMLHttpRequestEventTarget;
 use crate::dom::xmlhttprequestupload::XMLHttpRequestUpload;
 use crate::event_loop::document_loader::DocumentLoader;
-use crate::event_loop::known_cookies;
+use crate::event_loop::{known_cookies, known_storage};
 use crate::event_loop::timers::{OneshotTimerCallback, OneshotTimerHandle};
 use crate::fetch::body::{
     BodySource, Extractable, ExtractedBody, decode_to_utf16_with_bom_removal,
@@ -1676,6 +1676,7 @@ impl XMLHttpRequest {
         if let Some(script_port) = script_port {
             // The response can set cookies.
             known_cookies::forget();
+            known_storage::forget();
             // The timer scheduled by `set_timeout` cannot fire while this loop blocks the event
             // loop, so the timeout of a synchronous request has to be enforced here instead.
             let timeout = self.timeout.get();

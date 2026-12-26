@@ -215,8 +215,14 @@ impl<'scope> Collection<'scope> {
 
     pub fn clear(&mut self, mc: &Mutation<'scope>) {
         self.close_era(mc, Shift::Cleared);
-        self.entries = Vec::new();
-        self.index.0 = Index::default();
+        // Many programs fill the same collection again in each frame: small ones keep their room, and others if they needed it.
+        if self.entries.capacity() > 4 * self.entries.len().max(COMPACT_MIN) {
+            self.entries = Vec::new();
+            self.index.0 = Index::default();
+        } else {
+            self.entries.clear();
+            self.index.0.0.clear();
+        }
         self.size = 0;
     }
 

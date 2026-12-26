@@ -22,6 +22,7 @@ use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock};
 use crate::http_cache::{
     CacheEntry, CacheKey, CachedResource, HttpCacheAssignment, MemoryCacheLifecycle,
 };
+use crate::request_filter;
 
 /// Changed for Sanderling: how long the rows of entries that went to memory stay. By then, the page
 /// that wanted them has most of them, and one transaction deletes all.
@@ -284,8 +285,14 @@ impl DiskCache {
         key: CacheKey,
     ) -> Option<Arc<TokioRwLock<Vec<CachedResource>>>> {
         let bytes = {
+            // Added for Sanderling, against pages that use the disk to get into the local network.
+            // An entry that may not be used is not loaded, and goes.
             let mut inner = self.inner.lock().await;
             if !inner.index.remove(&key) {
+                return None;
+            }
+            if !request_filter::check_kept(key.url()) {
+                inner.delete([key]);
                 return None;
             }
             let _span = profile_traits::trace_span!("query disk cache").entered();
@@ -324,6 +331,10 @@ impl DiskCache {
     /// Stores a [`CacheEntry`]` to disk.
     #[servo_tracing::instrument(skip(self))]
     pub(crate) async fn store(&self, key: CacheKey, entry: CacheEntry) {
+        // Added for Sanderling.
+        if !request_filter::may_keep(key.url()) {
+            return;
+        }
         let entry = entry.read().await;
         let data_to_serialize: Vec<&CachedResource> = entry
             .iter()

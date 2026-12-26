@@ -360,6 +360,14 @@ impl<'scope> JsStr<'scope> {
         self.units().iter()
     }
 
+    /// Which of two texts is first by their code units.
+    pub fn order(&self, other: &JsStr<'_>) -> core::cmp::Ordering {
+        match (self.units(), other.units()) {
+            (Units::Ascii(x), Units::Ascii(y)) => x.cmp(y),
+            (x, y) => x.iter().cmp(y.iter()),
+        }
+    }
+
     pub fn units(&self) -> Units<'_> {
         match self.wide() {
             Some(w) => Units::Wide(w),

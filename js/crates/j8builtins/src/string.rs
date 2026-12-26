@@ -629,7 +629,12 @@ impl Installer<'_, '_> {
     pub(crate) fn string(&mut self) {
         let proto = self.context.string_proto;
         proto.borrow_mut(self.mc).kind = j8framework::ObjectKind::Primitive(self.text(""));
-        self.constructor("String", Strings::string, proto, 1);
+        let ctor = self.constructor("String", Strings::string, proto, 1);
+        self.quick_call(ctor, |a, _, args| match args.first()?.kind() {
+            ValueKind::String(_) => Some(args[0]),
+            ValueKind::Number(_) | ValueKind::Undefined | ValueKind::Null | ValueKind::Bool(_) => a.to_string(args[0]).ok().map(Value::from),
+            _ => None,
+        });
         let methods: [(&str, j8framework::NativeFn, u32); 24] = [
             ("toString", Strings::to_string, 0),
             ("valueOf", Strings::to_string, 0),
@@ -680,9 +685,16 @@ impl Installer<'_, '_> {
         let proto = self.context.number_proto;
         proto.borrow_mut(self.mc).kind = j8framework::ObjectKind::Primitive(0.0.into());
         let ctor = self.constructor("Number", Strings::number, proto, 1);
+        self.quick_call(ctor, |a, _, args| match args.first()?.kind() {
+            ValueKind::Number(n) => Some(n.into()),
+            ValueKind::String(_) | ValueKind::Undefined | ValueKind::Null | ValueKind::Bool(_) => a.to_number(args[0]).ok().map(Value::from),
+            _ => None,
+        });
         self.method(ctor, "isInteger", Strings::is_integer, 1);
+        self.quick(ctor, "isInteger", |a, this, args| Strings::is_integer(a, this, args).ok());
         self.method(ctor, "isSafeInteger", Strings::is_safe_integer, 1);
         self.method(ctor, "isNaN", Strings::number_is_nan, 1);
+        self.quick(ctor, "isNaN", |a, this, args| Strings::number_is_nan(a, this, args).ok());
         self.fixed(ctor, "MAX_SAFE_INTEGER", MAX_SAFE_INTEGER.into());
         self.fixed(ctor, "MIN_SAFE_INTEGER", (-MAX_SAFE_INTEGER).into());
         self.fixed(ctor, "EPSILON", f64::EPSILON.into());

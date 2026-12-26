@@ -49,6 +49,10 @@ fn main() {
         // Not every list of libraries has all of them, which is fine.
         println!("cargo:rustc-link-arg-bins=/IGNORE:4199");
     }
+    // Keeps one copy of functions that came out the same, as Microsoft's linker does by itself.
+    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|system| system == "linux") {
+        println!("cargo:rustc-link-arg-bins=-Wl,--icf=all");
+    }
     #[cfg(windows)]
     winresource::WindowsResource::new()
         .set_icon("packaging/sanderling.ico")

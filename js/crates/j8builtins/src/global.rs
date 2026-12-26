@@ -26,6 +26,17 @@ impl Global {
     fn parse_int<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         const DECIMAL: u32 = 10;
         const HEX: u32 = 16;
+        /// Below this the text of a number has no exponent.
+        const PLAIN: f64 = 1e21;
+        /// As many digits as a number always holds exactly.
+        const EXACT: usize = 15;
+        if let Some(n) = args.at(0).as_number()
+            && (n == 0.0 || (n.abs() >= 1.0 && n.abs() < PLAIN))
+            && matches!(args.at(1).kind(), ValueKind::Undefined | ValueKind::Number(10.0))
+        {
+            // The text of -0 is "0".
+            return Ok((n.trunc() + 0.0).into());
+        }
         let s = a.to_string(args.at(0))?;
         let mut t = s.trim_start();
         let negative = t.starts_with('-');
@@ -46,15 +57,22 @@ impl Global {
         if !(2..=36).contains(&radix) {
             return Ok(f64::NAN.into());
         }
-        let digits: Vec<u32> = t.chars().map_while(|c| c.to_digit(radix)).collect();
-        if digits.is_empty() {
-            return Ok(f64::NAN.into());
-        }
-        let n = digits.iter().fold(0.0, |acc, &d| acc * f64::from(radix) + f64::from(d));
+        let len = t.bytes().take_while(|&c| char::from(c).is_digit(radix)).count();
+        let digits = &t[..len];
+        let n = match len {
+            0 => f64::NAN,
+            // Adding digit by digit would round more than once.
+            _ if radix == DECIMAL && len > EXACT => digits.parse().unwrap_or(f64::NAN),
+            _ => digits.chars().filter_map(|c| c.to_digit(radix)).fold(0.0, |acc, d| acc * f64::from(radix) + f64::from(d)),
+        };
         Ok((if negative { -n } else { n }).into())
     }
 
     fn parse_float<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        if let Some(n) = args.at(0).as_number() {
+            // The text of -0 is "0".
+            return Ok((n + 0.0).into());
+        }
         let s = a.to_string(args.at(0))?;
         let t = s.trim_start();
         for (inf, x) in [("Infinity", f64::INFINITY), ("+Infinity", f64::INFINITY), ("-Infinity", f64::NEG_INFINITY)] {
@@ -62,8 +80,27 @@ impl Global {
                 return Ok(x.into());
             }
         }
-        let end = (1..=t.len()).rev().find(|&i| t.is_char_boundary(i) && t[..i].bytes().all(|c| c.is_ascii_digit() || b"+-.eE".contains(&c)) && t[..i].parse::<f64>().is_ok());
-        Ok(end.map_or(f64::NAN, |i| t[..i].parse().unwrap_or(f64::NAN)).into())
+        let bytes = t.as_bytes();
+        let digits = |from: usize| bytes[from..].iter().take_while(|c| c.is_ascii_digit()).count();
+        let start = usize::from(t.starts_with(['-', '+']));
+        let whole = digits(start);
+        let mut end = start + whole;
+        let mut fraction = 0;
+        if bytes.get(end) == Some(&b'.') {
+            fraction = digits(end + 1);
+            end += 1 + fraction;
+        }
+        if whole + fraction == 0 {
+            return Ok(f64::NAN.into());
+        }
+        if matches!(bytes.get(end), Some(b'e' | b'E')) {
+            let first = end + 1 + usize::from(matches!(bytes.get(end + 1), Some(b'-' | b'+')));
+            let exponent = if first < bytes.len() { digits(first) } else { 0 };
+            if exponent > 0 {
+                end = first + exponent;
+            }
+        }
+        Ok(t[..end].parse().unwrap_or(f64::NAN).into())
     }
 }
 

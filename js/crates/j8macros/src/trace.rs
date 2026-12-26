@@ -2,6 +2,20 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::{Attribute, Data, DeriveInput, Fields, Ident, Type, parse_quote};
 
+/// The method that `#[collect(owns = method)]` on a type names.
+fn owns(attrs: &[Attribute]) -> syn::Result<Option<Ident>> {
+    let mut found = None;
+    for attr in attrs.iter().filter(|a| a.path().is_ident("collect")) {
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("owns") {
+                found = Some(meta.value()?.parse()?);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(found)
+}
+
 fn is_static(attrs: &[Attribute]) -> syn::Result<bool> {
     let mut found = false;
     for attr in attrs.iter().filter(|a| a.path().is_ident("collect")) {
@@ -11,8 +25,10 @@ fn is_static(attrs: &[Attribute]) -> syn::Result<bool> {
                 Ok(())
             } else if meta.path.is_ident("no_drop") {
                 Ok(())
+            } else if meta.path.is_ident("owns") {
+                meta.value()?.parse::<Ident>().map(drop)
             } else {
-                Err(meta.error("expected #[collect(require_static)] or #[collect(no_drop)]"))
+                Err(meta.error("expected #[collect(require_static)], #[collect(no_drop)] or #[collect(owns = method)]"))
             }
         })?;
     }
@@ -91,6 +107,14 @@ pub fn expand(input: &DeriveInput, krate: &TokenStream) -> syn::Result<TokenStre
             };
         }
     });
+    let owns = owns(&input.attrs)?.map(|method| {
+        quote! {
+            #[inline]
+            fn owns(&self) -> bool {
+                Self::#method(self)
+            }
+        }
+    });
     Ok(quote! {
         unsafe impl #ig #krate::Trace for #name #tg #wc {
             const NO_EDGES: bool = true #(&& <#types as #krate::Trace>::NO_EDGES)*;
@@ -110,6 +134,8 @@ pub fn expand(input: &DeriveInput, krate: &TokenStream) -> syn::Result<TokenStre
                 }
                 #relocate_body
             }
+
+            #owns
         }
         #no_drop
     })

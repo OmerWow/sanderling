@@ -814,12 +814,15 @@ impl<'scope> Installer<'_, 'scope> {
             self.method(sp, name, f, n);
         }
         self.quick(sp, "codePointAt", crate::string::quick_text!(Texts::code_point_at));
+        #[cfg(feature = "intl")]
+        self.quick(sp, "localeCompare", crate::intl::Collators::quick_locale_compare);
         for (alias, original) in [("trimLeft", "trimStart"), ("trimRight", "trimEnd")] {
             let f = sp.own(self.mc, original).unwrap_or_default();
             self.set(sp, alias, f);
         }
         if let Some(ctor) = self.global_fn("Number").as_object() {
             self.method(ctor, "isFinite", Texts::is_finite, 1);
+            self.quick(ctor, "isFinite", |a, this, args| Texts::is_finite(a, this, args).ok());
             for name in ["parseFloat", "parseInt"] {
                 let f = self.global_fn(name);
                 self.set(ctor, name, f);

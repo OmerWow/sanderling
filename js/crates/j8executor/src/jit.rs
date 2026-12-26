@@ -346,7 +346,7 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
     pub fn returned(&mut self, pc: usize, v: Value<'scope>) {
         let f = *self.st.f();
         let w = unsafe { f.loaded.get() }.bytecode().insns[pc];
-        self.st.regs[f.base..f.top].fill(Value::Undefined);
+        self.st.regs[f.base..f.top()].fill(Value::Undefined);
         self.st.regs[f.base + usize::from(w.a())] = v;
         let top = self.st.f_mut();
         top.pc = pc;
@@ -371,7 +371,7 @@ impl<'r, 'scope, 'x, 'p> Entry<'r, 'scope, 'x, '_, 'p> {
 impl Executor<'_> {
     /// Writes `d` into the frame `f` and continues it at `d.pc`.
     fn fill<'scope>(st: &mut State<'scope>, f: &Frame, d: DeoptFrame<'scope>) {
-        let end = (f.base + d.regs.len()).min(f.top);
+        let end = (f.base + d.regs.len()).min(f.top());
         st.regs[f.base..end].copy_from_slice(&d.regs[..end - f.base]);
         if let Some((nt, this)) = d.construct {
             st.side[f.side + Frame::NEW_TARGET] = nt;
@@ -409,7 +409,8 @@ impl Executor<'_> {
         let side = st.side.len();
         let (nt, this) = d.construct.unwrap_or((Value::Undefined, Value::Uninit));
         st.side.extend_from_slice(&[nt, this]);
-        let f = Frame { func: d.func, loaded: LoadedRef::from(l), pc: d.pc, insn: d.pc, base, top, ret, side, argc: d.argc, construct: d.construct.is_some() };
+        let ret = st.result(ret);
+        let f = Frame { func: d.func, loaded: LoadedRef::from(l), pc: d.pc, insn: d.pc, base, registers: top - base, ret, side, argc: d.argc, note: Frame::SLOW, construct: d.construct.is_some() };
         st.frames.push(f);
         Self::fill(st, &f, d);
     }

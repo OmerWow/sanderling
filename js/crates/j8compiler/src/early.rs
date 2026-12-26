@@ -45,6 +45,8 @@ pub(crate) struct Place {
     pub continues: bool,
     /// Right in a generator or an `async` function.
     pub resumable: bool,
+    /// In a `try`, or what goes with it, of the function.
+    pub tries: bool,
 }
 
 /// Words that strict code may not use as names.
@@ -272,14 +274,28 @@ impl<'a> Resolver<'a> {
     /// A name that is given a value.
     pub(super) fn assigned(&mut self, name: &str) {
         self.doubt |= self.strict && matches!(name, "eval" | "arguments");
-        if let Some((key, LevelKind::Block)) = self.look_up(name) {
-            *self.writes.entry(key).or_default() += 1;
+        match self.look_up(name) {
+            Some((key, LevelKind::Block)) => *self.writes.entry(key).or_default() += 1,
+            Some((key, LevelKind::Var)) if !self.strict => _ = self.set.insert(key),
+            _ => {}
         }
     }
 
     pub(super) fn callee(&mut self, e: &'a Expression<'a>) {
         self.doubt |= matches!(e, Expression::Super(_)) && self.place.supers != Supers::Call;
-        self.expr(e);
+        self.property(e);
+    }
+
+    /// What a call or `delete` is of: if it is a property, that takes its object.
+    pub(super) fn property(&mut self, e: &'a Expression<'a>) {
+        match e.get_inner_expression() {
+            Expression::StaticMemberExpression(m) => self.expr(&m.object),
+            Expression::ComputedMemberExpression(m) => {
+                self.expr(&m.object);
+                self.expr(&m.expression);
+            }
+            _ => self.expr(e),
+        }
     }
 
     pub(super) fn deleted(&mut self, e: &Expression<'_>) {

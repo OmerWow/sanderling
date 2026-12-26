@@ -4,6 +4,7 @@ use alloc::sync::Arc;
 
 use j8bytecode::{Constant, Context, ContextVariable, Op, ScopeInfo, ScopeType, VariableMode, VariableRole};
 use j8framework::Error;
+use oxc_ast::ast::Expression;
 
 use super::{Binding, Bound, Compiler, DebugInfo, Level, Place, Resolved};
 use crate::emit::Reg;
@@ -11,6 +12,12 @@ use crate::names::Names;
 use crate::scope::{Decl, DeclKind, Decls, THIS};
 
 impl<'a> Compiler<'a, '_> {
+    /// For [`Binding::Given`]: `arguments` as strict code has it.
+    const ARGUMENTS: i16 = -1;
+
+    /// `arguments` that share their values with the parameters, which nobody would see.
+    const MAPPED: i16 = -2;
+
     /// Enters a scope declaring `decls`: a context when any of them is captured, registers for the rest.
     pub(super) fn enter(&mut self, decls: &Decls<'a>, scope_type: ScopeType) -> Result<(), Error> {
         let func = self.frames.len() - 1;
@@ -20,7 +27,13 @@ impl<'a> Compiler<'a, '_> {
         let decls: Vec<&Decl<'a>> = decls.0.iter().filter(|d| !matches!(d.kind, DeclKind::NewTarget | DeclKind::Arguments) || self.tables.used.contains(&d.key)).collect();
         let mut names = Names::with_capacity(decls.len());
         for &d in &decls {
-            let binding = if self.tables.captured.contains(d.key) {
+            let binding = if self.tables.lean.contains(&d.key) {
+                Binding::Given(match d.kind {
+                    DeclKind::Arguments if self.frame().simple_params && !self.frame().strict => Self::MAPPED,
+                    DeclKind::Arguments => Self::ARGUMENTS,
+                    _ => i16::try_from(self.frame().formals).expect("fewer parameters than registers"),
+                })
+            } else if self.tables.captured.contains(d.key) {
                 slots += 1;
                 let mode = match d.kind {
                     DeclKind::Let => VariableMode::Let,
@@ -95,11 +108,16 @@ impl<'a> Compiler<'a, '_> {
                     self.init_binding(b, hole);
                     None
                 }
+                DeclKind::NewTarget if let Some(target) = self.frame().target => {
+                    self.init_binding(b, target);
+                    None
+                }
                 DeclKind::NewTarget if self.tables.used.contains(&d.key) => {
                     self.e().wide(Op::LoadNewTarget, hole, 0);
                     self.init_binding(b, hole);
                     None
                 }
+                DeclKind::Arguments if matches!(b, Binding::Given(_)) => None,
                 DeclKind::Arguments if self.tables.used.contains(&d.key) => {
                     if self.frame().simple_params && !self.frame().strict {
                         let ctx = self.context();
@@ -129,7 +147,23 @@ impl<'a> Compiler<'a, '_> {
                 self.op_n(Op::StoreContext, v, ctx, Self::slot(slot));
             }
             Binding::Import(_) => self.throw_const_assign(),
+            Binding::Given(_) => debug_assert!(false, "a name that is never written"),
         }
+    }
+
+    /// If `name` is `arguments` or a rest parameter without an object: which arguments it has, as [`Binding::Given`].
+    pub(super) fn given(&self, name: &str) -> Option<i16> {
+        let l = self.levels.iter().rev().find(|l| l.names.get(name).is_some())?;
+        match l.names.get(name)?.binding {
+            Binding::Given(given) => Some(given),
+            _ => None,
+        }
+    }
+
+    /// As [`Self::given`], if `e` is a name.
+    pub(super) fn given_by(&self, e: &Expression<'_>) -> Option<u16> {
+        let Expression::Identifier(id) = e else { return None };
+        self.given(id.name.as_str()).map(i16::cast_unsigned)
     }
 
     fn slot(slot: u32) -> u16 {
@@ -175,6 +209,7 @@ impl<'a> Compiler<'a, '_> {
                     }
                     Binding::Context(slot) => (Place::Context { depth, slot }, true),
                     Binding::Import(i) => (Place::Import(i), false),
+                    Binding::Given(given) => (Place::Given(given), false),
                 };
                 return Resolved { place, constant: n.constant, tdz: n.ready.map(|r| (r, (in_context && l.func != cur) || l.switch)) };
             }
@@ -191,8 +226,16 @@ impl<'a> Compiler<'a, '_> {
         Resolved { place: Place::Global(name), constant: false, tdz: None }
     }
 
+    /// Whether it is a parameter without a value yet, as those before it are getting theirs.
+    fn is_later(&self, name: &str) -> bool {
+        self.frames.last().is_some_and(|f| f.prologue && f.param_names.iter().any(|&(n, index)| n == name && index >= f.param_dead_zone))
+    }
+
     /// The register a name lives in, when reading it at `pos` is just reading that register.
     pub(super) fn register_of(&self, name: &'a str, pos: u32) -> Option<Reg> {
+        if self.is_later(name) {
+            return None;
+        }
         let r = self.resolve(name);
         match r.place {
             Place::Reg(reg) if !r.needs_check(pos) => Some(reg),
@@ -244,16 +287,12 @@ impl<'a> Compiler<'a, '_> {
 
     /// `d = ` the name read at source position `pos`, checking the hole when the read may precede its initialization.
     pub(super) fn load_at(&mut self, name: &'a str, pos: u32, d: Reg) {
-        if self.frame().prologue {
-            let current = self.frame().param_dead_zone;
-            let later = self.frame().param_names.iter().any(|&(n, index)| n == name && index >= current);
-            if later {
-                self.at(pos);
-                self.hole(d);
-                let k = self.name(name);
-                self.op_k(Op::CheckHole, d, k);
-                return;
-            }
+        if self.is_later(name) {
+            self.at(pos);
+            self.hole(d);
+            let k = self.name(name);
+            self.op_k(Op::CheckHole, d, k);
+            return;
         }
         let r = self.resolve(name);
         if matches!(r.place, Place::Global(_) | Place::Lookup(_)) || r.needs_check(pos) {
@@ -291,6 +330,11 @@ impl<'a> Compiler<'a, '_> {
             Place::Global(g) => {
                 let k = self.name(g);
                 self.op_k(Op::LoadGlobal, d, k);
+            }
+            Place::Given(given) => {
+                debug_assert!(false, "only its length and elements are asked for");
+                let op = if given < 0 { Op::NewUnmappedArguments } else { Op::NewRestParameter };
+                self.e().wide(op, d, 0);
             }
             Place::Import(cell) => _ = self.e().wide(Op::LoadModule, d, cell.cast_unsigned()),
             Place::Lookup(g) => self.lookup_op(Op::LoadLookup, d, g),
@@ -350,6 +394,7 @@ impl<'a> Compiler<'a, '_> {
                 self.op_k(op, v, k);
             }
             Place::Import(_) => self.throw_const_assign(),
+            Place::Given(_) => debug_assert!(false, "a name that is never written"),
             Place::Lookup(g) => {
                 let op = if self.strict_here() { Op::StoreLookupStrict } else { Op::StoreLookupSloppy };
                 self.lookup_op(op, v, g);
@@ -390,7 +435,7 @@ impl<'a> Compiler<'a, '_> {
                         self.op_n(Op::StoreContext, v, ctx, Self::slot(slot));
                     }
                     Some(Binding::Import(_)) => self.throw_const_assign(),
-                    None => {}
+                    Some(Binding::Given(_)) | None => {}
                 }
             }
             None if eval => self.lookup_op(Op::StoreLookupHoisting, v, name),

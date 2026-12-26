@@ -22,6 +22,7 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::storageevent::StorageEvent;
 use crate::dom::window::Window;
+use crate::event_loop::known_storage::{self, Area};
 
 #[dom_struct]
 pub(crate) struct Storage {
@@ -58,6 +59,38 @@ impl Storage {
         self.global().origin().immutable().clone()
     }
 
+    /// Sanderling: see [`known_storage`].
+    fn area(&self) -> Area {
+        Area {
+            storage_type: self.storage_type,
+            webview_id: self.webview_id(),
+            origin: self.get_immutable_origin(),
+        }
+    }
+
+    /// Sanderling: the names of all items, sorted. The number of items and single names come from
+    /// this too, as scripts mostly go through all of them.
+    fn with_names<R>(&self, get: impl Fn(&[String]) -> R) -> R {
+        let area = self.area();
+        if let Some(result) = known_storage::names(&area, &get) {
+            return result;
+        }
+
+        let (sender, receiver) =
+            generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
+        self.send_storage_msg(WebStorageThreadMsg::Keys(
+            sender,
+            self.storage_type,
+            self.webview_id(),
+            self.get_immutable_origin(),
+        ))
+        .unwrap();
+        let names = receiver.recv().unwrap();
+        let result = get(&names);
+        known_storage::keep_names(&area, names);
+        result
+    }
+
     fn send_storage_msg(&self, msg: WebStorageThreadMsg) -> SendResult {
         GenericSend::send(self.global().storage_threads(), msg)
     }
@@ -66,58 +99,49 @@ impl Storage {
 impl StorageMethods<crate::DomTypeHolder> for Storage {
     /// <https://html.spec.whatwg.org/multipage/#dom-storage-length>
     fn Length(&self) -> u32 {
-        let (sender, receiver) =
-            generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
-
-        self.send_storage_msg(WebStorageThreadMsg::Length(
-            sender,
-            self.storage_type,
-            self.webview_id(),
-            self.get_immutable_origin(),
-        ))
-        .unwrap();
-        receiver.recv().unwrap() as u32
+        self.with_names(|names| names.len() as u32)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-storage-key>
     fn Key(&self, index: u32) -> Option<DOMString> {
-        let (sender, receiver) =
-            generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
-
-        self.send_storage_msg(WebStorageThreadMsg::Key(
-            sender,
-            self.storage_type,
-            self.webview_id(),
-            self.get_immutable_origin(),
-            index,
-        ))
-        .unwrap();
-        receiver.recv().unwrap().map(DOMString::from)
+        self.with_names(|names| names.get(index as usize).cloned())
+            .map(DOMString::from)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-storage-getitem>
     fn GetItem(&self, name: DOMString) -> Option<DOMString> {
+        let name = String::from(name);
+        let area = self.area();
+        if let Some(value) = known_storage::item(&area, &name) {
+            return value.map(DOMString::from);
+        }
+
         let (sender, receiver) =
             generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
-        let name = String::from(name);
-
         let msg = WebStorageThreadMsg::GetItem(
             sender,
             self.storage_type,
             self.webview_id(),
             self.get_immutable_origin(),
-            name,
+            name.clone(),
         );
         self.send_storage_msg(msg).unwrap();
-        receiver.recv().unwrap().map(DOMString::from)
+        let value = receiver.recv().unwrap();
+        known_storage::keep_item(&area, name, value.clone());
+        value.map(DOMString::from)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-storage-setitem>
     fn SetItem(&self, name: DOMString, value: DOMString) -> ErrorResult {
-        let (sender, receiver) =
-            generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
         let name = String::from(name);
         let value = String::from(value);
+        let area = self.area();
+        if known_storage::has(&area, &name, &value) {
+            return Ok(());
+        }
+
+        let (sender, receiver) =
+            generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
 
         let msg = WebStorageThreadMsg::SetItem(
             sender,
@@ -134,6 +158,7 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
                 requested: None,
             }),
             Ok((changed, old_value)) => {
+                known_storage::note_change(&area, name.clone(), Some(value.clone()));
                 if changed {
                     self.broadcast_change_notification(Some(name), old_value, Some(value));
                 }
@@ -156,7 +181,9 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
             name.clone(),
         );
         self.send_storage_msg(msg).unwrap();
-        if let Some(old_value) = receiver.recv().unwrap() {
+        let old_value = receiver.recv().unwrap();
+        known_storage::note_change(&self.area(), name.clone(), None);
+        if let Some(old_value) = old_value {
             self.broadcast_change_notification(Some(name), Some(old_value), None);
         }
     }
@@ -173,29 +200,16 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
             self.get_immutable_origin(),
         ))
         .unwrap();
-        if receiver.recv().unwrap() {
+        let has_changed = receiver.recv().unwrap();
+        known_storage::note_clear(&self.area());
+        if has_changed {
             self.broadcast_change_notification(None, None, None);
         }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-storage-interface:supported-property-names>
     fn SupportedPropertyNames(&self, _: &NoGC) -> Vec<DOMString> {
-        let time_profiler = self.global().time_profiler_chan().clone();
-        let (sender, receiver) = generic_channel::channel(time_profiler).unwrap();
-
-        self.send_storage_msg(WebStorageThreadMsg::Keys(
-            sender,
-            self.storage_type,
-            self.webview_id(),
-            self.get_immutable_origin(),
-        ))
-        .unwrap();
-        receiver
-            .recv()
-            .unwrap()
-            .into_iter()
-            .map(DOMString::from)
-            .collect()
+        self.with_names(|names| names.iter().cloned().map(DOMString::from).collect())
     }
 
     // check-tidy: no specs after this line

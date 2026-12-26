@@ -24,6 +24,67 @@ pub enum Backing {
     Shared(Arc<SharedMemory>),
 }
 
+/// Bytes of at least this many go back to the system when they are freed, which takes the system long for each of them.
+const LARGE: usize = 1 << 18;
+
+/// At most this many bytes wait for the thread that frees them, beside one buffer of any size. A page that makes buffers faster than they go
+/// would need more and more memory otherwise.
+const MOST_WAITING: usize = 1 << 26;
+
+/// A thread that frees large buffers. A collection finds many at once, and the page would stand still for all of them.
+struct Freeing;
+
+/// Held while a buffer is freed.
+static FREEING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Bytes sent to the thread and not freed yet.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+impl Freeing {
+    fn send(bytes: Vec<u8>) {
+        use std::sync::mpsc::{Sender, channel};
+        static THREAD: std::sync::OnceLock<Option<Sender<Vec<u8>>>> = std::sync::OnceLock::new();
+        let thread = THREAD.get_or_init(|| {
+            let (sender, receiver) = channel::<Vec<u8>>();
+            let free = move || {
+                for bytes in receiver {
+                    let size = bytes.capacity();
+                    let _freeing = Self::wait();
+                    drop(bytes);
+                    WAITING.fetch_sub(size, Ordering::Relaxed);
+                }
+            };
+            std::thread::Builder::new().name("free buffers".into()).stack_size(1 << 17).spawn(free).ok().map(|_| sender)
+        });
+        // Without the thread, or when it ended, what was to be sent is dropped here.
+        let Some(thread) = thread else { return };
+        let size = bytes.capacity();
+        let before = WAITING.fetch_add(size, Ordering::Relaxed);
+        if (before > 0 && before.saturating_add(size) > MOST_WAITING) || thread.send(bytes).is_err() {
+            WAITING.fetch_sub(size, Ordering::Relaxed);
+        }
+    }
+
+    fn wait() -> std::sync::MutexGuard<'static, ()> {
+        FREEING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Keeps large buffers from being freed on another thread for as long as the result lives: for reading memory that may hold anything.
+pub fn keep_buffers() -> impl Sized {
+    Freeing::wait()
+}
+
+impl Drop for Backing {
+    fn drop(&mut self) {
+        if let Self::Owned(bytes) = self
+            && bytes.capacity() >= LARGE
+        {
+            Freeing::send(core::mem::take(bytes));
+        }
+    }
+}
+
 impl Backing {
     pub fn len(&self) -> usize {
         match self {

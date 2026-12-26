@@ -1,5 +1,9 @@
 //! Numbers: parsing, printing, integer conversion and array indices.
 
+use core::cell::Cell;
+
+use super::power::power;
+
 pub(super) const TWO_POW_32: f64 = 4_294_967_296.0;
 
 pub(super) const MAX_INDEX: f64 = 4_294_967_294.0;
@@ -118,15 +122,37 @@ pub(super) fn fmod(a: f64, b: f64) -> f64 {
 }
 
 #[inline(never)]
-pub(super) fn pow(a: f64, b: f64) -> f64 {
+pub(crate) fn pow(a: f64, b: f64) -> f64 {
     if b.is_nan() || ((a == 1.0 || a == -1.0) && b.is_infinite()) {
         f64::NAN
     } else if b == 2.0 {
         // As machine code does it.
         a * a
     } else {
-        libm::pow(a, b)
+        power_again(a, b)
     }
+}
+
+/// Colors go from one scale to the other with this, and a page mostly has a few of them: a game asked for the same power fifty million times. So the last
+/// ones are kept, and found in a tenth of the time.
+fn power_again(a: f64, b: f64) -> f64 {
+    const KEPT: usize = 64;
+    thread_local! {
+        // Of 0 and 0 it is 1.
+        static LAST: [Cell<(u64, u64, f64)>; KEPT] = const { [const { Cell::new((0, 0, 1.0)) }; KEPT] };
+    }
+    let key = (a.to_bits(), b.to_bits());
+    let place = (key.0 ^ key.1.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (u64::BITS - KEPT.trailing_zeros());
+    LAST.with(|last| {
+        let last = &last[place as usize % KEPT];
+        let (x, y, power_of) = last.get();
+        if (x, y) == key {
+            return power_of;
+        }
+        let made = power(a, b).unwrap_or_else(|| libm::pow(a, b));
+        last.set((key.0, key.1, made));
+        made
+    })
 }
 
 pub(crate) fn index_of_number(x: f64) -> Option<u32> {

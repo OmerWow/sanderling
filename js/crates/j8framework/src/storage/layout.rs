@@ -10,10 +10,14 @@ impl Layout {
     pub const ARRAY_ROOT: usize = Object::ELEMENTS_OFFSET + crate::ValueArray::ROOT_OFFSET;
     pub(crate) const NODE_TAIL_META: usize = crate::Store::TAIL_META;
     pub const OBJECT_CALL: usize = Object::CALL_OFFSET;
+    /// How far from a function's object most often is what [`Self::OBJECT_CALL`] refers to. Only a guess, and to be looked for within the object's
+    /// [`Self::BLOCK`] of the heap, all of which can be read.
+    pub const CALL_BESIDE: [i64; 3] = [-152, 136, 184];
+    pub const BLOCK: i64 = paragc::BLOCK.cast_signed() as i64;
     pub const OBJECT_CLASS: usize = Object::CLASS_OFFSET;
     pub const OBJECT_FLAGS: usize = Object::FLAGS_OFFSET;
-    /// Two of the flags: the object gets no more properties, or it is to be known if it does.
-    pub const OBJECT_CLOSED: u8 = Object::FLAG_NON_EXTENSIBLE | Object::FLAG_WATCHED;
+    /// Some of the flags: the object gets no more properties, or it is to be known if it does.
+    pub const OBJECT_CLOSED: u8 = Object::FLAG_NON_EXTENSIBLE | Object::FLAG_WATCHED | Object::FLAG_GLOBAL;
     pub const OBJECT_PLAIN_BIT: u8 = Object::PLAIN_BIT;
     /// All its properties are where those of an ordinary object are, whatever their names: it is no array, text or `arguments`.
     pub const OBJECT_ORDINARY_BIT: u8 = Object::ORDINARY_BIT;
@@ -62,6 +66,14 @@ impl Layout {
     pub const CELL: usize = core::mem::size_of::<ValueCell<'static>>();
     pub const STORE_CELLS: usize = core::mem::size_of::<usize>();
     /// The most cells of a store that is a single piece: its first word says how many, and that of others is higher.
+    /// Where the store of a long list has its last part, and from where on that is with how many it has room for.
+    pub const STORE_TAIL: usize = crate::Store::TAIL_SLOT;
+    pub const STORE_TAIL_META: usize = crate::Store::TAIL_META;
+    /// The flags of an array that gets no elements as others do.
+    pub const ARRAY_CLOSED: u8 = Object::FLAG_NON_EXTENSIBLE | Object::FLAG_LENGTH_READONLY | Object::FLAG_DIGIT;
+    pub const ARRAY_GAPS: u8 = Object::FLAG_GAPS;
+    /// How many properties an object has at most in one piece besides those in itself.
+    pub const PROPERTY_CELLS: usize = crate::Store::WIDE;
     pub const LEAF_CELLS: usize = crate::Store::LEAF;
     /// The first word of a store with other pieces below it, each of `LEAF_CELLS`: this and how many levels there are.
     pub const STORE_NODE: usize = crate::Store::NODE_MARK;

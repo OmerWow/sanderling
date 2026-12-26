@@ -144,6 +144,10 @@ impl Platform for DefaultPlatform {
         self.host.locale.clone()
     }
 
+    fn is_locale(&self, known: Option<&str>) -> bool {
+        self.host.locale.as_deref() == known
+    }
+
     fn time_zone(&self) -> Option<String> {
         self.host.time_zone.clone()
     }

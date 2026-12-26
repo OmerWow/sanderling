@@ -34,6 +34,7 @@ mod module;
 mod naming;
 pub use module::ModuleHooks;
 mod source;
+mod twins;
 mod wasm;
 use module::EVAL_FILE;
 
@@ -43,7 +44,7 @@ pub use event_loop::{CHECK, EventLoop, EventLoopSet, Reclaimer, SLICE, Ticket};
 pub use interrupt::Interrupter;
 pub use jit::{CallSeen, Compiled, DeoptFrame, Entry, Function as JitFunction, GlobalFeedback, PropertyFeedback, ScopeLayout, Shelf, StringFeedback, Tier, Tiered, TypeHistory};
 pub use bindings::Import;
-pub use machine::{CacheLayout, CallLayout, Called, Direct, Gives, GlobalLayout, Helpers, Hint, InContext, Launcher, Machine, MachineCtx, MachineJob, Site, Source, set_trusts};
+pub use machine::{CacheLayout, CallLayout, Called, Direct, Gives, GlobalLayout, Helpers, Hint, InContext, Launcher, Machine, MachineCtx, MachineJob, Marked, Site, Source, set_trusts};
 pub use ic::{Case, Reaches, Shapes, What};
 pub use meter::{Meter, Purse, Usage, Verdict};
 pub use wasm::{
@@ -78,7 +79,7 @@ const SPARE_FRAMES: usize = 8;
 const SPARE_STATES: usize = 8;
 const SPARE_STATE_REGS: usize = (1 << 10) + 2 * machine::MachineCtx::MERGED;
 
-const CHECK_STEPS: usize = 8192;
+const CHECK_STEPS: usize = 32768;
 
 /// No inline cache: the instruction has no property or global feedback.
 const NO_IC: u32 = u32::MAX;
@@ -95,6 +96,10 @@ struct ExecutionData {
     heat: machine::Heat,
     /// The function reads its arguments after the prologue: `arguments`, a rest parameter or `new.fwd`.
     keeps_args: bool,
+    /// Whether it looks at `new.target`.
+    asks_target: bool,
+    /// It is a derived constructor that only calls its parent.
+    forwards: bool,
     params: u16,
     registers: u16,
     ics: Table<ic::Ic>,
@@ -161,7 +166,7 @@ impl ExecutionData {
                 Some(Op::LoadGlobal | Op::LoadGlobalTypeof | Op::StoreGlobal | Op::StoreGlobalSloppy | Op::CallGlobal) => next(&mut globals),
                 Some(Op::LoadModule) => next(&mut imports),
                 Some(Op::GetKeyed | Op::SetKeyed | Op::SetKeyedSloppy) => next(&mut kinds),
-                Some(Op::NewClosure | Op::NewObject | Op::NewObjectEmpty | Op::NewArray | Op::NewArrayEmpty | Op::NewFunctionContext | Op::NewBlockContext) => next(&mut images),
+                Some(Op::NewClosure | Op::NewObject | Op::NewObjectEmpty | Op::NewArray | Op::NewArrayEmpty | Op::NewFunctionContext | Op::NewBlockContext | Op::Construct) => next(&mut images),
                 Some(op) => match op.spec().feedback() {
                     FeedbackKind::TypeHistory => next(&mut types),
                     FeedbackKind::LoopCounter => next(&mut loops),
@@ -170,7 +175,13 @@ impl ExecutionData {
                 None => NO_IC,
             })
             .collect();
-        let keeps_args = code.insns.iter().any(|w| matches!(w.op(), Some(Op::NewMappedArguments | Op::NewUnmappedArguments | Op::NewRestParameter | Op::ConstructForward)));
+        let keeps_args = code.insns.iter().any(|w| matches!(w.op(), Some(Op::NewMappedArguments | Op::NewUnmappedArguments | Op::NewRestParameter | Op::ConstructForward | Op::ArgumentsLength | Op::ArgumentsAt | Op::CallArguments | Op::ApplyArguments | Op::ConstructArguments)));
+        let forwards = code.insns.iter().any(|w| w.op() == Some(Op::ConstructForward))
+            && code.insns.iter().all(|w| {
+                // Fields and private methods would take others.
+                let checks = matches!(w.op(), Some(Op::FindConstructor | Op::CheckSuperConstructor | Op::CheckSuperNotCalled | Op::CheckSuperCalled | Op::JumpIfTrue | Op::JumpIfUndefined | Op::JumpIfNotUndefined | Op::JumpIfReceiver | Op::ConstructForward | Op::Return));
+                checks || matches!(w.op(), Some(Op::LoadNewTarget | Op::LoadHole | Op::LoadUndefined | Op::Mov | Op::ContextOf))
+            });
         let generator = code.insns.iter().take(4).find(|w| w.op() == Some(Op::LoadNewTarget)).map(|w| w.d());
         Self {
             feedback,
@@ -187,6 +198,8 @@ impl ExecutionData {
             literal_texts: OnceCell::new(),
             strings: code.constants.iter().map(|_| KeptString::default()).collect(),
             keeps_args,
+            forwards,
+            asks_target: code.insns.iter().any(|w| w.op() == Some(Op::LoadNewTarget)),
             params: code.params,
             registers: code.registers,
             module: Cell::new(None),
@@ -262,7 +275,7 @@ impl ExecutionData {
             kind.set(Scope::typed_array(o).map_or(NO_KIND, |(kind, _)| kind as u8));
         }
         if self.heat.is_made() {
-            exe.views.keep(o);
+            exe.views.keep(o, false);
         }
     }
 
@@ -302,6 +315,8 @@ struct Loaded {
     strict: bool,
     /// Its code was left for its first call.
     waits: bool,
+    /// It does what a native function would: see [`twins`].
+    twin: Cell<bool>,
     instance_size: Cell<u8>,
     base: u32,
     id: FuncId,
@@ -477,6 +492,7 @@ impl Loaded {
             relied: OnceCell::new(),
             strict: func.strict,
             waits,
+            twin: Cell::new(false),
             source: func.source.unwrap_or(u32::MAX..u32::MAX),
             deferred: func.deferred,
         }
@@ -585,20 +601,24 @@ enum Collecting {
 #[repr(C)]
 struct Frame {
     loaded: LoadedRef,
+    func: FuncId,
+    construct: bool,
+    /// The frame's header in `State::side`: new.target (the generator object when resumed), the constructed `this`
+    /// (the hole when not constructing), then the arguments when the function keeps them.
+    side: usize,
+    argc: usize,
+    /// How many registers there are.
+    registers: usize,
+    /// The register the result goes to, from the caller's `base`; of no meaning for the bottom frame.
+    ret: usize,
     /// The next instruction.
     pc: usize,
     /// The instruction running.
     insn: usize,
     base: usize,
-    top: usize,
-    /// The caller's register the result goes to, `NO_RESULT` for the bottom frame.
-    ret: usize,
-    /// The frame's header in `State::side`: new.target (the generator object when resumed), the constructed `this`
-    /// (the hole when not constructing), then the arguments when the function keeps them.
-    side: usize,
-    argc: usize,
-    func: FuncId,
-    construct: bool,
+    /// What there is of all this so far, one of [`Frame::SLOW`] and those after it, or how to find out: see [`MachineCtx::settle`]. Nobody but machine
+    /// code has a frame that is not complete.
+    note: u64,
 }
 
 #[derive(Clone, Copy, Collect)]
@@ -682,14 +702,66 @@ impl Frame {
     const THIS: usize = 1;
     const ARGS: usize = 2;
     /// In place of `side`, for the many calls whose header says nothing: past the end of any stack.
-    const NO_HEADER: usize = usize::MAX / 2;
+    /// The values of `note`. Machine code asks the executor to return from the function: there is more to it than going back to machine code that called.
+    const SLOW: u64 = 0;
+    /// All is there, and so it is of the frames below.
+    const PLAIN: u64 = 1;
+    /// In the lowest bits: a frame that machine code opened, but `base` is only where it starts in the registers of the frame below, whose call is above
+    /// [`Self::OVER_SHIFT`], and neither `pc` nor `insn` is there. Those below may not be complete.
+    const OVER: u64 = 2;
+    const OVER_SHIFT: u32 = 3;
+    /// With this in the lowest bits, it is the last of the frames of merged functions, of which nothing is written: above them is how many there are, and
+    /// above [`Self::SITE_SHIFT`] the number of the last one's [`machine::Site`]. Any other is the address of the [`machine::Direct`] that made the call.
+    const MERGED: u64 = 4;
+    const KINDS: u64 = 7;
+    const SITE_SHIFT: u32 = 8;
+    const NO_HEADER: usize = i32::MAX as usize;
+    /// The place of a frame with debug assertions as long as only the machine code that runs in it knows better: whoever goes on from there finds out.
+    const NOWHERE: usize = 0x7FFF_FFF0;
+    /// `pc` and `insn` of a frame whose machine code is just entered.
+    const ENTERED: [usize; 2] = if cfg!(debug_assertions) { [Self::NOWHERE; 2] } else { [1, 0] };
 
-    fn new_target<'scope>(&self, side: &[Value<'scope>]) -> Value<'scope> {
+    fn top(&self) -> usize {
+        self.base + self.registers
+    }
+
+    /// The `note` of a frame without a header where all is there: what a constructor returns is still to be looked at.
+    const fn noted(construct: bool) -> u64 {
+        if construct { Self::SLOW } else { Self::PLAIN }
+    }
+
+    /// Whether it runs a constructor whose parent makes the object. Such a one has `new.target` where its `this` will be until its first instruction ran.
+    fn is_derived(&self) -> bool {
+        // SAFETY: a frame's code lives as long as the frame.
+        unsafe { self.loaded.get() }.derived
+    }
+
+    /// A constructor without a header has the object that it fills in its second register. It does not ask for this unless it is a derived one.
+    fn new_target<'scope>(&self, side: &[Value<'scope>], regs: &[Value<'scope>]) -> Value<'scope> {
+        if self.construct && self.side == Self::NO_HEADER {
+            return regs[self.base + usize::from(self.is_derived())];
+        }
         side.get(self.side + Self::NEW_TARGET).copied().unwrap_or(Value::Undefined)
     }
 
-    fn constructed<'scope>(&self, side: &[Value<'scope>]) -> Value<'scope> {
+    fn constructed<'scope>(&self, side: &[Value<'scope>], regs: &[Value<'scope>]) -> Value<'scope> {
+        if self.construct && self.side == Self::NO_HEADER {
+            return if self.is_derived() { Value::Uninit } else { regs[self.base + 1] };
+        }
         side.get(self.side + Self::THIS).copied().unwrap_or(Value::Uninit)
+    }
+
+    /// The arguments that [`Op::ArgumentsLength`] is about, given its number.
+    fn given<'s, 'scope>(&self, side: &'s [Value<'scope>], from: i32) -> &'s [Value<'scope>] {
+        let start = self.side.saturating_add(Self::ARGS);
+        side.get(start + usize::try_from(from).unwrap_or(0)..start + self.argc).unwrap_or(&[])
+    }
+
+    /// The one of `given` for a key, if there is one.
+    fn given_at<'scope>(given: &[Value<'scope>], key: Value<'scope>) -> Option<Value<'scope>> {
+        let i = key.as_number()?;
+        let at = i as usize;
+        given.get(at).filter(|_| at as f64 == i).copied()
     }
 
     fn args<'scope>(&self, side: &[Value<'scope>]) -> Vec<Value<'scope>> {
@@ -729,12 +801,17 @@ impl<'scope> State<'scope> {
         self.frames.last_mut().expect("a running frame")
     }
 
+    /// Register `r` as the `ret` of a frame that the running one is to have above it.
+    fn result(&self, r: usize) -> usize {
+        self.frames.last().map_or(r, |f| r.wrapping_sub(f.base))
+    }
+
     /// Pops the running frame; false when it was the bottom one.
     #[inline]
     fn pop_frame(&mut self) -> Option<Frame> {
         let done = self.frames.pop()?;
         self.side.truncate(done.side);
-        let top = self.frames.last()?.top;
+        let top = self.frames.last()?.top();
         if self.regs.len() < top {
             self.regs.resize(top, Value::Undefined);
         } else {
@@ -746,7 +823,8 @@ impl<'scope> State<'scope> {
     fn returned(&mut self, v: Value<'scope>) -> Flow<'scope> {
         match self.pop_frame() {
             Some(done) => {
-                self.regs[done.ret] = v;
+                let to = self.f().base.wrapping_add(done.ret);
+                self.regs[to] = v;
                 Flow::Turn
             }
             None => Flow::Done(Outcome::Return(v)),
@@ -1314,6 +1392,7 @@ impl Executor<'_> {
         let code = self.bytecode_of(loaded);
         self.warm(loaded, loaded.prepared());
         let receiver = match this.kind() {
+            _ if let Opening::Construct(target) = how && loaded.derived => target,
             _ if !loaded.wraps_this.get() => this,
             ValueKind::Undefined | ValueKind::Null => Value::Object(a.context.global_this()),
             ValueKind::Object(_) | ValueKind::Uninit => this,
@@ -1348,7 +1427,7 @@ impl Executor<'_> {
             *r = v;
         }
         st.regs[base + 2 + passed..top].fill(Value::Undefined);
-        Frame { func: closure.func, loaded: LoadedRef::from(loaded), pc: 0, insn: 0, base, top, ret, side, argc, construct: matches!(how, Opening::Construct(_)) }
+        Frame { func: closure.func, loaded: LoadedRef::from(loaded), pc: 0, insn: 0, base, registers: top - base, ret: st.result(ret), side, argc, note: Frame::SLOW, construct: matches!(how, Opening::Construct(_)) }
     }
 
     /// As [`Self::open`] for the common call, of a function that ran before and has its arguments in place. False if it is not one.
@@ -1361,7 +1440,9 @@ impl Executor<'_> {
             Opening::Construct(new_target) => (new_target, this),
             _ => return false,
         };
-        let receiver = if !loaded.wraps_this.get() || this.as_object().is_some() || matches!(how, Opening::Construct(_)) {
+        let receiver = if let Opening::Construct(target) = how && loaded.derived {
+            target
+        } else if !loaded.wraps_this.get() || this.as_object().is_some() || matches!(how, Opening::Construct(_)) {
             this
         } else if this.is_nullish() {
             Value::Object(a.context.global_this())
@@ -1386,7 +1467,8 @@ impl Executor<'_> {
         regs.resize(top, Value::Undefined);
         // The callee is in its place for some instructions only.
         st.regs[base] = callee;
-        st.frames.push(Frame { func, loaded: LoadedRef::from(loaded), pc: 0, insn: 0, base, top, ret, side, argc, construct: matches!(how, Opening::Construct(_)) });
+        let ret = st.result(ret);
+        st.frames.push(Frame { func, loaded: LoadedRef::from(loaded), pc: 0, insn: 0, base, registers: top - base, ret, side, argc, note: Frame::SLOW, construct: matches!(how, Opening::Construct(_)) });
         true
     }
 
@@ -1573,7 +1655,7 @@ impl Executor<'_> {
         if loaded.derived {
             return Err(a.throw(ErrorKind::Type, "Derived constructors may only return object or undefined"));
         }
-        let this = f.constructed(&st.side);
+        let this = f.constructed(&st.side, &st.regs);
         if let Some(o) = this.as_object() {
             loaded.note_instance(o);
         }
@@ -1584,6 +1666,25 @@ impl Executor<'_> {
     fn create_closure<'scope>(&self, a: &Scope<'scope, '_>, loaded: &Loaded, k: usize, env: Option<JsEnv<'scope>>) -> JsObject<'scope> {
         let Some(Constant::Function(n)) = loaded.bytecode().constants.get(k) else { unreachable!("a function constant") };
         self.function_object(a, Closure::new(FuncId(loaded.body().functions.get().wrapping_add(*n)), env))
+    }
+
+    /// The constructor that `class` hands all of its work to: itself unless it is a derived one without anything of its own, or that is not known yet. No
+    /// script sees that the others in between are left out.
+    fn maker<'scope>(&self, class: Value<'scope>) -> Value<'scope> {
+        let mut at = class;
+        while let Some(o) = at.as_object()
+            && let Some(closure) = o.closure()
+            && self.debug.is_none()
+            && self.code(&closure).prepared.get().is_some_and(|prepared| prepared.forwards)
+            && let Some(parent) = o.get().proto()
+            && match parent.closure() {
+                Some(closure) => self.code(&closure).constructs || self.code(&closure).class_constructor,
+                None => parent.native().is_some_and(|native| native.constructor),
+            }
+        {
+            at = parent.into();
+        }
+        at
     }
 
     fn function_object<'scope>(&self, a: &Scope<'scope, '_>, mut closure: Closure<'scope>) -> JsObject<'scope> {
@@ -1768,7 +1869,7 @@ impl Executor<'_> {
             if matches!(v.kind(), ValueKind::Uninit) {
                 return Err(Self::uninitialized(a, name));
             }
-            cache.note_lexical(a.mc, scope, e.place(i), mutability == Mutability::Mutable);
+            cache.note_lexical(a.mc, &a.context.script_scope, e.place(i), mutability == Mutability::Mutable);
             return Ok(v);
         }
         let g = Value::Object(global);
@@ -1789,7 +1890,7 @@ impl Executor<'_> {
             && let Slot::Data(_) = o.get().props().slot(at)
         {
             o.get().set_at(a.mc, at, v);
-            cache.note_place(a.mc, o, at);
+            cache.note_place(a.mc, &a.context.script_scope, o, at);
             return Ok(());
         }
         if let Some((e, i, mutability)) = self.script_slot(a, name) {
@@ -1800,7 +1901,7 @@ impl Executor<'_> {
                 return Err(a.throw(ErrorKind::Type, "Assignment to constant variable."));
             }
             Env::set(e, a.mc, i, v);
-            cache.note_lexical(a.mc, scope, e.place(i), true);
+            cache.note_lexical(a.mc, &a.context.script_scope, e.place(i), true);
             return Ok(());
         }
         let g = Value::Object(global);
@@ -2227,6 +2328,9 @@ impl Executor<'_> {
 
     fn run<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, budget: &mut Budget<'_>) -> Result<Option<Outcome<'scope>>, Error> {
         loop {
+            if budget.tick <= 0 {
+                self.sample(st);
+            }
             if self.halts(a, budget) == Halt::Pause {
                 return Ok(None);
             }
@@ -2276,9 +2380,20 @@ impl Executor<'_> {
 
     /// Whether another frame may run without a look at the budget and the stop flags, and without a tier or a debugger that wants to know.
     #[inline]
-    fn goes_on(&self, budget: &mut Budget<'_>) -> bool {
-        budget.charge(self.owed.take());
+    fn goes_on(&self, a: &Scope<'_, '_>, st: &State<'_>, budget: &mut Budget<'_>) -> bool {
+        self.top_up(a, st, budget);
         budget.tick > 0 && !budget.interrupted && self.tier.is_none() && self.debug.is_none()
+    }
+
+    /// Charges what is owed, and takes the next steps if there are none and nobody wants the execution to stop: the machine code of all functions that wait
+    /// would have to be left to look at that elsewhere.
+    #[inline]
+    fn top_up(&self, a: &Scope<'_, '_>, st: &State<'_>, budget: &mut Budget<'_>) {
+        self.charge_owed(a, budget);
+        if budget.tick <= 0 && !budget.interrupted && !budget.stop.is_set() {
+            self.sample(st);
+            budget.grant();
+        }
     }
 
     #[inline]
@@ -2611,6 +2726,23 @@ impl Executor<'_> {
             && n.forward == j8framework::Forward::No
             && let Args::Regs { first, count } = args
         {
+            if let Some(twin) = n.twin {
+                if first == base + 2
+                    && let Some((function, given)) = self.twin_for(a, twin, this, &st.regs[first..first + count])
+                    && let Some(closure) = function.as_object().and_then(|o| o.closure())
+                {
+                    st.regs.resize(st.regs.len().max(first + given.len()), Value::Undefined);
+                    st.regs[first..first + given.len()].copy_from_slice(&given);
+                    if self.open_in_place(a, st, self.code(&closure), closure.func, function, this, given.len(), Opening::Call, base, ret) {
+                        return Ok(Flow::Turn);
+                    }
+                    // It is as it was but for the arguments, which are more now.
+                    let next = self.open(a, st, self.code(&closure), closure, function, this, Args::Regs { first, count: given.len() }, Opening::Call, base, ret);
+                    st.frames.push(next);
+                    return Ok(Flow::Turn);
+                }
+                self.native_at(a, level, Value::Undefined, |a| self.want_twins(a, &st.regs[first..first + count]));
+            }
             st.regs[ret] = self.native_at(a, level, Value::Undefined, |a| (n.f)(a, this, &st.regs[first..first + count]))?;
             return Ok(Flow::Next);
         }
@@ -3211,7 +3343,7 @@ impl Executor<'_> {
             args.len()
         });
         st.regs.resize(top, Value::Undefined);
-        st.frames.push(Frame { func, loaded: LoadedRef::from(loaded), pc: 0, insn: 0, base: 0, top, ret: NO_RESULT, side: 0, argc, construct: false });
+        st.frames.push(Frame { func, loaded: LoadedRef::from(loaded), pc: 0, insn: 0, base: 0, registers: top, ret: NO_RESULT, side: 0, argc, note: Frame::SLOW, construct: false });
         Some(st)
     }
 
@@ -3311,7 +3443,8 @@ impl Executor<'_> {
             at = running.outer;
             Some(unsafe { running.state.cast::<State<'scope>>().as_ref() })
         });
-        states.flat_map(|st| st.frames.iter().rev().map(move |f| (st, f)))
+        // SAFETY: a frame's code lives as long as the frame.
+        states.flat_map(|st| st.frames.iter().rev().map(move |f| (st, f))).filter(|(_, f)| !unsafe { f.loaded.get() }.twin.get())
     }
 
     fn run_frame<'scope>(&self, a: &mut Scope<'scope, '_>, st: State<'scope>, level: usize) -> Result<Value<'scope>, Error> {
@@ -3409,6 +3542,8 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     }
 
     fn call_site(&self, a: &Scope<'scope, '_>, frame: &j8framework::Captured) -> j8framework::CallSite {
+        // Errors of a quick function are thrown away: the interpreter runs it again.
+        debug_assert_ne!(frame.at as usize, Frame::NOWHERE, "machine code did not say where it is");
         let loaded: &Loaded = unsafe { frame.code.get() };
         let (line, column) = self.bytecode_of(loaded).position_at(frame.at).zip(loaded.script()).map_or((0, 0), |(p, s)| s.locate(p.source));
         j8framework::CallSite { function: loaded.info.name.as_str().into(), script: self.referrer(a, loaded.base).into(), line, column, constructor: frame.constructor }

@@ -38,7 +38,7 @@ use crate::heap::{Inner, Promoter};
 #[cfg(crossheap)]
 #[cfg(crossheap)]
 use crate::layout::PHeader;
-use crate::layout::{Block, Claim, Header, Pages};
+use crate::layout::{Block, Claim, Finalize, Header, Pages};
 #[cfg(crossheap)]
 use crate::shm::Region;
 #[cfg(crossheap)]
@@ -65,6 +65,13 @@ pub unsafe trait Trace: Send + Sync {
     fn relocate(&mut self, t: &mut Tracer<'_>) {
         let _ = t;
         assert!(Self::NO_EDGES, "types holding ScopeLocal must implement Trace::relocate (use #[derive(Trace)])");
+    }
+
+    /// Whether dropping the value does anything now, for a type that has a destructor. Sweeping asks this of a dead object, on any thread, and leaves out the
+    /// destructor of one that says no, so that the thread that finalizes need not touch it. It must not follow any `ScopeLocal`: what that refers to may be gone.
+    #[inline]
+    fn owns(&self) -> bool {
+        true
     }
 }
 
@@ -1518,6 +1525,10 @@ impl Copier {
         block.set_start(to);
         block.mark_lines(to, bytes, self.epoch);
         let to = to.cast::<Header>().cast_const();
+        // SAFETY: the new header is copied, and says the type
+        if unsafe { <Header as Finalize>::has_destructor(to.cast()) } {
+            block.note_drops();
+        }
         // SAFETY: the new header is copied
         unsafe { &*to }.set_mark(self.epoch);
         to

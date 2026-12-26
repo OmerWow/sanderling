@@ -65,7 +65,7 @@ pub struct Ic {
     shape: Cell<usize>,
     slot: Cell<u32>,
     depth: Cell<u8>,
-    adds: Cell<bool>,
+    adds: Cell<Adds>,
     string_kind: Cell<u8>,
     /// Whether `shape` is one.
     full: Cell<bool>,
@@ -102,6 +102,18 @@ struct Far {
     varied: Cell<bool>,
     /// What was found in objects of other shapes than the last one, up to [`CASES`] and one more.
     others: core::cell::RefCell<Vec<Met>>,
+}
+
+/// Whether a store added the property that a cache is about.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+enum Adds {
+    #[default]
+    No,
+    /// No prototype has one with the name.
+    New,
+    /// The last of those that the cache has the shapes of does, as data that may be written: an assignment gives the object one of its own.
+    Over,
 }
 
 /// What an instruction found in objects of one shape, with what [`Far`] says of the getter if there was one.
@@ -320,8 +332,9 @@ impl Ic {
     }
 
     /// The number at `slot` if the last store added property `slot` to an object, or [`Hint::Adds`].
-    pub const fn place_of_new(slot: u32, depth: u8) -> u64 {
-        Self::place(slot, depth, false) | 1 << (8 * (core::mem::offset_of!(Self, adds) - core::mem::offset_of!(Self, slot)))
+    pub const fn place_of_new(slot: u32, depth: u8, over: bool) -> u64 {
+        let adds = if over { Adds::Over } else { Adds::New };
+        Self::place(slot, depth, false) | (adds as u64) << (8 * (core::mem::offset_of!(Self, adds) - core::mem::offset_of!(Self, slot)))
     }
 
     fn set_shape(&self, shape: usize) {
@@ -375,17 +388,18 @@ impl Ic {
                 _ => Hint::Reads,
             };
         }
-        if self.far.get().is_some_and(|far| far.accessors.get() == MANY) {
+        // A setter that takes a call of its own costs so much that one is enough, if others are likely to come.
+        if self.far.get().is_some_and(|far| far.accessors.get() == MANY || far.sets.get() && far.varied.get() && far.accessors.get() > 0) {
             return Hint::Accessor { above: u8::MAX, slot: 0 };
         }
         let slot = self.slot.get();
         if self.shape.get() > DICT && self.string_kind.get() == STRING_PROTO && self.depth.get() == 0 {
             return Hint::Text { slot };
         }
-        if self.shape.get() != 0 && self.adds.get() {
-            return Hint::Adds { depth: self.depth.get(), slot, bare: self.shape.get() == EMPTY };
+        if self.shape.get() != 0 && self.adds.get() != Adds::No {
+            return Hint::Adds { depth: self.depth.get(), slot, bare: self.shape.get() == EMPTY, over: self.adds.get() == Adds::Over };
         }
-        if self.shape.get() == 0 || self.adds.get() || self.string_kind.get() != 0 {
+        if self.shape.get() == 0 || self.adds.get() != Adds::No || self.string_kind.get() != 0 {
             return Hint::None;
         }
         Hint::Found { above: self.depth.get(), slot, bare: self.shape.get() == EMPTY }
@@ -396,7 +410,8 @@ impl Ic {
         name == "length" && d.is_plain() && !d.props().is_dict() && d.props().position(name).is_some()
     }
 
-    fn name_ok(name: &str) -> bool {
+    /// Whether a property with that name is where those of ordinary objects are, also in a typed array.
+    pub(crate) fn name_ok(name: &str) -> bool {
         name != "length" && name != "NaN" && name != "Infinity" && !name.starts_with(|c: char| c.is_ascii_digit() || c == '-')
     }
 
@@ -419,7 +434,7 @@ impl Ic {
             return None;
         }
         let accessor = far.map_or(0, |far| far.accessor.get());
-        let adds = accessor == 0 && self.adds.get();
+        let adds = accessor == 0 && self.adds.get() != Adds::No;
         let own = if accessor == 0 { self.shape.get() } else { accessor };
         let depth = usize::from(self.depth.get());
         let chain: Vec<usize> = if depth <= DEPTH { self.chain(depth).iter().map(Cell::get).collect() } else { return None };
@@ -437,7 +452,7 @@ impl Ic {
                 return None;
             }
             data = Self::always_data(holder, slot);
-            leaf = holder.len() <= j8framework::Layout::INLINE_PROPS + j8framework::Layout::LEAF_CELLS;
+            leaf = holder.len() <= j8framework::Layout::INLINE_PROPS + j8framework::Layout::PROPERTY_CELLS;
         }
         let code = far.map_or(0, |far| far.code.get());
         // SAFETY: the cache keeps it.
@@ -452,7 +467,7 @@ impl Ic {
                 Hint::Given { gives, .. } => {
                     if let Gives::Own { slot } = gives {
                         let slot = usize::from(slot);
-                        given = slot < receiver.len().min(j8framework::Layout::INLINE_PROPS + j8framework::Layout::LEAF_CELLS) && Self::always_data(receiver, slot);
+                        given = slot < receiver.len().min(j8framework::Layout::INLINE_PROPS + j8framework::Layout::PROPERTY_CELLS) && Self::always_data(receiver, slot);
                     }
                     Some(Want::Given(code, gives))
                 }
@@ -477,7 +492,7 @@ impl Ic {
 
     /// Whether property `slot` is a value in all objects of the shape, never an accessor or one that is made only when somebody asks for it.
     fn always_data(shape: &j8framework::Shape<'_>, slot: usize) -> bool {
-        shape.attrs(slot).writable() && !j8framework::Lazy::possible(shape.key(slot))
+        j8framework::ShapeMarks::always_data(shape, slot)
     }
 
     /// Notes that the instruction met an object of the shape `now`.
@@ -512,6 +527,31 @@ impl Ic {
         self.far.get().is_some_and(|far| far.others.borrow().len() > CASES)
     }
 
+    /// Where the instruction found the property as data of the object itself, for up to two places that several shapes have in common, the more frequent
+    /// first, and whether that is all it found.
+    pub fn common(&self) -> (Vec<usize>, bool) {
+        const MOST: usize = 2;
+        let Some(far) = self.far.get() else { return (Vec::new(), false) };
+        let now = self.met();
+        let others = far.others.borrow();
+        let all = others.iter().filter(|met| now.is_none_or(|now| now.found.shape != met.found.shape)).chain(&now);
+        let (mut slots, mut rest) = (Vec::<(usize, usize)>::new(), 0);
+        for Met { found, .. } in all {
+            let slot = found.slot as usize;
+            if found.kind != Kind::Data || found.depth > 0 {
+                rest += 1;
+            } else if let Some((_, times)) = slots.iter_mut().find(|(at, _)| *at == slot) {
+                *times += 1;
+            } else {
+                slots.push((slot, 1));
+            }
+        }
+        slots.sort_by_key(|&(_, times)| core::cmp::Reverse(times));
+        let kept: Vec<_> = slots.iter().take(MOST).filter(|&&(_, times)| times > 1).map(|&(slot, _)| slot).collect();
+        let whole = rest == 0 && kept.len() == slots.len();
+        (kept, whole)
+    }
+
     /// What machine code is to look for if objects of a few shapes came to the instruction, each a case of its own. As for [`Self::shapes`].
     pub fn cases(&self, kept: &mut Relied) -> Vec<Case> {
         let Some(far) = self.far.get() else { return Vec::new() };
@@ -527,7 +567,7 @@ impl Ic {
     }
 
     fn case(met: &Met, kept: &mut Relied) -> Option<Case> {
-        const LEAF: usize = j8framework::Layout::INLINE_PROPS + j8framework::Layout::LEAF_CELLS;
+        const LEAF: usize = j8framework::Layout::INLINE_PROPS + j8framework::Layout::PROPERTY_CELLS;
         let Met { found, given, code } = *met;
         let own = found.shape;
         let chain = found.chain[..usize::from(found.depth)].to_vec();
@@ -575,7 +615,7 @@ impl Ic {
         }
         self.set_shape(0);
         self.string_kind.set(0);
-        self.adds.set(false);
+        self.adds.set(Adds::No);
         self.depth.set(0);
         if let Some(far) = self.far.get() {
             far.accessor.set(0);
@@ -658,7 +698,7 @@ impl Ic {
             }
             proto = d.proto();
         }
-        proto.is_none()
+        proto.is_none() || self.adds.get() == Adds::Over
     }
 
     #[expect(clippy::inline_always, reason = "the property-load handler keeps its cache hit inline; with the string caller added the compiler stopped inlining it")]
@@ -772,7 +812,7 @@ impl Ic {
 
     /// What the cache was just filled with by a load of `name`, unless that is something special.
     pub fn lookup(&self, name: u64) -> Option<Lookup> {
-        if self.adds.get() || self.string_kind.get() != 0 {
+        if self.adds.get() != Adds::No || self.string_kind.get() != 0 {
             return None;
         }
         let (missing, accessor) = self.far.get().map_or((0, 0), |far| (far.absent.get(), far.accessor.get()));
@@ -794,9 +834,10 @@ impl Ic {
             return None;
         }
         let mut stored = Stored { shape, name, slot: self.slot.get(), ..Stored::default() };
-        if self.adds.get() {
+        if self.adds.get() != Adds::No {
             let depth = usize::from(self.depth.get());
             stored.to = self.far.get()?.to.get();
+            stored.over = self.adds.get() == Adds::Over;
             stored.chain.get_mut(..depth)?.iter_mut().zip(self.chain(depth)).for_each(|(to, c)| *to = c.get());
         } else {
             stored.chain[0] = o.get().proto().map_or(0, |p| addr(p.get()));
@@ -806,7 +847,7 @@ impl Ic {
 
     /// Where in an object the last store wrote, if the property was there before.
     pub fn written(&self) -> Option<usize> {
-        let own = self.shape.get() > DICT && !self.adds.get() && self.string_kind.get() == 0 && self.depth.get() == 0;
+        let own = self.shape.get() > DICT && self.adds.get() == Adds::No && self.string_kind.get() == 0 && self.depth.get() == 0;
         own.then_some(self.slot.get() as usize)
     }
 
@@ -823,7 +864,7 @@ impl Ic {
             let Some(p) = proto.filter(|p| addr(p.get()) == shape && plain(p.get())) else { return false };
             proto = p.get().proto();
         }
-        if proto.is_some() || d.non_extensible() {
+        if proto.is_some() && !stored.over || d.non_extensible() {
             return false;
         }
         // SAFETY: the tables start anew with each collection, so the shape is there.
@@ -877,7 +918,7 @@ impl Ic {
             let far = self.far();
             far.chain.iter().zip(&found.chain[..usize::from(found.depth)]).for_each(|(to, &c)| to.set(c));
         }
-        self.adds.set(false);
+        self.adds.set(Adds::No);
         self.slot.set(found.slot);
         self.depth.set(found.depth);
         self.set_shape(found.shape);
@@ -1005,7 +1046,7 @@ impl Ic {
         if addr(d) != want || !d.is_plain() {
             return false;
         }
-        if !self.adds.get() {
+        if self.adds.get() == Adds::No {
             return d.props().write_data(mc, self.slot.get() as usize, v);
         }
         if d.props().is_dict() || d.non_extensible() || (assign && !self.chain_intact(d.proto(), usize::from(self.depth.get()))) {
@@ -1053,25 +1094,34 @@ impl Ic {
             return;
         }
         let far = self.far();
+        let mut adds = Adds::New;
         if assign {
             let mut proto = d.proto();
             let mut depth = 0;
             while let Some(p) = proto {
                 let Some(c) = far.chain.get(depth) else { return };
                 let pd = p.get();
-                if !plain(pd) || pd.props().position(name).is_some() {
+                if !plain(pd) {
                     return;
                 }
                 c.set(addr(pd));
                 proto = pd.proto();
                 depth += 1;
+                if let Some(i) = pd.props().position(name) {
+                    // The shape says that much, and one that has none says nothing.
+                    if pd.props().shape().is_none() || !pd.props().attrs(i).writable() || !matches!(pd.props().slot(i), Slot::Data(_)) {
+                        return;
+                    }
+                    adds = Adds::Over;
+                    break;
+                }
             }
             self.depth.set(u8::try_from(depth).unwrap_or(u8::MAX));
         }
         far.to.set(now);
         far.root.set(d.props().shape().map_or(0, |shape| shape.get().get().root()));
         self.slot.set(u32::try_from(i).unwrap_or(u32::MAX));
-        self.adds.set(true);
+        self.adds.set(adds);
         self.meets(before.shape);
         self.set_shape(before.shape);
     }
@@ -1089,20 +1139,22 @@ pub struct GlobalIc {
     /// See [`Mutation::generation`]: only then is the value at the address `place`, for as long as both objects keep their shapes.
     generation: Cell<u64>,
     place: Cell<usize>,
+    /// Nor does machine code look at anything else as long as [`globals`] says this, if the script's scope is where `realm` says: there is a value then.
+    now: Cell<u64>,
+    realm: Cell<usize>,
 }
 
 impl Default for GlobalIc {
     fn default() -> Self {
-        Self { scope: Cell::new(0), global: Cell::new(0), slot: Cell::new(0), writable: Cell::new(false), accessor: Cell::new(false), lexical: Cell::new(false), generation: Cell::new(u64::MAX), place: Cell::new(0) }
+        Self { scope: Cell::new(0), global: Cell::new(0), slot: Cell::new(0), writable: Cell::new(false), accessor: Cell::new(false), lexical: Cell::new(false), generation: Cell::new(u64::MAX), place: Cell::new(0), now: Cell::new(0), realm: Cell::new(0) }
     }
 }
 
 /// The layout, for machine code.
 impl GlobalIc {
     pub const SIZE: usize = size_of::<Self>();
-    pub const SCOPE: usize = core::mem::offset_of!(Self, scope);
-    pub const GLOBAL: usize = core::mem::offset_of!(Self, global);
-    pub const GENERATION: usize = core::mem::offset_of!(Self, generation);
+    pub const NOW: usize = core::mem::offset_of!(Self, now);
+    pub const REALM: usize = core::mem::offset_of!(Self, realm);
     pub const PLACE: usize = core::mem::offset_of!(Self, place);
     pub const WRITABLE: usize = core::mem::offset_of!(Self, writable);
 }
@@ -1140,7 +1192,8 @@ impl GlobalIc {
     }
 
     /// The variable was found at `place` in the context of a script. Names that are declared later are in `scope` then.
-    pub fn note_lexical<'scope>(&self, mc: &Mutation<'scope>, scope: JsObject<'scope>, place: *const (), writable: bool) {
+    pub fn note_lexical<'scope>(&self, mc: &Mutation<'scope>, scope: &JsObject<'scope>, place: *const (), writable: bool) {
+        self.trust(scope, &[*scope]);
         self.lexical.set(true);
         self.accessor.set(false);
         self.global.set(0);
@@ -1148,22 +1201,41 @@ impl GlobalIc {
         self.scope.set(addr(scope.get()));
         self.place.set(place.expose_provenance());
         self.generation.set(if scope.get().props().is_dict() { u64::MAX } else { mc.generation() });
+        if scope.get().props().is_dict() {
+            self.now.set(0);
+        }
     }
 
-    /// The variable's value, if it is where it was the last time. Notes where that is for machine code.
-    pub fn find<'scope>(&self, mc: &Mutation<'scope>, scope: JsObject<'scope>, global: JsObject<'scope>) -> Option<Value<'scope>> {
-        let Some((o, at)) = self.locate(scope, global) else { return self.lexical(mc, scope) };
+    /// From now on machine code takes the value from `place` without a look at `all`, the objects that it is up to, until one of them changes. `scope` is
+    /// where the realm has its script's scope.
+    fn trust(&self, scope: &JsObject<'_>, all: &[JsObject<'_>]) {
+        all.iter().for_each(|o| o.get().watch_global());
+        // SAFETY: it is of this thread.
+        self.now.set(unsafe { *j8framework::globals() });
+        self.realm.set(core::ptr::from_ref(scope).addr());
+    }
+
+    /// The variable's value, if it is where it was the last time. Notes where that is for machine code. `scope` is as for [`Self::trust`].
+    pub fn find<'scope>(&self, mc: &Mutation<'scope>, scope: &JsObject<'scope>, global: JsObject<'scope>) -> Option<Value<'scope>> {
+        let Some((o, at)) = self.locate(*scope, global) else {
+            let found = self.lexical(mc, *scope);
+            if found.is_some() {
+                self.trust(scope, &[*scope]);
+            }
+            return found;
+        };
         let v = Ic::data(o.get().props().slot(at))?;
         // A dictionary has no shape that would be another when a value moves.
-        self.note_place(mc, o, at);
+        self.note_place(mc, scope, o, at);
         Some(v)
     }
 
     /// Slot `at` of `o`, one of the two objects, is where the variable is.
-    pub fn note_place<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, at: usize) {
+    pub fn note_place<'scope>(&self, mc: &Mutation<'scope>, scope: &JsObject<'scope>, o: JsObject<'scope>, at: usize) {
         if let Some(place) = o.get().props().place(at) {
             self.place.set(place.expose_provenance());
             self.generation.set(mc.generation());
+            self.trust(scope, &[*scope, o]);
         }
     }
 
@@ -1195,6 +1267,7 @@ impl GlobalIc {
         self.global.set(0);
         self.place.set(0);
         self.lexical.set(false);
+        self.now.set(0);
         self.generation.set(u64::MAX);
         let is_accessor = |d: &Object<'_>, i| matches!(d.props().slot(i), Slot::Accessor { .. });
         let own = |d: &Object<'_>| d.position(name);
@@ -1251,7 +1324,11 @@ impl Ic {
             a => Some(key(a)?),
         };
         let depth = usize::from(self.depth.get());
-        let adds = self.adds.get();
+        let adds = match self.adds.get() {
+            Adds::No => false,
+            Adds::New => true,
+            Adds::Over => return None,
+        };
         let levels = depth.min(DEPTH);
         let chain = self.chain(levels).iter().map(|c| key(c.get())).collect::<Option<Vec<_>>>()?;
         let to = if adds { Some(key(self.far.get()?.to.get())?) } else { None };
@@ -1373,7 +1450,16 @@ pub enum CallSeen {
 
 /// The call feedback of one instruction, and how often it ran.
 #[derive(Default)]
-pub struct CallIc(Cell<CallSeen>, Cell<u32>, core::cell::OnceCell<Box<Cell<[CallSeen; FEW]>>>, Cell<j8framework::Asks>);
+pub struct CallIc(Cell<CallSeen>, Cell<u32>, core::cell::OnceCell<Box<Cell<[CallSeen; FEW]>>>, Cell<Likely>);
+
+/// What machine code can know of a native function that a call has always been of.
+#[derive(Clone, Copy, Default)]
+pub struct Likely {
+    pub asks: j8framework::Asks,
+    pub reads: Reads,
+    /// See [`j8framework::Native::quick`].
+    pub quick: bool,
+}
 
 /// So many functions of one call are noted, in the order in which it met them. After more it says nothing about what comes next, and there is
 /// [`CallSeen::Many`] among them.
@@ -1396,7 +1482,7 @@ impl CallIc {
             return;
         }
         if old == CallSeen::None {
-            self.3.set(callee.as_object().and_then(|o| o.native()).map_or_else(Default::default, |native| native.asks));
+            self.3.set(callee.as_object().and_then(|o| o.native()).map_or_else(Default::default, |native| Likely { asks: native.asks, reads: native.reads, quick: native.quick.is_some() }));
             return self.0.set(now);
         }
         self.0.set(CallSeen::Many);
@@ -1432,7 +1518,12 @@ impl CallIc {
 
     /// What it only looks up, if it has been one method of a map or set that does that.
     pub fn asks(&self) -> Option<j8framework::Asks> {
-        matches!(self.0.get(), CallSeen::Native(_)).then(|| self.3.get()).filter(|&asks| asks != j8framework::Asks::Nothing)
+        self.likely().map(|likely| likely.asks).filter(|&asks| asks != j8framework::Asks::Nothing)
+    }
+
+    /// The native function that it has been, if it was always that one.
+    pub fn likely(&self) -> Option<Likely> {
+        matches!(self.0.get(), CallSeen::Native(_)).then(|| self.3.get())
     }
 
     pub fn count(&self) -> u32 {

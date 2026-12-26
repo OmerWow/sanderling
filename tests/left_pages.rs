@@ -1,5 +1,6 @@
 //! Checks that the memory of pages is freed after they were left, whatever they had open. What is
-//! left here are frames, one after the other, as they go away in the same way and at once.
+//! left here are first frames, one after the other, as they go away in the same way and at once,
+//! and then pages of a tab.
 
 use std::cell::RefCell;
 use std::io::{Read, Write};
@@ -52,6 +53,35 @@ request.onsuccess = () => {
 };
 </script>"#;
 
+/// One of nine pages that follow each other in the tab. Each has a frame from another site, and
+/// gives the window functions of its own until it is gone, which must not be the next page's window.
+const TAB: &str = r#"<!DOCTYPE html><body><script>
+const data = new Array(8000000).fill(1.5);
+const number = Number(location.search.slice(1));
+const touch = () => window.addEventListener("something", () => data.length);
+setInterval(touch, 1);
+let hidden = 0;
+addEventListener("pagehide", () => {
+    hidden++;
+    touch();
+});
+addEventListener("pageshow", event => {
+    if (event.persisted) {
+        setTimeout(() => document.title = `back in ${number} after ${hidden}`, 50);
+    }
+});
+const frame = document.createElement("iframe");
+frame.src = `http://localhost:${location.port}/other`;
+frame.onload = () => setTimeout(() => {
+    if (number === 8) {
+        document.title = "last";
+    } else {
+        location.href = "/tab?" + (number + 1);
+    }
+}, 100);
+document.body.append(frame);
+</script>"#;
+
 #[derive(Default)]
 struct Page {
     title: RefCell<Option<String>>,
@@ -91,12 +121,15 @@ fn left_pages_are_freed() {
     let servo = ServoBuilder::default()
         .preferences(Preferences {
             dom_indexeddb_enabled: true,
+            // As in the browser.
+            session_history_max_length: 1,
             ..Preferences::default()
         })
         .build();
     let page = Rc::new(Page::default());
-    let _webview = WebViewBuilder::new(&servo, context)
-        .url(serve())
+    let url = serve();
+    let webview = WebViewBuilder::new(&servo, context)
+        .url(url.clone())
         .delegate(page.clone())
         .build();
     let has_title = |title: &str| page.title.borrow().as_deref() == Some(title);
@@ -109,6 +142,17 @@ fn left_pages_are_freed() {
     wait(&servo, "their memory is freed", || {
         servo_allocator::process_memory().unwrap() < before + 150 * MIB
     });
+
+    webview.load(url.join("/tab?0").unwrap());
+    wait(&servo, "all pages were there", || has_title("last"));
+    // The last page is still there, and the one before it for going back.
+    wait(&servo, "the memory of the other pages is freed", || {
+        servo_allocator::process_memory().unwrap() < before + 300 * MIB
+    });
+
+    // The page that was stopped goes on, and was told once that it was left.
+    webview.go_back(1);
+    wait(&servo, "the page before is back", || has_title("back in 7 after 1"));
 }
 
 fn serve() -> Url {
@@ -120,8 +164,13 @@ fn serve() -> Url {
             thread::spawn(move || {
                 let mut request = [0; 4096];
                 let length = stream.read(&mut request).unwrap_or(0);
-                let body = if request[..length].starts_with(b"GET /frame") {
+                let request = &request[..length];
+                let body = if request.starts_with(b"GET /frame") {
                     FRAME
+                } else if request.starts_with(b"GET /tab") {
+                    TAB
+                } else if request.starts_with(b"GET /other") {
+                    "<!DOCTYPE html>"
                 } else {
                     PAGE
                 };

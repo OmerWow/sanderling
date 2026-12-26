@@ -58,6 +58,14 @@ struct Recent {
     collation: Rc<Collation<'static>>,
 }
 
+/// What `localeCompare` compares with if it is given nothing but the other text.
+struct Usual {
+    host: Option<String>,
+    collation: Rc<Collation<'static>>,
+}
+
+thread_local!(static USUAL: RefCell<Option<Usual>> = const { RefCell::new(None) });
+
 thread_local!(static RECENT: RefCell<Vec<Recent>> = const { RefCell::new(Vec::new()) });
 
 /// The order of the printable ASCII characters. Each stands for itself in the languages of [`Self::LANGUAGES`], and nothing but case is
@@ -65,6 +73,8 @@ thread_local!(static RECENT: RefCell<Vec<Recent>> = const { RefCell::new(Vec::ne
 struct Plain {
     /// By character, from 1 on, the same for both cases of a letter. 0: not one of them.
     ranks: [u8; 128],
+    /// Whether all printable characters have one.
+    is_whole: bool,
 }
 
 impl Plain {
@@ -80,7 +90,20 @@ impl Plain {
             ranks[c as usize] = rank;
             ranks[c.to_ascii_uppercase() as usize] = rank;
         }
-        Self { ranks }
+        Self { is_whole: (b' '..=b'~').all(|c| ranks[usize::from(c)] > 0), ranks }
+    }
+
+    /// How many printable characters are the same at the start of both, counted in steps of eight.
+    fn printable_prefix(x: &[u8], y: &[u8]) -> usize {
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        const HIGH: u64 = 0x80 * ONES;
+        let same = x.chunks_exact(8).zip(y.chunks_exact(8)).take_while(|&(c, d)| {
+            let (c, d) = (u64::from_le_bytes(c.try_into().unwrap_or_default()), u64::from_le_bytes(d.try_into().unwrap_or_default()));
+            // Below a space, or after `~`: adding to a byte below 0x80 carries nothing into the next one.
+            let is_printable = c & HIGH == 0 && (c + (0x80 - 0x20) * ONES) & HIGH == HIGH && (c + ONES) & HIGH == 0;
+            c == d && is_printable
+        });
+        same.count() * 8
     }
 
     /// None if it takes more to know which is first, because of another character in one of the texts.
@@ -90,7 +113,9 @@ impl Plain {
         let alone = |rest: &[u8]| rest.first().is_none_or(|&c| rank(c).is_some());
         let (x, y) = (x.as_bytes(), y.as_bytes());
         let mut case = Ordering::Equal;
-        for (i, (&c, &d)) in x.iter().zip(y).enumerate() {
+        // Texts that begin alike, as dates and addresses do.
+        let same = if self.is_whole { Self::printable_prefix(x, y) } else { 0 };
+        for (i, (&c, &d)) in x.iter().zip(y).enumerate().skip(same) {
             let order = rank(c)?.cmp(&rank(d)?);
             if order.is_ne() {
                 return (alone(&x[i + 1..]) && alone(&y[i + 1..])).then_some(order);
@@ -293,12 +318,35 @@ impl Collators {
         settings.resolved(a)
     }
 
+    /// Compares by the rules of the host's language.
+    fn compare_usually(a: &mut Scope<'_, '_>, x: &str, y: &str) -> Result<f64, Error> {
+        let known = USUAL.with_borrow(|usual| usual.as_ref().filter(|usual| a.platform.is_locale(usual.host.as_deref())).map(|usual| usual.collation.compare(x, y)));
+        if let Some(known) = known {
+            return Ok(known);
+        }
+        let host = a.platform.locale();
+        let collation = Asked::new(a, Value::Undefined, Value::Undefined)?.collation(a)?;
+        let order = collation.compare(x, y);
+        USUAL.set(Some(Usual { host, collation }));
+        Ok(order)
+    }
+
+    /// `localeCompare` as a [`j8framework::QuickFn`].
+    pub(crate) fn quick_locale_compare<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        let &[other] = args else { return None };
+        let (x, y) = (this.as_string()?, other.as_string()?);
+        Self::compare_usually(a, &x, &y).ok().map(Value::from)
+    }
+
     pub(crate) fn locale_compare<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         if this.is_nullish() {
             return Err(a.throw(ErrorKind::Type, "String.prototype.localeCompare called on null or undefined"));
         }
         let s = a.to_string(this)?;
         let t = a.to_string(args.at(0))?;
+        if args.at(1) == Value::Undefined && args.at(2) == Value::Undefined {
+            return Self::compare_usually(a, &s, &t).map(Value::from);
+        }
         let c = Asked::new(a, args.at(1), args.at(2))?.collation(a)?;
         Ok(c.compare(&s, &t).into())
     }

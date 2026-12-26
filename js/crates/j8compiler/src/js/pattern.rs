@@ -3,7 +3,8 @@
 use j8bytecode::{Op, Runtime};
 use j8framework::Error;
 use oxc_ast::ast::{
-    ArrayAssignmentTarget, ArrayExpressionElement, AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingPattern, Expression, MemberExpression, PropertyKey, SimpleAssignmentTarget,
+    ArrayAssignmentTarget, ArrayExpressionElement, ArrayPattern, AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingPattern, Expression, MemberExpression, PropertyKey,
+    SimpleAssignmentTarget,
 };
 use oxc_span::GetSpan;
 
@@ -70,10 +71,10 @@ impl<'a> Compiler<'a, '_> {
             }
             BindingPattern::ArrayPattern(a) => {
                 let mut end = Label::default();
-                if let Some(names) = self.plain_names(p) {
-                    let base = self.take_elements(value, names.len(), &mut end, |c, base| {
-                        (0..).zip(&names).for_each(|(i, name)| c.store(name, init, base.offset(i)));
-                    });
+                if self.binds_quietly(a) {
+                    let base = self.take_elements(value, a.elements.len(), &mut end, |c, base| {
+                        (0..).zip(&a.elements).filter_map(|(i, e)| Some((i, e.as_ref()?))).try_for_each(|(i, e)| c.bind_pattern(e, base.offset(i), init))
+                    })?;
                     self.release(base);
                 }
                 let iter = self.iterate(value);
@@ -298,7 +299,8 @@ impl<'a> Compiler<'a, '_> {
                         c.store_at(id.name.as_str(), false, id.span.start, base.offset(i));
                     }
                 }
-            });
+                Ok(())
+            })?;
             self.release(base);
         }
         let iter = self.iterate(value);
@@ -365,6 +367,19 @@ impl<'a> Compiler<'a, '_> {
         a.elements.iter().map(name).collect()
     }
 
+    /// Whether `a` only makes variables, of which some may have a default whose evaluation does nothing else: anything else could change the array
+    /// on the way.
+    fn binds_quietly(&self, a: &'a ArrayPattern<'a>) -> bool {
+        let place = |p: &BindingPattern<'a>| matches!(p, BindingPattern::BindingIdentifier(id) if matches!(self.lookup(id.name.as_str()).0, Place::Reg(_) | Place::Context { .. }));
+        let quiet = |e: &Expression<'a>| e.is_literal() && !matches!(e, Expression::RegExpLiteral(_));
+        let part = |e: &Option<BindingPattern<'a>>| match e {
+            None => true,
+            Some(BindingPattern::AssignmentPattern(d)) => place(&d.left) && quiet(&d.right),
+            Some(p) => place(p),
+        };
+        a.rest.is_none() && !a.elements.is_empty() && a.elements.len() <= PARTS && a.elements.iter().all(part)
+    }
+
     /// The targets of `a`, if they are only variables in registers and, with `members`, properties that can be found twice.
     pub(super) fn plain_targets(&self, a: &'a ArrayAssignmentTarget<'a>, members: bool) -> Option<Vec<&'a SimpleAssignmentTarget<'a>>> {
         if a.rest.is_some() || a.elements.is_empty() || a.elements.len() > PARTS {
@@ -385,17 +400,17 @@ impl<'a> Compiler<'a, '_> {
 
     /// If the first `count` elements of `value` can be had without an iterator, puts them after the register it gives, lets `store` use them,
     /// and goes to `end`.
-    fn take_elements(&mut self, value: Reg, count: usize, end: &mut Label, store: impl FnOnce(&mut Self, Reg)) -> Reg {
+    fn take_elements(&mut self, value: Reg, count: usize, end: &mut Label, store: impl FnOnce(&mut Self, Reg) -> Result<(), Error>) -> Result<Reg, Error> {
         let count = u16::try_from(count).expect("only a few");
         let base = self.temps(count + 1);
         self.mov(base, value);
         self.runtime(Runtime::TakeElements, base, count + 1);
         let mut slow = Label::default();
         self.branch_if(Op::JumpIfFalse, base, &mut slow);
-        store(self, base.offset(1));
+        store(self, base.offset(1))?;
         self.jump(end);
         self.bind(&mut slow);
-        base
+        Ok(base)
     }
 
     /// Evaluates `values`, and goes to `slow` with an array of them if something could show that none was made. Else the register it gives has

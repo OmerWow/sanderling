@@ -87,6 +87,8 @@ enum Binding {
     Reg(Reg),
     Context(u32),
     Import(i32),
+    /// The arguments from this one on, for a rest parameter, or [`Compiler::ARGUMENTS`] or [`Compiler::MAPPED`]. There is no object for them.
+    Given(i16),
 }
 
 #[derive(Clone)]
@@ -150,6 +152,8 @@ enum Place<'a> {
     },
     Global(&'a str),
     Import(i32),
+    /// As [`Binding::Given`].
+    Given(i16),
     Lookup(&'a str),
 }
 
@@ -210,6 +214,8 @@ struct Frame<'a> {
     /// What the `using` declarations of the innermost block with any add to.
     disposables: Option<Reg>,
     generator: Option<Reg>,
+    /// Of a derived constructor: `new.target`, from the first instruction on.
+    target: Option<Reg>,
     suspends: u32,
     resume_table: Option<JumpTable>,
     home: Option<&'static str>,
@@ -224,6 +230,7 @@ struct Frame<'a> {
     prologue: bool,
     eval_parameter_scope: Option<u16>,
     simple_params: bool,
+    formals: u16,
     param_dead_zone: u16,
     param_names: Vec<(&'a str, u16)>,
 }
@@ -248,6 +255,7 @@ impl Frame<'_> {
             completion: None,
             disposables: None,
             generator: None,
+            target: None,
             suspends: 0,
             resume_table: None,
             home: None,
@@ -261,6 +269,7 @@ impl Frame<'_> {
             prologue: false,
             eval_parameter_scope: None,
             simple_params: false,
+            formals,
             param_dead_zone: 0,
             param_names: Vec::new(),
         }
@@ -291,12 +300,14 @@ struct Tables {
     suspends: HashMap<u32, u32>,
     /// Where the names assigned in exactly one place are declared.
     written_once: HashSet<u32>,
+    /// See `Resolver::lean`.
+    lean: HashSet<Key>,
 }
 
 impl From<Resolver<'_>> for Tables {
     fn from(r: Resolver<'_>) -> Self {
-        let Resolver { captured, used, eval_fns, eval_this, suspends, written_once, .. } = r;
-        Self { used, captured: captured.into(), eval_fns, eval_this, suspends, written_once }
+        let Resolver { captured, used, eval_fns, eval_this, suspends, written_once, lean, .. } = r;
+        Self { used, captured: captured.into(), eval_fns, eval_this, suspends, written_once, lean }
     }
 }
 
@@ -311,6 +322,7 @@ impl Tables {
         self.eval_this.shrink_to_fit();
         self.suspends.shrink_to_fit();
         self.written_once.shrink_to_fit();
+        self.lean.shrink_to_fit();
     }
 }
 

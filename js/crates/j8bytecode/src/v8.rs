@@ -64,6 +64,34 @@ pub enum Runtime {
     /// An iterator and its `next` method: if it goes over the entries of a map or set and nothing would show that they are no arrays, puts the key and
     /// the value of the next one into the registers after the first, and gives whether there was none left. Else undefined, and nothing is done.
     StepEntry,
+    /// An array of the arguments, one of which is spread. Their number is an [`Amid`].
+    ListAmid,
+}
+
+/// Which of some values is spread, as instructions say it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Amid {
+    /// How many there are, that one included.
+    pub count: usize,
+    /// How many come after it.
+    pub after: usize,
+    /// It is an array that nobody else knows, whose elements are taken as they are.
+    pub own: bool,
+}
+
+impl Amid {
+    /// The most values there can be.
+    pub const MOST: usize = 0x7F;
+
+    pub const fn of(bits: u16) -> Self {
+        Self { count: (bits & 0x7F) as usize, after: (bits >> 7 & 0x7F) as usize, own: bits >> 15 != 0 }
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "both are small")]
+    pub const fn bits(self) -> u16 {
+        debug_assert!(self.after < self.count && self.count <= Self::MOST);
+        self.count as u16 | (self.after as u16) << 7 | (self.own as u16) << 15
+    }
 }
 
 impl Runtime {
@@ -123,6 +151,7 @@ impl Runtime {
             50 => Self::TakeElements,
             51 => Self::AppendElements,
             52 => Self::StepEntry,
+            53 => Self::ListAmid,
             _ => return None,
         })
     }

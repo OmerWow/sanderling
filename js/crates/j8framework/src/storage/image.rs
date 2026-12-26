@@ -29,6 +29,8 @@ pub enum ImageKind {
     /// As the last two, but outside of all contexts.
     OuterFunction,
     OuterContext,
+    /// Nothing: it is a constructor whose parent makes the object.
+    Above,
 }
 
 /// How an [`Image`] is made up: machine code is only good for others of the same form.
@@ -38,6 +40,8 @@ pub struct Form {
     /// How many words each of the two objects has.
     pub first: u16,
     pub second: u16,
+    /// Of what `new` makes: another constructor runs than the one it is for.
+    pub through: bool,
 }
 
 impl Form {
@@ -45,7 +49,7 @@ impl Form {
     const MOST: usize = 96;
 
     pub const fn number(self) -> u64 {
-        (self.kind as u64) << 32 | (self.first as u64) << 16 | self.second as u64
+        (self.through as u64) << 40 | (self.kind as u64) << 32 | (self.first as u64) << 16 | self.second as u64
     }
 
     /// The words of both objects.
@@ -59,7 +63,7 @@ impl Form {
             ImageKind::Store => Some(Layout::ROOM_HEADER + Layout::OBJECT_STORE),
             ImageKind::Elements => Some(Layout::ROOM_HEADER + Layout::ARRAY_ROOT),
             ImageKind::Function | ImageKind::OuterFunction => Some(Layout::ROOM_HEADER + Layout::OBJECT_CALL),
-            ImageKind::None | ImageKind::Single | ImageKind::Context | ImageKind::OuterContext => None,
+            ImageKind::None | ImageKind::Above | ImageKind::Single | ImageKind::Context | ImageKind::OuterContext => None,
         }
     }
 
@@ -90,11 +94,23 @@ pub struct Image {
     /// What `words` is in, and how the image is made up.
     kept: RefCell<Box<[MaybeUninit<u64>]>>,
     parts: Cell<Form>,
+    /// Of what `new` makes: the constructor and `new.target`, as values; where the latter has its `prototype`, and what was there. Both are in objects that stay
+    /// where they are until the next collection.
+    class: Cell<u64>,
+    target: Cell<u64>,
+    prototype_at: Cell<usize>,
+    prototype: Cell<u64>,
+    /// Where the constructor has its parent, what was there, and the parent as a value, if that is the one to call.
+    parent_at: Cell<usize>,
+    parent: Cell<u64>,
+    maker: Cell<u64>,
+    /// How many other constructors there were since then.
+    others: Cell<u8>,
 }
 
 impl Default for Image {
     fn default() -> Self {
-        Self { generation: Cell::new(Self::NEVER), realm: Cell::new(0), form: Cell::new(0), words: Cell::new(core::ptr::null()), kept: RefCell::default(), parts: Cell::default() }
+        Self { generation: Cell::new(Self::NEVER), realm: Cell::new(0), form: Cell::new(0), words: Cell::new(core::ptr::null()), kept: RefCell::default(), parts: Cell::default(), class: Cell::new(0), target: Cell::new(0), prototype_at: Cell::new(0), prototype: Cell::new(0), parent_at: Cell::new(0), parent: Cell::new(0), maker: Cell::new(0), others: Cell::new(0) }
     }
 }
 
@@ -103,6 +119,13 @@ impl Image {
     pub const REALM: usize = core::mem::offset_of!(Self, realm);
     pub const FORM: usize = core::mem::offset_of!(Self, form);
     pub const WORDS: usize = core::mem::offset_of!(Self, words);
+    pub const CLASS: usize = core::mem::offset_of!(Self, class);
+    pub const TARGET: usize = core::mem::offset_of!(Self, target);
+    pub const PROTOTYPE_AT: usize = core::mem::offset_of!(Self, prototype_at);
+    pub const PROTOTYPE: usize = core::mem::offset_of!(Self, prototype);
+    pub const PARENT_AT: usize = core::mem::offset_of!(Self, parent_at);
+    pub const PARENT: usize = core::mem::offset_of!(Self, parent);
+    pub const MAKER: usize = core::mem::offset_of!(Self, maker);
 
     /// Nothing was made yet, or only once: most of what makes something does that only once.
     const NEVER: u64 = u64::MAX;
@@ -125,6 +148,78 @@ impl Image {
         }
     }
 
+    /// `o` was just made for the constructor `class`, which runs next, and `target`, and nothing else was done to it. None if a parent of `class` makes it.
+    /// `maker` is the one that runs, `class` itself or one that it hands all its work to.
+    #[inline]
+    pub fn note_new<'scope>(&self, a: &Scope<'scope, '_>, o: Option<Value<'scope>>, [class, target]: [Value<'scope>; 2], maker: Value<'scope>) {
+        let same = self.class.get() == class.bits() && (o.is_none() || self.target.get() == target.bits());
+        if Layout::PLAIN_WRITES && (self.generation.get() != a.mc.generation() || self.realm.get() != Self::realm(a) || !same) {
+            self.take_new(a, o, class, target, maker);
+        }
+    }
+
+    #[cold]
+    fn take_new<'scope>(&self, a: &Scope<'scope, '_>, o: Option<Value<'scope>>, class: Value<'scope>, target: Value<'scope>, maker: Value<'scope>) {
+        /// With more of them, there is none to wait for.
+        const MOST: u8 = 8;
+        if self.generation.get() == a.mc.generation() {
+            // The object for another one is still good for that.
+            if self.others.get() >= MOST {
+                return;
+            }
+            self.others.set(self.others.get() + 1);
+        } else {
+            self.others.set(0);
+        }
+        self.class.set(0);
+        let Some(o) = o else {
+            if self.generation.get() == Self::NEVER {
+                return self.generation.set(Self::ONCE);
+            }
+            self.keep(a, Form { kind: ImageKind::Above, ..Form::default() });
+            if self.goes_through(class, maker) {
+                self.class.set(class.bits());
+            }
+            return;
+        };
+        self.take(a, o, None);
+        let prototype = || {
+            let (o, props) = (o.as_object()?, target.as_object()?.get().props());
+            let slot = props.position("prototype").filter(|&slot| slot < Layout::INLINE_PROPS && !props.is_dict())?;
+            let there = props.read_data(slot).filter(|there| there.as_object().is_some_and(|there| o.get().proto().is_some_and(|proto| ScopeLocal::ptr_eq(proto, there))))?;
+            Some((props.place(slot)?.expose_provenance(), there.bits()))
+        };
+        if self.form().kind != ImageKind::None
+            && self.goes_through(class, maker)
+            && let Some((at, there)) = prototype()
+        {
+            self.prototype_at.set(at);
+            self.prototype.set(there);
+            self.target.set(target.bits());
+            self.class.set(class.bits());
+        }
+    }
+
+    /// Notes who runs for `class`. False if that is not to be seen in one step.
+    fn goes_through<'scope>(&self, class: Value<'scope>, maker: Value<'scope>) -> bool {
+        let through = class.bits() != maker.bits();
+        if through {
+            let (Some(o), Some(parent)) = (class.as_object(), maker.as_object()) else { return false };
+            if o.get().proto().is_none_or(|proto| !ScopeLocal::ptr_eq(proto, parent)) {
+                return false;
+            }
+            let at = o.as_ptr().expose_provenance() + Layout::OBJECT_PROTO;
+            self.parent_at.set(at);
+            // SAFETY: the object's reference to its prototype is there, one word that only this thread writes.
+            self.parent.set(unsafe { core::ptr::with_exposed_provenance::<u64>(at).read() });
+            self.maker.set(maker.bits());
+        }
+        let form = Form { through, ..self.parts.get() };
+        self.parts.set(form);
+        self.form.set(form.number());
+        true
+    }
+
     #[cold]
     fn take<'scope>(&self, a: &Scope<'scope, '_>, v: Value<'scope>, context: Option<JsEnv<'scope>>) {
         if self.generation.get() == Self::NEVER {
@@ -141,6 +236,11 @@ impl Image {
         let Some(form) = form.filter(|form| form.words() == made.len() && made.len() <= Form::MOST) else { return self.parts.set(Form::default()) };
         *words = made.into_boxed_slice();
         self.words.set(words.as_ptr());
+        self.keep(a, form);
+    }
+
+    /// It is one of that form from now on.
+    fn keep(&self, a: &Scope<'_, '_>, form: Form) {
         self.parts.set(form);
         self.form.set(form.number());
         self.realm.set(Self::realm(a));
@@ -162,17 +262,17 @@ impl Image {
             return None;
         }
         let first = Self::add(o, to)?;
-        let single = Form { kind: ImageKind::Single, first, second: 0 };
+        let single = Form { kind: ImageKind::Single, first, second: 0, through: false };
         let (closure, store, elements) = (d.closure(), d.props().leaf()?, d.elements().leaf()?);
         let (form, from) = match (closure, store, elements) {
             (None, None, None) => return Some(single),
             (Some(c), None, None) if c.env.map(ScopeLocal::as_ptr) == context.map(ScopeLocal::as_ptr) => {
                 let call = d.call_data()?;
-                (Form { kind: if context.is_some() { ImageKind::Function } else { ImageKind::OuterFunction }, first, second: Self::add(call, to)? }, call.as_ptr().addr())
+                (Form { kind: if context.is_some() { ImageKind::Function } else { ImageKind::OuterFunction }, first, second: Self::add(call, to)?, through: false }, call.as_ptr().addr())
             }
-            (None, Some(leaf), None) => (Form { kind: ImageKind::Store, first, second: Self::add(leaf, to)? }, leaf.as_ptr().addr()),
+            (None, Some(leaf), None) => (Form { kind: ImageKind::Store, first, second: Self::add(leaf, to)?, through: false }, leaf.as_ptr().addr()),
             (None, None, Some(leaf)) if d.elements().iter().all(|v| v.as_object().is_none()) => {
-                (Form { kind: ImageKind::Elements, first, second: Self::add(leaf, to)? }, leaf.as_ptr().addr())
+                (Form { kind: ImageKind::Elements, first, second: Self::add(leaf, to)?, through: false }, leaf.as_ptr().addr())
             }
             _ => return None,
         };
@@ -189,7 +289,7 @@ impl Image {
         if !plain {
             return None;
         }
-        Some(Form { kind: if outer { ImageKind::OuterContext } else { ImageKind::Context }, first: Self::add(env, to)?, second: 0 })
+        Some(Form { kind: if outer { ImageKind::OuterContext } else { ImageKind::Context }, first: Self::add(env, to)?, second: 0, through: false })
     }
 }
 

@@ -5,7 +5,7 @@
 
 use alloc::vec::Vec;
 
-use j8bytecode::{Arg, Constant, FeedbackKind, Fmt, Insn, Intrinsic, LiteralValue, NativeContextIndex, Op, Runtime};
+use j8bytecode::{Amid, Arg, Constant, FeedbackKind, Fmt, Insn, Intrinsic, LiteralValue, NativeContextIndex, Op, Runtime};
 use j8framework::{Accessor, BinaryOp, CompareOp, ContextKind, ContextShape, Env, Error, ErrorKind, FuncId, JsObject, Numbers, ObjectData, Property, Scope, ShapeId, Slot, UnaryOp, Value, ValueKind};
 
 use crate::{Args, Budget, ExecutionData, Executor, Flow, Found, Halt, Loaded, State, ic, lookups, machine};
@@ -126,7 +126,7 @@ impl Executor<'_> {
                 if self.tier.is_some() && self.tier_osr(a, st, budget, n, f.insn)? {
                     return Ok(Flow::Frame);
                 }
-                return Ok(self.back_edge(a, budget));
+                return Ok(self.back_edge(a, st, budget));
             }
             Op::LoopInc => {
                 let v = Self::binary(a, BinaryOp::Add, st.regs[x], Value::Number(1.0))?;
@@ -138,7 +138,7 @@ impl Executor<'_> {
                     if self.tier.is_some() && self.tier_osr(a, st, budget, n, f.insn)? {
                         return Ok(Flow::Frame);
                     }
-                    return Ok(self.back_edge(a, budget));
+                    return Ok(self.back_edge(a, st, budget));
                 }
             }
             Op::JumpIfEq => branch(st, Self::compare(a, CompareOp::StrictEq, st.regs[x], st.regs[y])?),
@@ -220,6 +220,20 @@ impl Executor<'_> {
                 let formals = usize::from(loaded.bytecode().params);
                 let rest = st.side.get(f.side + crate::Frame::ARGS + formals..).unwrap_or(&[]);
                 st.regs[d] = a.array_from_slice(rest).into();
+            }
+            Op::ArgumentsLength => {
+                let given = f.given(&st.side, i32::from(w.b().cast_signed()));
+                st.regs[d] = (given.len() as f64).into();
+            }
+            Op::ArgumentsAt => {
+                let (key, from) = (st.regs[x], i32::from(w.b().cast_signed()));
+                st.regs[d] = match crate::Frame::given_at(f.given(&st.side, from), key) {
+                    Some(v) => v,
+                    None => {
+                        let list = self.given_object(a, st, from)?;
+                        a.get_keyed(list, key)?
+                    }
+                };
             }
             // ---- properties ----
             Op::GetNamed => {
@@ -440,7 +454,7 @@ impl Executor<'_> {
                 st.regs[d] = Value::context(Env::context(0, Value::Undefined, st.regs[d].as_context(), shape, obj).alloc(a.mc));
             }
             Op::ContextOf => st.regs[d] = st.regs[x].as_object().and_then(|o| o.closure()).and_then(|c| c.env).map_or(Value::Undefined, Value::context),
-            Op::LoadNewTarget => st.regs[d] = f.new_target(&st.side),
+            Op::LoadNewTarget => st.regs[d] = f.new_target(&st.side, &st.regs),
             // ---- checks ----
             Op::CheckHole => {
                 if matches!(st.regs[d].kind(), ValueKind::Uninit) {
@@ -545,9 +559,37 @@ impl Executor<'_> {
                 let args = Self::spread_args(a, st, win + 2, argc)?;
                 return Self::served(budget, self.call_from(a, st, callee, this, Args::Values(&args), win, d));
             }
+            Op::CallSpreadAmid => {
+                let (amid, win) = (Amid::of(w.a()), y);
+                let (callee, this) = (st.regs[win], st.regs[win + 1]);
+                if let Some(count) = Self::spread_amid(a, &mut st.regs, win + 2, amid, usize::MAX) {
+                    return Self::served(budget, self.call_from(a, st, callee, this, Args::Regs { first: win + 2, count }, win, d));
+                }
+                let args = Self::amid_args(a, st, win + 2, amid, || None)?;
+                return Self::served(budget, self.call_from(a, st, callee, this, Args::Values(&args), win, d));
+            }
+            Op::CallArguments | Op::ApplyArguments => {
+                let (argc, win) = (usize::from(w.a()), y);
+                let applies = op == Op::ApplyArguments;
+                if let Some(count) = Self::pass_on(a, &f, st, win, argc, applies, usize::MAX) {
+                    let (callee, this) = (st.regs[win], st.regs[win + 1]);
+                    return Self::served(budget, self.call_from(a, st, callee, this, Args::Regs { first: win + 2, count }, win, d));
+                }
+                let last = win + 1 + argc;
+                let from = st.regs[last].as_number().unwrap_or_default();
+                st.regs[last] = self.given_object(a, st, from as i32)?;
+                let (callee, this) = (st.regs[win], st.regs[win + 1]);
+                if applies {
+                    return Self::served(budget, self.call_from(a, st, callee, this, Args::Regs { first: win + 2, count: argc }, win, d));
+                }
+                let args = Self::spread_args(a, st, win + 2, argc)?;
+                return Self::served(budget, self.call_from(a, st, callee, this, Args::Values(&args), win, d));
+            }
             Op::Construct | Op::ConstructSpread => {
                 let (argc, win) = (usize::from(w.a()), y);
-                let (callee, new_target) = (st.regs[win], st.regs[win + 1]);
+                let (class, new_target) = (st.regs[win], st.regs[win + 1]);
+                let callee = self.maker(class);
+                st.regs[win] = callee;
                 if op == Op::Construct {
                     Self::record_call(prepared, f.insn, callee);
                 }
@@ -561,7 +603,29 @@ impl Executor<'_> {
                 } else {
                     Args::Regs { first: win + 2, count: argc }
                 };
-                return Self::served(budget, self.construct_from(a, st, callee, args, new_target, win, d));
+                let level = st.frames.len();
+                let flow = self.construct_from(a, st, callee, args, new_target, win, d);
+                if op == Op::Construct && let Some(f) = st.frames.get(level).filter(|f| flow.is_ok() && f.construct) {
+                    let f = *f;
+                    let of = callee.as_object().and_then(|o| o.closure()).map(|closure| self.code(&closure));
+                    if let Some(of) = of && of.constructs_lean(of.prepared()) {
+                        let made = Some(f.constructed(&st.side, &st.regs)).filter(|_| !of.derived);
+                        prepared.image(st.frames[level - 1].insn).note_new(a, made, [class, new_target], callee);
+                    }
+                }
+                return Self::served(budget, flow);
+            }
+            Op::ConstructArguments => {
+                let (argc, win) = (usize::from(w.a()), y);
+                let (callee, new_target) = (st.regs[win], st.regs[win + 1]);
+                if let Some(count) = Self::pass_on(a, &f, st, win, argc, false, usize::MAX) {
+                    return Self::served(budget, self.construct_from(a, st, self.maker(callee), Args::Regs { first: win + 2, count }, new_target, win, d));
+                }
+                let last = win + 1 + argc;
+                let from = st.regs[last].as_number().unwrap_or_default();
+                st.regs[last] = self.given_object(a, st, from as i32)?;
+                let args = Self::spread_args(a, st, win + 2, argc)?;
+                return Self::served(budget, self.construct_from(a, st, callee, Args::Values(&args), new_target, win, d));
             }
             Op::ConstructForward => {
                 let win = y;
@@ -582,18 +646,27 @@ impl Executor<'_> {
                 let rt = Runtime::from_u16(w.d()).ok_or_else(|| a.throw(ErrorKind::Type, "unknown runtime function"))?;
                 let made = match rt {
                     Runtime::JoinTemplate => Some(a.join_template(&mut st.regs[win..win + argc])?),
-                    Runtime::ArraysArePlain => Some(a.arrays_are_plain().map_or(Value::Undefined, Value::Object)),
+                    Runtime::ArraysArePlain => Some(a.arrays_are_plain(&self.lookups.walk).map_or(Value::Undefined, Value::Object)),
                     Runtime::TakeElements => {
                         let of = st.regs[win];
-                        Some(a.take_elements(of, &mut st.regs[win + 1..win + argc]).into())
+                        Some(a.take_elements(of, &mut st.regs[win + 1..win + argc], &self.lookups.walk).into())
                     }
-                    Runtime::StepEntry => Some(match a.step_entry(st.regs[win], st.regs[win + 1])? {
+                    Runtime::StepEntry => Some(match a.step_entry(st.regs[win], st.regs[win + 1], &self.lookups.walk)? {
                         Some(Some(entry)) => {
                             st.regs[win + 1..win + 3].copy_from_slice(&entry);
                             Value::Bool(false)
                         }
                         Some(None) => Value::Bool(true),
                         None => Value::Undefined,
+                    }),
+                    Runtime::ListAmid => Some({
+                        let amid = Amid::of(w.a());
+                        if let Some(count) = Self::spread_amid(a, &mut st.regs, win, amid, usize::MAX) {
+                            a.array_from_slice(&st.regs[win..win + count]).into()
+                        } else {
+                            let list = Self::amid_args(a, st, win, amid, || self.source_name(st, crate::naming::whole))?;
+                            a.array_from_slice(&list).into()
+                        }
                     }),
                     Runtime::AppendElements => Some(a.append_elements(st.regs[win], st.regs[win + 1], st.regs[win + 2])),
                     _ => None,
@@ -772,7 +845,10 @@ impl Executor<'_> {
         n
     }
 
-    fn back_edge<'scope>(&self, a: &mut Scope<'scope, '_>, budget: &mut Budget<'_>) -> Flow<'scope> {
+    fn back_edge<'scope>(&self, a: &mut Scope<'scope, '_>, st: &State<'scope>, budget: &mut Budget<'_>) -> Flow<'scope> {
+        if budget.tick <= 0 {
+            self.sample(st);
+        }
         match self.halts(a, budget) {
             Halt::Pause => Flow::Pause,
             Halt::Collected => Flow::Frame,
@@ -946,6 +1022,97 @@ impl Executor<'_> {
         Some(before + Self::place_list(regs, first + before, last, limit)?)
     }
 
+    /// Has the arguments of the running function `f` take the place of their number, the last of the `argc` arguments of the call in the window `win`, and
+    /// with `applies` the call go to the function that it is for. Gives how many arguments there are then. None, and nothing is done, if someone could
+    /// see that there is no list, or if registers from `limit` on would be used.
+    pub(crate) fn pass_on<'scope>(a: &Scope<'scope, '_>, f: &crate::Frame, st: &mut State<'scope>, win: usize, argc: usize, applies: bool, limit: usize) -> Option<usize> {
+        let last = win + 1 + argc;
+        let given = f.given(&st.side, st.regs[last].as_number()? as i32);
+        let to = if applies {
+            let native = st.regs[win].as_object()?.native()?;
+            let target = st.regs[win + 1];
+            if native.forward != j8framework::Forward::Apply || !target.as_object()?.is_callable() {
+                return None;
+            }
+            win + 2
+        } else if a.walks_arrays() {
+            last
+        } else {
+            return None;
+        };
+        let end = to + given.len();
+        if end > limit {
+            return None;
+        }
+        if applies {
+            st.regs[win] = st.regs[win + 1];
+            st.regs[win + 1] = st.regs[win + 2];
+        }
+        if st.regs.len() < end {
+            st.regs.resize(end, Value::Undefined);
+        }
+        for (r, &v) in st.regs[to..end].iter_mut().zip(given) {
+            *r = v;
+        }
+        Some(end - win - 2)
+    }
+
+    /// Has all arguments of the running function `f` be those of the call in the window `win`, and gives how many there are. None, and nothing is done, if
+    /// registers from `limit` on would be used.
+    pub(crate) fn forward<'scope>(f: &crate::Frame, st: &mut State<'scope>, win: usize, limit: usize) -> Option<usize> {
+        let given = f.given(&st.side, 0);
+        let (to, end) = (win + 2, win + 2 + given.len());
+        if end > limit {
+            return None;
+        }
+        if st.regs.len() < end {
+            st.regs.resize(end, Value::Undefined);
+        }
+        st.regs[to..end].copy_from_slice(given);
+        Some(given.len())
+    }
+
+    /// The object for the arguments that [`Op::ArgumentsLength`] is about, given its number.
+    fn given_object<'scope>(&self, a: &mut Scope<'scope, '_>, st: &State<'scope>, from: i32) -> Result<Value<'scope>, Error> {
+        if from < 0 {
+            return self.arguments(a, st, None, from == -1);
+        }
+        Ok(a.array_from_slice(st.f().given(&st.side, from)).into())
+    }
+
+    /// As [`Self::spread_in_place`] for the one of the values from `first` on that `amid` says.
+    pub(crate) fn spread_amid<'scope>(a: &Scope<'scope, '_>, regs: &mut Vec<Value<'scope>>, first: usize, amid: Amid, limit: usize) -> Option<usize> {
+        let at = first + amid.count - amid.after - 1;
+        let list = regs[at];
+        if !amid.own && !a.iterates_plainly(list) {
+            return None;
+        }
+        let n = list.as_object().filter(|o| o.is_array() && o.sparse_length() == 0)?.elements().len();
+        let end = at + n + amid.after;
+        if n > Self::LISTED || end > limit {
+            return None;
+        }
+        if regs.len() < end {
+            regs.resize(end, Value::Undefined);
+        }
+        regs.copy_within(at + 1..at + 1 + amid.after, at + n);
+        Self::place_list(regs, at, list, end)?;
+        Some(end - first)
+    }
+
+    /// The values that `amid` is for, from `first` on, with the elements of the one that is spread, which the source calls `name`.
+    fn amid_args<'scope>(a: &mut Scope<'scope, '_>, st: &State<'scope>, first: usize, amid: Amid, name: impl FnOnce() -> Option<alloc::string::String>) -> Result<Vec<Value<'scope>>, Error> {
+        let at = first + amid.count - amid.after - 1;
+        let mut args = st.regs[first..at].to_vec();
+        let after = st.regs[at + 1..first + amid.count].to_vec();
+        match st.regs[at].as_object().filter(|_| amid.own) {
+            Some(list) => list.elements().extend_into(&mut args),
+            None => args.extend(a.to_list_or(st.regs[at], name)?),
+        }
+        args.extend(after);
+        Ok(args)
+    }
+
     /// The arguments `first…first + argc`, the last one spread.
     fn spread_args<'scope>(a: &mut Scope<'scope, '_>, st: &State<'scope>, first: usize, argc: usize) -> Result<Vec<Value<'scope>>, Error> {
         let mut args = st.regs[first..first + argc].to_vec();
@@ -1002,7 +1169,7 @@ pub(crate) type Handler =
 #[cfg(tail_calls)]
 macro_rules! go_on {
     ($turns:block, $flow:ident, $exe:ident, $a:ident, $st:ident, $loaded:ident, $prepared:ident, $budget:ident, $generation:ident, $insns:ident) => {
-        if $a.mc.generation() == $generation && (matches!($flow, Flow::Next) || (const $turns && matches!($flow, Flow::Turn) && $exe.goes_on($budget))) {
+        if $a.mc.generation() == $generation && (matches!($flow, Flow::Next) || (const $turns && matches!($flow, Flow::Turn) && $exe.goes_on($a, $st, $budget))) {
             let (loaded, prepared, insns) = if const $turns && matches!($flow, Flow::Turn) {
                 // SAFETY: as in `Executor::run`: a frame's code lives until a collection, after which the generation is another.
                 let loaded: &Loaded = unsafe { $st.f().loaded.get() };
@@ -1112,7 +1279,7 @@ macro_rules! operations {
             StoreModule LoadContext StoreContext ContextUp NewFunctionContext NewBlockContext NewCatchContext NewWithContext ContextOf LoadNewTarget
             CheckHole CheckSuperCalled CheckSuperNotCalled CheckSuperConstructor TypeOf TestTypeOf TestNull TestUndefined TestUndetectable ToBoolean
             LogicalNot ToNumber ToNumeric ToString ToName ToObject JumpIfTrue JumpIfFalse JumpIfUndefined JumpIfNotUndefined JumpIfNull JumpIfNotNull
-            JumpIfNullish JumpIfNotNullish JumpIfReceiver Call CallNamed CallGlobal CallSpread Construct ConstructSpread ConstructForward
+            JumpIfNullish JumpIfNotNullish JumpIfReceiver Call CallNamed CallGlobal CallSpread CallSpreadAmid CallArguments ApplyArguments ArgumentsLength ArgumentsAt Construct ConstructSpread ConstructArguments ConstructForward
             FindConstructor CallRuntime CallIntrinsic CallJsRuntime GetIterator ForInEnumerate ForInPrepare ForInNext JumpIfForInDone SuspendGenerator
             IteratorNext IteratorStart IteratorReturn ResumeGenerator GeneratorSwitch Throw ReThrow SwapPendingMessage
         }

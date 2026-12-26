@@ -1443,6 +1443,14 @@ impl RequestFilter for Rules {
     fn check_addresses(&self, host: &str, addresses: &mut Vec<SocketAddr>) {
         self.local_network.check_addresses(host, addresses);
     }
+
+    fn may_keep(&self, host: &str) -> bool {
+        self.local_network.may_keep(host)
+    }
+
+    fn check_kept(&self, host: &str) -> bool {
+        self.local_network.check_kept(host)
+    }
 }
 
 impl Rules {

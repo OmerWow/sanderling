@@ -85,6 +85,13 @@ impl<'a> Compiler<'a, '_> {
                 self.frame().resume_table = Some(table);
             }
         }
+        if flavor.kind == (Kind::Constructor { derived: true }) {
+            // It is where `this` will be, if the call has no other place for it.
+            let target = self.temp();
+            self.e().wide(Op::LoadNewTarget, target, 0);
+            self.hole(Reg::THIS);
+            self.frame().target = Some(target);
+        }
         let stmts = match body {
             Body::Statements(s) => s,
             _ => &[],
@@ -92,7 +99,7 @@ impl<'a> Compiler<'a, '_> {
         let sloppy_eval = params.is_some_and(|p| !strict && self.tables.eval_fns.get(&p.span.start) == Some(&true));
         self.frame().sloppy_eval = sloppy_eval;
         let mut decls = Decls::function(this, self_name, params, stmts, !strict, None);
-        if simple_params && !strict && decls.0.iter().any(|d| matches!(d.kind, DeclKind::Arguments) && self.tables.used.contains(&d.key)) {
+        if simple_params && !strict && decls.0.iter().any(|d| matches!(d.kind, DeclKind::Arguments) && self.tables.used.contains(&d.key) && !self.tables.lean.contains(&d.key)) {
             for d in &decls.0 {
                 if let DeclKind::Param(_) = d.kind {
                     self.tables.captured.insert(d.key);
@@ -284,8 +291,10 @@ impl<'a> Compiler<'a, '_> {
             let names: Vec<(&'a str, u16)> = params
                 .items
                 .iter()
+                .map(|p| &p.pattern)
+                .chain(params.rest.iter().map(|r| &r.rest.argument))
                 .enumerate()
-                .filter_map(|(i, p)| match &p.pattern {
+                .filter_map(|(i, p)| match p {
                     BindingPattern::BindingIdentifier(id) => Some((id.name.as_str(), u16::try_from(i).unwrap_or(u16::MAX))),
                     _ => None,
                 })
@@ -328,7 +337,7 @@ impl<'a> Compiler<'a, '_> {
             }
         }
         self.frame().param_names.clear();
-        if let Some(r) = &params.rest {
+        if let Some(r) = params.rest.as_ref().filter(|r| !matches!(&r.rest.argument, BindingPattern::BindingIdentifier(id) if self.given(id.name.as_str()).is_some())) {
             let t = self.temp();
             self.e().wide(Op::NewRestParameter, t, 0);
             self.bind_pattern(&r.rest.argument, t, true)?;

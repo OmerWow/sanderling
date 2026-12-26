@@ -13,15 +13,24 @@ use crate::shared::{DB_IN_MEMORY_INIT_PRAGMAS, DB_IN_MEMORY_PRAGMAS, DB_INIT_PRA
 use crate::webstorage::OriginEntry;
 use crate::webstorage::engines::WebStorageEngine;
 
+const DB_NAME: &str = "webstorage.sqlite";
+
 pub struct SqliteEngine {
     connection: Connection,
 }
 
 impl SqliteEngine {
+    /// Added for Sanderling: whether something was stored in this folder before.
+    pub fn exists(db_dir: &Option<PathBuf>) -> bool {
+        db_dir
+            .as_ref()
+            .is_some_and(|path| path.join(DB_NAME).exists())
+    }
+
     pub fn new(db_dir: &Option<PathBuf>, _pool: Arc<ThreadPool>) -> rusqlite::Result<Self> {
         let connection = match db_dir {
             Some(path) => {
-                let path = path.join("webstorage.sqlite");
+                let path = path.join(DB_NAME);
                 Self::init_db(Some(&path))?
             },
             None => Self::init_db(None)?,

@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use j8framework::ValueKind;
 
-use j8framework::{Callback, Error, ErrorKind, JoinPart, JsObject, JsString, ObjectData, ObjectKind, Property, Scope, Slot, TextBuilder, Value, ValueBits};
+use j8framework::{Callback, Error, ErrorKind, JoinPart, JsObject, JsString, ObjectData, ObjectKind, Property, Scope, Slot, TextBuilder, Twin, Value, ValueBits};
 
 use crate::{Args, Installer};
 
@@ -101,8 +101,11 @@ impl Arrays {
 
     fn array<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let new_target = a.new_target;
-        let proto = a.proto_from_ctor(new_target, a.context.array_proto)?;
+        // The property `prototype` of `Array` itself never changes.
+        let plain = a.context.array_makers.get().is_some_and(|[array, _]| new_target.as_object().is_some_and(|f| j8framework::ScopeLocal::ptr_eq(f, array)));
+        let proto = if plain { a.context.array_proto } else { a.proto_from_ctor(new_target, a.context.array_proto)? };
         match *args {
+            [] if plain => Ok(a.array(Vec::new()).into()),
             [] => Ok(Self::create(a, 0.0, Some(proto))?.into()),
             [v] if let Some(n) = v.as_number() => {
                 let len = a.to_uint32(Value::Number(n))?;
@@ -1380,7 +1383,7 @@ impl Arrays {
     fn before<'scope>(a: &mut Scope<'scope, '_>, cmp: Option<&Callback<'scope>>, x: Value<'scope>, y: Value<'scope>) -> Result<bool, Error> {
         let Some(cmp) = cmp else {
             let (s, t) = (a.to_string(x)?, a.to_string(y)?);
-            return Ok(s.encode_utf16().lt(t.encode_utf16()));
+            return Ok(s.order(&t).is_lt());
         };
         let r = match cmp.passed() {
             Some(0) => cmp.call(a, &[])?,
@@ -1476,6 +1479,70 @@ impl Arrays {
         }
         Ok(())
     }
+
+    /// The array `this` as the twins of these functions take it, and its length.
+    #[inline]
+    fn twinned(this: Value<'_>) -> Option<(JsObject<'_>, Value<'_>)> {
+        let o = this.as_object().filter(|o| o.is_array() && o.sparse_length() == 0)?;
+        Some((o, f64::from(u32::try_from(o.elements().len()).ok()?).into()))
+    }
+
+    fn ready<'scope>(_: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<[Value<'scope>; Twin::ARGUMENTS]> {
+        let (_, n) = Self::twinned(this).filter(|_| args.at(1) == Value::Undefined)?;
+        Some([args.at(0), n, Value::Undefined, Value::Undefined])
+    }
+
+    /// As [`Self::ready`] for a function that gives an array.
+    fn ready_to_make<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<[Value<'scope>; Twin::ARGUMENTS]> {
+        let (o, n) = Self::twinned(this).filter(|_| args.at(1) == Value::Undefined)?;
+        // Else what it writes would go to a setter, and not become an element.
+        let out = (a.makes_plainly(o) && a.context.indexed_fast()).then(|| Self::create(a, 0.0, None))?.ok()?;
+        Some([args.at(0), n, out.into(), Value::Undefined])
+    }
+
+    /// As [`Self::ready_to_make`] for one with as many elements.
+    fn ready_to_map<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<[Value<'scope>; Twin::ARGUMENTS]> {
+        let given = Self::ready_to_make(a, this, args)?;
+        if let (Some(of), Some(out)) = (this.as_object().filter(|o| !o.elements().is_empty()), given[2].as_object()) {
+            out.elements().expect(a.mc, of.elements().len());
+        }
+        Some(given)
+    }
+
+    fn ready_to_reduce<'scope>(_: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<[Value<'scope>; Twin::ARGUMENTS]> {
+        let (o, n) = Self::twinned(this)?;
+        match args {
+            [f] => Some([*f, n, o.elements().get(0)?, 1.0.into()]),
+            [f, first, ..] => Some([*f, n, *first, 0.0.into()]),
+            [] => None,
+        }
+    }
+
+    fn ready_to_sort<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<[Value<'scope>; Twin::ARGUMENTS]> {
+        /// From so many on it pays to find out that numbers can be sorted without calling anything.
+        const MANY: usize = 16;
+        let (o, n) = Self::twinned(this)?;
+        let items = o.elements();
+        if !a.context.indexed_fast() || items.len() >= MANY && a.invoke.subtracts(a, args.at(0)).is_some() || items.iter().any(|v| v == Value::Undefined) {
+            return None;
+        }
+        let copy = Self::create(a, 0.0, None).ok()?;
+        copy.elements().replace(a.mc, &items.to_vec());
+        Some([args.at(0), n, copy.into(), Value::Undefined])
+    }
+
+    /// The functions that have a twin, in the order that the executor has these in.
+    const TWINS: [(&'static str, Twin); 9] = [
+        ("forEach", Twin { which: 0, ready: Self::ready }),
+        ("map", Twin { which: 1, ready: Self::ready_to_map }),
+        ("filter", Twin { which: 2, ready: Self::ready_to_make }),
+        ("some", Twin { which: 3, ready: Self::ready }),
+        ("every", Twin { which: 4, ready: Self::ready }),
+        ("find", Twin { which: 5, ready: Self::ready }),
+        ("findIndex", Twin { which: 6, ready: Self::ready }),
+        ("reduce", Twin { which: 7, ready: Self::ready_to_reduce }),
+        ("sort", Twin { which: 8, ready: Self::ready_to_sort }),
+    ];
 
     fn sort<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let f = args.at(0);
@@ -1646,7 +1713,9 @@ impl Installer<'_, '_> {
         self.direct_push(Arrays::push, j8framework::FastCall::A1(Arrays::push1), j8framework::FastOut::Number);
         self.direct(Arrays::push, j8framework::FastCall::A2(Arrays::push2), j8framework::FastOut::Number);
         self.direct(Arrays::pop, j8framework::FastCall::A0(Arrays::pop0), j8framework::FastOut::Value);
+        const { &Arrays::TWINS }.iter().for_each(|(name, twin)| self.twin(proto, name, twin));
         self.quick(proto, "push", Arrays::quick_push);
+        self.asking(proto, "push", j8framework::Asks::Push);
         self.quick(proto, "pop", |a, this, _| Arrays::pop0(a, this));
         self.quick(proto, "indexOf", Arrays::quick_index_of);
         self.quick(proto, "includes", Arrays::quick_includes);

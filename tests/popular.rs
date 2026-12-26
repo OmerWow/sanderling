@@ -8,15 +8,27 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use flate2::Compression;
+use flate2::write::{DeflateEncoder, ZlibEncoder};
 use sanderling::bench;
 
 const POLICY: &str = "style-src 'nonce-abc_D-1' 'unsafe-inline'; script-src 'self'";
+
+/// What the server sends as `deflate`, with and without the header of zlib. Both are common.
+const COMPRESSED: &[u8] = br#"{"code":401,"status":"Unauthorized","error":"NotAuthenticated"}"#;
 
 /// How long the page may take. After that, its title says where it stands.
 const LONGEST: Duration = Duration::from_secs(30);
 
 #[test]
 fn shows_what_popular_sites_need() {
+    let mut raw = DeflateEncoder::new(Vec::new(), Compression::default());
+    raw.write_all(COMPRESSED).unwrap();
+    let raw = Arc::new(raw.finish().unwrap());
+    let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+    zlib.write_all(COMPRESSED).unwrap();
+    let zlib = Arc::new(zlib.finish().unwrap());
+
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let finished = Arc::new((Mutex::new(false), Condvar::new()));
@@ -24,16 +36,24 @@ fn shows_what_popular_sites_need() {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             let finished = finished.clone();
+            let (raw, zlib) = (raw.clone(), zlib.clone());
             thread::spawn(move || {
                 let mut request = [0; 4096];
                 let length = stream.read(&mut request).unwrap_or(0);
                 let request = String::from_utf8_lossy(&request[..length]);
-                let (status, kind, body): (_, _, &[u8]) = match request.split(' ').nth(1) {
+                let path = request.split(' ').nth(1);
+                let encoding = match path {
+                    Some("/raw" | "/zlib") => "Content-Encoding: deflate\r\n",
+                    _ => "",
+                };
+                let (status, kind, body): (_, _, &[u8]) = match path {
                     Some("/") => ("200 OK", "text/html", include_bytes!("pages/popular.html")),
                     Some("/popular.js") => {
                         ("200 OK", "text/javascript", include_bytes!("pages/popular.js"))
                     }
                     Some("/linked.css") => ("200 OK", "text/css", b"body { margin: 7px }"),
+                    Some("/raw") => ("200 OK", "application/json", &raw),
+                    Some("/zlib") => ("200 OK", "application/json", &zlib),
                     Some("/finished") => {
                         *finished.0.lock().unwrap() = true;
                         finished.1.notify_all();
@@ -52,7 +72,7 @@ fn shows_what_popular_sites_need() {
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
-                     Content-Security-Policy: {POLICY}\r\nConnection: close\r\n\r\n",
+                     Content-Security-Policy: {POLICY}\r\n{encoding}Connection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(body);

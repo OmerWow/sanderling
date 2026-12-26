@@ -128,6 +128,10 @@ impl CacheKey {
         }
     }
 
+    pub(crate) fn url(&self) -> &ServoUrl {
+        &self.url
+    }
+
     /// Create a cache-key from a resolved URL.
     pub fn from_url(url: ServoUrl) -> CacheKey {
         CacheKey { url }

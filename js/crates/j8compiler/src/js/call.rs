@@ -11,7 +11,7 @@ use oxc_span::{GetSpan, Span};
 use super::expr::Element;
 use super::{Compiler, Place};
 use crate::emit::{Label, Reg};
-use crate::scope::{Hidden, THIS};
+use crate::scope::{Hidden, THIS, applies, spreads};
 
 /// How the arguments were laid out.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19,7 +19,9 @@ enum Spread {
     None,
     /// The last argument is spread.
     Last,
-    /// A spread elsewhere: one array of all the arguments in `w + 2`.
+    /// One is spread, as this says: see [`Amid`].
+    Amid(u16),
+    /// More than one: one array of all the arguments in `w + 2`.
     Array,
 }
 
@@ -33,7 +35,7 @@ enum Fused<'a> {
 }
 
 impl<'a> Compiler<'a, '_> {
-    /// The number of argument registers: the arguments, or one array when a spread is not last.
+    /// The number of argument registers: the arguments, or, as is said too, one array when something is spread before the last one.
     fn argument_count(&self, args: &'a [Argument<'a>], span: Span) -> Result<(u16, bool), Error> {
         let spread_at = args.iter().position(|a| matches!(a, Argument::SpreadElement(_)));
         if spread_at.is_some_and(|i| i + 1 != args.len()) {
@@ -63,11 +65,7 @@ impl<'a> Compiler<'a, '_> {
     /// Whether evaluating the arguments can have no observable effect: a fused call reads its callee only after
     /// them, which is right only then.
     fn inert_arguments(&self, args: &[Argument<'a>]) -> bool {
-        args.iter().all(|a| match a {
-            Argument::NumericLiteral(_) | Argument::StringLiteral(_) | Argument::BooleanLiteral(_) | Argument::NullLiteral(_) | Argument::BigIntLiteral(_) => true,
-            Argument::Identifier(id) => self.register_of(id.name.as_str(), id.span.start).is_some(),
-            _ => false,
-        })
+        args.iter().all(|a| a.as_expression().is_some_and(|e| self.is_inert(e)))
     }
 
     /// `d = c`.
@@ -75,8 +73,12 @@ impl<'a> Compiler<'a, '_> {
         if let Expression::Super(_) = &c.callee {
             return self.super_call(c, d);
         }
+        if let Some((op, given)) = self.passes_on(c) {
+            return self.pass_on(c, op, given, d);
+        }
         let (n, spread) = self.argument_count(&c.arguments, c.span)?;
-        let w = self.temps(n + 2);
+        let amid = Self::amid(c.arguments.iter().map(Element::from)).filter(|_| spread && !matches!(c.arguments.last(), Some(Argument::SpreadElement(_))));
+        let w = self.temps(amid.unwrap_or(n) + 2);
         let receiver = w.offset(1);
         let mut fused = Fused::None;
         let callee = c.callee.without_parentheses();
@@ -105,7 +107,10 @@ impl<'a> Compiler<'a, '_> {
         if matches!(fused, Fused::None) {
             self.optional(c.optional, c.span, w)?;
         }
-        let laid = self.arguments(&c.arguments, w)?;
+        let laid = match amid {
+            Some(_) => Spread::Amid(self.lay_amid(c.arguments.iter().map(Element::from), w.offset(2))?),
+            None => self.arguments(&c.arguments, w)?,
+        };
         if !c.optional && laid == Spread::None && callee.is_specific_id("eval") {
             self.resolve_possibly_direct_eval(w, n, c.span);
         }
@@ -123,10 +128,41 @@ impl<'a> Compiler<'a, '_> {
                 self.mov(d, w);
             }
             (Fused::None, Spread::Array) => self.reflect(NativeContextIndex::ReflectApply, &[w, receiver, w.offset(2)], d),
+            (Fused::None, Spread::Amid(amid)) => _ = self.e().op3(Op::CallSpreadAmid, d.0, amid, w.0),
             (Fused::None, Spread::Last) => _ = self.e().op3(Op::CallSpread, d.0, n, w.0),
             (Fused::None, Spread::None) => self.call_window(d, w, n),
         }
         self.release(w);
+        Ok(())
+    }
+
+    /// How a call passes on `arguments` or a rest parameter that there is no object for, and which.
+    fn passes_on(&self, c: &CallExpression<'a>) -> Option<(Op, i16)> {
+        if let Some((.., list)) = applies(c) {
+            return self.given(list).map(|given| (Op::ApplyArguments, given));
+        }
+        self.given(spreads(c)?).map(|given| (Op::CallArguments, given))
+    }
+
+    /// As [`Self::call`], for what [`Self::passes_on`] gives.
+    fn pass_on(&mut self, c: &'a CallExpression<'a>, op: Op, given: i16, d: Reg) -> Result<(), Error> {
+        let (n, _) = self.argument_count(&c.arguments, c.span)?;
+        let w = self.temps(n + 2);
+        self.callee(&c.callee, w)?;
+        self.others(c, n, given, w)?;
+        let at = self.call_position(&c.callee);
+        self.at_name(at);
+        self.e().op3(op, d.0, n, w.0);
+        self.release(w);
+        Ok(())
+    }
+
+    /// The `n` arguments in the window `w` for a call that [`Op::CallArguments`] or one like it makes.
+    fn others(&mut self, c: &'a CallExpression<'a>, n: u16, given: i16, w: Reg) -> Result<(), Error> {
+        for (i, a) in (2u16..).zip(&c.arguments[..usize::from(n) - 1]) {
+            self.expr(a.as_expression().expect("only the last one is spread"), w.offset(i))?;
+        }
+        self.int(w.offset(n + 1), i32::from(given));
         Ok(())
     }
 
@@ -264,7 +300,7 @@ impl<'a> Compiler<'a, '_> {
         let laid = self.arguments(&e.arguments, w)?;
         self.at_name(e.span.start);
         match laid {
-            Spread::Array => self.reflect(NativeContextIndex::ReflectConstruct, &[w, w.offset(2)], d),
+            Spread::Array | Spread::Amid(_) => self.reflect(NativeContextIndex::ReflectConstruct, &[w, w.offset(2)], d),
             Spread::Last => _ = self.e().op3(Op::ConstructSpread, d.0, n, w.0),
             Spread::None => _ = self.e().op3(Op::Construct, d.0, n, w.0),
         }
@@ -284,14 +320,24 @@ impl<'a> Compiler<'a, '_> {
         self.branch_if(Op::JumpIfTrue, pair, &mut done);
         let (n, _) = self.argument_count(&c.arguments, c.span)?;
         let w = self.temps(n + 2);
-        let laid = self.arguments(&c.arguments, w)?;
+        let given = spreads(c).and_then(|list| self.given(list));
+        let laid = if let Some(given) = given {
+            self.others(c, n, given, w)?;
+            Spread::Last
+        } else {
+            self.arguments(&c.arguments, w)?
+        };
         self.e().wide(Op::CheckSuperConstructor, instance, 0);
         match laid {
-            Spread::Array => self.reflect(NativeContextIndex::ReflectConstruct, &[instance, w.offset(2), new_target], instance),
+            Spread::Array | Spread::Amid(_) => self.reflect(NativeContextIndex::ReflectConstruct, &[instance, w.offset(2), new_target], instance),
             Spread::Last | Spread::None => {
                 self.mov(w, instance);
                 self.mov(w.offset(1), new_target);
-                let op = if laid == Spread::Last { Op::ConstructSpread } else { Op::Construct };
+                let op = match laid {
+                    _ if given.is_some() => Op::ConstructArguments,
+                    Spread::Last => Op::ConstructSpread,
+                    _ => Op::Construct,
+                };
                 self.e().op3(op, instance.0, n, w.0);
             }
         }

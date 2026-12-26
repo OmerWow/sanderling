@@ -5,7 +5,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingIdentifier, BindingPattern,
+    Argument, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingIdentifier, BindingPattern, CallExpression,
     CatchClause, ChainElement, Class, ClassElement, Declaration, ExportDefaultDeclarationKind, Expression, ForStatementInit, ForStatementLeft, FormalParameters, Function, MemberExpression,
     MethodDefinitionKind, ObjectPropertyKind, PrivateIdentifier, PropertyKey, PropertyKind, SimpleAssignmentTarget, Statement, VariableDeclaration, VariableDeclarationKind,
 };
@@ -32,6 +32,9 @@ const ANNEXB_KEY: Key = 4 << 32;
 const EVAL_VARS_KEY: Key = 5 << 32;
 
 const OUTER_KEY: Key = 6 << 32;
+
+/// A rest parameter that is one name, and nothing else in its function declares that.
+const REST_KEY: Key = 7 << 32;
 
 pub(crate) const THIS: &str = "this";
 
@@ -164,8 +167,11 @@ impl<'a> Decls<'a> {
         }
         match self.0.get_mut(d.name) {
             Some(e) => {
+                if is_rest(e.key) {
+                    e.key &= POSITION_MASK;
+                }
                 self.1.again(e.kind, d.kind);
-                if matches!(d.kind, DeclKind::Function(_)) {
+                if matches!((e.kind, d.kind), (_, DeclKind::Function(_)) | (DeclKind::Param(_), DeclKind::Param(_))) {
                     e.kind = d.kind;
                 }
             }
@@ -565,8 +571,12 @@ impl<'a> Decls<'a> {
             }
         }
         if let Some(r) = params.and_then(|p| p.rest.as_ref()) {
-            d.pattern(&r.rest.argument, DeclKind::Var, None);
+            match &r.rest.argument {
+                BindingPattern::BindingIdentifier(id) => d.add(Decl { key: REST_KEY | Self::key(id.span), ..Self::ident(id, DeclKind::Var) }),
+                pattern => d.pattern(pattern, DeclKind::Var, None),
+            }
         }
+        let given = d.0.get(ARGUMENTS).is_some();
         d.1.adding = Adding::Body;
         d.vars(stmts);
         d.lexical(stmts);
@@ -575,7 +585,13 @@ impl<'a> Decls<'a> {
             d.annexb_vars(stmts, params);
         }
         if let Some(key) = this {
-            d.add(Decl { name: ARGUMENTS, key: ARGUMENTS_KEY | (key & POSITION_MASK), kind: DeclKind::Arguments, ready: None });
+            let own = Decl { name: ARGUMENTS, key: ARGUMENTS_KEY | (key & POSITION_MASK), kind: DeclKind::Arguments, ready: None };
+            match d.0.get_mut(ARGUMENTS) {
+                // A `var` of that name begins with what it has anyway.
+                Some(e) if !given && matches!(e.kind, DeclKind::Var) => *e = own,
+                Some(_) => {}
+                None => d.0.push(own),
+            }
         }
         d
     }
@@ -618,6 +634,31 @@ impl Hidden {
     pub fn field_key(alloc: &Allocator, span: Span) -> &str {
         alloc.alloc_str(&format!("%key@{}", span.start))
     }
+}
+
+/// Whether it is a rest parameter's that is one name.
+pub(crate) fn is_rest(key: Key) -> bool {
+    key & !POSITION_MASK == REST_KEY
+}
+
+/// `arguments` or a rest parameter, whose object need not be made where the function only asks for its length and elements, or passes them on.
+pub(crate) struct Given {
+    key: Key,
+    /// The parameters that share their values with the elements of `arguments`. None if none do.
+    parameters: Option<Vec<Key>>,
+    /// The function may stop and go on later, or two of its declarations have the same name.
+    odd: bool,
+}
+
+/// How [`Given`] is used.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// Its length, an element, or all of them as the last arguments of a call.
+    Parts,
+    /// As the second argument of `apply`, which may be any function, where the function that has it ends.
+    Last,
+    /// Any other.
+    Whole,
 }
 
 #[derive(Clone)]
@@ -669,8 +710,18 @@ pub(crate) struct Resolver<'a> {
     pub(super) share: Option<NonNull<Share>>,
     /// Whether anything was left there.
     pub(super) shared: bool,
-    /// Parameters that `arguments` may share its elements with, by the key of `arguments`, where other threads still look for that.
-    arguments: Vec<(Key, Vec<Key>)>,
+    /// What to decide about once other threads are done.
+    arguments: Vec<Given>,
+    /// The keys of `arguments` and rest parameters that are needed as objects.
+    whole: HashSet<Key>,
+    /// Those that are passed to an `apply` at the end.
+    applied: HashSet<Key>,
+    /// The calls of `apply` after which their function ends.
+    ends: HashSet<Span>,
+    /// The names of functions, not of blocks, that are given a value outside of strict code.
+    pub(super) set: HashSet<Key>,
+    /// Those of `arguments` and of rest parameters that no object is made for.
+    pub lean: HashSet<Key>,
     /// The most native stack that walks took so far.
     pub(super) stack_before: usize,
     /// The native stack that this one took before it got here, on another thread.
@@ -713,6 +764,11 @@ impl<'a> Resolver<'a> {
             share: None,
             shared: false,
             arguments: Vec::new(),
+            whole: HashSet::default(),
+            applied: HashSet::default(),
+            ends: HashSet::default(),
+            set: HashSet::default(),
+            lean: HashSet::default(),
             stack_before: 0,
             stack_outer: 0,
             written_once: HashSet::default(),
@@ -772,6 +828,10 @@ impl<'a> Resolver<'a> {
             *self.writes.entry(key).or_default() += n;
         }
         self.arguments.extend(found.arguments);
+        self.whole.extend(found.whole);
+        self.applied.extend(found.applied);
+        self.set.extend(found.set);
+        self.lean.extend(found.lean);
     }
 
     /// What this walk found, for the one that goes on with it.
@@ -787,15 +847,70 @@ impl<'a> Resolver<'a> {
             suspends: self.suspends,
             writes: self.writes,
             arguments: self.arguments,
+            whole: self.whole,
+            applied: self.applied,
+            set: self.set,
+            lean: self.lean,
         }
     }
 
     /// After the last `merge`.
     pub(super) fn settle(&mut self) {
-        for (key, parameters) in core::mem::take(&mut self.arguments) {
-            if self.used.contains(&key) {
+        for given in core::mem::take(&mut self.arguments) {
+            self.decide(given);
+        }
+    }
+
+    /// Whether an object is made for it, when all of its function has been seen.
+    fn decide(&mut self, given: Given) {
+        let Given { key, parameters, odd } = given;
+        if !is_rest(key) && !self.used.contains(&key) {
+            return;
+        }
+        let mut lean = !odd && !self.whole.contains(&key) && !self.captured.contains(&key);
+        if let Some(parameters) = parameters {
+            // Whoever gets the object could write to it what a function in here reads later
+            let shows = self.applied.contains(&key) && parameters.iter().any(|p| self.captured.contains(p));
+            lean = lean && !shows && !parameters.iter().any(|p| self.set.contains(p));
+            if !lean {
                 self.captured.extend(parameters);
             }
+        }
+        if lean {
+            self.lean.insert(key);
+        }
+    }
+
+    /// Decides now, or once other threads have done what was left to them.
+    fn given(&mut self, given: Given) {
+        if self.shared { self.arguments.push(given) } else { self.decide(given) }
+    }
+
+    /// Notes the calls of `apply` that are the last thing that a function does if `e` is.
+    fn ends_with(&mut self, e: &Expression<'_>) {
+        match e {
+            Expression::CallExpression(c) if applies(c).is_some() => _ = self.ends.insert(c.span),
+            Expression::LogicalExpression(b) => self.ends_with(&b.right),
+            Expression::ConditionalExpression(c) => {
+                self.ends_with(&c.consequent);
+                self.ends_with(&c.alternate);
+            }
+            Expression::SequenceExpression(s) => s.expressions.last().into_iter().for_each(|e| self.ends_with(e)),
+            Expression::ParenthesizedExpression(p) => self.ends_with(&p.expression),
+            _ => {}
+        }
+    }
+
+    /// As [`Self::ends_with`], for the last statement.
+    fn ends_after(&mut self, s: Option<&Statement<'_>>) {
+        match s {
+            Some(Statement::ExpressionStatement(e)) => self.ends_with(&e.expression),
+            Some(Statement::BlockStatement(b)) => self.ends_after(b.body.last()),
+            Some(Statement::IfStatement(i)) => {
+                self.ends_after(Some(&i.consequent));
+                self.ends_after(i.alternate.as_ref());
+            }
+            _ => {}
         }
     }
 
@@ -843,6 +958,24 @@ impl<'a> Resolver<'a> {
 
     /// Notes a use of `name`. Gives what it is, with the kind of scope that declares it, when the program does.
     pub(super) fn look_up(&mut self, name: &str) -> Option<(Key, LevelKind)> {
+        self.look_up_for(name, Use::Whole)
+    }
+
+    fn look_up_for(&mut self, name: &str, what: Use) -> Option<(Key, LevelKind)> {
+        let found = self.find(name)?;
+        let key = found.0;
+        if is_rest(key) || key & !POSITION_MASK == ARGUMENTS_KEY {
+            // There is no rest parameter yet while the others get their values
+            match if self.place.params && is_rest(key) { Use::Whole } else { what } {
+                Use::Parts => {}
+                Use::Last => _ = self.applied.insert(key),
+                Use::Whole => _ = self.whole.insert(key),
+            }
+        }
+        Some(found)
+    }
+
+    fn find(&mut self, name: &str) -> Option<(Key, LevelKind)> {
         if matches!(name.len(), 3..=10) {
             self.word(name);
         }
@@ -925,22 +1058,27 @@ impl<'a> Resolver<'a> {
         let place = self.move_to(Place { supers, resumable: f.generator || f.r#async, ..Place::default() });
         let shared = core::mem::take(&mut self.shared);
         self.params(&f.params);
+        self.ends_after(body.statements.last());
         self.statements(&body.statements);
         self.move_back(place);
         self.leave_suspends(&f.params, f.generator || f.r#async, suspends);
         let simple = f.params.rest.is_none() && f.params.items.iter().all(|i| i.initializer.is_none() && matches!(i.pattern, BindingPattern::BindingIdentifier(_)));
         let args_key = ARGUMENTS_KEY | (Decls::this_key(f.span) & POSITION_MASK);
-        if !self.strict && simple {
-            let parameters = d.0.iter().filter(|d| matches!(d.kind, DeclKind::Param(_))).map(|d| d.key);
-            if self.used.contains(&args_key) {
-                self.captured.extend(parameters);
-            } else if self.shared {
-                self.arguments.push((args_key, parameters.collect()));
-            }
-        }
+        let resumable = f.generator || f.r#async;
+        let parameters: Option<Vec<Key>> = (!self.strict && simple).then(|| d.0.iter().filter(|d| matches!(d.kind, DeclKind::Param(_))).map(|d| d.key).collect());
+        let again = parameters.as_ref().is_some_and(|p| p.len() != f.params.items.len());
+        self.given(Given { key: args_key, parameters, odd: resumable || again });
+        self.rest(&d, resumable);
         self.shared |= shared;
         self.leave_function(outer);
         self.strict = saved;
+    }
+
+    /// The rest parameter among the names of a function.
+    fn rest(&mut self, d: &Decls<'a>, resumable: bool) {
+        if let Some(d) = d.0.iter().find(|d| is_rest(d.key)) {
+            self.given(Given { key: d.key, parameters: None, odd: resumable });
+        }
     }
 
     fn arrow(&mut self, a: &'a ArrowFunctionExpression<'a>) {
@@ -969,18 +1107,25 @@ impl<'a> Resolver<'a> {
         if eval {
             self.capture_all();
         }
-        let place = self.move_to(Place { params: false, breaks: false, continues: false, resumable: a.r#async, statik: self.place.statik && !a.r#async, ..self.place });
+        let place = self.move_to(Place { params: false, breaks: false, continues: false, tries: false, resumable: a.r#async, statik: self.place.statik && !a.r#async, ..self.place });
+        let shared = core::mem::take(&mut self.shared);
         self.params(&a.params);
         match &a.body {
-            ArrowFunctionBody::FunctionBody(_) => self.statements(stmts),
+            ArrowFunctionBody::FunctionBody(_) => {
+                self.ends_after(stmts.last());
+                self.statements(stmts);
+            }
             e => {
                 if let Some(e) = e.as_expression() {
+                    self.ends_with(e);
                     self.expr(e);
                 }
             }
         }
         self.move_back(place);
         self.leave_suspends(&a.params, a.r#async, suspends);
+        self.rest(&d, a.r#async);
+        self.shared |= shared;
         self.leave_function(outer);
         self.strict = saved;
     }
@@ -1321,11 +1466,15 @@ impl<'a> Resolver<'a> {
             Statement::ReturnStatement(r) => {
                 if let Some(e) = &r.argument {
                     self.suspend_count += u32::from(self.async_generator);
+                    if !self.place.tries {
+                        self.ends_with(e);
+                    }
                     self.expr(e);
                 }
             }
             Statement::ThrowStatement(t) => self.expr(&t.argument),
             Statement::TryStatement(t) => {
+                let tries = core::mem::replace(&mut self.place.tries, true);
                 self.scoped(&Decls::block([t.block.body.as_slice()]), |r| r.statements(&t.block.body));
                 if let Some(c) = &t.handler {
                     let simple = matches!(&c.param, Some(p) if matches!(p.pattern, BindingPattern::BindingIdentifier(_)));
@@ -1342,6 +1491,7 @@ impl<'a> Resolver<'a> {
                 if let Some(f) = &t.finalizer {
                     self.scoped(&Decls::block([f.body.as_slice()]), |r| r.statements(&f.body));
                 }
+                self.place.tries = tries;
             }
             _ => {}
         }
@@ -1369,10 +1519,32 @@ impl<'a> Resolver<'a> {
     fn declaration(&mut self, d: &'a VariableDeclaration<'a>) {
         self.variables(d);
         for v in &d.declarations {
+            if !self.strict && d.kind == VariableDeclarationKind::Var {
+                self.sets(&v.id);
+            }
             self.pattern(&v.id);
             if let Some(e) = &v.init {
                 self.expr(e);
             }
+        }
+    }
+
+    /// Notes the names of a `var`, which may be parameters too, as given a value.
+    fn sets(&mut self, p: &BindingPattern<'_>) {
+        match p {
+            BindingPattern::BindingIdentifier(id) => {
+                let name = id.name.as_str();
+                if let Some(key) = self.levels.iter().rev().take_while(|l| l.func == self.func).find_map(|l| l.names.get(name)).map(|&(_, key)| key) {
+                    self.set.insert(key);
+                    if key & !POSITION_MASK == ARGUMENTS_KEY {
+                        self.used.insert(key);
+                        self.whole.insert(key);
+                    }
+                }
+            }
+            BindingPattern::ObjectPattern(o) => o.properties.iter().map(|b| &b.value).chain(o.rest.iter().map(|r| &r.argument)).for_each(|p| self.sets(p)),
+            BindingPattern::ArrayPattern(a) => a.elements.iter().flatten().chain(a.rest.iter().map(|r| &r.argument)).for_each(|p| self.sets(p)),
+            BindingPattern::AssignmentPattern(a) => self.sets(&a.left),
         }
     }
 
@@ -1418,8 +1590,10 @@ impl<'a> Resolver<'a> {
             Expression::UnaryExpression(u) => {
                 if u.operator == UnaryOperator::Delete {
                     self.deleted(&u.argument);
+                    self.property(&u.argument);
+                } else {
+                    self.expr(&u.argument);
                 }
-                self.expr(&u.argument);
             }
             Expression::BinaryExpression(b) => {
                 self.expr(&b.left);
@@ -1449,7 +1623,7 @@ impl<'a> Resolver<'a> {
                 }
             }
             Expression::TaggedTemplateExpression(t) => {
-                self.expr(&t.tag);
+                self.property(&t.tag);
                 t.quasi.expressions.iter().for_each(|e| self.expr(e));
             }
             Expression::YieldExpression(y) => {
@@ -1469,10 +1643,29 @@ impl<'a> Resolver<'a> {
                 if !c.optional && c.callee.is_specific_id("eval") {
                     self.capture_eval_context();
                 }
-                self.callee(&c.callee);
-                c.arguments.iter().for_each(|a| self.argument(a));
+                if let Some((f, this, given)) = applies(c) {
+                    self.expr(f);
+                    self.expr(this);
+                    let what = if self.ends.contains(&c.span) { Use::Last } else { Use::Whole };
+                    self.look_up_for(given, what);
+                } else {
+                    self.callee(&c.callee);
+                    for a in &c.arguments {
+                        match a {
+                            Argument::SpreadElement(s) if let Some(given) = spreads(c) => {
+                                self.stack.1 = self.stack.1.min(stack_address());
+                                debug_assert!(matches!(&s.argument, Expression::Identifier(id) if id.name == given), "the only one");
+                                self.look_up_for(given, Use::Parts);
+                            }
+                            a => self.argument(a),
+                        }
+                    }
+                }
             }
-            Expression::StaticMemberExpression(m) => self.expr(&m.object),
+            Expression::StaticMemberExpression(m) => match &m.object {
+                Expression::Identifier(id) if m.property.name == "length" => _ = self.look_up_for(id.name.as_str(), Use::Parts),
+                object => self.expr(object),
+            },
             Expression::PrivateFieldExpression(m) => {
                 self.private_reference(&m.field);
                 self.expr(&m.object);
@@ -1482,7 +1675,10 @@ impl<'a> Resolver<'a> {
                 self.expr(&p.right);
             }
             Expression::ComputedMemberExpression(m) => {
-                self.expr(&m.object);
+                match &m.object {
+                    Expression::Identifier(id) => _ = self.look_up_for(id.name.as_str(), Use::Parts),
+                    object => self.expr(object),
+                }
                 self.expr(&m.expression);
             }
             Expression::ObjectExpression(o) => {
@@ -1522,4 +1718,20 @@ impl<'a> Resolver<'a> {
             _ => {}
         }
     }
+}
+
+/// The function, `this` and the name of the list, if a call is `f.apply(this, name)`.
+pub(crate) fn applies<'t, 'a>(c: &'t CallExpression<'a>) -> Option<(&'t Expression<'a>, &'t Expression<'a>, &'a str)> {
+    let Expression::StaticMemberExpression(m) = &c.callee else { return None };
+    let [this, Argument::Identifier(list)] = c.arguments.as_slice() else { return None };
+    let plain = m.property.name == "apply" && !c.optional && !m.optional && !matches!(m.object, Expression::Super(_));
+    Some((&m.object, this.as_expression().filter(|_| plain)?, list.name.as_str()))
+}
+
+/// The name of the list, if a call, which can be one of `super`, only spreads its last argument, which is a name.
+pub(crate) fn spreads<'a>(c: &CallExpression<'a>) -> Option<&'a str> {
+    let [others @ .., Argument::SpreadElement(last)] = c.arguments.as_slice() else { return None };
+    let Expression::Identifier(list) = &last.argument else { return None };
+    let plain = !c.optional && !others.iter().any(|a| matches!(a, Argument::SpreadElement(_)));
+    plain.then_some(list.name.as_str())
 }

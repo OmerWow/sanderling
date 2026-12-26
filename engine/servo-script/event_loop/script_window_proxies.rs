@@ -49,6 +49,21 @@ impl ScriptWindowProxies {
         self.map.borrow_mut().remove(&id);
     }
 
+    /// Added for Sanderling: the document of `window` is gone for good, and the frames in it with
+    /// it. A frame whose page ran in another script thread is not reported here, and its proxy
+    /// would keep its `<iframe>`, and through that the whole page, alive.
+    pub(crate) fn remove_frames_of(&self, window: &Window) {
+        self.map.borrow_mut().0.retain(|_, proxy| {
+            let is_inside = proxy
+                .frame_element()
+                .is_some_and(|frame| std::ptr::eq(&*frame.owner_window(), window));
+            if is_inside {
+                proxy.discard_browsing_context();
+            }
+            !is_inside
+        });
+    }
+
     // Get the browsing context for a pipeline that may exist in another
     // script thread.  If the browsing context already exists in the
     // `window_proxies` map, we return it, otherwise we recursively

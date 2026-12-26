@@ -488,6 +488,7 @@ impl<'scope> Scope<'scope, '_> {
         match &d.kind {
             ObjectKind::Array => {
                 indices.extend((0..u32::try_from(d.object().elements().len()).unwrap_or(u32::MAX)).map(|i| (i, None)));
+                indices.extend(d.object().indices_between_gaps().into_iter().map(|i| (i, None)));
                 strings.push(PropertyKey::String(self.string("length")));
             }
             ObjectKind::Primitive(v) if let ValueKind::String(s) = v.kind() => {

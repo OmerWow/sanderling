@@ -101,8 +101,6 @@ impl<'scope> Scope<'scope, '_> {
 
     /// The parts of a template as one string. All were asked for their text already if they are objects, but for the last.
     pub fn join_template(&mut self, parts: &mut [Value<'scope>]) -> Result<Value<'scope>, Error> {
-        /// Longer texts are put together one by one, which can write into the room after the first one.
-        const SHORT: usize = 256;
         for part in &mut *parts {
             if matches!(part.kind(), ValueKind::Object(_) | ValueKind::Symbol(_) | ValueKind::BigInt(_)) {
                 *part = self.to_string(*part)?.into();
@@ -111,6 +109,20 @@ impl<'scope> Scope<'scope, '_> {
         if let [only] = parts {
             return Ok(self.to_string(*only)?.into());
         }
+        if let Some(text) = self.join_short(parts) {
+            return Ok(text.into());
+        }
+        let mut all = Value::String(self.context.empty);
+        for &part in &*parts {
+            all = self.concat_add(all, part)?.0;
+        }
+        Ok(all)
+    }
+
+    /// The parts of a template as one string, if that is short and ASCII and none of them is an object, a symbol or a big number.
+    pub fn join_short(&self, parts: &[Value<'scope>]) -> Option<JsString<'scope>> {
+        /// Longer texts are put together one by one, which can write into the room after the first one.
+        const SHORT: usize = 256;
         let mut text = [0u8; SHORT];
         let mut len = 0;
         let mut add = |bytes: &[u8]| {
@@ -130,14 +142,7 @@ impl<'scope> Scope<'scope, '_> {
             }
             _ => Self::primitive_bytes(part).is_some_and(&mut add),
         });
-        if fits && let Ok(text) = core::str::from_utf8(&text[..len]) {
-            return Ok(self.known_text(text).into());
-        }
-        let mut all = Value::String(self.context.empty);
-        for &part in &*parts {
-            all = self.concat_add(all, part)?.0;
-        }
-        Ok(all)
+        if fits { core::str::from_utf8(&text[..len]).ok().map(|text| self.known_text(text)) } else { None }
     }
 
     /// The string with this text, for a name: if it is short, the same one as the last time.

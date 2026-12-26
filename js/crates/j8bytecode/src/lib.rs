@@ -19,7 +19,7 @@ pub use function::{
 pub use insn::{Arg, Ext, FeedbackKind, Fmt, Insn, InsnError, OpSpec};
 pub use isa::Op;
 pub use table::{Kept, Table, Text};
-pub use v8::{FunctionKind, Intrinsic, NativeContextIndex, Runtime, ScopeType, VariableMode};
+pub use v8::{Amid, FunctionKind, Intrinsic, NativeContextIndex, Runtime, ScopeType, VariableMode};
 pub use wasm_module::{
     WasmCatch, WasmCatchKind, WasmCompositeType, WasmCustom, WasmData, WasmElement, WasmExport, WasmExternKind, WasmFieldType, WasmFuncType, WasmFunction, WasmGlobal, WasmGlobalType, WasmHandler,
     WasmHeapType, WasmImport, WasmImportKind, WasmLimits, WasmMemoryType, WasmModule, WasmRefType, WasmSegmentMode, WasmStorageType, WasmSubType, WasmTable, WasmTableType, WasmValType,
