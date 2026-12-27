@@ -2591,14 +2591,16 @@ async fn http_network_fetch(
 
     let response_body = response.body.clone();
 
-    // We're about to spawn a future to be waited on here
-    let (done_sender, done_receiver) = unbounded_channel();
-    *done_chan = Some((done_sender.clone(), done_receiver));
-
+    // Sanderling: before `done_chan` is set, or the fetch would wait forever for a body that nobody sends, and keep
+    // its connection to a page that is gone.
     let cancellation_listener = context.cancellation_listener.clone();
     if cancellation_listener.cancelled() {
         return Response::network_error(NetworkError::LoadCancelled);
     }
+
+    // We're about to spawn a future to be waited on here
+    let (done_sender, done_receiver) = unbounded_channel();
+    *done_chan = Some((done_sender.clone(), done_receiver));
 
     #[cfg(feature = "devtools")]
     let (devtools_request, status, headers, devtools_chan) = {

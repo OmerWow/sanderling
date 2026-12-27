@@ -21,7 +21,9 @@ use crate::dom::element::Element;
 use crate::dom::html::htmlcollection::HTMLCollection;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeTraits};
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::nodelist::NodeList;
+use crate::dom::shadowroot::ShadowRoot;
 use crate::dom::window::Window;
 
 /// <https://dom.spec.whatwg.org/#documentfragment>
@@ -117,7 +119,21 @@ impl DocumentFragmentMethods<crate::DomTypeHolder> for DocumentFragment {
 
     /// <https://dom.spec.whatwg.org/#dom-nonelementparentnode-getelementbyid>
     fn GetElementById(&self, cx: &JSContext, id: DOMString) -> Option<DomRoot<Element>> {
-        self.id_map.get(cx, self.upcast(), &Atom::from(id))
+        let id = Atom::from(id);
+        if self.is::<ShadowRoot>() {
+            return self.id_map.get(cx, self.upcast(), &id);
+        }
+        // Sanderling: only elements of documents and shadow trees are in such maps. For all other
+        // fragments, such as the contents of a <template>, Servo always found nothing.
+        if id.is_empty() {
+            return None;
+        }
+        self.upcast::<Node>()
+            .traverse_preorder_unrooted(cx, ShadowIncluding::No)
+            .find_map(|node| {
+                let element = node.downcast::<Element>()?;
+                (element.get_id().as_ref() == Some(&id)).then(|| DomRoot::from_ref(element))
+            })
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-firstelementchild>

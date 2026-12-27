@@ -248,6 +248,19 @@ impl MachineCtx {
         }
     }
 
+    /// Makes the context ready to run `st` once more, in the same turn of [`Executor::run`] that it was made in: no collection was in between that moved what
+    /// it refers to.
+    #[inline]
+    fn renew<'scope>(&mut self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, prepared: &ExecutionData, budget: &mut Budget<'_>) {
+        debug_assert!(self.generation == a.mc.generation() && self.left.is_none(), "the same turn");
+        debug_assert!(self.text == (&raw const a.context.string_proto).cast(), "the same page");
+        self.tick = &raw mut budget.tick;
+        self.a = core::ptr::from_mut(a).cast();
+        self.budget = core::ptr::from_mut(budget).cast();
+        self.st = core::ptr::from_mut(st).cast();
+        self.prepared = prepared;
+    }
+
     /// So many frames there is always room for after the last one: those of the functions merged into the one that runs, each into the next.
     pub const SPARE: usize = 6;
     /// What a call or a return counts for in the budget.
@@ -2154,11 +2167,17 @@ impl Executor<'_> {
 
     /// Runs machine code from the instruction at hand, one of its entries.
     #[inline]
-    pub(crate) fn run_machine<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, prepared: &ExecutionData, budget: &mut Budget<'_>) -> Result<Flow<'scope>, Error> {
+    pub(crate) fn run_machine<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, prepared: &ExecutionData, budget: &mut Budget<'_>, kept: &mut Option<MachineCtx>) -> Result<Flow<'scope>, Error> {
         let next = prepared.heat.entry(st.f().insn);
         debug_assert!(next.is_some(), "an entry of machine code");
         let launcher = self.launcher.get().expect("came with the machine code");
-        let mut ctx = MachineCtx::new(self, launcher, a, st, prepared, budget);
+        let ctx = match kept {
+            Some(ctx) => {
+                ctx.renew(a, st, prepared, budget);
+                ctx
+            }
+            None => kept.insert(MachineCtx::new(self, launcher, a, st, prepared, budget)),
+        };
         ctx.next = next;
         // SAFETY: `ctx` refers to what lives until this returns, and until then nothing else uses that. `next` is of the last frame.
         let same = unsafe {
@@ -2178,10 +2197,12 @@ impl Executor<'_> {
             st.frames.last().is_some_and(|f| core::ptr::eq::<Loaded>(f.loaded.get(), loaded))
         };
         // The interpreter goes on where the last instruction it ran for the machine code left off.
-        let left = match ctx.left.take().unwrap_or(Ok(Flow::Next)) {
+        let left = match ctx.left.take() {
+            // Mostly, and then there is nothing to move.
+            Some(Ok(Flow::Turn)) => return Ok(Flow::Turn),
             // It may be in another function by now.
-            Ok(Flow::Next) if !same => Ok(Flow::Turn),
-            left => left,
+            None | Some(Ok(Flow::Next)) => return Ok(if same { Flow::Next } else { Flow::Turn }),
+            Some(left) => left,
         };
         // SAFETY: the value is of this scope: `Executor::machine_step` got it from the same `a`.
         left.map(|flow| unsafe { core::mem::transmute::<Flow<'static>, Flow<'scope>>(flow) })
@@ -2918,7 +2939,7 @@ impl Executor<'_> {
                     index.write((i + 1.0).into());
                     return 1;
                 }
-                if !iterator.as_object().is_some_and(|o| matches!(o.borrow().kind, j8framework::ObjectKind::CollectionIterator { .. })) {
+                if iterator.as_object().and_then(|o| o.get().on_kind(|kind| matches!(kind, j8framework::ObjectKind::CollectionIterator { .. }))) != Some(true) {
                     return 0;
                 }
                 let a = &mut *(*ctx).a.cast::<Scope<'_, '_>>();

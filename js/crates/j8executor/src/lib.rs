@@ -1231,7 +1231,7 @@ enum Halt {
 }
 
 /// See [`Executor::held_words`].
-pub type HeldWords = fn(&dyn Fn(usize) -> bool) -> Option<Vec<usize>>;
+pub type HeldWords = fn(&dyn Fn(usize) -> bool) -> Option<j8framework::paragc::Words>;
 
 pub struct RawFrame<'e> {
     raw: &'e Cell<usize>,
@@ -1591,20 +1591,28 @@ impl Executor<'_> {
         self.owed.get() == 0 && budget.tick > 0 && !budget.interrupted && self.tier.is_none() && self.debug.is_none()
     }
 
-    /// As [`Self::call_in_place`] for the running [`Op::Call`] or [`Op::CallNamed`] `w`, which it records too, if that takes no call of the engine's own
-    /// functions. False, and nothing done, if it does.
+    /// What the running [`Op::Call`] or [`Op::CallNamed`] `w`, at `insn`, calls, if finding that takes no call of the engine's own functions.
     #[expect(clippy::inline_always, reason = "see `Executor::step_short`")]
     #[inline(always)]
-    fn call_short<'scope, const NAMED: bool>(&self, a: &Scope<'scope, '_>, st: &mut State<'scope>, prepared: &ExecutionData, w: j8bytecode::Insn, caller: &Frame, window: &interp::Window<'scope>) -> bool {
+    fn callee_short<'scope, const NAMED: bool>(a: &Scope<'scope, '_>, prepared: &ExecutionData, w: j8bytecode::Insn, insn: usize, window: &interp::Window<'scope>) -> Option<Value<'scope>> {
+        if !NAMED {
+            return Some(window.get(w.b()));
+        }
+        let (this, ic) = (window.get(w.b() + 1), prepared.property_ic(insn));
+        match this.as_object() {
+            Some(o) => ic.get_near(o),
+            None => this.as_string().and_then(|s| ic.text_near(&s, a.context.string_proto)),
+        }
+    }
+
+    /// As [`Self::call_in_place`] for the running [`Op::Call`] or [`Op::CallNamed`] `w`, which it records too, if that takes no call of the engine's own
+    /// functions. False, and nothing done, if it does. `callee` is from [`Self::callee_short`].
+    #[expect(clippy::inline_always, reason = "see `Executor::step_short`")]
+    #[inline(always)]
+    fn call_short<'scope, const NAMED: bool>(&self, a: &Scope<'scope, '_>, st: &mut State<'scope>, prepared: &ExecutionData, w: j8bytecode::Insn, caller: &Frame, window: &interp::Window<'scope>, callee: Value<'scope>) -> bool {
         let insn = caller.insn;
         let (argc, base) = (usize::from(w.a()), caller.base + usize::from(w.b()));
         let this = window.get(w.b() + 1);
-        let callee = if NAMED {
-            let Some(v) = this.as_object().and_then(|o| prepared.property_ic(insn).get_near(o)) else { return false };
-            v
-        } else {
-            window.get(w.b())
-        };
         let Some(closure) = callee.as_object().and_then(|o| o.closure()) else { return false };
         let Some(code) = closure.code else { return false };
         // SAFETY: the code of a function that is alive is, and nothing here collects.
@@ -1640,6 +1648,35 @@ impl Executor<'_> {
             put(&mut st.side, Value::Undefined);
             put(&mut st.side, Value::Uninit);
             put(&mut st.frames, Frame { func: closure.func, loaded: LoadedRef::from(loaded), pc: 0, insn: 0, base, registers, ret, side, argc, note: Frame::SLOW, construct: false });
+        }
+        true
+    }
+
+    /// What the running [`Op::Call`] or [`Op::CallNamed`] `w` gives, if it calls one of the engine's functions that only look at what they get, and that
+    /// takes no call here. Records it too. False, and nothing done, if it does not. `native` is what [`Self::callee_short`] found.
+    #[expect(clippy::inline_always, reason = "see `Executor::step_short`")]
+    #[inline(always)]
+    fn answer_short<'scope, const NAMED: bool>(prepared: &ExecutionData, w: j8bytecode::Insn, f: &Frame, window: &interp::Window<'scope>, native: &j8framework::Native) -> bool {
+        if w.a() == 0 {
+            return false;
+        }
+        let (this, first) = (window.get(w.b() + 1), window.get(w.b() + 2));
+        let answer = match (native.reads, native.asks) {
+            (j8framework::Reads::CharCodeAt, _) => this.as_string().zip(first.as_number()).and_then(|(s, at)| s.letter_near(at)).map(|unit| Value::Number(unit.into())),
+            (_, j8framework::Asks::IsArray) => j8framework::Asks::IsArray.answer(this, first),
+            _ => None,
+        };
+        let Some(answer) = answer else { return false };
+        if prepared.calls.get().is_some() {
+            let seen = if NAMED { prepared.call_ic(f.insn) } else { prepared.calls.get().and_then(|calls| calls.get(prepared.feedback[f.insn] as usize)).map(|(_, seen)| seen) };
+            if !seen.is_some_and(|seen| seen.again_native(native.f as usize)) {
+                return false;
+            }
+        }
+        if NAMED {
+            window.set(w.b(), answer);
+        } else {
+            window.set(w.d(), answer);
         }
         true
     }
@@ -2032,10 +2069,7 @@ impl Executor<'_> {
             return Ok(Value::Object(a.context.global_this()));
         }
         let (scope, global) = (a.context.script_scope, a.context.global);
-        if let Some(v) = cache.get(scope, global) {
-            return Ok(v);
-        }
-        if let Some(v) = cache.lexical(a.mc, scope) {
+        if let Some(v) = cache.find(a.mc, &a.context.script_scope, global) {
             return Ok(v);
         }
         if let Some(g) = cache.getter(scope, global) {
@@ -2527,7 +2561,7 @@ impl Executor<'_> {
             let insns = &loaded.bytecode().insns;
             // Handlers go straight to that of the next instruction only if they are given the code: a debugger is asked before each.
             let given = if self.debug.is_some() { &[][..] } else { &insns[..] };
-            let mut core = interp::Core { exe: self, a: &mut *a, budget: &mut *budget, generation };
+            let mut core = interp::Core { exe: self, a: &mut *a, budget: &mut *budget, generation, machine: None };
             loop {
                 let f = st.f_mut();
                 let at = f.pc;

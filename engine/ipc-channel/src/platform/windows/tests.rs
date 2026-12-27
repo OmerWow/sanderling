@@ -1,4 +1,5 @@
 use std::thread;
+use std::time::Duration;
 
 use super::exchange::{deposit, redeem};
 use super::{channel, dup_handle, Attachments, OsIpcChannel, OutOfBandMessage, WinIpcError};
@@ -124,4 +125,109 @@ fn set_with_unread_messages_can_be_dropped() {
         }
         drop(set);
     }
+}
+
+/// A channel whose only sender is in the message that the test gives to `send`. What it returns
+/// tells whether that sender has gone with it.
+fn is_closed_after(send: impl FnOnce(OsIpcChannel)) -> bool {
+    let (sender, receiver) = channel().unwrap();
+    send(OsIpcChannel::Sender(sender));
+    matches!(
+        receiver.try_recv_timeout(Duration::from_secs(1)),
+        Err(WinIpcError::ChannelClosed)
+    )
+}
+
+#[test]
+fn what_could_not_be_sent_is_closed() {
+    let (sender, receiver) = channel().unwrap();
+    drop(receiver);
+    assert!(is_closed_after(|channel| {
+        assert!(sender.send(b"late", vec![channel], vec![]).is_err());
+    }));
+}
+
+#[test]
+fn what_nobody_has_read_is_closed() {
+    for size in [0, 5, 20_000, 100_000] {
+        let (sender, receiver) = channel().unwrap();
+        sender.send(b"first", vec![], vec![]).unwrap();
+        assert!(is_closed_after(|channel| {
+            sender.send(&vec![1; size], vec![channel], vec![]).unwrap();
+            drop(receiver);
+        }));
+    }
+}
+
+/// The first message is read, and what follows has come with it or is still in the pipe.
+#[test]
+fn what_nobody_has_read_after_another_message_is_closed() {
+    let (sender, receiver) = channel().unwrap();
+    assert!(is_closed_after(|channel| {
+        sender.send(b"first", vec![], vec![]).unwrap();
+        sender.send(b"second", vec![channel], vec![]).unwrap();
+        assert_eq!(receiver.recv().unwrap().data, b"first");
+        drop(receiver);
+    }));
+}
+
+#[test]
+fn what_nobody_has_read_in_a_set_is_closed() {
+    let (sender, receiver) = channel().unwrap();
+    let mut set = super::OsIpcReceiverSet::new().unwrap();
+    set.add(receiver).unwrap();
+    // The read that the set has begun takes this one.
+    sender.send(b"first", vec![], vec![]).unwrap();
+    assert!(is_closed_after(|channel| {
+        sender.send(b"last", vec![channel], vec![]).unwrap();
+        drop(set);
+    }));
+}
+
+#[test]
+fn reading_an_empty_pipe_does_not_wait() {
+    let (_sender, receiver) = channel().unwrap();
+    let reader = receiver.reader.borrow();
+    let mut buffer = b"before".to_vec();
+    assert!(super::read_without_waiting(&reader.handle, &mut buffer, 100).is_err());
+    assert_eq!(buffer, b"before");
+}
+
+/// A page's process may have kept the end of the pipe that it gave away.
+#[test]
+fn a_reader_goes_away_while_another_empties_the_pipe() {
+    for _ in 0..200 {
+        let (sender, receiver) = channel().unwrap();
+        for _ in 0..50 {
+            sender.send(b"", vec![], vec![]).unwrap();
+        }
+        let copy = super::dup_handle(&receiver.reader.borrow().handle).unwrap();
+        let thief = thread::spawn(move || {
+            let mut buffer = Vec::new();
+            while super::read_without_waiting(&copy, &mut buffer, 8).is_ok() {}
+        });
+        let (done, is_done) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(receiver);
+            done.send(()).unwrap();
+        });
+        is_done
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the reader waits");
+        thief.join().unwrap();
+        drop(sender);
+    }
+}
+
+/// More than one look at the pipe takes in.
+#[test]
+fn what_nobody_has_read_after_many_messages_is_closed() {
+    let (sender, receiver) = channel().unwrap();
+    for _ in 0..1000 {
+        sender.send(b"", vec![], vec![]).unwrap();
+    }
+    assert!(is_closed_after(|channel| {
+        sender.send(b"last", vec![channel], vec![]).unwrap();
+        drop(receiver);
+    }));
 }

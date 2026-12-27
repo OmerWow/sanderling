@@ -34,6 +34,7 @@ pub(crate) fn globals_changed() {
 
 /// The number that changes whenever an object that is watched with [`Object::watch_global`] gets, loses or changes a property in another way than by a
 /// new value, and whenever objects may have moved. It is of this thread, for as long as that runs.
+#[inline]
 pub fn globals() -> *const u64 {
     GLOBALS.with(Cell::as_ptr).cast_const().cast()
 }

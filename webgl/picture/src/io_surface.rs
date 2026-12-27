@@ -2,6 +2,7 @@
 
 use std::ffi::{CStr, c_void};
 use std::ptr::NonNull;
+use std::sync::atomic::Ordering;
 
 use cgl::{CGLErrorString, CGLGetCurrentContext, CGLTexImageIOSurface2D, kCGLNoError};
 use glow::HasContext;
@@ -204,6 +205,7 @@ impl Sharing {
             let reason = unsafe { CStr::from_ptr(CGLErrorString(error)) };
             Err(format!("opening a surface: {}", reason.to_string_lossy()))
         };
+        crate::IMPORTED.fetch_add(1, Ordering::Relaxed);
         let imported = Imported { texture };
         if let Err(error) = result {
             self.delete(gl, imported);
@@ -213,6 +215,7 @@ impl Sharing {
     }
 
     pub fn delete(&self, gl: &glow::Context, imported: Imported) {
+        crate::IMPORTED.fetch_sub(1, Ordering::Relaxed);
         // OpenGL itself waits with this until its commands are done with the texture.
         unsafe { gl.delete_texture(imported.texture) };
     }

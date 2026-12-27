@@ -55,6 +55,19 @@ function make2D() {
     return contexts;
 }
 if (location.pathname === "/webgl") window.kept = makeWebGL();
+if (location.pathname === "/drawing") {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 200;
+    document.body.append(canvas);
+    const gl = canvas.getContext("webgl2");
+    let frames = 0;
+    (function draw() {
+        gl.clearColor(0, frames % 2, 1, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        if (++frames == 20) document.title = "drawn";
+        requestAnimationFrame(draw);
+    })();
+}
 if (location.pathname === "/2d") window.kept = make2D();
 if (location.pathname === "/frame") {
     const frame = document.createElement("iframe");
@@ -64,7 +77,7 @@ if (location.pathname === "/frame") {
         document.title = "ready";
     };
     document.body.append(frame);
-} else
+} else if (location.pathname !== "/drawing")
     document.title = "ready";
 </script>"#;
 
@@ -76,6 +89,10 @@ struct Page {
 impl WebViewDelegate for Page {
     fn notify_page_title_changed(&self, _: WebView, title: Option<String>) {
         *self.title.borrow_mut() = title.unwrap_or_default();
+    }
+
+    fn notify_new_frame_ready(&self, view: WebView) {
+        view.paint();
     }
 }
 
@@ -122,6 +139,12 @@ fn memory() -> usize {
     kib.parse::<usize>().unwrap() * 1024
 }
 
+/// How many pictures of canvases, which come from Vulkan, are in this process.
+fn shared_pictures() -> usize {
+    let maps = fs::read_to_string("/proc/self/maps").unwrap();
+    maps.matches("/memfd:llvmpipe memory fd").count()
+}
+
 fn page_processes() -> Vec<String> {
     let threads = fs::read_dir("/proc/self/task").unwrap();
     let children = threads
@@ -155,15 +178,25 @@ fn canvases_go_with_their_page() {
             ..Preferences::default()
         })
         .build();
-    let open = |path: &str| {
+    let open_until = |path: &str, title: &str| {
         let page = Rc::new(Page::default());
         let view = WebViewBuilder::new(&servo, context.clone())
             .delegate(page.clone())
             .url(Url::parse(&format!("http://127.0.0.1:{port}/{path}")).unwrap())
             .build();
-        wait_until(&servo, path, || *page.title.borrow() == "ready");
+        wait_until(&servo, path, || *page.title.borrow() == title);
         view
     };
+    let open = |path: &str| open_until(path, "ready");
+    // The context lives on after its last page, as a window's does after a pop-up. The pictures
+    // that the painter had there must not. OpenGL itself keeps one or two that it drew last.
+    for _ in 0..4 {
+        let view = open_until("drawing", "drawn");
+        assert_ne!(shared_pictures(), 0, "nothing was shared");
+        drop(view);
+    }
+    wait_until(&servo, "the pictures' end", || shared_pictures() <= 3);
+
     // What stays for the next page is there from now on.
     drop([open("webgl"), open("2d")]);
     wait_until(&servo, "the end of both", || page_processes().is_empty());

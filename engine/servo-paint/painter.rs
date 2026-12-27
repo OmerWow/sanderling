@@ -244,6 +244,13 @@ impl Drop for Painter {
         if let Some(renderer) = self.webrender_renderer.take() {
             renderer.deinit();
         }
+
+        // Added for Sanderling: a pop-up's context shares its objects with the window's, so what
+        // this painter made of the pictures of canvases would stay until the window closes.
+        #[cfg(feature = "webgl")]
+        if let Some(importer) = &mut *self.webgl_importer.borrow_mut() {
+            importer.clear();
+        }
     }
 }
 

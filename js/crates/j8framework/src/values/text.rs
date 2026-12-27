@@ -365,6 +365,24 @@ impl<'scope> JsStr<'scope> {
         self.units as usize
     }
 
+    /// As [`Self::utf16_len`], in the size that it is kept in.
+    #[inline]
+    pub fn length(&self) -> u32 {
+        self.units
+    }
+
+    /// The code unit at `at`, if that takes no call: if the text is all ASCII, and there is one.
+    #[expect(clippy::inline_always, reason = "for instructions that call nothing")]
+    #[inline(always)]
+    pub fn letter_near(&self, at: f64) -> Option<u8> {
+        #[expect(clippy::cast_possible_truncation, reason = "past the end is past the end, and so is what is less than nothing")]
+        let i = usize::try_from(at as i64).ok()?;
+        if !self.unit_ascii() || at < 0.0 || at.is_nan() {
+            return None;
+        }
+        self.as_str().as_bytes().get(i).copied()
+    }
+
     pub fn code_unit(&self, i: usize) -> Option<u16> {
         self.units().get(i)
     }

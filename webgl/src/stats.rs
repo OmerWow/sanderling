@@ -2,12 +2,13 @@
 //!
 //! With the environment variable `SANDERLING_WEBGL_STATS` set to the name of a file, one line of
 //! JSON is added to it for each second in which there were frames. Nothing about pages is in it.
+//! `held` says how many shared pictures there are, and how many of them the painter has open.
 
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Something that happens often and takes time.
@@ -137,6 +138,7 @@ impl Frames {
                 "\"shown\":{},",
                 "\"commands\":{},\"pipelines\":{},\"foreseen\":{},\"shaders\":{},\"submits\":{},",
                 "\"pictures\":{},\"upload_stops\":{},\"uploaded_mb\":{:.1},",
+                "\"held\":[{},{}],",
                 "\"used_mb\":{},\"reserved_mb\":{}}}"
             ),
             seconds,
@@ -152,6 +154,8 @@ impl Frames {
             PICTURES.take(),
             UPLOAD_STOPS.take(),
             UPLOADED.swap(0, Ordering::Relaxed) as f64 / f64::from(1 << 20),
+            sanderling_picture::PICTURES.load(Ordering::Relaxed),
+            sanderling_picture::IMPORTED.load(Ordering::Relaxed),
             used >> 20,
             reserved >> 20,
         );

@@ -764,6 +764,9 @@ impl Installer<'_, '_> {
                 proto.define(self.mc, name, j8framework::Property::hidden(code.into()));
             }
         }
+        for name in ["toString", "valueOf"] {
+            self.quick(proto, name, |_, this, _| this.as_string().map(|_| this));
+        }
         self.quick(proto, "charAt", quick_text!(Strings::char_at));
         self.quick(proto, "indexOf", quick_search!(Strings::index_of, |a: &mut Scope<'_, '_>, s: &str, n: &str| a.par().find_str(s, n).map_or(Value::Number(-1.0), Strings::count)));
         self.quick(proto, "lastIndexOf", quick_text!(Strings::last_index_of));

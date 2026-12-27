@@ -226,6 +226,49 @@
     }
   }
 
+  // Says where the page is, and how long each of many databases took, for whoever waits for the end.
+  const times = {};
+  const say = (what) => {
+    const all = Object.entries(times).map(([name, list]) => `${name}: ${list.map(Math.round).join(", ")} ms`);
+    document.querySelector("#state").textContent = [what, ...all].join("; ");
+  };
+  async function timed(what, work) {
+    say(`at work: ${what}`);
+    const start = performance.now();
+    const value = await work();
+    (times[what] ??= []).push(performance.now() - start);
+    return value;
+  }
+
+  // The files of databases that are not used are closed when there are many.
+  async function manyDatabases() {
+    const names = Array.from({ length: 20 }, (_, index) => `one of many ${index}`);
+    const openOne = async (name, version) => {
+      const request = indexedDB.open(name, version);
+      let isNew = false;
+      request.onupgradeneeded = () => {
+        isNew = true;
+        request.result.createObjectStore("things").put(name, 1);
+      };
+      return [await result(request), () => isNew];
+    };
+    for (const name of names) await timed("make", async () => (await openOne(name, 3))[0].close());
+    const listed = (await indexedDB.databases()).filter(({ name, version }) => names.includes(name) && version === 3);
+    same("many databases", listed.length, names.length);
+    for (const name of names) {
+      const [database, isNew] = await timed("open again", () => openOne(name));
+      same(`version of ${name}`, [database.version, isNew()], [3, false]);
+      same(`record of ${name}`, await result(database.transaction("things").objectStore("things").get(1)), name);
+      database.close();
+    }
+    await result(indexedDB.deleteDatabase(names[0]));
+    same("after deleting", (await indexedDB.databases()).some(({ name }) => name === names[0]), false);
+    const [database, isNew] = await openOne(names[0], 1);
+    same("a deleted database", [database.version, isNew()], [1, true]);
+    database.close();
+    for (const name of names) await timed("delete", () => result(indexedDB.deleteDatabase(name)));
+  }
+
   addEventListener("load", async () => {
     if (inFrame) return location.search === "?frame" ? writeForever() : holdShared();
     try {
@@ -243,11 +286,13 @@
       await pageThatGoesAway(database);
       database.close();
       await pagesThatHoldOthersUp();
+      await manyDatabases();
     } catch (error) {
       problems.push(String(error));
     }
     document.title = problems.length ? `database: ${problems.slice(0, 5).join("; ")}` : "database ready";
+    say("The end");
   });
 </script>
-<body></body>
+<body><p id="state">at work: the first databases</p></body>
 </html>

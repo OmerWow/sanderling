@@ -38,7 +38,7 @@ use crossbeam_utils::{Backoff, CachePadded};
 use crate::Handle;
 #[cfg(crossheap)]
 use crate::handle::{CrossHeapBrand, CrossHeapGlobal, CrossHeapGlobalInternal, CrossHeapLocal, CrossHeapLocalInternal, EdgeMap, STAMP_MASK, Shared, Signature, WeakWord};
-use crate::handle::{HandleInternal, Invariant, NO_HOLDER, RawSlot, RootTable, ScopeLocalInternal, Tag};
+use crate::handle::{Entry, HandleInternal, Invariant, NO_HOLDER, RawSlot, RootTable, ScopeLocalInternal, Tag};
 use crate::layout::Core;
 #[cfg(crossheap)]
 use crate::layout::State;
@@ -121,7 +121,7 @@ pub struct Heap<'heap> {
     /// What must not move, see [`Scope::keep_in_place`]
     in_place: Mutex<Option<InPlace>>,
     /// What may be addresses in the heap, see [`Scope::keep_words`]
-    words: Mutex<Vec<usize>>,
+    words: Mutex<Words>,
     /// Where blocks come from (Drop gives every block back first, and only then is it unmapped)
     pages: Pages,
     roots: Arc<RootTable>,
@@ -313,12 +313,16 @@ pub struct Stats {
     pub evacuated_bytes: usize,
 }
 
-/// The memory that a heap's objects are in.
+/// The memory that a heap's objects are in, and that of its tables of handles.
 pub struct Places {
     /// The addresses of its blocks, in order
     blocks: Vec<usize>,
     /// The addresses and sizes of its large objects, in order
     large: Vec<(usize, usize)>,
+    /// The addresses and sizes of its tables, in order. They hold addresses of objects, also those of objects that nothing but a weak handle refers to
+    tables: Vec<(usize, usize)>,
+    /// Those of the table that [`crate::Handle`]s point into, which are among `tables` too, in order
+    handles: Vec<(usize, usize)>,
     /// Which stretches as long as a block have some of it, by the last bits of their numbers
     near: Box<[u64; Self::NEAR / 64]>,
 }
@@ -327,16 +331,16 @@ impl Places {
     /// How many stretches `near` tells apart: those of 2 GiB.
     const NEAR: usize = 1 << 16;
 
-    fn new(blocks: Vec<usize>, large: Vec<(usize, usize)>) -> Self {
+    fn new(blocks: Vec<usize>, large: Vec<(usize, usize)>, tables: Vec<(usize, usize)>, handles: Vec<(usize, usize)>) -> Self {
         let mut near = Box::new([0; Self::NEAR / 64]);
-        let ends = blocks.iter().map(|&at| (at, BLOCK)).chain(large.iter().copied());
+        let ends = blocks.iter().map(|&at| (at, BLOCK)).chain(large.iter().copied()).chain(tables.iter().copied());
         for (start, bytes) in ends {
             let first = start / BLOCK;
             for stretch in first..=((start + bytes.max(1) - 1) / BLOCK).min(first + Self::NEAR) {
                 near[stretch % Self::NEAR / 64] |= 1 << (stretch % 64);
             }
         }
-        Self { blocks, large, near }
+        Self { blocks, large, tables, handles, near }
     }
 
     fn block(&self, address: usize) -> Option<Block> {
@@ -348,24 +352,75 @@ impl Places {
     }
 
     fn large(&self, address: usize) -> Option<usize> {
-        let &(start, bytes) = &self.large[self.large.partition_point(|&(start, _)| start <= address).checked_sub(1)?];
+        Self::one_of(&self.large, address)
+    }
+
+    /// Where the one of `places` begins that `address` is in.
+    fn one_of(places: &[(usize, usize)], address: usize) -> Option<usize> {
+        let &(start, bytes) = &places[places.partition_point(|&(start, _)| start <= address).checked_sub(1)?];
         (address - start < bytes).then_some(start)
     }
 
-    /// Whether `address` is in memory of the heap.
+    /// The object whose [`crate::Handle`] is `address`, if it is one. A handle may be all that is left of an object: the table is no root of full collections.
+    fn handled(&self, address: usize) -> Option<*const Header> {
+        let start = Self::one_of(&self.handles, address)?;
+        let entry = address - (address - start) % size_of::<Entry>();
+        // SAFETY: the memory of the table is full of entries, and there for as long as the heap is
+        let object = unsafe { &*core::ptr::with_exposed_provenance::<Entry>(entry) }.load();
+        // One in a cross-heap is that one's to keep.
+        #[cfg(crossheap)]
+        if Region::holds_fixed(object.addr()) {
+            return None;
+        }
+        (!object.is_null()).then_some(object.cast_const())
+    }
+
+    /// Whether `address` is in memory of the heap, or of its tables: who looks for what refers to objects need not read what is there. An address in the table
+    /// of handles stands for one object, and in the others for none.
     pub fn has(&self, address: usize) -> bool {
         let stretch = address / BLOCK;
         // Most addresses that are asked for are nowhere near.
-        self.near[stretch % Self::NEAR / 64] >> (stretch % 64) & 1 != 0 && (self.block(address).is_some() || self.large(address).is_some())
+        self.near[stretch % Self::NEAR / 64] >> (stretch % 64) & 1 != 0 && (self.block(address).is_some() || self.large(address).is_some() || Self::one_of(&self.tables, address).is_some())
     }
 
-    fn objects<'a>(&'a self, words: &'a [usize]) -> impl Iterator<Item = *const Header> + 'a {
+    fn objects<'a>(&'a self, words: &'a Words) -> impl Iterator<Item = *const Header> + 'a {
         let object = |address: usize| match self.block(address) {
             Some(block) => block.object_at(core::ptr::with_exposed_provenance(address)).map(<*const Core>::cast),
-            None => self.large(address).map(core::ptr::with_exposed_provenance),
+            None => self.large(address).map(core::ptr::with_exposed_provenance).or_else(|| self.handled(address)),
         };
         // An address right behind an object may be all that is left of a loop over its end
-        words.iter().flat_map(move |&w| [object(w), object(w.wrapping_sub(1))]).flatten()
+        words.iter().flat_map(move |w| [object(w), object(w.wrapping_sub(1))]).flatten()
+    }
+}
+
+/// What may be addresses in a heap, see [`Scope::keep_words`]. They are kept with all their bits turned round.
+///
+/// Memory that was freed still has in it what it had, and an old word on the stack may point there. If the addresses themselves were left in such memory, whoever
+/// looks for words would find them all again the next time, and what was once found would never go away.
+#[derive(Default)]
+pub struct Words(Vec<usize>);
+
+impl Words {
+    pub fn push(&mut self, address: usize) {
+        self.0.push(!address);
+    }
+
+    /// Leaves each only once.
+    pub fn settle(&mut self) {
+        self.0.sort_unstable();
+        self.0.dedup();
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().map(|&w| !w)
     }
 }
 
@@ -438,7 +493,7 @@ impl<'heap> Heap<'heap> {
             young_evacuation: AtomicU8::new(YoungEvacuation::default() as u8),
             shrinking: AtomicBool::new(false),
             in_place: Mutex::new(None),
-            words: Mutex::new(Vec::new()),
+            words: Mutex::default(),
             pages: Pages::default(),
             roots: Arc::default(),
             weaks: Arc::default(),
@@ -1367,7 +1422,8 @@ impl<'heap> Heap<'heap> {
         let mut pinned: Vec<*const Header> = Vec::new();
         let words = core::mem::take(self.words.get_mut().unwrap_or_else(PoisonError::into_inner));
         if !words.is_empty() {
-            // Sweeping is done: every object that has a start bit is whole
+            // Sweeping is done: every object that has a start bit is whole. Room for all, so that no part of the list is left behind in memory that was too small
+            pinned.reserve(2 * words.len());
             pinned.extend(self.places().objects(&words));
         }
         if evacuate > 0 {
@@ -1414,6 +1470,9 @@ impl<'heap> Heap<'heap> {
             }
             mark.run(pool);
         }
+        // Whoever looks for words the next time may come by this memory
+        pinned.fill(core::ptr::null());
+        core::hint::black_box(&pinned);
         if concurrent {
             self.settle_concurrent_log(epoch);
         }
@@ -1433,7 +1492,11 @@ impl<'heap> Heap<'heap> {
         // SAFETY: what is in `large` is alive or not swept yet
         let mut large: Vec<(usize, usize)> = self.large.iter().map(|l| (l.0.as_ptr().addr(), unsafe { l.0.as_ref() }.bytes())).collect();
         large.sort_unstable();
-        Places::new(blocks, large)
+        let mut tables: Vec<(usize, usize)> = [&*self.roots, &*self.weaks, &self.handles].into_iter().flat_map(RootTable::places).collect();
+        tables.sort_unstable();
+        let mut handles: Vec<(usize, usize)> = self.handles.places().collect();
+        handles.sort_unstable();
+        Places::new(blocks, large, tables, handles)
     }
 
     /// Bookkeeping at the start of a full collection (exclusive): full marking re-marks lines and finds every live object, so dirty blocks and the remembered set are no longer needed;
@@ -1967,7 +2030,7 @@ impl<'heap> Scope<'heap, '_> {
 
     /// The next full collection keeps every object that one of `words` is an address of, or an address in, and does not move it. Words that are neither do nothing.
     /// It is for what Rust code holds that waits for the code that collects: then only full collections may run ([`Scope::collect`]), and `words` has to be complete.
-    pub fn keep_words(&self, words: Vec<usize>) {
+    pub fn keep_words(&self, words: Words) {
         *self.heap().words.lock().unwrap_or_else(PoisonError::into_inner) = words;
     }
 

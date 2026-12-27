@@ -536,6 +536,10 @@ pub struct ScriptThread {
     /// Added for Sanderling: how long the last garbage collection by [`Self::collect_garbage`] took.
     last_collection_took: Cell<Duration>,
 
+    /// Added for Sanderling: whether garbage was collected since [`Self::keep_memory_low`] last
+    /// looked. The JavaScript engine also does that by itself. See [`Self::note_collection`].
+    has_collected: Cell<bool>,
+
     /// Added for Sanderling: when a page last had callbacks for an animation frame.
     last_animation: Cell<Option<Instant>>,
 
@@ -1165,6 +1169,7 @@ impl ScriptThread {
                     has_to_look_again: Default::default(),
                     next_collection: Default::default(),
                     last_collection_took: Default::default(),
+                    has_collected: Default::default(),
                     last_animation: Default::default(),
                     #[cfg(feature = "devtools")]
                     debugger_global: debugger_global
@@ -1422,6 +1427,16 @@ impl ScriptThread {
         let Some(memory) = servo_allocator::process_memory() else {
             return;
         };
+        if self.has_collected.take() &&
+            self.would_collecting_stop_a_game() &&
+            self.closed_pages.get() < MAX_CLOSED_PAGES
+        {
+            // The engine has just looked at everything, so what is left is in use. A game that
+            // loads its world grows by hundreds of MiB, and collecting again would stop it for
+            // half a second and find nothing.
+            self.memory_after_collection.set(memory);
+            return;
+        }
         let lowest = self.memory_after_collection.get().min(memory);
         self.memory_after_collection.set(lowest);
         // When the memory really is in use, the next collection has to wait for more growth.
@@ -1441,6 +1456,11 @@ impl ScriptThread {
             return;
         }
         self.collect_garbage(cx);
+    }
+
+    /// Added for Sanderling: to be called whenever the JavaScript engine looks for garbage.
+    pub(crate) fn note_collection(&self) {
+        self.has_collected.set(true);
     }
 
     /// Whether a page that can be seen draws with `requestAnimationFrame`, as games do.
@@ -1490,6 +1510,7 @@ impl ScriptThread {
                 pool.spawn(servo_allocator::release_memory);
             }
         }
+        self.has_collected.set(false);
         self.memory_after_collection
             .set(servo_allocator::process_memory().unwrap_or(usize::MAX));
     }
@@ -1934,11 +1955,18 @@ impl ScriptThread {
         // Receive at least one message so we don't spinloop.
         debug!("Waiting for event.");
         let fully_active = self.get_fully_active_document_ids();
-        let mut event = self.receivers.recv(
-            &self.task_queue,
-            &self.timer_scheduler.borrow(),
-            &fully_active,
-        );
+        let mut event = {
+            // A page that draws all the time should never wait long. Others do nothing else.
+            let _step = self
+                .is_animating()
+                .then(|| Step::long("wait for something to do"));
+            self.receivers.recv(
+                &self.task_queue,
+                &self.timer_scheduler.borrow(),
+                &fully_active,
+            )
+        };
+        let _step = Step::long("round of the event loop");
 
         loop {
             debug!("Handling event: {event:?}");

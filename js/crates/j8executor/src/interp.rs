@@ -956,6 +956,7 @@ impl Executor<'_> {
                 | Op::GetNamed
                 | Op::SetNamed
                 | Op::SetNamedSloppy
+                | Op::DefineNamed
                 | Op::GetKeyed
                 | Op::LoadContext
                 | Op::StoreContext
@@ -975,6 +976,18 @@ impl Executor<'_> {
                 | Op::Return
                 | Op::JumpLoop
                 | Op::TypeOf
+                | Op::TestNull
+                | Op::TestUndefined
+                | Op::LoadGlobal
+                | Op::LoadGlobalTypeof
+                | Op::CheckHole
+                | Op::JumpIfUndefined
+                | Op::JumpIfNotUndefined
+                | Op::JumpIfNull
+                | Op::JumpIfNotNull
+                | Op::JumpIfNullish
+                | Op::JumpIfNotNullish
+                | Op::JumpIfForInDone
         )
     }
 
@@ -1026,17 +1039,40 @@ impl Executor<'_> {
             Op::Sgt => numbers(regs).map(|(x, y)| Value::Bool(x > y)),
             Op::Sge => numbers(regs).map(|(x, y)| Value::Bool(x >= y)),
             Op::TypeOf => a.known_type(regs.get(x)),
+            Op::TestNull => Some(Value::Bool(matches!(regs.get(x).kind(), ValueKind::Null))),
+            Op::TestUndefined => Some(Value::Bool(matches!(regs.get(x).kind(), ValueKind::Undefined))),
+            Op::LoadGlobal | Op::LoadGlobalTypeof => prepared.global_ic(insn).get_near(&a.context.script_scope),
             Op::LogicalNot => regs.get(x).plainly_true().map(|is| Value::Bool(!is)),
             Op::ContextOf => Some(regs.get(x).as_object().and_then(|o| o.closure()).and_then(|c| c.env).map_or(Value::Undefined, Value::context)),
             Op::ContextUp => (0..w.b()).try_fold(regs.get(x).as_context(), |e, _| Some(e?.parent)).flatten().map(Value::context),
-            // SAFETY: it is the running instruction.
-            Op::GetNamed => regs.get(x).as_object().and_then(|o| unsafe { prepared.property_ic_here(insn) }.get_near(o)),
-            Op::GetKeyed => regs.get(x).as_object().zip(regs.get(y).as_number()).and_then(|(o, i)| o.get().element_near(i)),
+            Op::GetNamed => {
+                // SAFETY: it is the running instruction.
+                let ic = unsafe { prepared.property_ic_here(insn) };
+                let from = regs.get(x);
+                match from.as_object() {
+                    Some(o) => ic.get_near(o).or_else(|| if ic.met_list() { o.get().length_near().map(|n| Value::Number(n.into())) } else { None }),
+                    None => from.as_string().and_then(|s| ic.text_near(&s, a.context.string_proto)),
+                }
+            }
+            Op::GetKeyed => {
+                let (from, at) = (regs.get(x), regs.get(y));
+                at.as_number().and_then(|i| match from.as_object() {
+                    Some(o) => o.get().element_near(i),
+                    // `letter_near` takes a number with a fraction too.
+                    None if (i as i64) as f64 == i => a.context.chars.get(usize::from(from.as_string()?.letter_near(i)?)).map(|&s| s.into()),
+                    None => None,
+                })
+            }
             Op::LoadContext => regs.get(x).as_context().map(|e| e.load(Self::env_index(w.b()))),
             // These have no result.
+            Op::CheckHole => return !matches!(regs.get(w.d()).kind(), ValueKind::Uninit),
             Op::SetNamed | Op::SetNamedSloppy => {
                 // SAFETY: it is the running instruction.
-                return regs.get(x).as_object().is_some_and(|o| unsafe { prepared.property_ic_here(insn) }.set_near(a.mc, o, regs.get(w.d())));
+                return regs.get(x).as_object().is_some_and(|o| unsafe { prepared.property_ic_here(insn) }.set_near::<true>(a.mc, o, regs.get(w.d())));
+            }
+            Op::DefineNamed => {
+                // SAFETY: as above.
+                return regs.get(x).as_object().is_some_and(|o| unsafe { prepared.property_ic_here(insn) }.set_near::<false>(a.mc, o, regs.get(w.d())));
             }
             Op::StoreContext => {
                 let Some(e) = regs.get(x).as_context() else { return false };
@@ -1050,10 +1086,17 @@ impl Executor<'_> {
                     Op::Jump => Some(true),
                     Op::JumpIfTrue => regs.get(x).plainly_true(),
                     Op::JumpIfFalse => regs.get(x).plainly_true().map(|is| !is),
+                    Op::JumpIfUndefined => Some(matches!(regs.get(x).kind(), ValueKind::Undefined)),
+                    Op::JumpIfNotUndefined => Some(!matches!(regs.get(x).kind(), ValueKind::Undefined)),
+                    Op::JumpIfNull => Some(matches!(regs.get(x).kind(), ValueKind::Null)),
+                    Op::JumpIfNotNull => Some(!matches!(regs.get(x).kind(), ValueKind::Null)),
+                    Op::JumpIfNullish => Some(regs.get(x).is_nullish()),
+                    Op::JumpIfNotNullish => Some(!regs.get(x).is_nullish()),
                     Op::JumpIfLt => numbers(regs).map(|(x, y)| x < y),
                     Op::JumpIfLe => numbers(regs).map(|(x, y)| x <= y),
                     Op::JumpIfGt => numbers(regs).map(|(x, y)| x > y),
                     Op::JumpIfGe => numbers(regs).map(|(x, y)| x >= y),
+                    Op::JumpIfForInDone => numbers(regs).map(|(i, n)| i >= n),
                     // Neither is so for what is not a number.
                     Op::JumpIfNotLt => numbers(regs).map(|(x, y)| !(x < y)),
                     Op::JumpIfNotLe => numbers(regs).map(|(x, y)| !(x <= y)),
@@ -1079,6 +1122,48 @@ impl Executor<'_> {
         let Some(v) = value else { return false };
         regs.set(w.d(), v);
         true
+    }
+
+    /// Whether [`Self::step_light`] knows the operation.
+    pub(crate) const fn is_light(op: Op) -> bool {
+        matches!(op, Op::GetNamed | Op::GetKeyed | Op::Add | Op::SetKeyed | Op::SetKeyedSloppy | Op::ForInNext)
+    }
+
+    /// What the operation gives in the case that comes next after that of [`Self::step_short`], which may call functions, but none that runs a script or
+    /// throws. None, and nothing done, in all others. What has no result gives what is in its `d`.
+    #[inline]
+    fn step_light<'scope, const OP: u16>(&self, a: &Scope<'scope, '_>, insn: usize, regs: &Window<'scope>, prepared: &ExecutionData, w: Insn) -> Option<Value<'scope>> {
+        let (x, y) = (regs.get(w.a()), regs.get(w.b()));
+        match const { Self::op_of(OP) } {
+            Op::GetNamed => {
+                let ic = prepared.property_ic(insn);
+                let Some(o) = x.as_object() else {
+                    // An instruction that meets texts and objects by turns.
+                    x.as_string()?;
+                    return ic.string_value(a.context.string_proto).or_else(|| self.lookups.known_of_primitive(a, x, prepared.known_name(insn)));
+                };
+                // Mostly it is an object of another shape than the last one.
+                if ic.knows(o)
+                    && let Some(found) = self.lookups.near(o, prepared.known_name(insn))
+                {
+                    return found.value();
+                }
+                ic.get(o)
+            }
+            Op::GetKeyed if y.as_string().is_some() && x.as_object().is_some() => self.lookups.get_keyed(a, x, y)?.value(),
+            Op::Add => a.add_texts(x, y),
+            Op::SetKeyed | Op::SetKeyedSloppy => {
+                let v = regs.get(w.d());
+                (y.as_string().is_some() && self.lookups.set_keyed(a, x, y, v)).then_some(v)
+            }
+            Op::ForInNext => {
+                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "an index")]
+                let i = regs.get(w.b() + 3).as_number()? as usize;
+                let key = regs.get(w.b() + 1).as_object()?.elements().get(i)?;
+                self.lookups.has_own(a, x, key).then_some(key)
+            }
+            _ => None,
+        }
     }
 
     /// `==`, if one of them is null or undefined.
@@ -1151,7 +1236,7 @@ impl Executor<'_> {
             ValueKind::Object(ob) => {
                 // Of arrays there is nothing to keep, and compiled code knows this by itself.
                 if let Some(n) = ob.array_length().filter(|_| name == "length") {
-                    ic.forget();
+                    ic.meets_list();
                     return Ok(f64::from(n).into());
                 }
                 if let Some(v) = ic.export(ob, name) {
@@ -1413,6 +1498,8 @@ pub(crate) struct Core<'c, 'p, 'scope, 'x, 'b> {
     pub budget: &'c mut Budget<'b>,
     /// The collector's, that the loop loaded the code at.
     pub generation: u64,
+    /// What machine code runs with, once some has.
+    pub machine: Option<crate::machine::MachineCtx>,
 }
 
 /// The registers of the running frame. Whoever makes one says that they stay where they are, and all are there that the instructions of its function name,
@@ -1435,6 +1522,14 @@ impl<'scope> Window<'scope> {
         // SAFETY: who made this.
         unsafe { self.0.add(r.into()).write(v) }
     }
+
+    /// The `count` registers from `first` on. Nobody may write to them as long as this is used.
+    #[inline]
+    #[cfg(tail_calls)]
+    pub(crate) fn list(&self, first: u16, count: u16) -> &[Value<'scope>] {
+        // SAFETY: who made this.
+        unsafe { core::slice::from_raw_parts(self.0.add(first.into()).as_ptr(), count.into()) }
+    }
 }
 
 /// The running frame and its registers.
@@ -1449,6 +1544,23 @@ impl<'scope> State<'scope> {
         debug_assert!(window.len() >= f.registers, "all registers of the frame");
         let first = core::ptr::NonNull::from(window).cast();
         (core::ptr::NonNull::from(f), Window(first))
+    }
+
+    /// As [`Self::place`], without asking whether there is one.
+    ///
+    /// # Safety
+    /// There is a running frame, with all of its registers.
+    #[expect(clippy::inline_always, reason = "see `Executor::step_short`")]
+    #[inline(always)]
+    #[cfg(tail_calls)]
+    pub(crate) unsafe fn place_near(&mut self) -> Place<'scope> {
+        debug_assert!(self.frames.last().is_some_and(|f| self.regs.len() >= f.base + f.registers), "a running frame");
+        // SAFETY: the caller's.
+        unsafe {
+            let f = core::ptr::NonNull::from(self.frames.last_mut().unwrap_unchecked());
+            let first = core::ptr::NonNull::new_unchecked(self.regs.as_mut_ptr().add(f.as_ref().base));
+            (f, Window(first))
+        }
     }
 }
 
@@ -1574,17 +1686,44 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
 ) -> Result<Flow<'scope>, Error> {
     if const { turns(OP) } {
         if core.exe.runs_on(core.budget) {
-            let done = match const { Executor::op_of(OP) } {
-                // SAFETY: it is the running frame, which nobody else looks at before it is done.
-                Op::Call => core.exe.call_short::<false>(core.a, st, prepared, w, unsafe { f.as_ref() }, &window),
-                // SAFETY: as above.
-                Op::CallNamed => core.exe.call_short::<true>(core.a, st, prepared, w, unsafe { f.as_ref() }, &window),
-                _ => st.return_short(window.get(w.a())),
+            // SAFETY: it is the running frame, which nobody else looks at before it is done.
+            let frame = unsafe { f.as_ref() };
+            let callee = match const { Executor::op_of(OP) } {
+                Op::Call => Executor::callee_short::<false>(core.a, prepared, w, frame.insn, &window),
+                Op::CallNamed => Executor::callee_short::<true>(core.a, prepared, w, frame.insn, &window),
+                _ => None,
             };
-            if done {
-                let flow = Flow::Turn;
-                go_on!({ true }, { true }, flow, core, st, prepared, insns);
-                return Ok(flow);
+            if let Some(native) = callee.and_then(|v| v.as_object()).and_then(|o| o.get().fast_native()) {
+                let answered = match const { Executor::op_of(OP) } {
+                    Op::Call => Executor::answer_short::<false>(prepared, w, frame, &window, native),
+                    _ => Executor::answer_short::<true>(prepared, w, frame, &window, native),
+                };
+                if answered {
+                    next_in!(core, st, prepared, f, window, insns);
+                    return Ok(Flow::Next);
+                }
+                if native.quick.is_some() {
+                    window.set(w.b(), callee.unwrap_or_default());
+                    tail!(quick_call::<OP>(core, st, prepared, w, f, window, insns));
+                }
+            } else {
+                let done = match const { Executor::op_of(OP) } {
+                    Op::Call => callee.is_some_and(|callee| core.exe.call_short::<false>(core.a, st, prepared, w, frame, &window, callee)),
+                    Op::CallNamed => callee.is_some_and(|callee| core.exe.call_short::<true>(core.a, st, prepared, w, frame, &window, callee)),
+                    _ => st.return_short(window.get(w.a())),
+                };
+                if done {
+                    // SAFETY: there is a running frame, with all of its registers: `call_short` made it, or `return_short` found it.
+                    let (f, window) = unsafe { st.place_near() };
+                    // SAFETY: as in `Executor::run`: a frame's code lives until a collection, and there was none.
+                    let loaded: &Loaded = unsafe { f.as_ref().loaded.get() };
+                    if let Some(prepared) = loaded.prepared.get() {
+                        debug_assert!(core::ptr::eq(&raw const *prepared.code, loaded.bytecode()), "it is made for that code");
+                        let insns = &prepared.code.insns[..];
+                        next_in!(core, st, prepared, f, window, insns);
+                    }
+                    return Ok(Flow::Turn);
+                }
             }
         }
     } else if const { OP == Op::JumpLoop.code() } {
@@ -1598,6 +1737,71 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
         next_in!(core, st, prepared, f, window, insns);
         return Ok(Flow::Next);
     }
+    if const { Executor::is_light(Executor::op_of(OP)) } {
+        tail!(light::<OP>(core, st, prepared, w, f, window, insns));
+    }
+    tail!(handler::<OP, false>(core, st, prepared, w, f, window, insns))
+}
+}
+
+/// What comes after [`short`] for some operations: see [`Executor::step_light`].
+#[cfg(tail_calls)]
+threaded! {
+#[inline(never)]
+fn light['c, 'p, 'scope, 'x, 'b, const OP: u16](
+    core: &mut Core<'c, 'p, 'scope, 'x, 'b>,
+    st: &mut State<'scope>,
+    prepared: &ExecutionData,
+    w: Insn,
+    f: core::ptr::NonNull<Frame>,
+    window: Window<'scope>,
+    insns: &[Insn],
+) -> Result<Flow<'scope>, Error> {
+    // SAFETY: it is the running frame, which nobody else looks at now.
+    if let Some(v) = core.exe.step_light::<OP>(core.a, unsafe { f.as_ref() }.insn, &window, prepared, w) {
+        window.set(w.d(), v);
+        // As in `handler`: a text may make a collection due.
+        if const { OP == Op::Add.code() } && core.budget.poll_soon() {
+            return Ok(Flow::Frame);
+        }
+        if core.a.mc.generation() == core.generation {
+            next_in!(core, st, prepared, f, window, insns);
+        }
+        return Ok(Flow::Next);
+    }
+    tail!(handler::<OP, false>(core, st, prepared, w, f, window, insns))
+}
+}
+
+/// A call of an engine's function with a quick way, which is in the first register of the window, by [`Op::Call`] or [`Op::CallNamed`]: that way. If it does
+/// not answer it did nothing, and [`handler`] goes on.
+#[cfg(tail_calls)]
+threaded! {
+#[inline(never)]
+fn quick_call['c, 'p, 'scope, 'x, 'b, const OP: u16](
+    core: &mut Core<'c, 'p, 'scope, 'x, 'b>,
+    st: &mut State<'scope>,
+    prepared: &ExecutionData,
+    w: Insn,
+    f: core::ptr::NonNull<Frame>,
+    window: Window<'scope>,
+    insns: &[Insn],
+) -> Result<Flow<'scope>, Error> {
+    let (callee, this) = (window.get(w.b()), window.get(w.b() + 1));
+    if let Some(native) = callee.as_object().and_then(|o| o.get().fast_native())
+        && let Some(quick) = native.quick
+        && let Some(answer) = quick(core.a, this, window.list(w.b() + 2, w.a()))
+    {
+        // SAFETY: it is the running frame, which nobody else looks at now. The function ran no script and collected nothing.
+        Executor::record_call(prepared, unsafe { f.as_ref() }.insn, callee, this);
+        window.set(if const { OP == Op::Call.code() } { w.d() } else { w.b() }, answer);
+        // As `Executor::served`.
+        if core.budget.poll_soon() {
+            return Ok(Flow::Frame);
+        }
+        next_in!(core, st, prepared, f, window, insns);
+        return Ok(Flow::Next);
+    }
     tail!(handler::<OP, false>(core, st, prepared, w, f, window, insns))
 }
 }
@@ -1605,7 +1809,13 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
 /// The handler of an operation in code that records no type history.
 #[cfg(tail_calls)]
 const fn unrecorded<const OP: u16>() -> Handler {
-    if Executor::is_short(Executor::op_of(OP)) { short::<OP> } else { handler::<OP, false> }
+    if Executor::is_short(Executor::op_of(OP)) {
+        short::<OP>
+    } else if Executor::is_light(Executor::op_of(OP)) {
+        light::<OP>
+    } else {
+        handler::<OP, false>
+    }
 }
 
 #[cfg(not(tail_calls))]
@@ -1619,7 +1829,7 @@ threaded! {
 pub(crate) fn into_machine['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 'x, 'b>, st: &mut State<'scope>, prepared: &ExecutionData, _: Insn, f: core::ptr::NonNull<Frame>, _: Window<'scope>, insns: &[Insn]) -> Result<Flow<'scope>, Error> {
     // SAFETY: as in `handler`.
     let loaded: &Loaded = unsafe { f.as_ref().loaded.get() };
-    let flow = core.exe.run_machine(core.a, st, loaded, prepared, core.budget)?;
+    let flow = core.exe.run_machine(core.a, st, loaded, prepared, core.budget, &mut core.machine)?;
     #[cfg(tail_calls)]
     go_on!({ true }, { false }, flow, core, st, prepared, insns);
     Ok(flow)

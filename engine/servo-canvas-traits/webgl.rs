@@ -197,7 +197,7 @@ pub struct WebGLMsgSender {
     /// share them, so that the order stays.
     #[serde(skip)]
     #[ignore_malloc_size_of = "Few and short-lived"]
-    waiting: Arc<Mutex<Vec<WebGLCommand>>>,
+    waiting: Arc<Mutex<Waiting>>,
     /// Sanderling: see [`Self::wait_for_uploads`]. The bytes since the last question, and what
     /// brings the answers.
     #[serde(skip)]
@@ -209,11 +209,25 @@ pub struct WebGLMsgSender {
     names: Arc<AtomicU32>,
 }
 
+/// Commands that wait, and what their uploads bring into the message: bytes, and pieces of shared
+/// memory.
+#[derive(Debug, Default)]
+struct Waiting {
+    commands: Vec<WebGLCommand>,
+    bytes: usize,
+    pieces: usize,
+}
+
 /// How many commands wait at most.
 #[cfg(not(feature = "webgl_backtrace"))]
 const MOST_WAITING_COMMANDS: usize = 128;
 /// How many bytes a command that waits may hold.
 const MOST_WAITING_BYTES: usize = 64 * 1024;
+/// How many bytes of uploads wait at most. With the commands they still fit into one message of
+/// Windows, which needs shared memory for more than 64 KiB.
+const MOST_BYTES_TOGETHER: usize = 32 * 1024;
+/// How many pieces of shared memory wait at most. A message on Linux and macOS takes 64.
+const MOST_PIECES_TOGETHER: usize = 32;
 
 impl WebGLMsgSender {
     pub fn new(id: WebGLContextId, sender: WebGLChan) -> Self {
@@ -263,21 +277,29 @@ impl WebGLMsgSender {
         let commands = {
             let mut waiting = self.waiting.lock().unwrap();
             if command.can_wait() {
-                if waiting.capacity() == 0 {
-                    waiting.reserve_exact(MOST_WAITING_COMMANDS);
+                if waiting.commands.capacity() == 0 {
+                    waiting.commands.reserve_exact(MOST_WAITING_COMMANDS);
                 }
-                waiting.push(command);
-                if waiting.len() < MOST_WAITING_COMMANDS {
+                if let Some(data) = command.small_upload() {
+                    let bytes = data.bytes_in_message();
+                    waiting.bytes += bytes;
+                    waiting.pieces += (bytes < data.len()) as usize;
+                }
+                waiting.commands.push(command);
+                if waiting.commands.len() < MOST_WAITING_COMMANDS
+                    && waiting.bytes < MOST_BYTES_TOGETHER
+                    && waiting.pieces < MOST_PIECES_TOGETHER
+                {
                     return Ok(());
                 }
-            } else if waiting.is_empty() {
+            } else if waiting.commands.is_empty() {
                 return self
                     .sender
                     .send(WebGLMsg::WebGLCommand(self.ctx_id, command, backtrace));
             } else {
-                waiting.push(command);
+                waiting.commands.push(command);
             }
-            std::mem::take(&mut *waiting)
+            std::mem::take(&mut *waiting).commands
         };
         self.sender
             .send(WebGLMsg::WebGLCommands(self.ctx_id, commands))
@@ -315,7 +337,7 @@ impl WebGLMsgSender {
     /// Sanderling: sends the commands that wait. Needed before every message that does not go
     /// through [`Self::send`] and has to come after them.
     pub fn flush(&self) {
-        let commands = std::mem::take(&mut *self.waiting.lock().unwrap());
+        let commands = std::mem::take(&mut *self.waiting.lock().unwrap()).commands;
         if !commands.is_empty() {
             let _ = self
                 .sender
@@ -454,6 +476,17 @@ impl WebGLCommand {
         if bytes > MOST_WAITING_BYTES { bytes } else { 0 }
     }
 
+    /// Sanderling: the data of an upload that can wait.
+    fn small_upload(&self) -> Option<&GenericSharedMemory> {
+        use WebGLCommand::*;
+        match self {
+            BufferData(_, data, _) | BufferSubData(_, _, data) | TexSubImage2D { data, .. } => {
+                Some(data)
+            },
+            _ => None,
+        }
+    }
+
     /// Sanderling: gives the upload in a [`WebGLCommand::Decoded`] its pixels.
     pub fn with_pixels(mut self, pixels: GenericSharedMemory) -> Self {
         use WebGLCommand::*;
@@ -472,7 +505,9 @@ impl WebGLCommand {
     pub fn can_wait(&self) -> bool {
         use WebGLCommand::*;
         match self {
-            BufferData(_, data, _) | BufferSubData(_, _, data) => data.len() <= MOST_WAITING_BYTES,
+            BufferData(_, data, _) | BufferSubData(_, _, data) | TexSubImage2D { data, .. } => {
+                data.len() <= MOST_WAITING_BYTES
+            },
             Uniform1fv(_, values) |
             Uniform2fv(_, values) |
             Uniform3fv(_, values) |

@@ -459,6 +459,23 @@ impl Objects {
         quick(a, this, args)
     }
 
+    /// `f.apply(this, list)` for such an `f` and a short array of which no element has to be looked for elsewhere.
+    fn quickly_applied<'scope>(a: &mut Scope<'scope, '_>, f: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        /// The most elements: they are copied to the stack, as `f` may change the array.
+        const MOST: usize = 16;
+        let quick = f.as_object()?.native().filter(|native| native.forward == j8framework::Forward::No)?.quick?;
+        let &[this, list, ..] = args else { return None };
+        let list = list.as_object().filter(|list| list.is_array() && list.sparse_length() == 0)?;
+        let elements = list.elements();
+        let mut all = [Value::Undefined; MOST];
+        let all = all.get_mut(..elements.len())?;
+        for (i, to) in all.iter_mut().enumerate() {
+            // An empty place is one that a prototype may fill.
+            *to = elements.get(i).filter(|v| !matches!(v.kind(), ValueKind::Uninit))?;
+        }
+        quick(a, this, all)
+    }
+
     fn quick_has_own_property<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
         a.quickly_has_own(this, args.at(0)).map(Value::from)
     }
@@ -764,7 +781,7 @@ impl Installer<'_, '_> {
                 && let ObjectKind::Native(n) = &mut f.borrow_mut(self.mc).kind
             {
                 n.forward = forward;
-                n.quick = (forward == j8framework::Forward::Call).then_some(Objects::quickly_called);
+                n.quick = Some(if forward == j8framework::Forward::Call { Objects::quickly_called } else { Objects::quickly_applied });
             }
         }
         self.method(proto, "bind", Objects::bind, 1);

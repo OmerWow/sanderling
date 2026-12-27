@@ -34,6 +34,9 @@ use uuid::Uuid;
 use crate::indexeddb::engines::{KvsEngine, KvsOperation, KvsTransaction, SqliteEngine};
 use crate::shared::is_sqlite_disk_full_error;
 
+/// Sanderling: how many databases stay open although no page uses them. The next page of a site often wants the same ones.
+const UNUSED_DATABASES_TO_KEEP: usize = 8;
+
 pub trait IndexedDBThreadFactory {
     fn new(mem_profiler_chan: MemProfilerChan, reporter_name: String) -> Self;
 }
@@ -492,6 +495,13 @@ impl<E: KvsEngine<Error = RusqliteError>> IndexedDBEnvironment<E> {
 
     fn commit(&self, txn: u64) -> BackendResult<()> {
         self.engine.commit(txn)
+    }
+
+    fn is_idle(&self) -> bool {
+        self.transactions.is_empty() &&
+            self.txn_info.is_empty() &&
+            self.running_readwrite.is_none() &&
+            self.running_readonly.is_empty()
     }
 
     fn finish_transaction(&mut self, txn: u64) {
@@ -991,6 +1001,23 @@ struct Connection {
     sender: GenericCallback<ConnectionMsg>,
 }
 
+/// Sanderling: opens a database that is to be deleted, if it is not open. It may be from an earlier start of the browser.
+fn open_to_delete(
+    key: &IndexedDBDescription,
+    proxy_map: &StorageProxyMap,
+    thread_pool: Arc<ThreadPool>,
+    manager_sender: GenericSender<IndexedDBThreadMsg>,
+) -> Option<IndexedDBEnvironment<SqliteEngine>> {
+    let (path, _) = proxy_map
+        .handle
+        .create_database(proxy_map.bottle_id, key.name.clone())
+        .recv()
+        .ok()?
+        .ok()?;
+    let engine = SqliteEngine::new(path, false, key, thread_pool).ok()?;
+    Some(IndexedDBEnvironment::new(engine, manager_sender))
+}
+
 struct IndexedDBManager {
     port: GenericReceiver<IndexedDBThreadMsg>,
     manager_sender: GenericSender<IndexedDBThreadMsg>,
@@ -1008,6 +1035,13 @@ struct IndexedDBManager {
 
     /// <https://w3c.github.io/IndexedDB/#connection>
     connections: HashMap<IndexedDBDescription, HashMap<Uuid, Connection>>,
+
+    /// Sanderling: databases that lost their last connection, the one that lost it last at the end. Some may be in use
+    /// again or deleted.
+    unused: VecDeque<IndexedDBDescription>,
+
+    /// Sanderling: the versions of databases that were closed because nobody used them.
+    closed: HashMap<IndexedDBDescription, u64>,
 }
 
 impl IndexedDBManager {
@@ -1025,6 +1059,8 @@ impl IndexedDBManager {
             serial_number_counter: 0,
             connection_queues: Default::default(),
             connections: Default::default(),
+            unused: Default::default(),
+            closed: Default::default(),
         }
     }
 }
@@ -1364,7 +1400,42 @@ impl IndexedDBManager {
 
         if is_empty {
             self.connections.remove(key);
+            self.unused.retain(|unused| unused != key);
+            self.unused.push_back(key.clone());
         }
+    }
+
+    /// Sanderling: closes the files of databases that no page has used for the longest time. Those in memory stay.
+    fn close_unused_databases(&mut self) {
+        let Self {
+            unused,
+            databases,
+            connections,
+            connection_queues,
+            ..
+        } = self;
+        unused.retain(|key| {
+            !connections.contains_key(key) &&
+                databases
+                    .get(key)
+                    .is_some_and(|database| !database.engine.is_in_memory())
+        });
+        let mut too_many = unused.len().saturating_sub(UNUSED_DATABASES_TO_KEEP);
+        unused.retain(|key| {
+            if too_many == 0 ||
+                connection_queues.contains_key(key) ||
+                !databases.get(key).is_some_and(|database| database.is_idle())
+            {
+                return true;
+            }
+            too_many -= 1;
+            if let Some(database) = databases.remove(key) &&
+                let Ok(version) = database.version()
+            {
+                self.closed.insert(key.clone(), version);
+            }
+            false
+        });
     }
 
     /// Revert the backing database state after aborting an upgrade transaction.
@@ -1883,6 +1954,7 @@ impl IndexedDBManager {
                 };
 
                 e.insert(db);
+                self.closed.remove(&key);
                 db_version
             },
             Entry::Occupied(db) => {
@@ -2055,7 +2127,16 @@ impl IndexedDBManager {
         };
 
         // Step 4: Let db be the database named name in storageKey, if one exists. Otherwise, return 0 (zero).
-        let version = if let Some(db) = self.databases.remove(&key) {
+        self.closed.remove(&key);
+        let db = self.databases.remove(&key).or_else(|| {
+            open_to_delete(
+                &key,
+                proxy_map,
+                self.thread_pool.clone(),
+                self.manager_sender.clone(),
+            )
+        });
+        let version = if let Some(db) = db {
             // Step 5: Let openConnections be the set of all connections associated with db.
             // Step6: For each entry of openConnections that does not have its close pending flag set to true,
             // queue a database task to fire a version change event named versionchange
@@ -2245,6 +2326,17 @@ impl IndexedDBManager {
                             None
                         }
                     })
+                    .chain(
+                        self.closed
+                            .iter()
+                            .filter(|(description, version)| {
+                                description.origin == origin && **version != 0
+                            })
+                            .map(|(description, version)| DatabaseInfo {
+                                name: description.name.clone(),
+                                version: *version,
+                            }),
+                    )
                     .collect();
 
                 // IndexedDB `databases()` / "get a list of databases" returns the visible list;
@@ -2259,6 +2351,7 @@ impl IndexedDBManager {
             },
             SyncOperation::CloseDatabase(origin, id, db_name) => {
                 self.close_database(origin, id, db_name);
+                self.close_unused_databases();
             },
             SyncOperation::OpenDatabase(sender, origin, db_name, version, id, proxy_map) => {
                 self.open_a_database_connection(sender, origin, db_name, version, id, proxy_map);
@@ -2269,6 +2362,7 @@ impl IndexedDBManager {
                 proxy_map,
             } => {
                 self.abort_pending_upgrades(pending_upgrades, origin, proxy_map);
+                self.close_unused_databases();
             },
             SyncOperation::DeleteDatabase(callback, origin, db_name, proxy_map, id) => {
                 let idb_description = IndexedDBDescription {

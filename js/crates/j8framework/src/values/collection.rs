@@ -269,6 +269,21 @@ impl<'scope> Collection<'scope> {
         ObjectData { kind: ObjectKind::CollectionEra { shift: Shift::Open, next: None }, ..ObjectData::default() }.alloc(mc)
     }
 
+    /// The entry that who walks here since `era` is to look at next, from place `index` on. Both go on past it.
+    #[inline]
+    pub fn walk(&self, era: &mut JsObject<'scope>, index: &mut usize) -> Option<(Value<'scope>, Value<'scope>)> {
+        if !self.era.is_some_and(|now| ScopeLocal::ptr_eq(now, *era)) {
+            (*era, *index) = Self::catch_up(*era, *index);
+        }
+        while let Some(entry) = self.entries.get(*index) {
+            *index += 1;
+            if entry.is_some() {
+                return *entry;
+            }
+        }
+        None
+    }
+
     /// The current era, for an iterator or forEach starting now.
     pub fn era(&mut self, mc: &Mutation<'scope>) -> JsObject<'scope> {
         *self.era.get_or_insert_with(|| Self::new_era(mc))

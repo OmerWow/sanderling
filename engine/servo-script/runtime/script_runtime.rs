@@ -1030,6 +1030,7 @@ unsafe extern "C" fn trace_rust_roots(tr: *mut JSTracer, data: *mut os::raw::c_v
     {
         trace!("tracing fields of ScriptThread");
         unsafe { script_thread.trace(tr) };
+        script_thread.note_collection();
     };
 
     unsafe {

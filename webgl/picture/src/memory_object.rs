@@ -1,6 +1,7 @@
 //! Opens memory of Vulkan in OpenGL (`GL_EXT_memory_object`).
 
 use std::ffi::c_void;
+use std::sync::atomic::Ordering;
 
 use glow::HasContext;
 
@@ -148,11 +149,10 @@ impl Sharing {
             }
             let texture = with_texture(gl, None, || {
                 (functions.storage)(glow::TEXTURE_2D, 1, glow::RGBA8, width, height, memory, 0);
-            });
-            let imported = Imported {
-                texture: texture.inspect_err(|_| (functions.delete_memory)(1, &memory))?,
-                memory,
-            };
+            })
+            .inspect_err(|_| (functions.delete_memory)(1, &memory))?;
+            crate::IMPORTED.fetch_add(1, Ordering::Relaxed);
+            let imported = Imported { texture, memory };
             if let Err(error) = check(gl, "making a texture of imported memory") {
                 self.delete(gl, imported);
                 return Err(error);
@@ -162,6 +162,7 @@ impl Sharing {
     }
 
     pub fn delete(&self, gl: &glow::Context, imported: Imported) {
+        crate::IMPORTED.fetch_sub(1, Ordering::Relaxed);
         // OpenGL itself waits with this until its commands are done with the texture.
         unsafe {
             gl.delete_texture(imported.texture);

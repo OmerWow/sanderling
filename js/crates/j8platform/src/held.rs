@@ -7,6 +7,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::c_void;
 
+use j8framework::paragc::Words;
 use libmimalloc_sys::{mi_is_in_heap_region, mi_usable_size};
 
 const WORD: usize = size_of::<usize>();
@@ -29,7 +30,7 @@ pub struct Held;
 struct Search<'a> {
     /// Whether the memory at an address is the collector's own.
     is_heap: &'a dyn Fn(usize) -> bool,
-    words: Vec<usize>,
+    words: Words,
     /// Where the blocks begin that are still to be read, or somewhere in them, with their sizes.
     blocks: Vec<(usize, usize)>,
     seen: HashSet<usize>,
@@ -40,7 +41,7 @@ struct Search<'a> {
 impl Held {
     /// All the words; none if this program or system does not let them be found. `is_heap` says whether the memory at an address is the collector's own.
     #[inline(never)]
-    pub fn words(is_heap: &dyn Fn(usize) -> bool) -> Option<Vec<usize>> {
+    pub fn words(is_heap: &dyn Fn(usize) -> bool) -> Option<Words> {
         let stack = Stack::here().filter(|_| Search::is_allocator())?;
         // The allocator is asked about blocks that this thread does not own.
         let _kept = j8framework::keep_buffers();
@@ -52,7 +53,7 @@ impl Held {
         if Memory::read(registers.as_ptr().addr(), &mut probe) != 1 {
             return None;
         }
-        let mut held = Search { is_heap, words: Vec::new(), blocks: Vec::new(), seen: HashSet::new(), pages: HashSet::new() };
+        let mut held = Search { is_heap, words: Words::default(), blocks: Vec::new(), seen: HashSet::new(), pages: HashSet::new() };
         let mut at = core::hint::black_box(registers.as_ptr());
         if !(stack.lowest..stack.top).contains(&at.addr()) {
             return None;
@@ -67,8 +68,7 @@ impl Held {
                 held.read(address, size, depth < DEPTH && size <= STRUCTURE);
             }
         }
-        held.words.sort_unstable();
-        held.words.dedup();
+        held.words.settle();
         Some(held.words)
     }
 }
@@ -130,7 +130,11 @@ impl Search<'_> {
                 continue;
             }
             let read = Memory::read(at, &mut buffer[..bytes / WORD]);
-            for &word in &buffer[..read] {
+            for (i, &word) in buffer[..read].iter().enumerate() {
+                // What the collector keeps for itself may lie next to the block.
+                if (self.is_heap)(word & ADDRESS) && (self.is_heap)(at + i * WORD) {
+                    continue;
+                }
                 if follow {
                     self.add(word);
                 } else if word & ADDRESS >= LOWEST {

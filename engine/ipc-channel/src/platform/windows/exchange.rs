@@ -53,12 +53,16 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// Tickets that nobody has redeemed for this long belong to messages that nobody will read.
 const FORGOTTEN: Duration = Duration::from_secs(600);
 
+/// How often to look for forgotten tickets.
+const LOOK_EVERY: Duration = Duration::from_secs(60);
+
 /// The ticket for the first receiver of a content process.
 const FIRST_TICKET: u128 = 0;
 
 const DEPOSIT: u8 = 1;
 const REDEEM: u8 = 2;
 const MAKE_PIPES: u8 = 3;
+const DISCARD: u8 = 4;
 /// What to do, the ticket, and the number of handles.
 const REQUEST_SIZE: usize = 1 + 16 + 4;
 
@@ -71,6 +75,7 @@ struct Deposit {
 
 static DEPOSITS: Mutex<Option<HashMap<u128, Deposit>>> = Mutex::new(None);
 static NEW_DEPOSIT: Condvar = Condvar::new();
+static LAST_LOOK: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Channels are often made several at once, and each question to the browser takes time.
 const PIPES_AT_ONCE: usize = 8;
@@ -106,6 +111,17 @@ pub(super) fn redeem(ticket: u128) -> Result<(Vec<WinHandle>, bool), WinError> {
     Ok((ask(browser, REDEEM, ticket)?, false))
 }
 
+/// Closes the handles of a ticket that nobody will redeem.
+pub(super) fn discard(ticket: u128) {
+    if let Some(browser) = BROWSER.get() {
+        // If this fails, the browser has gone, and the handles with it.
+        let _ = write_all(&lock(browser), &request(DISCARD, ticket, 0));
+    } else {
+        // They are closed after the lock is free again.
+        let _deposit = lock(&DEPOSITS).get_or_insert_default().remove(&ticket);
+    }
+}
+
 /// In a content process, the receiving and the sending end of a new pipe.
 pub(super) fn new_pipe() -> Option<Result<(WinHandle, WinHandle), WinError>> {
     let browser = BROWSER.get()?;
@@ -138,9 +154,7 @@ fn ask(browser: &Mutex<WinHandle>, what: u8, ticket: u128) -> Result<Vec<WinHand
 }
 
 fn store(ticket: u128, handles: Vec<WinHandle>, from_content: bool) {
-    let mut deposits = lock(&DEPOSITS);
-    let deposits = deposits.get_or_insert_default();
-    deposits.insert(
+    lock(&DEPOSITS).get_or_insert_default().insert(
         ticket,
         Deposit {
             handles,
@@ -149,6 +163,17 @@ fn store(ticket: u128, handles: Vec<WinHandle>, from_content: bool) {
         },
     );
     NEW_DEPOSIT.notify_all();
+    let is_time = {
+        let mut last_look = lock(&LAST_LOOK);
+        let is_time = last_look.is_none_or(|last_look| last_look.elapsed() > LOOK_EVERY);
+        if is_time {
+            *last_look = Some(Instant::now());
+        }
+        is_time
+    };
+    if is_time {
+        drop_forgotten();
+    }
 }
 
 fn withdraw(ticket: u128) -> Result<Deposit, WinError> {
@@ -287,6 +312,10 @@ impl Content {
                     withdraw(ticket).ok().map(|deposit| deposit.handles)
                 };
                 self.answer(handles.unwrap_or_default())
+            },
+            DISCARD => {
+                let _deposit = lock(&DEPOSITS).get_or_insert_default().remove(&ticket);
+                Ok(())
             },
             MAKE_PIPES => {
                 let mut handles = Vec::with_capacity(PIPES_AT_ONCE * 2);

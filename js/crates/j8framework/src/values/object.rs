@@ -890,6 +890,12 @@ impl<'scope> Object<'scope> {
         }
     }
 
+    /// What `read` finds in the kind of an object that has a state of its own, as a map or an iterator: `None` for others.
+    #[inline]
+    pub fn on_kind<T>(&self, read: impl FnOnce(&ObjectKind<'scope>) -> T) -> Option<T> {
+        self.data.has_value().then(|| read(&self.data.borrow().kind))
+    }
+
     /// Changes what is in the kind of an object that has a state of its own, as a map or an iterator: what kind it is stays, and so does what
     /// [`Self::borrow_mut`] keeps up to date for others.
     #[inline]
@@ -922,6 +928,15 @@ impl<'scope> Object<'scope> {
     pub fn native(&self) -> Option<Native> {
         match self.fast()? {
             Fast::Native(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// As [`Self::native`], where it is.
+    #[inline]
+    pub fn fast_native(&self) -> Option<&Native> {
+        match self.fast()? {
+            Fast::Native(n) => Some(n),
             _ => None,
         }
     }
@@ -1245,6 +1260,13 @@ impl<'scope> Object<'scope> {
                 self.bump_if_watched();
             }
         }
+    }
+
+    /// As [`Self::array_length`], if that takes no call.
+    #[expect(clippy::inline_always, reason = "for instructions that call nothing")]
+    #[inline(always)]
+    pub fn length_near(&self) -> Option<u32> {
+        if self.is_array() && self.sparse_length.get() == 0 { u32::try_from(self.elements.len()).ok() } else { None }
     }
 
     pub fn array_length(&self) -> Option<u32> {
@@ -1615,7 +1637,7 @@ impl<'scope> Object<'scope> {
     }
 
     pub fn set_at(&self, mc: &Mutation<'scope>, at: usize, value: Value<'scope>) {
-        if at < self.props.len() {
+        if at < self.props.places() {
             self.props.set_slot(mc, at, Slot::Data(value));
         }
     }
@@ -1737,6 +1759,20 @@ impl<'scope> Object<'scope> {
         }
         self.props.push_to(mc, to, slot);
         self.note_change();
+    }
+
+    /// As [`Self::push_to`] with a value for property `i`, for an object that has properties already, if that takes no call: if there is room, and nobody
+    /// has to know. False, and nothing done, if not.
+    #[expect(clippy::inline_always, reason = "for instructions that call nothing")]
+    #[inline(always)]
+    pub fn push_near(&self, mc: &Mutation<'scope>, to: crate::ShapeRef<'scope>, i: usize, v: Value<'scope>) -> bool {
+        if self.flags() & (Self::FLAG_WATCHED | Self::FLAG_GLOBAL | Self::FLAG_NON_EXTENSIBLE) != 0 || self.props.shape_id().is_none() {
+            // Without a shape the other object may have had another prototype: see `Self::leads_to`.
+            return false;
+        }
+        debug_assert!(self.is_plain() && self.leads_to(to));
+        debug_assert!(!to.digit_keys() || self.digit_keys(), "a name that begins with a digit is not for this");
+        self.props.push_near(mc, to, i, v)
     }
 
     pub fn fill(&self, mc: &Mutation<'scope>, to: crate::ShapeRef<'scope>, slots: impl IntoIterator<Item = Slot<'scope>>) {

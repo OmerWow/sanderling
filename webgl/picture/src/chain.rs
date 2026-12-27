@@ -180,6 +180,7 @@ struct Copy {
 
 impl Picture {
     fn new(size: [u32; 2], texture: wgpu::Texture, export: Option<Export>) -> Arc<Self> {
+        crate::PICTURES.fetch_add(1, Ordering::Relaxed);
         Arc::new(Self {
             id: new_id(),
             size,
@@ -267,6 +268,12 @@ impl Picture {
         };
         read(&bytes, self.pitch());
         true
+    }
+}
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        crate::PICTURES.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

@@ -9,6 +9,7 @@ use oxc_ast::ast::{
     UnaryOperator, UpdateExpression, UpdateOperator,
 };
 use oxc_span::{GetSpan, Span};
+use rustc_hash::FxHashSet as HashSet;
 
 use super::Compiler;
 use crate::class_info::Private;
@@ -1042,6 +1043,8 @@ impl<'a> Compiler<'a, '_> {
         }
         let mut properties = Vec::new();
         let mut in_boilerplate = 0;
+        // The names that get values later, and so after the ones that are in the object from the start.
+        let mut later = HashSet::default();
         for p in &o.properties {
             let ObjectPropertyKind::ObjectProperty(p) = p else { break };
             if p.computed || p.kind != PropertyKind::Init || p.method {
@@ -1051,7 +1054,14 @@ impl<'a> Compiler<'a, '_> {
             if name == "__proto__" && !p.shorthand {
                 break;
             }
-            properties.push((name.into(), Self::literal_value(&p.value)));
+            let value = Self::literal_value(&p.value);
+            if value.is_none() {
+                later.insert(name);
+            } else if later.contains(name) {
+                // It is to have this value in the end.
+                break;
+            }
+            properties.push((name.into(), value));
             in_boilerplate += 1;
         }
         if properties.is_empty() {

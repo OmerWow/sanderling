@@ -67,6 +67,11 @@ impl SqliteEngine {
     fn new(base_dir: PathBuf) -> rusqlite::Result<Self> {
         let db_path = base_dir.join("reg.sqlite");
         let connection = Connection::open(db_path)?;
+        // Sanderling: as for the databases themselves. Otherwise each time that a page opens a
+        // database waits for the disk several times.
+        for pragma in ["PRAGMA journal_mode = WAL;", "PRAGMA synchronous = NORMAL;"] {
+            let _ = connection.execute(pragma, []);
+        }
         Self::init(&connection)?;
         Ok(SqliteEngine {
             connection,

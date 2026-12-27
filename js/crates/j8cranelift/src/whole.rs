@@ -24,6 +24,7 @@ pub fn whole(func: &mut Function, mut counts: HashSet<Value>) {
     let Some(entry) = func.layout.entry_block() else { return };
     let mut blocks = order(&ControlFlowGraph::with_function(func), entry);
     let mut whole = Wholes { func, counts: HashSet::default() };
+    whole.same(&blocks);
     whole.choose(&blocks, &mut counts);
     if !counts.is_empty() {
         whole.change(&blocks, &counts);
@@ -124,6 +125,24 @@ impl Wholes<'_> {
         let mut at = FuncCursor::new(self.func).at_inst(inst);
         at.use_srcloc(inst);
         at
+    }
+
+    /// Takes a number itself where it was made a word only to be made a number again, as around a merged function: else it would not be seen to be the same.
+    fn same(&mut self, blocks: &[Block]) {
+        for &block in blocks {
+            let mut next = self.func.layout.first_inst(block);
+            while let Some(inst) = next {
+                next = self.func.layout.next_inst(inst);
+                let InstructionData::LoadNoOffset { opcode: Opcode::Bitcast, arg, .. } = self.func.dfg.insts[inst] else { continue };
+                let Some(InstructionData::LoadNoOffset { opcode: Opcode::Bitcast, arg: v, .. }) = self.made(arg) else { continue };
+                let old = self.func.dfg.first_result(inst);
+                if self.func.dfg.value_type(v) == self.func.dfg.value_type(old) {
+                    self.func.dfg.clear_results(inst);
+                    self.func.dfg.change_to_alias(old, v);
+                    self.func.layout.remove_inst(inst);
+                }
+            }
+        }
     }
 
     /// Takes away those `counts` that get no integer from anywhere: they would only be changed back and forth.

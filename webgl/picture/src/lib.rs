@@ -10,6 +10,8 @@
 //! The device needs `VK_KHR_external_memory_win32` or `VK_KHR_external_memory_fd`, which wgpu
 //! turns on by itself wherever the driver has them.
 
+use std::sync::atomic::AtomicUsize;
+
 mod chain;
 mod importer;
 #[cfg(target_os = "macos")]
@@ -29,6 +31,11 @@ mod system {
 
 pub use chain::{Chain, Exporter, Finishing, Front};
 pub use importer::{Importer, RECTANGLES};
+
+/// How many pictures there are, and how many of them OpenGL has open. If these numbers grow while
+/// pages come and go, something here keeps pictures. If only the memory grows, a driver does.
+pub static PICTURES: AtomicUsize = AtomicUsize::new(0);
+pub static IMPORTED: AtomicUsize = AtomicUsize::new(0);
 
 /// What wgpu has to draw with.
 pub const BACKEND: wgpu::Backends = if cfg!(target_os = "macos") {

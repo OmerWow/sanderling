@@ -1171,6 +1171,8 @@ pub struct Script<'a> {
     known: HashMap<usize, Known>,
     /// Numbers that are integers, and what they are made from, where that is not to be seen in the instructions.
     whole: HashMap<Value, Whole>,
+    /// The sums and differences of an integer that [`Self::exact`] knows, the first, and a value it does not know, and whether that is subtracted.
+    sums: HashMap<Value, (Value, Value, bool)>,
     /// See [`State`].
     seen: HashMap<Value, Seen>,
     current: bool,
@@ -1346,6 +1348,7 @@ impl<'a> Script<'a> {
             at,
             known: HashMap::default(),
             whole: HashMap::default(),
+            sums: HashMap::default(),
             seen: HashMap::default(),
             current: false,
             reaches: job.reaches,
@@ -2213,7 +2216,15 @@ impl<'a> Script<'a> {
     fn exact_low(&mut self, v: Value) -> Value {
         match self.whole.get(&v) {
             Some(&Whole::Int(int)) => return int,
-            Some(Whole::Of(_)) => return self.nearest(v),
+            Some(Whole::Of(_)) => {
+                // Loops keep them as integers of 64 bits.
+                if let ValueDef::Result(inst, _) = self.b.func.dfg.value_def(v)
+                    && let InstructionData::Unary { opcode: Opcode::FcvtFromSint | Opcode::FcvtFromUint, arg } = self.b.func.dfg.insts[inst]
+                {
+                    return if self.b.func.dfg.value_type(arg) == I64 { self.b.ins().ireduce(I32, arg) } else { arg };
+                }
+                return self.nearest(v);
+            }
             None => {}
         }
         if let ValueDef::Result(inst, _) = self.b.func.dfg.value_def(v) {
@@ -2246,6 +2257,17 @@ impl<'a> Script<'a> {
         }
         let fine = self.ordered(made);
         self.number_or_step(op, d, made, fine);
+        // With an integer of 32 bits a larger one may give a sum that is no float, but rounded to one.
+        let small = |v| self.exact(v, &mut 0).is_some_and(|bits| bits < f64::MANTISSA_DIGITS);
+        let sum = match op {
+            Op::Add if small(x) => (x, y, false),
+            Op::Add if small(y) => (y, x, false),
+            Op::Sub if small(x) => (x, y, true),
+            _ => return,
+        };
+        if let Some(float) = self.known(d).float {
+            self.sums.insert(float, sum);
+        }
     }
 
     /// Writes `made` to `d` if `fine`. If not, the interpreter runs the instruction.
@@ -2396,7 +2418,15 @@ impl<'a> Script<'a> {
         }
         let (other, done) = (self.cold(), self.block());
         let out = self.b.append_block_param(done, I32);
-        let (int, is) = self.small(float);
+        let (int, is) = if let Some(&(known, new, minus)) = self.sums.get(&float) {
+            // Only what is new in the sum is looked at: in a loop that adds up, a look at the sum would wait for the one before it. If that is an integer
+            // of 32 bits it was no text either, so that this is the sum.
+            let (new, is) = self.small(new);
+            let known = self.exact_low(known);
+            (if minus { self.b.ins().isub(known, new) } else { self.b.ins().iadd(known, new) }, is)
+        } else {
+            self.small(float)
+        };
         self.b.ins().brif(is, done, &[BlockArg::Value(int)], other, &[]);
         self.b.switch_to_block(other);
         let wide = self.b.ins().fcvt_to_sint_sat(I64, float);
@@ -2434,6 +2464,26 @@ impl<'a> Script<'a> {
             self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, word, 0)
         };
         (int, self.b.ins().band(same, positive))
+    }
+
+    /// The rest of `a`, an integer of 31 bits, divided by `by`, which has no more: with a multiplication, as a division takes several times as long.
+    /// Of an `a` with a sign it is any number.
+    fn rest_by(&mut self, a: Value, by: u32) -> Value {
+        if by.is_power_of_two() {
+            return self.b.ins().band_imm_u(a, i64::from(by - 1));
+        }
+        // With 2^shift / by <= times < 2^shift / by + 1 and by <= 2^(shift - 31), what is too much stays below one part in `by` for all a < 2^31. Neither
+        // `times`, of at most 2^32, nor the product, below 2^63, is too large.
+        let shift = 31 + by.next_power_of_two().trailing_zeros();
+        let times = (1u64 << shift).div_ceil(u64::from(by));
+        let wide = self.b.ins().uextend(I64, a);
+        let times = self.b.ins().iconst(I64, times.cast_signed());
+        let product = self.b.ins().imul(wide, times);
+        let quotient = self.b.ins().ushr_imm_u(product, i64::from(shift));
+        let quotient = self.b.ins().ireduce(I32, quotient);
+        let by = self.int(by.cast_signed());
+        let whole = self.b.ins().imul(quotient, by);
+        self.b.ins().isub(a, whole)
     }
 
     /// `make` of two integers of 32 bits; `unsigned`: whether what comes out is one without a sign. In `ask`, if anything goes there, the interpreter does it.
@@ -7294,14 +7344,21 @@ impl<'a> Script<'a> {
                 self.call_other(MachineCtx::CONSTRUCT, w.b(), w.a(), w.d());
             }
             Op::Mod => {
-                let ((a, is_a), (b, is_b)) = (self.natural(x), self.natural(y));
-                let one = self.int(1);
-                let some = self.b.ins().icmp_imm_s(IntCC::NotEqual, b, 0);
-                let divisor = self.b.ins().select(some, b, one);
-                let rest = self.b.ins().urem(a, divisor);
+                let (a, is_a) = self.natural(x);
+                // The sign of the divisor makes no difference.
+                let fixed = self.known(y).constant.filter(|&bits| bits < ValueBits::BOXED_MIN).map(|bits| f64::from_bits(bits).abs());
+                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a whole number in this range")]
+                let (rest, fine) = if let Some(by) = fixed.filter(|by| by.fract() == 0.0 && (1.0..=f64::from(i32::MAX)).contains(by)) {
+                    (self.rest_by(a, by as u32), is_a)
+                } else {
+                    let (b, is_b) = self.natural(y);
+                    let one = self.int(1);
+                    let some = self.b.ins().icmp_imm_s(IntCC::NotEqual, b, 0);
+                    let both = self.b.ins().band(is_a, is_b);
+                    let divisor = self.b.ins().select(some, b, one);
+                    (self.b.ins().urem(a, divisor), self.b.ins().band(both, some))
+                };
                 let made = self.b.ins().fcvt_from_uint(F64, rest);
-                let both = self.b.ins().band(is_a, is_b);
-                let fine = self.b.ins().band(both, some);
                 self.number_or_step(op, d, made, fine);
             }
             Op::SetNamed | Op::SetNamedSloppy if matches!(self.source.hint(self.pc), Hint::Accessor { .. }) => {

@@ -243,7 +243,7 @@ pub(crate) unsafe fn RunJSMicroTask(
 pub(crate) unsafe fn ClearKeptObjects(cx: *mut root::JSContext) {
     let mc = Cx::from_raw(cx).scope().mc;
     for realm in all_realms() {
-        (*realm).context().get().weak.borrow_mut(mc).kept.clear();
+        (*realm).context().get().weak.borrow_mut(mc).forget_kept();
     }
 }
 

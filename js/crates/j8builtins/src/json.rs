@@ -555,7 +555,13 @@ impl<'scope> Writer<'scope> {
         }
         let props = d.object().props();
         let direct = o.get().is_plain() && !props.is_dict();
-        keys.extend((0..props.len()).filter(|&i| props.attrs(i).enumerable()).map(|i| (props.key(i), direct.then_some(i))));
+        let mut at = 0;
+        props.each_key(|k, attrs| {
+            if attrs.enumerable() {
+                keys.push((SmallStr::from(k), direct.then_some(at)));
+            }
+            at += 1;
+        });
         if keys.iter().any(|(k, _)| Self::numeric(k)) {
             // Array indices come first, in order.
             keys.sort_by_key(|(k, _)| if Self::numeric(k) { k.parse::<u32>().unwrap_or(u32::MAX) } else { u32::MAX });

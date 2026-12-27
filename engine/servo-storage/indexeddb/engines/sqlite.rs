@@ -163,6 +163,10 @@ impl SqliteEngine {
         })
     }
 
+    pub(crate) fn is_in_memory(&self) -> bool {
+        is_in_memory(&self.db_path)
+    }
+
     /// Returns whether the physical db was created as part of `new`.
     pub(crate) fn created_db_path(&self) -> bool {
         self.created_db_path
@@ -175,6 +179,8 @@ impl SqliteEngine {
             return Ok(connection);
         }
         info!("Initializing indexeddb database at {:?}", path);
+        // Sanderling: as in `DB_PRAGMAS`. Otherwise a new database waits for the disk many times.
+        let _ = connection.execute("PRAGMA synchronous = NORMAL;", ());
         for stmt in DB_INIT_PRAGMAS {
             // FIXME(arihant2math): this fails occasionally
             let _ = connection.execute(stmt, ());
@@ -909,6 +915,9 @@ impl KvsEngine for SqliteEngine {
                     Self::run_request(&connection, request, &failure);
                 }
                 drop(connection);
+                // Sanderling: once this is complete, the files may be deleted, which Windows
+                // refuses as long as they are open.
+                drop(writer);
                 on_complete();
             });
             return;
@@ -927,6 +936,7 @@ impl KvsEngine for SqliteEngine {
                     }
                     let _ = connection.execute_batch("COMMIT");
                     give_back_reader(&readers, connection);
+                    drop(readers);
                 },
                 Err(error) => {
                     let error = backend_error_from_sqlite_error(error);

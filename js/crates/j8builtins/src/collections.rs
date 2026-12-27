@@ -291,8 +291,13 @@ impl Collections {
         f64::from(u32::try_from(Self::with(a, o, |c| c.size)).unwrap_or(u32::MAX))
     }
 
-    fn entry_from<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, i: usize) -> Option<(usize, Value<'scope>, Value<'scope>)> {
-        Self::with(a, o, |c| c.entries().iter().enumerate().skip(i).find_map(|(j, e)| e.map(|(k, v)| (j, k, v))))
+    /// See [`Collection::walk`].
+    #[inline]
+    fn walk<'scope>(o: JsObject<'scope>, era: &mut JsObject<'scope>, index: &mut usize) -> Option<(Value<'scope>, Value<'scope>)> {
+        o.get().on_kind(|kind| match kind {
+            ObjectKind::Map(c) | ObjectKind::Set(c) => c.walk(era, index),
+            _ => unreachable!("checked to be a collection"),
+        })?
     }
 
     fn for_each<'scope, const SET: bool>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -306,8 +311,7 @@ impl Collections {
         let mut i = 0;
         let mut quiet = false;
         loop {
-            (era, i) = Collection::catch_up(era, i);
-            let Some((j, k, v)) = Self::entry_from(a, o, i) else { break };
+            let Some((k, v)) = Self::walk(o, &mut era, &mut i) else { break };
             let all = [v, k, this];
             let args = &all[..cb.passed().map_or(3, |n| n.min(3))];
             if quiet {
@@ -316,7 +320,6 @@ impl Collections {
                 cb.call(a, args)?
             };
             quiet = true;
-            i = j + 1;
         }
         Ok(Value::Undefined)
     }
@@ -366,12 +369,7 @@ impl Collections {
     fn advance<'scope, const SET: bool>(a: &Scope<'scope, '_>, it: JsObject<'scope>) -> Result<Option<(Value<'scope>, Value<'scope>, IterKind)>, Error> {
         let found = it.on_kind_mut(a.mc, |state| match state {
             ObjectKind::CollectionIterator { target, era, index, kind, set } if *set == SET => {
-                let found = target.zip(*era).and_then(|(o, old)| {
-                    let (now, at) = Collection::catch_up(old, *index);
-                    let (j, k, v) = Self::entry_from(a, o, at)?;
-                    (*era, *index) = (Some(now), j + 1);
-                    Some((k, v, *kind))
-                });
+                let found = target.zip(era.as_mut()).and_then(|(o, era)| Self::walk(o, era, index)).map(|(k, v)| (k, v, *kind));
                 if found.is_none() {
                     (*target, *era) = (None, None);
                 }
@@ -426,21 +424,15 @@ impl Collections {
         Ok(j8framework::IterRecord { iterator, next })
     }
 
-    fn canonical(v: Value<'_>) -> Value<'_> {
-        match v.kind() {
-            ValueKind::Number(0.0) => Value::Number(0.0),
-            v => Value::from(v),
-        }
-    }
-
-    fn new_set<'scope>(a: &Scope<'scope, '_>, items: impl IntoIterator<Item = Value<'scope>>) -> Value<'scope> {
+    /// A new set with `items`. The methods that combine sets fill theirs as they go, so that a look for a value in it takes no walk through all.
+    fn new_set<'scope>(a: &Scope<'scope, '_>, items: impl IntoIterator<Item = Value<'scope>>) -> JsObject<'scope> {
         let mut c = Collection::new(false);
         for v in items {
             c.add(v);
         }
         let set = ObjectData { kind: ObjectKind::Set(Box::new(c)), proto: Some(a.context.set_proto), ..ObjectData::default() }.alloc(a.mc);
         set.get().begin(a.mc);
-        set.into()
+        set
     }
 
     fn set_values<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>) -> alloc::vec::Vec<Value<'scope>> {
@@ -451,85 +443,71 @@ impl Collections {
         let o = Self::this(a, this, Shape::Set, false)?;
         let r = Self::set_record(a, args.at(0))?;
         let it = Self::keys_iterator(a, &r)?;
-        let mut out = Self::set_values(a, o);
+        let out = Self::new_set(a, Self::set_values(a, o));
         while let Some(v) = a.iterator_step(it)? {
-            let v = Self::canonical(v);
-            if !out.iter().any(|x| Self::same(*x, v)) {
-                out.push(v);
-            }
+            Self::with(a, out, |c| c.add(v));
         }
-        Ok(Self::new_set(a, out))
-    }
-
-    fn same<'scope>(x: Value<'scope>, y: Value<'scope>) -> bool {
-        x == y || matches!((x.kind(), y.kind()), (ValueKind::Number(p), ValueKind::Number(q)) if p.is_nan() && q.is_nan())
+        Ok(out.into())
     }
 
     fn intersection<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Shape::Set, false)?;
         let r = Self::set_record(a, args.at(0))?;
-        let mut out: alloc::vec::Vec<Value<'scope>> = alloc::vec::Vec::new();
+        let out = Self::new_set(a, []);
         if Self::size_of(a, o) <= r.size {
-            let mut i = 0;
-            while let Some((j, e, _)) = Self::entry_from(a, o, i) {
+            let (mut era, mut i) = (Self::with(a, o, |c| c.era(a.mc)), 0);
+            while let Some((e, _)) = Self::walk(o, &mut era, &mut i) {
                 let hit = a.call(r.has, r.set, &[e])?;
-                if a.to_boolean(hit) && !out.iter().any(|x| Self::same(*x, e)) {
-                    out.push(e);
+                if a.to_boolean(hit) {
+                    Self::with(a, out, |c| c.add(e));
                 }
-                i = j + 1;
             }
         } else {
             let it = Self::keys_iterator(a, &r)?;
             while let Some(v) = a.iterator_step(it)? {
-                let v = Self::canonical(v);
-                if Self::with(a, o, |c| c.has(v)) && !out.iter().any(|x| Self::same(*x, v)) {
-                    out.push(v);
+                if Self::with(a, o, |c| c.has(v)) {
+                    Self::with(a, out, |c| c.add(v));
                 }
             }
         }
-        Ok(Self::new_set(a, out))
+        Ok(out.into())
     }
 
     fn difference<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Shape::Set, false)?;
         let r = Self::set_record(a, args.at(0))?;
-        let mut out = Self::set_values(a, o);
+        let all = Self::set_values(a, o);
         if Self::size_of(a, o) <= r.size {
-            let mut keep = alloc::vec::Vec::new();
-            for e in out {
+            let out = Self::new_set(a, []);
+            for e in all {
                 let hit = a.call(r.has, r.set, &[e])?;
                 if !a.to_boolean(hit) {
-                    keep.push(e);
+                    Self::with(a, out, |c| c.add(e));
                 }
             }
-            out = keep;
-        } else {
-            let it = Self::keys_iterator(a, &r)?;
-            while let Some(v) = a.iterator_step(it)? {
-                let v = Self::canonical(v);
-                out.retain(|x| !Self::same(*x, v));
-            }
+            return Ok(out.into());
         }
-        Ok(Self::new_set(a, out))
+        let out = Self::new_set(a, all);
+        let it = Self::keys_iterator(a, &r)?;
+        while let Some(v) = a.iterator_step(it)? {
+            Self::with(a, out, |c| c.delete(a.mc, v));
+        }
+        Ok(out.into())
     }
 
     fn symmetric_difference<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this, Shape::Set, false)?;
         let r = Self::set_record(a, args.at(0))?;
         let it = Self::keys_iterator(a, &r)?;
-        let mut out = Self::set_values(a, o);
+        let out = Self::new_set(a, Self::set_values(a, o));
         while let Some(v) = a.iterator_step(it)? {
-            let v = Self::canonical(v);
-            let in_result = out.iter().position(|x| Self::same(*x, v));
             if Self::with(a, o, |c| c.has(v)) {
-                if let Some(i) = in_result {
-                    out.remove(i);
-                }
-            } else if in_result.is_none() {
-                out.push(v);
+                Self::with(a, out, |c| c.delete(a.mc, v));
+            } else {
+                Self::with(a, out, |c| c.add(v));
             }
         }
-        Ok(Self::new_set(a, out))
+        Ok(out.into())
     }
 
     fn is_subset_of<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -538,13 +516,12 @@ impl Collections {
         if Self::size_of(a, o) > r.size {
             return Ok(false.into());
         }
-        let mut i = 0;
-        while let Some((j, e, _)) = Self::entry_from(a, o, i) {
+        let (mut era, mut i) = (Self::with(a, o, |c| c.era(a.mc)), 0);
+        while let Some((e, _)) = Self::walk(o, &mut era, &mut i) {
             let hit = a.call(r.has, r.set, &[e])?;
             if !a.to_boolean(hit) {
                 return Ok(false.into());
             }
-            i = j + 1;
         }
         Ok(true.into())
     }
@@ -569,13 +546,12 @@ impl Collections {
         let o = Self::this(a, this, Shape::Set, false)?;
         let r = Self::set_record(a, args.at(0))?;
         if Self::size_of(a, o) <= r.size {
-            let mut i = 0;
-            while let Some((j, e, _)) = Self::entry_from(a, o, i) {
+            let (mut era, mut i) = (Self::with(a, o, |c| c.era(a.mc)), 0);
+            while let Some((e, _)) = Self::walk(o, &mut era, &mut i) {
                 let hit = a.call(r.has, r.set, &[e])?;
                 if a.to_boolean(hit) {
                     return Ok(false.into());
                 }
-                i = j + 1;
             }
         } else {
             let it = Self::keys_iterator(a, &r)?;

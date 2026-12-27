@@ -130,7 +130,7 @@ impl Texts {
 
     fn code_point_at<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let s = Self::this_string(a, this)?;
-        let units = s.units().to_wide();
+        let units = s.units();
         let pos = a.to_integer_or_infinity(args.at(0))?;
         #[expect(clippy::cast_precision_loss, reason = "string length is far below 2^53")]
         if pos < 0.0 || pos >= units.len() as f64 {
@@ -138,9 +138,9 @@ impl Texts {
         }
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked to be in bounds")]
         let i = pos as usize;
-        let first = units[i];
+        let first = units.get(i).unwrap_or_default();
         let cp = match units.get(i + 1) {
-            Some(&second) if (0xd800..0xdc00).contains(&first) && (0xdc00..0xe000).contains(&second) => 0x10000 + ((u32::from(first) - 0xd800) << 10) + (u32::from(second) - 0xdc00),
+            Some(second) if (0xd800..0xdc00).contains(&first) && (0xdc00..0xe000).contains(&second) => 0x10000 + ((u32::from(first) - 0xd800) << 10) + (u32::from(second) - 0xdc00),
             _ => u32::from(first),
         };
         Ok(f64::from(cp).into())

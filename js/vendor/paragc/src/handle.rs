@@ -624,6 +624,11 @@ impl RootTable {
         }
     }
 
+    /// The addresses and sizes of the memory that the slots are in.
+    pub fn places(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.slots.places()
+    }
+
     pub fn slot(&self, i: usize) -> &Entry {
         self.slots.get(i).expect("root slot indexes come from claim")
     }

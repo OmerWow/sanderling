@@ -48,7 +48,7 @@ use windows::{
                 MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY, PAGE_READWRITE, SEC_COMMIT,
             },
             Pipes::{
-                ConnectNamedPipe, CreateNamedPipeA,
+                ConnectNamedPipe, CreateNamedPipeA, PeekNamedPipe,
                 PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
             },
             Threading::{
@@ -179,6 +179,9 @@ unsafe fn create_duplex(pipe_name: &CString) -> Result<HANDLE, WinError> {
     })
 }
 
+/// How often [`MessageReader::discard_unread`] looks at the pipe.
+const MOST_DISCARDING_READS: usize = 16;
+
 struct MessageHeader {
     data_len: u32,
     oob_len: u32,
@@ -203,7 +206,8 @@ impl<'data> Message<'data> {
         }
 
         unsafe {
-            let header = &(*(bytes.as_ptr() as *const MessageHeader));
+            // Sanderling: messages follow each other without gaps.
+            let header = bytes.as_ptr().cast::<MessageHeader>().read_unaligned();
             if bytes.len() < header.total_message_bytes_needed() {
                 return None;
             }
@@ -555,6 +559,7 @@ impl Drop for MessageReader {
         // Before dropping the `ov` structure and read buffer,
         // make sure the kernel won't do any more async updates to them!
         self.cancel_io();
+        self.discard_unread();
     }
 }
 
@@ -574,6 +579,30 @@ impl MessageReader {
         // Moving the data items of `MessageReader` into an enum will fix this,
         // as that way we will be able to just define a data-less `Invalid` case.
         mem::replace(self, MessageReader::new(WinHandle::invalid()))
+    }
+
+    /// Sanderling: closes the handles that came with messages which nobody has read. They wait in
+    /// the browser's process, and would stay there.
+    fn discard_unread(&mut self) {
+        // With an operation in flight, the data still belongs to the kernel.
+        if !self.handle.is_valid() || self.r#async.is_some() {
+            return;
+        }
+        // Whoever goes on sending must not hold this thread. What is left is closed later, see
+        // `exchange::FORGOTTEN`.
+        for _ in 0..MOST_DISCARDING_READS {
+            let mut seen = 0;
+            while let Some(message) = Message::from_bytes(&self.read_buf[seen..]) {
+                if let Ok(Some(oob)) = message.oob_data() {
+                    exchange::discard(oob.ticket);
+                }
+                seen += message.size();
+            }
+            self.read_buf.drain(..seen);
+            if !matches!(read_available(&self.handle, &mut self.read_buf), Ok(1..)) {
+                return;
+            }
+        }
     }
 
     /// Request the kernel to cancel a pending async I/O operation on this reader.
@@ -963,6 +992,58 @@ impl MessageReader {
     }
 }
 
+/// Sanderling: appends what a pipe holds to `buffer`, at most `PIPE_BUFFER_SIZE`, without waiting
+/// for more. Returns how much that was.
+fn read_available(handle: &WinHandle, buffer: &mut Vec<u8>) -> Result<usize, WinError> {
+    let mut available = 0;
+    // SAFETY: the handle is open.
+    unsafe { PeekNamedPipe(handle.as_raw(), None, 0, None, Some(&mut available), None)? };
+    if available == 0 {
+        return Ok(0);
+    }
+    // Whoever sends decides how much there is, but not how much memory it takes here.
+    read_without_waiting(handle, buffer, PIPE_BUFFER_SIZE.min(available as usize))
+}
+
+/// Sanderling: appends up to `most` bytes from a pipe to `buffer`. Fails if there are none, also
+/// when another process that has the same end of the pipe was faster.
+fn read_without_waiting(
+    handle: &WinHandle,
+    buffer: &mut Vec<u8>,
+    most: usize,
+) -> Result<usize, WinError> {
+    let start = buffer.len();
+    buffer.resize(start + most, 0);
+    let mut read = 0;
+    // SAFETY: the handle is open. The kernel is done with the buffer and the structure when this
+    // block ends, as it waits for the end of an operation that has begun.
+    let result = unsafe {
+        let event = WinHandle::new(CreateEventA(None, true, false, None)?);
+        let mut overlapped: OVERLAPPED = mem::zeroed();
+        // The lowest bit keeps the news of this read out of the port of a receiver set, which would
+        // not know whose it is.
+        overlapped.hEvent = HANDLE((event.as_raw().0 as usize | 1) as _);
+        match ReadFile(
+            handle.as_raw(),
+            Some(&mut buffer[start..]),
+            None,
+            Some(&mut overlapped),
+        ) {
+            Err(error) if error.code() != ERROR_IO_PENDING.to_hresult() => Err(error),
+            started => {
+                if started.is_err() {
+                    // Otherwise the wait could last for as long as the other side likes. This
+                    // fails if the data has come in the meantime.
+                    let _ = CancelIoEx(handle.as_raw(), Some(&overlapped));
+                }
+                GetOverlappedResult(handle.as_raw(), &overlapped, &mut read, true)
+            },
+        }
+    };
+    buffer.truncate(start + read as usize);
+    result.map(|()| read as usize)
+}
+
 /// Write data to a handle.
 ///
 /// This panics if the data can't be written in a single system call.
@@ -1271,7 +1352,13 @@ impl OsIpcSender {
         // Write needs to be atomic, since otherwise concurrent sending
         // could result in parts of different messages getting intermixed,
         // and the receiver would not be able to extract the individual messages.
-        write_buf(&self.handle, &full_message)?;
+        if let Err(error) = write_buf(&self.handle, &full_message) {
+            // Sanderling: nobody will ask for the handles.
+            if !oob_data.is_empty() {
+                exchange::discard(oob.ticket);
+            }
+            return Err(error.into());
+        }
 
         Ok(())
     }

@@ -19,12 +19,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A shorter step is not worth a line.
 const SLOW: Duration = Duration::from_millis(20);
+/// Nor is a shorter wait, or a shorter round of all that was waiting: a page that is slow anyway
+/// would fill the log with them. Together they leave no gap in the log that nobody can explain.
+const LONG: Duration = Duration::from_millis(60);
 
 /// Something that the script thread does until this is dropped.
 pub(crate) struct Step<T: Debug> {
     name: T,
     /// `None` if nobody wants to know.
     started: Option<Instant>,
+    /// Only a step that takes this long gets a line.
+    slow: Duration,
 }
 
 impl<T: Debug> Step<T> {
@@ -32,7 +37,15 @@ impl<T: Debug> Step<T> {
         Self {
             name,
             started: file().map(|_| Instant::now()),
+            slow: SLOW,
         }
+    }
+
+    /// For what often takes a little longer without anything being wrong.
+    pub(crate) fn long(name: T) -> Self {
+        let mut step = Self::new(name);
+        step.slow = LONG;
+        step
     }
 }
 
@@ -41,10 +54,22 @@ impl<T: Debug> Drop for Step<T> {
         let Some(took) = self.started.map(|started| started.elapsed()) else {
             return;
         };
-        if took < SLOW {
-            return;
+        if took >= self.slow {
+            write(&self.name, took);
         }
-        let Some(path) = file() else { return };
+    }
+}
+
+/// The JavaScript engine also collects garbage by itself, in the middle of any other step.
+fn note_collection(marking: Duration, sweeping: Duration) {
+    if marking + sweeping >= SLOW {
+        let name = format!("collection by the engine, {marking:.0?} of it marking");
+        write(&name, marking + sweeping);
+    }
+}
+
+fn write(name: &impl Debug, took: Duration) {
+    if let Some(path) = file() {
         let ended = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
@@ -58,7 +83,7 @@ impl<T: Debug> Drop for Step<T> {
                 .split(':')
                 .next()
                 .unwrap_or_default(),
-            format!("{:?}", self.name).replace('"', ""),
+            format!("{name:?}").replace('"', ""),
         );
         let written = File::options()
             .create(true)
@@ -73,6 +98,12 @@ impl<T: Debug> Drop for Step<T> {
 
 fn file() -> Option<&'static PathBuf> {
     static FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
-    FILE.get_or_init(|| std::env::var_os("SANDERLING_SLOW_STEPS").map(PathBuf::from))
-        .as_ref()
+    FILE.get_or_init(|| {
+        let file = std::env::var_os("SANDERLING_SLOW_STEPS").map(PathBuf::from);
+        if file.is_some() {
+            js::gc::report_collections(note_collection);
+        }
+        file
+    })
+    .as_ref()
 }

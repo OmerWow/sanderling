@@ -356,7 +356,7 @@ unsafe impl Trace for RegistryCell<'_> {
 
 #[derive(Default)]
 pub struct WeakState<'scope> {
-    pub kept: Vec<Value<'scope>>,
+    kept: Vec<Value<'scope>>,
     pub registries: Vec<Weak<'scope, ObjectBrand>>,
     pub scanned: u64,
 }
@@ -378,6 +378,24 @@ impl fmt::Debug for WeakState<'_> {
 }
 
 impl<'scope> WeakState<'scope> {
+    /// Keeps `v` until [`Self::forget_kept`]. The values are never left behind in memory that is free: a search for what Rust code holds may read that.
+    fn keep(&mut self, v: Value<'scope>) {
+        if self.kept.len() == self.kept.capacity() {
+            let mut more = Vec::with_capacity((2 * self.kept.len()).max(4));
+            more.extend_from_slice(&self.kept);
+            self.forget_kept();
+            self.kept = more;
+        }
+        self.kept.push(v);
+    }
+
+    /// The job is over that had to find again what it kept.
+    pub fn forget_kept(&mut self) {
+        self.kept.fill(Value::Undefined);
+        core::hint::black_box(&self.kept);
+        self.kept.clear();
+    }
+
     pub fn registry(&mut self, mc: &Mutation<'scope>, o: JsObject<'scope>) {
         self.registries.push(mc.weak::<ObjectBrand>(o));
     }
@@ -385,7 +403,7 @@ impl<'scope> WeakState<'scope> {
 
 impl<'scope> crate::Scope<'scope, '_> {
     pub fn keep_during_job(&self, v: Value<'scope>) {
-        self.context.weak.borrow_mut(self.mc).kept.push(v);
+        self.context.weak.borrow_mut(self.mc).keep(v);
     }
 
     pub fn track_registry(&self, o: JsObject<'scope>) {
@@ -396,7 +414,7 @@ impl<'scope> crate::Scope<'scope, '_> {
         let generation = self.mc.generation();
         let live: Vec<JsObject<'scope>> = {
             let mut w = self.context.weak.borrow_mut(self.mc);
-            w.kept.clear();
+            w.forget_kept();
             if w.scanned == generation {
                 return false;
             }

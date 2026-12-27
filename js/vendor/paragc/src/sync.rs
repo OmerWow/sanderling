@@ -324,6 +324,12 @@ impl<C: Zeroed> Segments<C> {
         unsafe { &*self.segment(k).add(at) }
     }
 
+    /// The addresses and sizes of the segments there are.
+    fn places(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let there = self.0.iter().map(|seg| seg.load(Ordering::Acquire)).enumerate().filter(|(_, p)| !p.is_null());
+        there.map(|(k, p)| (p.expose_provenance(), Self::layout(k).size()))
+    }
+
     fn give_back(&mut self) {
         for (k, seg) in self.0.iter_mut().enumerate() {
             let p = core::mem::replace(seg.get_mut(), null_mut());
@@ -363,6 +369,11 @@ impl<T: Zeroed> Cells<T> {
     /// All of them, without those of others that claim one right now.
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         (0..self.len.load(Ordering::Acquire)).filter_map(|i| self.get(i))
+    }
+
+    /// The addresses and sizes of the memory they are in.
+    pub fn places(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.segments.places()
     }
 }
 

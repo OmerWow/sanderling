@@ -117,19 +117,19 @@ fn transition_hash(key: &str, attrs: Attrs) -> u64 {
     BuildHasherDefault::<FxHasher>::default().hash_one((key, attrs.0))
 }
 
-/// Finds names among many: where each is in the list that has them, and how many were taken out before those.
+/// Finds names among many: where each is in the list that has them.
 #[derive(Clone, Default)]
-struct Index(hashbrown::HashTable<u32>, u32);
+struct Index(hashbrown::HashTable<u32>);
 
 impl Index {
     fn hash(key: &str) -> u64 {
         BuildHasherDefault::<FxHasher>::default().hash_one(key)
     }
 
-    /// Of the `len` names that `key` gives.
-    fn of<'k>(len: usize, key: impl Fn(usize) -> &'k str) -> Self {
-        let mut index = Self(hashbrown::HashTable::with_capacity(len), 0);
-        for i in 0..len {
+    /// Of the names at the places `all`, which `key` gives.
+    fn of<'k>(all: impl ExactSizeIterator<Item = usize>, key: impl Fn(usize) -> &'k str) -> Self {
+        let mut index = Self(hashbrown::HashTable::with_capacity(all.len()));
+        for i in all {
             index.push(i, &key);
         }
         index
@@ -137,32 +137,19 @@ impl Index {
 
     /// Adds name `i`, which is not there yet.
     fn push<'k>(&mut self, i: usize, key: impl Fn(usize) -> &'k str) {
-        let (gone, at) = (self.1, u32::try_from(i).expect("fewer than 2^32 properties"));
-        self.0.insert_unique(Self::hash(key(i)), at.wrapping_add(gone), |&at| Self::hash(key(at.wrapping_sub(gone) as usize)));
+        let at = u32::try_from(i).expect("fewer than 2^32 properties");
+        self.0.insert_unique(Self::hash(key(i)), at, |&at| Self::hash(key(at as usize)));
     }
 
-    /// Forgets name `i`, before it is taken out of the list, and says where those after it are then.
-    fn remove<'k>(&mut self, i: usize, key: impl Fn(usize) -> &'k str) {
-        let gone = self.1;
-        let place = |at: u32| at.wrapping_sub(gone) as usize;
-        if let Ok(entry) = self.0.find_entry(Self::hash(key(i)), |&at| place(at) == i) {
+    /// Forgets name `i`, which is `key`. The others stay where they are.
+    fn remove(&mut self, i: usize, key: &str) {
+        if let Ok(entry) = self.0.find_entry(Self::hash(key), |&at| at as usize == i) {
             entry.remove();
-        }
-        // The names on one side of it get other numbers. Programs mostly take out the oldest or the newest, which has none there.
-        let (before, after) = (i, self.0.len().saturating_sub(i));
-        if before <= after {
-            self.1 = gone.wrapping_add(1);
-            if before > 0 {
-                self.0.iter_mut().filter(|at| place(**at) < i).for_each(|at| *at = at.wrapping_add(1));
-            }
-        } else if after > 0 {
-            self.0.iter_mut().filter(|at| place(**at) > i).for_each(|at| *at = at.wrapping_sub(1));
         }
     }
 
     fn find<'k>(&self, name: &str, key: impl Fn(usize) -> &'k str) -> Option<usize> {
-        let place = |at: u32| at.wrapping_sub(self.1) as usize;
-        self.0.find(Self::hash(name), |&at| key(place(at)) == name).map(|&at| place(at))
+        self.0.find(Self::hash(name), |&at| key(at as usize) == name).map(|&at| at as usize)
     }
 }
 
@@ -474,7 +461,7 @@ impl<'scope> Shape<'scope> {
                 n >= INDEX_AFTER
             }
         {
-            return side.index.get_or_init(|| Index::of(self.len(), |i| self.key(i))).find(key, |i| self.key(i));
+            return side.index.get_or_init(|| Index::of(0..self.len(), |i| self.key(i))).find(key, |i| self.key(i));
         }
         self.keys().position(|(k, _)| k == key)
     }
@@ -627,24 +614,95 @@ impl<'scope> Shape<'scope> {
     }
 }
 
+/// Names and values by place, in the order they came. What is removed leaves a hole, so that the others stay where they are: large objects are often
+/// used as maps. Once more than half are holes, all moves together, which happens nowhere else than in [`Self::remove`].
 #[derive(Collect)]
 pub struct Dict<'scope> {
     #[collect(require_static)]
-    keys: Vec<(SmallStr, Attrs)>,
+    keys: Vec<Option<(SmallStr, Attrs)>>,
     #[collect(require_static)]
     index: Option<Index>,
+    /// `undefined` for a hole.
     slots: Vec<Slot<'scope>>,
+    holes: usize,
 }
 
-impl Dict<'_> {
+impl<'scope> Dict<'scope> {
+    fn new(all: impl Iterator<Item = (SmallStr, Attrs, Slot<'scope>)>) -> Self {
+        let (keys, slots) = all.map(|(k, a, s)| (Some((k, a)), s)).unzip();
+        let mut d = Self { keys, index: None, slots, holes: 0 };
+        d.reindex();
+        d
+    }
+
+    /// The name at place `i`, which is no hole.
+    fn name(keys: &[Option<(SmallStr, Attrs)>], i: usize) -> &str {
+        &keys[i].as_ref().expect("a property's place").0
+    }
+
+    fn attrs(&self, i: usize) -> Attrs {
+        self.keys[i].as_ref().expect("a property's place").1
+    }
+
+    fn property(&self, i: usize) -> Property<'scope> {
+        Property::from((self.slots[i], self.attrs(i)))
+    }
+
+    fn len(&self) -> usize {
+        self.keys.len() - self.holes
+    }
+
+    fn all(&self) -> impl Iterator<Item = (&SmallStr, Attrs, Slot<'scope>)> {
+        self.keys.iter().zip(&self.slots).filter_map(|(k, s)| k.as_ref().map(|(k, a)| (k, *a, *s)))
+    }
+
+    /// There are no holes.
     fn reindex(&mut self) {
-        self.index = (self.keys.len() > LINEAR).then(|| Index::of(self.keys.len(), |i| &self.keys[i].0));
+        self.index = (self.keys.len() > LINEAR).then(|| Index::of(0..self.keys.len(), |i| Self::name(&self.keys, i)));
     }
 
     fn find(&self, key: &str) -> Option<usize> {
         match &self.index {
-            Some(m) => m.find(key, |i| &self.keys[i].0),
-            None => self.keys.iter().position(|(k, _)| **k == *key),
+            Some(m) => m.find(key, |i| Self::name(&self.keys, i)),
+            None => self.keys.iter().position(|k| k.as_ref().is_some_and(|(k, _)| **k == *key)),
+        }
+    }
+
+    fn push(&mut self, key: &str, attrs: Attrs, slot: Slot<'scope>) {
+        self.keys.push(Some((SmallStr::from(key), attrs)));
+        self.slots.push(slot);
+        match &mut self.index {
+            Some(m) => m.push(self.keys.len() - 1, |i| Self::name(&self.keys, i)),
+            None if self.keys.len() > LINEAR => self.close(),
+            None => {}
+        }
+    }
+
+    /// Takes the holes out.
+    fn close(&mut self) {
+        if self.holes > 0 {
+            let mut keys = self.keys.iter();
+            self.slots.retain(|_| keys.next().is_some_and(Option::is_some));
+            self.keys.retain(Option::is_some);
+            self.holes = 0;
+        }
+        self.reindex();
+    }
+
+    fn remove(&mut self, i: usize) {
+        let Some((key, _)) = self.keys[i].take() else { return };
+        if let Some(index) = &mut self.index {
+            index.remove(i, &key);
+        }
+        self.slots[i] = Slot::Data(Value::Undefined);
+        self.holes += 1;
+        while self.keys.last().is_some_and(Option::is_none) {
+            self.keys.pop();
+            self.slots.pop();
+            self.holes -= 1;
+        }
+        if self.holes > LINEAR && self.holes * 2 > self.keys.len() {
+            self.close();
         }
     }
 }
@@ -763,13 +821,21 @@ impl<'scope> Props<'scope> {
 
     pub fn len(&self) -> usize {
         match self.dict_cell() {
-            Some(d) => d.borrow().keys.len(),
+            Some(d) => d.borrow().len(),
             None => self.shape_ref().map_or(0, Shape::len),
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// All places of properties are below this. In a dictionary there may be more of them than properties: only [`Self::position`] tells which are in use.
+    pub(crate) fn places(&self) -> usize {
+        match self.dict_cell() {
+            Some(d) => d.borrow().keys.len(),
+            None => self.len(),
+        }
     }
 
     pub fn position(&self, key: &str) -> Option<usize> {
@@ -781,14 +847,14 @@ impl<'scope> Props<'scope> {
 
     pub fn key(&self, i: usize) -> SmallStr {
         match self.dict_cell() {
-            Some(d) => d.borrow().keys[i].0.clone(),
+            Some(d) => SmallStr::from(Dict::name(&d.borrow().keys, i)),
             None => SmallStr::from(self.shape_ref().expect("a property's shape").key(i)),
         }
     }
 
     pub fn attrs(&self, i: usize) -> Attrs {
         match self.dict_cell() {
-            Some(d) => d.borrow().keys[i].1,
+            Some(d) => d.borrow().attrs(i),
             None => self.shape_ref().expect("a property's shape").attrs(i),
         }
     }
@@ -881,8 +947,7 @@ impl<'scope> Props<'scope> {
 
     pub fn get(&self, i: usize) -> Property<'scope> {
         if let Some(d) = self.dict_cell() {
-            let d = d.borrow();
-            return Property::from((d.slots[i], d.keys[i].1));
+            return d.borrow().property(i);
         }
         Property::from((self.slot(i), self.attrs(i)))
     }
@@ -891,7 +956,7 @@ impl<'scope> Props<'scope> {
         match self.dict_cell() {
             Some(d) => {
                 let d = d.borrow();
-                d.find(key).map(|i| (i, Property::from((d.slots[i], d.keys[i].1))))
+                d.find(key).map(|i| (i, d.property(i)))
             }
             None => self.shape_ref()?.find(key).map(|i| (i, self.get(i))),
         }
@@ -912,7 +977,7 @@ impl<'scope> Props<'scope> {
     /// Goes over the keys, in the order they were added.
     pub fn each_key(&self, mut each: impl FnMut(&str, Attrs)) {
         match self.dict_cell() {
-            Some(d) => d.borrow().keys.iter().for_each(|(k, a)| each(k, *a)),
+            Some(d) => d.borrow().all().for_each(|(k, a, _)| each(k, a)),
             None => self.shape_ref().into_iter().flat_map(Shape::keys).for_each(|(k, a)| each(k, a)),
         }
     }
@@ -952,7 +1017,7 @@ impl<'scope> Props<'scope> {
     pub(crate) fn is_closed(&self, frozen: bool) -> bool {
         let closed = |attrs: Attrs| !attrs.configurable() && !(frozen && attrs.writable());
         match self.dict_cell() {
-            Some(d) => d.borrow().keys.iter().all(|&(_, attrs)| closed(attrs)),
+            Some(d) => d.borrow().all().all(|(_, attrs, _)| closed(attrs)),
             None => self.shape_ref().is_none_or(|s| s.attr_bytes().iter().all(|&a| closed(Attrs(a)))),
         }
     }
@@ -960,30 +1025,18 @@ impl<'scope> Props<'scope> {
     /// Whether any property is enumerable.
     pub fn any_enumerable(&self) -> bool {
         match self.dict_cell() {
-            Some(d) => d.borrow().keys.iter().any(|(_, a)| a.enumerable()),
+            Some(d) => d.borrow().all().any(|(_, a, _)| a.enumerable()),
             None => self.shape_ref().is_some_and(|s| s.attr_bytes().iter().any(|&a| Attrs(a).enumerable())),
         }
     }
 
     pub fn entries(&self) -> Vec<(SmallStr, Property<'scope>)> {
-        (0..self.len()).map(|i| (self.key(i), self.get(i))).collect()
-    }
-
-    fn to_dict(&self) -> Dict<'scope> {
-        let shape = self.shape_ref();
-        let n = shape.map_or(0, Shape::len);
-        let mut d = Dict {
-            keys: (0..n).map(|i| (SmallStr::from(shape.expect("a fast shape").key(i)), shape.expect("a fast shape").attrs(i))).collect(),
-            index: None,
-            slots: (0..n).map(|i| Slot::decode(self.cell(i).map_or(Value::Undefined, ValueCell::get))).collect(),
-        };
-        d.reindex();
-        d
+        self.all().into_iter().map(|(k, a, s)| (k, Property::from((s, a)))).collect()
     }
 
     fn with_dict(&self, mc: &Mutation<'scope>, f: impl FnOnce(&mut Dict<'scope>)) {
         if !self.is_dict() {
-            let d = mc.alloc(GcCell::new(mc, self.to_dict()));
+            let d = mc.alloc(GcCell::new(mc, Dict::new(self.all().into_iter())));
             self.shape.set(None);
             // Once in dictionary mode, only the dictionary should root property values.
             // SAFETY: it is an object of the heap, whatever kind of one.
@@ -1044,14 +1097,7 @@ impl<'scope> Props<'scope> {
                 return;
             }
         }
-        self.with_dict(mc, |d| {
-            d.keys.push((SmallStr::from(key), attrs));
-            d.slots.push(prop.slot);
-            match &mut d.index {
-                Some(m) => m.push(d.keys.len() - 1, |i| &d.keys[i].0),
-                None => d.reindex(),
-            }
-        });
+        self.with_dict(mc, |d| d.push(key, attrs, prop.slot));
     }
 
     pub fn push_to(&self, mc: &Mutation<'scope>, to: ShapeRef<'scope>, slot: Slot<'scope>) {
@@ -1062,6 +1108,24 @@ impl<'scope> Props<'scope> {
                 return;
             }
         }
+    }
+
+    /// As [`Self::push_to`], if there is a shape already and room for property `i`, the new one.
+    #[expect(clippy::inline_always, reason = "see `Self::read_near`")]
+    #[inline(always)]
+    pub fn push_near(&self, mc: &Mutation<'scope>, to: ShapeRef<'scope>, i: usize, v: Value<'scope>) -> bool {
+        if self.shape.get().is_none() {
+            return false;
+        }
+        debug_assert!(to.len() == i + 1 && self.len() == i, "one more property");
+        let cell = match i.checked_sub(INLINE) {
+            None => Some(&self.inline[i]),
+            Some(k) => self.store().and_then(|store| store.near_cell(k)),
+        };
+        let Some(cell) = cell else { return false };
+        cell.set(mc, v);
+        self.shape.set(Some(to));
+        true
     }
 
     pub fn fill(&self, mc: &Mutation<'scope>, to: ShapeRef<'scope>, slots: impl IntoIterator<Item = Slot<'scope>>) {
@@ -1133,7 +1197,10 @@ impl<'scope> Props<'scope> {
     }
 
     fn all(&self) -> Vec<(SmallStr, Attrs, Slot<'scope>)> {
-        (0..self.len()).map(|i| (self.key(i), self.attrs(i), self.slot(i))).collect()
+        match self.dict_cell() {
+            Some(d) => d.borrow().all().map(|(k, a, s)| (k.clone(), a, s)).collect(),
+            None => (0..self.len()).map(|i| (self.key(i), self.attrs(i), self.slot(i))).collect(),
+        }
     }
 
     pub fn replace(&self, mc: &Mutation<'scope>, i: usize, prop: Property<'scope>, wide: bool) {
@@ -1148,7 +1215,7 @@ impl<'scope> Props<'scope> {
             return self.shape.set(Some(from.get().with_attrs(mc, i, attrs)));
         }
         self.with_dict(mc, |d| {
-            d.keys[i].1 = attrs;
+            d.keys[i].as_mut().expect("a property's place").1 = attrs;
             d.slots[i] = prop.slot;
         });
     }
@@ -1159,26 +1226,21 @@ impl<'scope> Props<'scope> {
             all.remove(i);
             return self.reshape(mc, 0, all.into_iter());
         }
-        self.with_dict(mc, |d| {
-            if let Some(index) = &mut d.index {
-                index.remove(i, |i| &d.keys[i].0);
-            }
-            d.keys.remove(i);
-            d.slots.remove(i);
-        });
+        self.with_dict(mc, |d| d.remove(i));
     }
 
     pub fn retain(&self, mc: &Mutation<'scope>, keep: impl Fn(&str) -> bool) {
-        let gone: Vec<usize> = (0..self.len()).filter(|&i| !keep(&self.key(i))).collect();
-        if gone.is_empty() {
+        if self.all().iter().all(|(k, ..)| keep(k)) {
             return;
         }
         self.with_dict(mc, |d| {
-            for &i in gone.iter().rev() {
-                d.keys.remove(i);
-                d.slots.remove(i);
+            for key in &mut d.keys {
+                if key.as_ref().is_some_and(|(k, _)| !keep(k)) {
+                    *key = None;
+                    d.holes += 1;
+                }
             }
-            d.reindex();
+            d.close();
         });
     }
 }

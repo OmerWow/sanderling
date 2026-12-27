@@ -148,6 +148,23 @@ function table() {
   check("middle of a cell that changed", middle());
 }
 
+function fragments() {
+  const template = document.createElement("template");
+  template.innerHTML = '<div><b id="a">1</b></div><b id="a">2</b><b id="">3</b>';
+  const fragment = new DocumentFragment();
+  fragment.append(template.content.cloneNode(true));
+  for (const [what, scope] of Object.entries({ template: template.content, fragment })) {
+    check(`id in a ${what}`, scope.getElementById("a")?.textContent === "1");
+    check(`no id in a ${what}`, !scope.getElementById("b") && !scope.getElementById(""));
+  }
+  fragment.getElementById("a").id = "b";
+  check("changed id", fragment.getElementById("a").textContent === "2");
+  const root = document.createElement("div").attachShadow({ mode: "open" });
+  root.append(fragment);
+  check("id in a shadow tree", root.getElementById("b").textContent === "1");
+  check("fragment that was emptied", !fragment.getElementById("b"));
+}
+
 async function compressed() {
   for (const path of ["/raw", "/zlib"]) {
     const answer = await fetch(path)
@@ -169,6 +186,8 @@ async function run() {
     words();
     at("a table");
     table();
+    at("ids in fragments");
+    fragments();
     at("compressed answers");
     await compressed();
     at("frames");

@@ -133,7 +133,7 @@ impl<'scope> Mutation<'scope> {
     }
 
     /// See [`paragc::Scope::keep_words`].
-    pub fn keep_words(&self, words: alloc::vec::Vec<usize>) {
+    pub fn keep_words(&self, words: paragc::Words) {
         self.gc_scope().keep_words(words);
     }
 
