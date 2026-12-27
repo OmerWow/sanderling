@@ -25,6 +25,31 @@ pub(crate) struct ClassObject {
 unsafe impl Send for ClassObject {}
 unsafe impl Sync for ClassObject {}
 
+/// Lives while a finalizer of the embedder's runs. The engine also collects by itself, in the middle of a script,
+/// and an embedder has to know then too that other objects may be gone already.
+pub(crate) struct Finalizing {
+    outer: bool,
+}
+
+thread_local!(static FINALIZING: Cell<bool> = const { Cell::new(false) });
+
+impl Finalizing {
+    fn begin() -> Self {
+        Self { outer: FINALIZING.replace(true) }
+    }
+
+    /// Whether one runs on this thread.
+    pub fn is_on() -> bool {
+        FINALIZING.get()
+    }
+}
+
+impl Drop for Finalizing {
+    fn drop(&mut self) {
+        FINALIZING.set(self.outer);
+    }
+}
+
 /// Reserved slots, which few objects have many of.
 pub(crate) enum Slots {
     Few(u32, [Cell<JSVal>; Slots::FEW]),
@@ -112,6 +137,7 @@ impl Drop for ClassObject {
             None => unsafe { self.ops() }.and_then(|o| o.finalize),
         };
         if let Some(finalize) = finalize {
+            let _finalizing = Finalizing::begin();
             unsafe { finalize(ptr::null_mut(), self.stand_in()) };
         }
     }
@@ -192,6 +218,7 @@ impl<const SLOTS: usize> Drop for Shell<SLOTS> {
     fn drop(&mut self) {
         let clasp = AnyShell(self.address()).class();
         if let Some(finalize) = unsafe { (*clasp).cOps.as_ref() }.and_then(|o| o.finalize) {
+            let _finalizing = Finalizing::begin();
             unsafe { finalize(ptr::null_mut(), self.address()) };
         }
     }

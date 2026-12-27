@@ -337,6 +337,7 @@ pub(crate) unsafe fn GCTraceKindToAscii(_: root::JS::TraceKind) -> *const c_char
 pub(crate) unsafe fn RuntimeHeapState() -> root::JS::HeapState {
     // Finalizers and tracers are the only code that runs while the heap is busy.
     match try_current() {
+        _ if class::Finalizing::is_on() => root::JS::HeapState::MajorCollecting,
         Some(cx) if cx.collecting.get() => root::JS::HeapState::MajorCollecting,
         _ => root::JS::HeapState::Idle,
     }
