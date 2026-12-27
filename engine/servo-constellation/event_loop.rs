@@ -248,6 +248,11 @@ impl EventLoop {
         self.webviews.add(webview);
     }
 
+    /// Sanderling: whether a process that has no pages yet can be for this address.
+    pub(crate) fn is_right_kind_for(&self, url: &ServoUrl) -> bool {
+        (self.rights.as_ref()).is_some_and(|rights| rights.is_same_kind(&Rights::for_url(url)))
+    }
+
     /// Sanderling: gives the process the site of this page. Call this before it hears of the page.
     pub(crate) fn add_page(&self, page: PipelineId, load: &LoadData) {
         if let Some(rights) = &self.rights {

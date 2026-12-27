@@ -11,7 +11,7 @@ pub struct Start {
     /// Only at the start of the text.
     pub anchored: bool,
     /// Only at the start of a line.
-    line: bool,
+    pub(crate) line: bool,
     first: First,
 }
 
@@ -52,40 +52,64 @@ impl First {
         }
     }
 
-    /// Of a match of `n`; none if that takes nothing from the text and says nothing of what comes after it.
-    fn of_node(n: &Node) -> Option<Self> {
+    /// What a match of `n` begins with; none if that takes nothing from the text. And whether it may take nothing, so that what comes after `n` is as
+    /// good.
+    fn of_node(n: &Node) -> (Option<Self>, bool) {
+        let one = |first| (Some(first), false);
         match n {
-            Node::Anchor { .. } | Node::WordBoundary { .. } | Node::LookaroundAssertion { .. } => None,
-            Node::Char { c } => Some(match u8::try_from(*c) {
+            Node::Empty | Node::Anchor { .. } | Node::WordBoundary { .. } | Node::LookaroundAssertion { .. } => (None, true),
+            Node::Char { c } => one(match u8::try_from(*c) {
                 Ok(c) if c.is_ascii() => Self::Text(Vec::from([c])),
                 _ => Self::Set(0),
             }),
-            Node::CharSet(chars) => Some(Self::of(chars.iter().copied())),
-            Node::Bracket(b) if b.invert => Some(Self::of_points(&b.cps.inverted())),
-            Node::Bracket(b) => Some(Self::of_points(&b.cps)),
+            Node::CharSet(chars) => one(Self::of(chars.iter().copied())),
+            Node::Bracket(b) if b.invert => one(Self::of_points(&b.cps.inverted())),
+            Node::Bracket(b) => one(Self::of_points(&b.cps)),
             Node::CaptureGroup { contents, .. } => Self::of_node(contents),
             Node::Cat(nodes) => {
-                let mut firsts = nodes.iter();
-                let mut first = firsts.by_ref().find_map(Self::of_node)?;
-                if let Self::Text(text) = &mut first {
-                    // A text that comes from one character is all of it.
-                    let whole = nodes.iter().find(|n| Self::of_node(n).is_some());
-                    if matches!(whole, Some(Node::Char { .. })) {
-                        let more = firsts.map_while(|n| match n {
+                let mut all: Option<Self> = None;
+                for (i, n) in nodes.iter().enumerate() {
+                    let (first, empty) = Self::of_node(n);
+                    let alone = all.is_none();
+                    all = match (all, first) {
+                        (Some(all), Some(first)) => Some(all.or(first)),
+                        (all, first) => all.or_else(|| first),
+                    };
+                    if empty {
+                        continue;
+                    }
+                    if let (true, Node::Char { .. }, Some(Self::Text(text))) = (alone, n, &mut all) {
+                        // A text that comes from one character is all of it.
+                        text.extend(nodes[i + 1..].iter().map_while(|n| match n {
                             Node::Char { c } => u8::try_from(*c).ok().filter(u8::is_ascii),
                             _ => None,
-                        });
-                        text.extend(more);
+                        }));
                     }
+                    return (all, false);
                 }
-                Some(first)
+                (all, true)
             }
-            Node::Loop { loopee, quant, .. } | Node::Loop1CharBody { loopee, quant } if quant.min > 0 => Self::of_node(loopee),
-            Node::Alt(left, right) => Some(match (Self::of_node(left), Self::of_node(right)) {
-                (Some(left), Some(right)) => left.or(right),
-                _ => Self::Any,
-            }),
-            _ => Some(Self::Any),
+            Node::Loop { loopee, quant, .. } | Node::Loop1CharBody { loopee, quant } => {
+                let (first, empty) = Self::of_node(loopee);
+                (first, empty || quant.min == 0)
+            }
+            Node::Alt(left, right) => {
+                let ((left, no_left), (right, no_right)) = (Self::of_node(left), Self::of_node(right));
+                let first = match (left, right) {
+                    (Some(left), Some(right)) => Some(left.or(right)),
+                    (left, right) => left.or(right),
+                };
+                (first, no_left || no_right)
+            }
+            _ => one(Self::Any),
+        }
+    }
+
+    /// The same for a whole pattern, which may also match nothing at any place.
+    fn of_pattern(n: &Node) -> Self {
+        match Self::of_node(n) {
+            (Some(first), false) => first,
+            _ => Self::Any,
         }
     }
 }
@@ -97,6 +121,9 @@ pub trait Unit: Copy + Into<u32> {
 
     /// Where the ASCII `unit` is first.
     fn find(units: &[Self], unit: u8) -> Option<usize>;
+
+    /// Where one of these ASCII units is first.
+    fn find_few(units: &[Self], few: [u8; 3]) -> Option<usize>;
 }
 
 impl Unit for u8 {
@@ -105,19 +132,33 @@ impl Unit for u8 {
     fn find(units: &[Self], unit: u8) -> Option<usize> {
         memchr::memchr(unit, units)
     }
+
+    fn find_few(units: &[Self], [a, b, c]: [u8; 3]) -> Option<usize> {
+        memchr::memchr3(a, b, c, units)
+    }
 }
 
 impl Unit for u16 {
     const PARTS: bool = false;
 
     fn find(units: &[Self], unit: u8) -> Option<usize> {
-        const AT_ONCE: usize = 32;
         let unit = Self::from(unit);
-        let (chunks, _) = units.as_chunks::<AT_ONCE>();
-        // Without an early way out of a chunk it is compared as a whole.
-        let without = chunks.iter().take_while(|c| !c.iter().fold(false, |has, &u| has | (u == unit))).count() * AT_ONCE;
-        units[without..].iter().position(|&u| u == unit).map(|at| without + at)
+        find_wide(units, |u| u == unit)
     }
+
+    fn find_few(units: &[Self], few: [u8; 3]) -> Option<usize> {
+        let [a, b, c] = few.map(Self::from);
+        find_wide(units, |u| (u == a) | (u == b) | (u == c))
+    }
+}
+
+#[inline(always)]
+fn find_wide(units: &[u16], is: impl Fn(u16) -> bool) -> Option<usize> {
+    const AT_ONCE: usize = 32;
+    let (chunks, _) = units.as_chunks::<AT_ONCE>();
+    // Without an early way out of a chunk it is compared as a whole.
+    let without = chunks.iter().take_while(|c| !c.iter().fold(false, |has, &u| has | is(u))).count() * AT_ONCE;
+    units[without..].iter().position(|&u| is(u)).map(|at| without + at)
 }
 
 impl Start {
@@ -125,7 +166,7 @@ impl Start {
         Self {
             anchored: Self::begins(&re.node, false),
             line: Self::begins(&re.node, true),
-            first: First::of_node(&re.node).unwrap_or_default(),
+            first: First::of_pattern(&re.node),
         }
     }
 
@@ -189,6 +230,7 @@ mod tests {
         let patterns = [
             "^!#(if|else)\\b", "^a", "a^b", "^", "$", "^$", "^\\s+", "abc", "ab?c", "a+b", "(?:ab|ac)d", "(ab)c", "(?:a|b)c", "(?:a|^)b", "[^a]b", "[a\\u00e9]", "\\u00e9", "\\bx", "(?<=a)b", "(?!a)[ab]", "(?:)a", "a{0,2}b", "(?:ab){2}", ".",
             "\\n^b", "(^|x)a", "(?:^a|^b)", "\\1(a)", "k", "\\u017f", "[^\\x00-\\x7f]", "(?:a|b*)c", "\\r?\\n",
+            "a?b", "(a)?(b|c)", "(\\\\)?(?:ab|a)", "a*", "a*$", "(?:a|)b", "(?:|a)", "(?:a?|b)c", "(?:a?b?)+c", "(a?)\\1b", "(?:^|x)a?b", "(?:\\b|a)b", "\\u00e9?a", "(?:a?bc|a)", "a??b", "(?:a|b?)$", "x{0}a", "(?=a)a?b?",
         ];
         let texts = ["", "a", "ab", "abc", "!#if x\n!#include\n!#else", "x\na\r\nb\ra", "aab abb acd abd", "caf\u{e9} \u{e9}", "a\u{2028}b\u{2029}a", "K\u{212a}k\u{17f}s", "xx  \n\n a", "abab", "\u{1f600}a\u{1f600}b", "!!#!#if"];
         for pattern in patterns {

@@ -46,7 +46,7 @@ pub struct Code {
 }
 
 impl Code {
-    /// The register, if any [`Op::SetNamed`] is there, that no instruction reads or writes: the last. What a setter returns can go there.
+    /// The register, if any [`Op::SetNamed`] or [`Op::SetKeyed`] is there, that no instruction reads or writes: the last. What a setter returns can go there.
     pub fn unread(&self) -> u16 {
         self.registers.saturating_sub(1)
     }

@@ -17,7 +17,7 @@
 Most new browsers are Chromium with a different coat of paint. Sanderling is not. It is built in Rust, on the [Servo](https://servo.org/) engine, and where the parts that make a browser quick were missing or written in C++, we built our own.
 
 > [!WARNING]
-> **This is an early preview, not for banking, passwords or anything private yet.** Nobody outside the project has reviewed its security, and only the Windows version has a sandbox for web pages so far.
+> **This is an early preview, not for banking, passwords or anything private yet.** Nobody outside the project has reviewed its security, and the sandbox for web pages is new. The Mac download does not have it yet.
 
 ![The page of the Servo project on GitHub in Sanderling, with the tabs in a list at the side](docs/pictures/browser.png)
 
@@ -83,7 +83,7 @@ No extension is included. [You add the ones you want](docs/guide.md#extensions),
 | 🧪 | Our own JavaScript engine | Runs real sites, with machine code for the parts a page uses most |
 | 🧪 | Our own WebGL | Runs full 3D scenes |
 | ✅ | Chromium extensions, unmodified | With popups, background workers, notifications and request blocking |
-| 🧪 | A sandbox for web pages | On Windows, on from the start. Not on macOS and Linux yet |
+| 🧪 | A sandbox for web pages | On Windows and Linux, on from the start. The Mac download is still 0.1.0-preview.4, without it |
 | | **Privacy** | |
 | ✅ | Ad and tracker blocking | On from the start, with EasyList and EasyPrivacy. One click allows a site |
 | 🧪 | Pop-up blocking | On from the start. Sign-in windows still open when you click |
@@ -115,7 +115,7 @@ Get it from [Releases](../../releases) and compare its SHA-256 with the one in `
 |---|---|---|
 | Windows 10 and 11, 64-bit | `setup.exe` | Installs it for you alone, without an administrator, and will keep itself up to date |
 | | `.zip` | Unpack the whole folder and open `sanderling.exe`. Does not update itself |
-| macOS 12 or later, Apple silicon | `.dmg` | Drag Sanderling to Applications |
+| macOS 12 or later, Apple silicon | `.dmg` | Still [0.1.0-preview.4](https://github.com/sanderlingbrowser/sanderling/releases/tag/v0.1.0-preview.4), without a sandbox. Drag Sanderling to Applications |
 | Ubuntu 22.04, Debian 12, Mint and later | `.deb` | `sudo apt install ./FILE.deb` |
 | Fedora 36 and later | `.rpm` | `sudo dnf install ./FILE.rpm` |
 | Other Linux, glibc 2.35 or later | `.tar.xz` | Unpack it and run `./install.sh` |
@@ -129,7 +129,7 @@ The Windows program is not signed, so Windows may say that it does not recognise
 - Some bot checks, such as Cloudflare Turnstile, can refuse to let you in.
 - Some sites notice the ad blocker. Ads in YouTube videos are skipped, but YouTube then holds the video back, often for 5 to 15 seconds.
 - Our JavaScript engine is slower than Firefox's on heavy pages. Large news sites take longer to load, and big 3D games run at fewer frames a second, take longer to start and can need more than 4 GB of memory.
-- On Windows, pages run in a sandbox, but drawing and video still happen outside of it. On macOS and Linux there is no sandbox yet, so a malicious page that finds a bug could reach your files.
+- On Windows and Linux, pages run in a sandbox, but drawing and video still happen outside of it. The Mac download has no sandbox yet and lacks the newest security fix, so a malicious page that finds a bug could reach your files.
 - Several YouTube videos in a row can take about 3 GB of memory while they play.
 
 ## How it is built

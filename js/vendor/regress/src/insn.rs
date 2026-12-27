@@ -200,6 +200,9 @@ pub struct CompiledRegex {
     // As `start_pred`, for texts of any units.
     pub start: crate::start::Start,
 
+    // Whether every match has a character past ASCII.
+    pub past_ascii: bool,
+
     // Number of loops, used to populate loop data.
     pub loops: u32,
 

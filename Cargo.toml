@@ -89,6 +89,9 @@ winit = "0.30.13"
 # Signals, and taking standard output for an agent alone.
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+sanderling-sandbox = { path = "sandbox" }
+
 [target.'cfg(windows)'.dependencies]
 sanderling-sandbox = { path = "sandbox" }
 windows-sys = { version = "0.61", features = [

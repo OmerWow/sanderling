@@ -194,6 +194,10 @@ impl Rights {
         }
     }
 
+    pub(crate) fn is_same_kind(&self, other: &Self) -> bool {
+        self.kind == other.kind
+    }
+
     /// The browser puts a page into the process. The constellation has chosen the process so that
     /// the page belongs there.
     pub(crate) fn add_page(&self, page: PipelineId, load: &LoadData) {

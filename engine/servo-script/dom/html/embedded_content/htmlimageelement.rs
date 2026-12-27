@@ -172,6 +172,10 @@ impl HTMLImageElement {
         ) {
             return false;
         }
+        // It shows already, although scripts have not heard of it. See `show_early`.
+        if request.image.is_some() {
+            return false;
+        }
         // The address is worked out a little after the parser has made the element.
         let element = self.upcast::<Element>();
         request.parsed_url.is_some() ||

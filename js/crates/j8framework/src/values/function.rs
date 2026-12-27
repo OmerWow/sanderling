@@ -140,10 +140,38 @@ pub enum Asks {
     IsArray,
     /// It is `Array.prototype.push`, which machine code does by itself for the most part, and this gives no answers for.
     Push,
+    /// It is `Object.prototype.hasOwnProperty`. Nor for this, nor for those after it.
+    HasOwn,
+    /// It is `Object.hasOwn`.
+    HasOwnOf,
+    /// It is `Function.prototype.call` for `Object.prototype.hasOwnProperty`. No function has this one, only calls have.
+    HasOwnCalled,
+    /// It is `Reflect.get`.
+    Get,
 }
 
 impl Asks {
-    pub const ALL: [Self; 10] = [Self::Nothing, Self::WeakGet, Self::WeakMapHas, Self::WeakSetHas, Self::MapGet, Self::MapHas, Self::SetHas, Self::SetAdd, Self::IsArray, Self::Push];
+    pub const ALL: [Self; 14] = [
+        Self::Nothing,
+        Self::WeakGet,
+        Self::WeakMapHas,
+        Self::WeakSetHas,
+        Self::MapGet,
+        Self::MapHas,
+        Self::SetHas,
+        Self::SetAdd,
+        Self::IsArray,
+        Self::Push,
+        Self::HasOwn,
+        Self::HasOwnOf,
+        Self::HasOwnCalled,
+        Self::Get,
+    ];
+
+    /// How many arguments machine code needs.
+    pub fn least(self) -> u16 {
+        if matches!(self, Self::HasOwnOf | Self::HasOwnCalled | Self::Get) { 2 } else { 1 }
+    }
 
     /// The answer, unless `this` is something else or has to change first.
     #[inline]
@@ -169,7 +197,7 @@ impl Asks {
             return None;
         }
         match self {
-            Self::Nothing | Self::IsArray | Self::Push => None,
+            Self::Nothing | Self::IsArray | Self::Push | Self::HasOwn | Self::HasOwnOf | Self::HasOwnCalled | Self::Get => None,
             Self::WeakGet => c.weak_entries()?.peek(key).map(Option::unwrap_or_default),
             Self::WeakMapHas | Self::WeakSetHas => c.weak_entries()?.peek(key).map(|found| found.is_some().into()),
             _ if c.weak => None,
@@ -210,6 +238,7 @@ pub enum Reads {
     Min,
     Max,
     Imul,
+    Clz32,
     // Those from here on are worked out by the functions of [`Self::WORKS`].
     Cbrt,
     Exp,
@@ -243,6 +272,7 @@ impl Reads {
             "min" => Self::Min,
             "max" => Self::Max,
             "imul" => Self::Imul,
+            "clz32" => Self::Clz32,
             "cbrt" => Self::Cbrt,
             "exp" => Self::Exp,
             "expm1" => Self::Expm1,
@@ -266,7 +296,7 @@ impl Reads {
     /// Whether it is a function of `Math` that machine code does by itself if it gets `count` arguments, all numbers.
     pub fn takes(self, count: u16) -> bool {
         match self {
-            Self::Abs | Self::Floor | Self::Ceil | Self::Trunc | Self::Round | Self::Sqrt | Self::Fround => count == 1,
+            Self::Abs | Self::Floor | Self::Ceil | Self::Trunc | Self::Round | Self::Sqrt | Self::Fround | Self::Clz32 => count == 1,
             Self::Min | Self::Max => (2..=Self::MOST).contains(&count),
             Self::Imul | Self::Atan2 | Self::Pow => count == 2,
             Self::Hypot => count == 2 || count == 3,
@@ -342,6 +372,7 @@ impl Reads {
 
 /// Whether a function only calls another, which then needs no call of its own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Forward {
     #[default]
     No,
@@ -352,11 +383,15 @@ pub enum Forward {
 }
 
 impl Native {
-    /// The names of the functions that have a [`Self::quick`].
-    pub const QUICK: [&'static str; 45] = [
-        "Number", "String", "acos", "add", "asin", "at", "atan", "atan2", "cbrt", "charAt", "codePointAt", "cos", "delete", "endsWith", "exp", "expm1", "fromCharCode", "get", "has", "hasOwnProperty",
-        "hypot", "includes", "indexOf", "isArray", "isFinite", "isInteger", "isNaN", "lastIndexOf", "localeCompare", "log", "log10", "log1p", "log2", "pop", "pow", "push", "set", "sign", "sin", "slice",
-        "startsWith", "substring", "tan", "test", "toLowerCase",
+    /// The names of the functions with a [`Self::quick`] that calls are likely to be of, for those that have not run yet.
+    pub const QUICK: [&'static str; 87] = [
+        "Number", "Object", "String", "acos", "add", "asin", "at", "atan", "atan2", "cbrt", "charAt", "codePointAt", "cos", "delete", "endsWith",
+        "exec", "exp", "expm1", "fromCharCode", "get", "getDate", "getDay", "getFloat32", "getFloat64", "getFullYear", "getHours", "getInt16",
+        "getInt32", "getInt8", "getMilliseconds", "getMinutes", "getMonth", "getPrototypeOf", "getSeconds", "getTime", "getUint16", "getUint32",
+        "getUint8", "has", "hasOwn", "hasOwnProperty", "hypot", "includes", "indexOf", "is", "isArray", "isExtensible", "isFinite", "isFrozen",
+        "isInteger", "isNaN", "isSealed", "join", "lastIndexOf", "localeCompare", "log", "log10", "log1p", "log2", "parseFloat", "parseInt", "pop",
+        "pow", "push", "random", "set", "setFloat32", "setFloat64", "setInt16", "setInt32", "setInt8", "setUint16", "setUint32", "setUint8", "sign",
+        "sin", "slice", "split", "startsWith", "substring", "tan", "test", "toFixed", "toLowerCase", "toString", "toUpperCase", "trim",
     ];
 
     pub fn function(f: NativeFn) -> Self {

@@ -118,7 +118,7 @@ impl Executor<'_> {
         kind: ModuleKind,
     ) -> (u32, j8framework::FuncId) {
         let main = self.load(a.mc, module, path, text);
-        let env = Env::context(usize::from(info.slots), Value::Undefined, None, self.function(main).body().scope, None).alloc(a.mc);
+        let env = Env::context(a.mc, usize::from(info.slots), Value::Undefined, None, self.function(main).body().scope, None).alloc(a.mc);
         for &s in &info.lexical {
             Env::set(env, a.mc, usize::from(s), Value::Uninit);
         }

@@ -200,6 +200,12 @@ impl<'scope> Mutation<'scope> {
 
 pub struct Erased(());
 
+impl core::fmt::Debug for Erased {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Erased")
+    }
+}
+
 unsafe impl Trace for Erased {
     fn trace(&self, _: &mut Tracer<'_>) {}
 
@@ -307,6 +313,8 @@ impl Age {
 #[repr(C)]
 struct Snap<T> {
     age: Age,
+    /// How often it is borrowed, or [`WRITING`].
+    state: IsoCell<usize>,
     data: UnsafeCell<ManuallyDrop<T>>,
 }
 
@@ -344,7 +352,6 @@ const WRITING: usize = 1 << (usize::BITS - 1);
 
 #[repr(C)]
 pub struct GcCell<'scope, T> {
-    state: IsoCell<usize>,
     snap: Slot<'scope, Snap<T>>,
 }
 
@@ -363,12 +370,30 @@ impl<T> GcCell<'_, T> {
 
 impl<'scope, T: Trace + 'scope> GcCell<'scope, T> {
     pub fn new(mc: &Mutation<'scope>, t: T) -> Self {
-        let snap = mc.alloc(Snap { age: Age::new(mc), data: UnsafeCell::new(ManuallyDrop::new(t)) });
-        Self { state: IsoCell::new(0), snap: Slot::from(snap) }
+        Self { snap: Slot::from(Self::snap(mc, t, 0)) }
     }
 
     pub fn empty() -> Self {
-        Self { state: IsoCell::new(0), snap: Slot::default() }
+        Self { snap: Slot::default() }
+    }
+
+    fn snap(mc: &Mutation<'scope>, t: T, state: usize) -> ScopeLocal<'scope, Snap<T>> {
+        mc.alloc(Snap { age: Age::new(mc), state: IsoCell::new(state), data: UnsafeCell::new(ManuallyDrop::new(t)) })
+    }
+
+    /// Where the value is, which is that of `init` if there was none, whether or not it is borrowed.
+    pub(crate) fn place_or(&self, mc: &Mutation<'scope>, init: impl FnOnce() -> T) -> *const T {
+        let snap = self.snap.get().unwrap_or_else(|| {
+            let snap = Self::snap(mc, init(), 0);
+            self.snap.set(mc.gc_scope(), Some(snap));
+            snap
+        });
+        snap.get().data.get().cast_const().cast()
+    }
+
+    /// Where the value is, if there is one, whether or not it is borrowed.
+    pub(crate) fn place(&self) -> Option<*const T> {
+        self.snap.get().map(|snap| snap.get().data.get().cast_const().cast())
     }
 
     #[inline]
@@ -390,12 +415,13 @@ impl<'scope, T: Trace + 'scope> GcCell<'scope, T> {
     }
 
     pub fn try_borrow(&self) -> Option<CellRef<'_, T>> {
-        let s = self.state.get();
+        let snap = self.current().get();
+        let s = snap.state.get();
         if s & WRITING != 0 {
             return None;
         }
-        self.state.set(s + 1);
-        Some(CellRef { state: &self.state, data: unsafe { &*self.current().get().data.get() } })
+        snap.state.set(s + 1);
+        Some(CellRef { state: &snap.state, data: unsafe { &*snap.data.get() } })
     }
 
     pub fn borrow(&self) -> CellRef<'_, T> {
@@ -407,22 +433,24 @@ impl<'scope, T: Trace + 'scope> GcCell<'scope, T> {
     }
 
     pub(crate) fn try_borrow_mut_or<'c>(&'c self, mc: &Mutation<'scope>, init: impl FnOnce() -> T) -> Option<CellMut<'c, T>> {
-        if self.state.get() != 0 {
+        let Some(mut snap) = self.snap.get() else {
+            let snap = Self::snap(mc, init(), WRITING);
+            self.snap.set(mc.gc_scope(), Some(snap));
+            let snap = snap.get();
+            return Some(CellMut { state: &snap.state, data: unsafe { &mut *snap.data.get() } });
+        };
+        if snap.state.get() != 0 {
             return None;
         }
-        self.state.set(WRITING);
-        let Some(mut snap) = self.snap.get() else {
-            let snap = mc.alloc(Snap { age: Age::new(mc), data: UnsafeCell::new(ManuallyDrop::new(init())) });
-            self.snap.set(mc.gc_scope(), Some(snap));
-            return Some(CellMut { state: &self.state, data: unsafe { &mut *snap.get().data.get() } });
-        };
+        snap.state.set(WRITING);
         if snap.age.is_old(mc) {
             let data = unsafe { ManuallyDrop::take(&mut *snap.data.get()) };
             snap.age.leave();
-            snap = mc.alloc(Snap { age: Age::new(mc), data: UnsafeCell::new(ManuallyDrop::new(data)) });
+            snap = Self::snap(mc, data, WRITING);
             self.snap.set(mc.gc_scope(), Some(snap));
         }
-        Some(CellMut { state: &self.state, data: unsafe { &mut *snap.get().data.get() } })
+        let snap = snap.get();
+        Some(CellMut { state: &snap.state, data: unsafe { &mut *snap.data.get() } })
     }
 
     pub fn borrow_mut<'c>(&'c self, mc: &Mutation<'scope>) -> CellMut<'c, T> {
@@ -523,6 +551,29 @@ unsafe impl<T: paragc::Shared + Copy + Send> paragc::Shared for IsoCell<T> {
 impl<'scope> ValueCell<'scope> {
     pub fn new(v: Value<'scope>) -> Self {
         Self(WordSlot::new(v.bits()))
+    }
+
+    /// New cells with these values.
+    #[inline]
+    pub(crate) fn full<const N: usize>(values: &[Value<'scope>; N]) -> [Self; N] {
+        #[cfg(feature = "whole")]
+        // SAFETY: a cell is the bits of its value then.
+        unsafe {
+            const { assert!(size_of::<[Self; N]>() == size_of::<[Value<'scope>; N]>()) };
+            core::mem::transmute_copy(values)
+        }
+        #[cfg(not(feature = "whole"))]
+        values.map(Self::new)
+    }
+
+    /// Adds the values of `cells`, which only this thread writes to, to `out`.
+    #[inline]
+    pub(crate) fn read(cells: &[Self], out: &mut alloc::vec::Vec<Value<'scope>>) {
+        #[cfg(feature = "whole")]
+        // SAFETY: as above, and nobody writes to them meanwhile.
+        out.extend_from_slice(unsafe { core::slice::from_raw_parts(cells.as_ptr().cast::<Value<'scope>>(), cells.len()) });
+        #[cfg(not(feature = "whole"))]
+        out.extend(cells.iter().map(Self::get));
     }
 
     #[inline]

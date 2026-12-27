@@ -19,6 +19,9 @@ use crate::graph::{PortIndex, PortKind};
 pub const FRAMES_PER_BLOCK: Tick = Tick(128);
 pub const FRAMES_PER_BLOCK_USIZE: usize = FRAMES_PER_BLOCK.0 as usize;
 
+/// What a silent block, which has no samples, gives as those of a channel.
+static SILENCE: [f32; FRAMES_PER_BLOCK_USIZE] = [0.; FRAMES_PER_BLOCK_USIZE];
+
 /// A tick, i.e. the time taken for a single frame
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
 pub struct Tick(pub u64);
@@ -191,10 +194,10 @@ impl Block {
 
     #[inline]
     pub fn data_chan(&self, chan: u8) -> &[f32] {
-        debug_assert!(
-            !self.is_silence(),
-            "data_chan doesn't work with silent buffers"
-        );
+        // Sanderling: reading a silent block ended the thread, and with it all sound of the page.
+        if self.is_silence() {
+            return &SILENCE;
+        }
         let offset = if self.repeat {
             0
         } else {

@@ -56,3 +56,9 @@ pub fn get(identifier: &LocalFontIdentifier) -> Option<Option<LocalFontData>> {
     fonts.known.insert(identifier.clone(), data.clone());
     Some(data)
 }
+
+/// Whether this process cannot open the file of a font itself, and gets the font from the service.
+#[cfg(target_os = "macos")]
+pub fn is_from_browser(identifier: &LocalFontIdentifier) -> bool {
+    FONTS.get().is_some() && std::fs::File::open(&*identifier.path).is_err()
+}

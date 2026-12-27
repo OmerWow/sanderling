@@ -1,6 +1,7 @@
 use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::sync::Arc;
+use core::cell::Cell;
 use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
@@ -232,6 +233,18 @@ impl TextBuilder {
 
 const VIEW_MIN: usize = 32;
 
+/// How many bytes of a text's buffer come before one of its code units: where the last part of a text that is not all ASCII began. Who reads
+/// a long text cuts parts out of it one after another, and the next one does not count from the text's beginning again.
+///
+/// A buffer only ever grows at its end, and its address belongs to it until the next collection.
+#[derive(Clone, Copy, Default)]
+pub struct Counted {
+    text: usize,
+    generation: u64,
+    units: usize,
+    bytes: usize,
+}
+
 #[repr(C)]
 #[derive(Collect)]
 #[cfg_attr(all(target_os = "linux", feature = "crossheap"), derive(paragc::Shared))]
@@ -243,6 +256,7 @@ pub struct JsStr<'scope> {
     start: u32,
     // Only private heaps reuse the capacity field as the byte offset of a view.
     cap_or_start: u32,
+    /// How many bytes of the buffer are taken. A view says here instead how many code units of the buffer are before it.
     used: AtomicU32,
 }
 
@@ -274,6 +288,7 @@ impl<'scope> JsStr<'scope> {
     pub(crate) const START_OFFSET: usize = core::mem::offset_of!(JsStr<'static>, cap_or_start);
 
     pub(crate) const CAPACITY_OFFSET: usize = core::mem::offset_of!(JsStr<'static>, cap_or_start);
+    pub(crate) const UNITS_BEFORE_OFFSET: usize = core::mem::offset_of!(JsStr<'static>, used);
 
     /// In the field for the capacity: the text has surrogates that are no pairs.
     pub(crate) const LONE: u32 = 1 << 31;
@@ -281,6 +296,13 @@ impl<'scope> JsStr<'scope> {
     fn capacity(&self) -> usize {
         debug_assert!(self.buf.is_none());
         (self.cap_or_start & !Self::LONE) as usize
+    }
+
+    /// Whether text of `bytes` bytes can be added to this one where it is, if that is ASCII or this one is not.
+    pub(crate) fn has_room(&self, bytes: usize) -> bool {
+        let own = self.buf.as_ref().map_or(self, |b| ScopeLocal::get(*b));
+        let end = if self.buf.is_some() { self.view_start() + self.byte_len() } else { self.byte_len() };
+        own.unit_ascii() == self.unit_ascii() && own.used.load(AtomicOrdering::Relaxed) as usize == end && own.capacity() - end >= bytes
     }
 
     /// The code units that there is room for: past its text there is as much for them as for bytes, of which each takes at least one.
@@ -305,6 +327,11 @@ impl<'scope> JsStr<'scope> {
     #[cfg(not(all(target_os = "linux", feature = "crossheap")))]
     fn view_start(&self) -> usize {
         self.cap_or_start as usize
+    }
+
+    /// The code units of the buffer before this text.
+    fn units_before(&self) -> usize {
+        if self.buf.is_some() { self.used.load(AtomicOrdering::Relaxed) as usize } else { 0 }
     }
 
     #[inline]
@@ -347,9 +374,9 @@ impl<'scope> JsStr<'scope> {
         if self.unit_ascii() {
             return None;
         }
-        // A view of such a text begins where it does.
+        // Not all of the buffer's text is ASCII either, so it has the units.
         let own = self.buf.as_ref().map_or(self, |b| ScopeLocal::get(*b));
-        Some(unsafe { core::slice::from_raw_parts(own.tail().add(own.capacity().next_multiple_of(2)).cast::<u16>(), self.utf16_len()) })
+        Some(unsafe { core::slice::from_raw_parts(own.tail().add(own.capacity().next_multiple_of(2)).cast::<u16>().add(self.units_before()), self.utf16_len()) })
     }
 
     pub fn source_text(&self) -> String {
@@ -506,14 +533,60 @@ impl<'scope> JsStr<'scope> {
         })
     }
 
-    pub fn slice_units(mc: &Mutation<'scope>, of: ScopeLocal<'scope, Self>, r: core::ops::Range<usize>) -> ScopeLocal<'scope, Self> {
+    pub fn slice_units(mc: &Mutation<'scope>, of: ScopeLocal<'scope, Self>, r: core::ops::Range<usize>, counted: &Cell<Counted>) -> ScopeLocal<'scope, Self> {
         if r.start == 0 && r.end == of.utf16_len() {
             return of;
         }
         match of.units() {
             Units::Ascii(b) => Self::alloc_known(mc, core::str::from_utf8(&b[r]).unwrap_or_default(), true),
-            Units::Wide(w) => Self::alloc_units(mc, &w[r]),
+            Units::Wide(w) => Self::wide_view(mc, of, w, &r, counted).unwrap_or_else(|| Self::alloc_units(mc, &w[r])),
         }
+    }
+
+    /// To count the bytes before a part takes about as long as to copy one of so many times fewer units.
+    const COUNTED: usize = 16;
+
+    /// The part `r` of `of`, whose units are `w`, as a view: if it is long enough, not too far from both ends and does not begin or end
+    /// within a surrogate pair.
+    fn wide_view(mc: &Mutation<'scope>, of: ScopeLocal<'scope, Self>, w: &[u16], r: &core::ops::Range<usize>, counted: &Cell<Counted>) -> Option<ScopeLocal<'scope, Self>> {
+        let part = &w[r.clone()];
+        if part.len() < VIEW_MIN || of.lone_surrogates() || part[0] & 0xFC00 == 0xDC00 || part[part.len() - 1] & 0xFC00 == 0xD800 {
+            return None;
+        }
+        let (own, start) = Self::backing(of);
+        let known = counted.get();
+        let near = (known.text == own.as_ptr().addr() && known.generation == mc.generation())
+            .then(|| Some((known.units.checked_sub(of.units_before()).filter(|&at| at <= w.len())?, known.bytes.checked_sub(start)?)))
+            .flatten();
+        // Places in `of` whose bytes are known: both ends, and where the last part of the same text began.
+        let ends = [(0, 0), (w.len(), of.byte_len())];
+        let from = Self::nearest(ends, near, r.start);
+        if from.0.abs_diff(r.start) / Self::COUNTED > part.len() {
+            return None;
+        }
+        let from = Self::bytes_before(w, from, r.start);
+        let end = Self::bytes_before(w, Self::nearest(ends, Some((r.start, from)), r.end), r.end);
+        let units_before = of.units_before() + r.start;
+        counted.set(Counted { text: own.as_ptr().addr(), generation: mc.generation(), units: units_before, bytes: start + from });
+        Some(Self::view_of(mc, own, [start + from, units_before], end - from, part.len()))
+    }
+
+    fn nearest(ends: [(usize, usize); 2], near: Option<(usize, usize)>, to: usize) -> (usize, usize) {
+        let [first, last] = ends;
+        [last].into_iter().chain(near).fold(first, |best, place| if place.0.abs_diff(to) < best.0.abs_diff(to) { place } else { best })
+    }
+
+    /// How many bytes the units of `w` before `to` take, counted from a `place` where that is known: its units and bytes.
+    fn bytes_before(w: &[u16], place: (usize, usize), to: usize) -> usize {
+        let (units, bytes) = place;
+        if units <= to { bytes + Self::bytes_of(&w[units..to]) } else { bytes - Self::bytes_of(&w[to..units]) }
+    }
+
+    /// How many bytes `units` take, which have no half of a surrogate pair.
+    fn bytes_of(units: &[u16]) -> usize {
+        // Each half of a pair counts for two of its four bytes.
+        let count = |units: &[u16]| units.iter().fold(0, |n: u16, &u| n + 1 + u16::from(u >= 0x80) + u16::from(u >= 0x800) - u16::from(u & 0xF800 == 0xD800));
+        units.chunks(1 << 14).map(|units| usize::from(count(units))).sum()
     }
 
     pub fn concat(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, b: ScopeLocal<'scope, Self>) -> ScopeLocal<'scope, Self> {
@@ -556,6 +629,13 @@ impl<'scope> JsStr<'scope> {
         }
     }
 
+    /// `a + b` in the room of the buffer that `a` has, if both are ASCII and there is enough.
+    #[inline]
+    pub(crate) fn extended(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, b: ScopeLocal<'scope, Self>) -> Option<ScopeLocal<'scope, Self>> {
+        let fits = a.unit_ascii() && b.unit_ascii() && b.len > 0 && a.byte_len() + b.byte_len() >= EXTEND_MIN;
+        fits.then(|| Self::extend(mc, a, b.as_bytes())).flatten()
+    }
+
     #[inline]
     fn join_ascii(mc: &Mutation<'scope>, a: &[u8], b: &[u8], room: bool) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
         let total = a.len() + b.len();
@@ -590,9 +670,9 @@ impl<'scope> JsStr<'scope> {
     /// As [`Self::extend`], for a text that is not ASCII.
     #[expect(clippy::cast_ptr_alignment, reason = "the units begin at an even offset of an aligned object")]
     fn extend_wide(mc: &Mutation<'scope>, a: ScopeLocal<'scope, Self>, units: Units<'_>, bytes: &[u8]) -> Option<ScopeLocal<'scope, Self>> {
-        // A text that is not ASCII is a view only of a buffer with its beginning
-        let (own, _) = Self::backing(a);
-        let (end, end_units) = (a.byte_len(), a.utf16_len());
+        let (own, start) = Self::backing(a);
+        let before = a.units_before();
+        let (end, end_units) = (start + a.byte_len(), before + a.utf16_len());
         if own.lone_surrogates() || own.capacity().checked_sub(end)? < bytes.len() || own.unit_capacity().checked_sub(end_units)? < units.len() {
             return None;
         }
@@ -606,7 +686,7 @@ impl<'scope> JsStr<'scope> {
                 wide.add(i).write(unit);
             }
         }
-        Some(Self::view_of(mc, own, 0, end + bytes.len(), end_units + units.len()))
+        Some(Self::view_of(mc, own, [start, before], a.byte_len() + bytes.len(), a.utf16_len() + units.len()))
     }
 
     /// Two texts of which one is not ASCII.
@@ -678,6 +758,10 @@ impl<'scope> JsStr<'scope> {
         }
         let (own, start) = Self::backing(a);
         let end = start + a.byte_len();
+        // An ASCII part of another text: that has units to write too.
+        if !own.unit_ascii() {
+            return None;
+        }
         if own.capacity().checked_sub(end)? < bytes.len() {
             return None;
         }
@@ -689,11 +773,11 @@ impl<'scope> JsStr<'scope> {
 
     #[inline]
     fn view(mc: &Mutation<'scope>, own: ScopeLocal<'scope, Self>, start: usize, len: usize) -> ScopeLocal<'scope, Self> {
-        Self::view_of(mc, own, start, len, len)
+        Self::view_of(mc, own, [start, start], len, len)
     }
 
     #[inline]
-    fn view_of(mc: &Mutation<'scope>, own: ScopeLocal<'scope, Self>, start: usize, len: usize, units: usize) -> ScopeLocal<'scope, Self> {
+    fn view_of(mc: &Mutation<'scope>, own: ScopeLocal<'scope, Self>, [start, units_before]: [usize; 2], len: usize, units: usize) -> ScopeLocal<'scope, Self> {
         let n = |x: usize| u32::try_from(x).expect("a string is shorter than 4 GiB");
         let view = Self {
             buf: Some(own),
@@ -705,7 +789,7 @@ impl<'scope> JsStr<'scope> {
             cap_or_start: 0,
             #[cfg(not(all(target_os = "linux", feature = "crossheap")))]
             cap_or_start: n(start),
-            used: AtomicU32::new(0),
+            used: AtomicU32::new(n(units_before)),
         };
         Self::place(mc, view, 0, |_| {})
     }
@@ -745,6 +829,7 @@ impl fmt::Debug for JsStr<'_> {
 }
 
 impl PartialEq for JsStr<'_> {
+    #[inline]
     fn eq(&self, o: &Self) -> bool {
         if self.lone_surrogates() || o.lone_surrogates() {
             return self.lone_surrogates() == o.lone_surrogates() && self.wide() == o.wide();

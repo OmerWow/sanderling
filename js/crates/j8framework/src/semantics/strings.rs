@@ -57,7 +57,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn slice_units(&self, of: JsString<'scope>, r: core::ops::Range<usize>) -> JsString<'scope> {
-        crate::JsStr::slice_units(self.mc, of, r)
+        crate::JsStr::slice_units(self.mc, of, r, self.counted)
     }
 
     pub fn string_units(&self, units: &[u16]) -> JsString<'scope> {
@@ -97,6 +97,25 @@ impl<'scope> Scope<'scope, '_> {
             Ok(s) => Ok(Some(Value::String(s))),
             Err(crate::StringTooLong) => Err(self.string_too_long()),
         }
+    }
+
+    /// `lhs + rhs` if one is a string and the other no object, and the result takes little memory.
+    pub fn add_texts(&self, lhs: Value<'scope>, rhs: Value<'scope>) -> Option<Value<'scope>> {
+        /// Longer ones may have to wait for a collection.
+        const COPIED: usize = 4096;
+        if let (Some(a), Some(b)) = (lhs.as_string(), rhs.as_string())
+            && let Some(longer) = crate::JsStr::extended(self.mc, a, b)
+        {
+            return Some(longer.into());
+        }
+        let long = |v: Value<'scope>| match v.kind() {
+            ValueKind::String(s) => s.byte_len(),
+            _ => 0,
+        };
+        if long(lhs) + long(rhs) > COPIED && !matches!((lhs.kind(), rhs.kind()), (ValueKind::String(a), ValueKind::String(b)) if (b.unit_ascii() || !a.unit_ascii()) && a.has_room(b.byte_len())) {
+            return None;
+        }
+        self.try_concat(lhs, rhs).ok()?
     }
 
     /// The parts of a template as one string. All were asked for their text already if they are objects, but for the last.
@@ -146,8 +165,13 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     /// The string with this text, for a name: if it is short, the same one as the last time.
-    pub(crate) fn name_text(&self, text: &str) -> JsString<'scope> {
+    pub fn name_text(&self, text: &str) -> JsString<'scope> {
         if text.len() <= crate::JsStr::SHORT && text.is_ascii() { self.known_text(text) } else { self.string(text) }
+    }
+
+    /// As [`Self::name_text`] for a string constant of a program, which its function keeps in `kept` from the first use on.
+    pub fn kept_name(&self, kept: &KeptString, text: &str) -> JsString<'scope> {
+        kept.get_or_make(self.mc, || self.name_text(text))
     }
 
     /// The string with this ASCII text, if it is short the same one as the last time.
@@ -262,6 +286,12 @@ impl KeptString {
     fn handle<'scope>(&self) -> Option<Handle<'scope, crate::JsStr<'scope>>> {
         // SAFETY: the id of a handle, which lives for as long as this is traced.
         self.0.get().map(|id| unsafe { Handle::from_id(id.get()) })
+    }
+
+    /// The string, if there is one.
+    #[inline]
+    pub fn get<'scope>(&self) -> Option<JsString<'scope>> {
+        self.handle().map(Handle::get)
     }
 
     #[inline]

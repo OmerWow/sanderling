@@ -4,7 +4,10 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "Starts Sanderling's page processes on Windows with as few rights as they need"
+description = "Starts Sanderling's page processes with as few rights as they need"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-link = "0.2"
@@ -31,4 +34,12 @@ windows-sys = { version = "0.61", features = [
 
 [[test]]
 name = "holds"
+harness = false
+
+[[test]]
+name = "holds_linux"
+harness = false
+
+[[test]]
+name = "holds_macos"
 harness = false

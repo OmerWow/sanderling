@@ -37,7 +37,9 @@ impl<'scope> Scope<'scope, '_> {
             return Ok(v);
         }
         let exotic = self.get_symbol(v, self.context.symbols.to_primitive, v)?;
-        if !exotic.is_nullish() {
+        // That of dates does for a number what is done without one.
+        let of_dates = hint == Hint::Number && exotic.as_object().zip(*self.context.date_primitive.get()).is_some_and(|(f, known)| ScopeLocal::ptr_eq(f, known));
+        if !exotic.is_nullish() && !of_dates {
             let h = self.string(match hint {
                 Hint::Default => "default",
                 Hint::Number => "number",
@@ -53,7 +55,11 @@ impl<'scope> Scope<'scope, '_> {
         for name in order {
             let f = self.get_named(v, name)?;
             if self.is_callable(f) {
-                let r = self.call(f, v, &[])?;
+                let quick = f.as_object().and_then(|f| f.native()).and_then(|native| native.quick);
+                let r = match quick.and_then(|quick| quick(self, v, &[])) {
+                    Some(r) => r,
+                    None => self.call(f, v, &[])?,
+                };
                 if r.as_object().is_none() {
                     return Ok(r);
                 }
@@ -109,6 +115,27 @@ impl<'scope> Scope<'scope, '_> {
 
     pub(crate) const TYPE_NAMES: [&'static str; 8] = ["undefined", "boolean", "number", "string", "symbol", "bigint", "function", "object"];
 
+    /// What `Object.prototype.toString` gives for values that do not say otherwise.
+    pub const OBJECT_TEXTS: [&'static str; 12] = [
+        "[object Array]",
+        "[object Arguments]",
+        "[object Function]",
+        "[object Error]",
+        "[object Boolean]",
+        "[object Number]",
+        "[object String]",
+        "[object RegExp]",
+        "[object Date]",
+        "[object Object]",
+        "[object Undefined]",
+        "[object Null]",
+    ];
+
+    /// The string of [`Scope::OBJECT_TEXTS`] at `at`.
+    pub fn object_text(&self, at: usize) -> crate::JsString<'scope> {
+        self.context.type_names.get(Self::TYPE_NAMES.len() + at).copied().unwrap_or_else(|| self.string(Self::OBJECT_TEXTS[at]))
+    }
+
     /// The string of [`Scope::TYPE_NAMES`] with this text, if it is one of them.
     pub(crate) fn type_name(&self, text: &str) -> Option<crate::JsString<'scope>> {
         let at = Self::TYPE_NAMES.iter().position(|n| *n == text)?;
@@ -116,15 +143,34 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn type_of(&self, v: Value<'scope>) -> &'static str {
+        Self::TYPE_NAMES[Self::type_index(v)]
+    }
+
+    /// What `typeof` gives, if the string for that is there.
+    #[expect(clippy::inline_always, reason = "the interpreter's handler has no call of a function then")]
+    #[inline(always)]
+    pub fn known_type(&self, v: Value<'scope>) -> Option<Value<'scope>> {
+        self.context.type_names.get(Self::type_index(v)).map(|&name| name.into())
+    }
+
+    /// The string that `typeof` gives.
+    pub(crate) fn type_string(&self, v: Value<'scope>) -> crate::JsString<'scope> {
+        let at = Self::type_index(v);
+        self.context.type_names.get(at).copied().unwrap_or_else(|| self.string(Self::TYPE_NAMES[at]))
+    }
+
+    /// Where the name of the value's type is in [`Scope::TYPE_NAMES`].
+    #[inline]
+    fn type_index(v: Value<'scope>) -> usize {
         match v.kind() {
-            ValueKind::Undefined | ValueKind::Uninit => "undefined",
-            ValueKind::Bool(_) => "boolean",
-            ValueKind::Number(_) => "number",
-            ValueKind::String(_) => "string",
-            ValueKind::Symbol(_) => "symbol",
-            ValueKind::BigInt(_) => "bigint",
-            ValueKind::Object(o) if o.is_callable() => "function",
-            ValueKind::Null | ValueKind::Object(_) => "object",
+            ValueKind::Undefined | ValueKind::Uninit => 0,
+            ValueKind::Bool(_) => 1,
+            ValueKind::Number(_) => 2,
+            ValueKind::String(_) => 3,
+            ValueKind::Symbol(_) => 4,
+            ValueKind::BigInt(_) => 5,
+            ValueKind::Object(o) if o.is_callable() => 6,
+            ValueKind::Null | ValueKind::Object(_) => 7,
         }
     }
 

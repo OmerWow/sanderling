@@ -80,14 +80,15 @@ use crate::keys;
 #[cfg(target_os = "macos")]
 use crate::mac;
 use crate::menu::Menu;
+use crate::no_sandbox;
 use crate::notice::Notice;
 use crate::notices::Notices;
 use crate::on_screen;
 use crate::overlay::{Outcome, Overlay, Room};
+use crate::page_note::{self, PageNote};
 use crate::picture;
 use crate::popup::Popup;
 use crate::private::{self, PrivateWindows};
-use crate::private_note::PrivateNote;
 use crate::running;
 use crate::session::Session;
 use crate::settings::Settings;
@@ -308,7 +309,9 @@ struct Browser {
     /// Its number among them.
     id: u64,
     /// What an empty tab says. None if this is not a private window.
-    private_note: Option<PrivateNote>,
+    private_note: Option<PageNote>,
+    /// What the tab in front says if its page did not open because the sandbox does not work.
+    sandbox_note: Option<PageNote>,
     /// What an empty tab shows otherwise. None while no such tab is in front.
     start_page: Option<StartPage>,
     full_screen_note: FullScreenNote,
@@ -603,7 +606,11 @@ impl Browser {
             context,
             window,
             id,
-            private_note: is_private.then(|| PrivateNote::new(context_of_note)),
+            private_note: is_private.then(|| {
+                let lines = page_note::PRIVATE_LINES.map(String::from);
+                PageNote::new(context_of_note, page_note::PRIVATE, lines)
+            }),
+            sandbox_note: None,
             start_page: None,
             full_screen_note: FullScreenNote::new(context_of_full_screen_note),
             shortcuts: extensions.shortcuts(),
@@ -942,6 +949,7 @@ impl Browser {
             self.strip.show();
             self.draw_side();
             self.draw_private_note();
+            self.draw_sandbox_note();
             self.draw_start_page();
         }
         if let Some(overlay) = overlay(&mut self.overlays, &self.tabs) {
@@ -1003,6 +1011,20 @@ impl Browser {
         if let Some(note) = self.private_note.as_mut().filter(|_| is_empty) {
             note.draw(&mut self.fonts, self.theme, room);
         }
+    }
+
+    fn draw_sandbox_note(&mut self) {
+        let Some(reason) = self.tabs.no_sandbox() else {
+            self.sandbox_note = None;
+            return;
+        };
+        let room = self.room();
+        let context = self.context.clone();
+        self.sandbox_note
+            .get_or_insert_with(|| {
+                PageNote::new(context, no_sandbox::HEADING, no_sandbox::lines(&reason))
+            })
+            .draw(&mut self.fonts, self.theme, room);
     }
 
     /// Draws if the system has not asked for it in time. Without that, the window would stand still
@@ -2388,6 +2410,14 @@ impl App {
             event_loop.exit();
             return;
         }
+        if self.options.is_hidden()
+            && let Some(reason) = self.windows.first().and_then(|window| window.tabs.no_sandbox())
+        {
+            self.options.measure = false;
+            self.failure = Some(no_sandbox::lines(&reason).join(" ").into());
+            event_loop.exit();
+            return;
+        }
         for window in self.windows.iter().filter(|window| window.has_drawn) {
             window.tabs.get_ready_to_draw();
         }
@@ -2915,6 +2945,8 @@ fn start_engine(
     );
     ad_blocker.set_waker(waker.clone_box());
     servo::page_filter::set(Some(ad_blocker.clone()));
+    // A site that is opened next need not wait until a process has started.
+    servo::KEEPS_SPARE_PROCESS.store(true, Ordering::Relaxed);
     let servo = ServoBuilder::default()
         .opts(engine_options)
         .preferences(preferences)
@@ -2959,16 +2991,17 @@ fn start_engine(
     }))
 }
 
-/// Whether pages run in processes of their own, away from everything else. They are locked in only
-/// on Windows so far, so elsewhere they stay in the browser. `SANDERLING_PROCESSES` set to 0 or 1
-/// wins over what the user has chosen. The choice also counts for measurements and agents, which
+/// Whether pages run in processes of their own, away from everything else. `SANDERLING_PROCESSES`
+/// set to 0 or 1 wins over what the user has chosen. The choice also counts for measurements and agents, which
 /// leave the user's other settings alone.
+///
+/// If the system does not allow the sandbox, this still says yes, and no page opens: see `no_sandbox`.
 pub fn has_sandbox() -> bool {
     if let Ok(value) = std::env::var("SANDERLING_PROCESSES") {
         return value != "0";
     }
     let chosen = || Settings::load(&data_folder().ok()?)?.sandbox;
-    cfg!(windows) && chosen().unwrap_or(true)
+    cfg!(any(windows, target_os = "linux", target_os = "macos")) && chosen().unwrap_or(true)
 }
 
 fn servo_theme(theme: Theme) -> servo::Theme {

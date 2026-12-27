@@ -1,8 +1,8 @@
 //! Lexical environments.
 
 use super::object::JsObject;
-use crate::{Collect, Mutation, ScopeLocal, ValueCell};
-use crate::{SmallStr, Value};
+use crate::{Collect, Erased, Mutation, ScopeLocal, ValueCell};
+use crate::{SmallStr, Store, Value};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -22,20 +22,26 @@ pub struct Env<'scope> {
 pub struct ShapeId(pub u32);
 
 const INLINE_SLOTS: usize = 4;
+/// The most variables of a context that has them in another object of the heap.
+const KEPT_SLOTS: usize = 64;
 
 #[derive(Debug, Collect)]
 #[collect(no_drop)]
 #[repr(C, u8)]
 enum EnvSlots<'scope> {
     Inline { len: u8, cells: [ValueCell<'scope>; INLINE_SLOTS] },
+    /// The memory of a leaf of a [`Store`], whose cells come after its first word.
+    Kept { cells: ScopeLocal<'scope, Erased>, len: u8 },
+    /// As many as there are, after one that is never used: so machine code finds them where it does in the others.
     Boxed(Box<[ValueCell<'scope>]>),
 }
 
 impl<'scope> EnvSlots<'scope> {
-    fn new(n: usize, mut init: impl FnMut(usize) -> Value<'scope>) -> Self {
+    fn new(mc: &Mutation<'scope>, n: usize, init: Value<'scope>) -> Self {
         match u8::try_from(n) {
-            Ok(len) if n <= INLINE_SLOTS => Self::Inline { len, cells: core::array::from_fn(|i| ValueCell::new(if i < n { init(i) } else { Value::Undefined })) },
-            _ => Self::Boxed((0..n).map(|i| ValueCell::new(init(i))).collect()),
+            Ok(len) if n <= INLINE_SLOTS => Self::Inline { len, cells: core::array::from_fn(|i| ValueCell::new(if i < n { init } else { Value::Undefined })) },
+            Ok(len) if n <= KEPT_SLOTS => Self::Kept { len, cells: Store::leaf(mc, n, &[init; KEPT_SLOTS][..n]).memory() },
+            _ => Self::Boxed((0..=n).map(|_| ValueCell::new(init)).collect()),
         }
     }
 
@@ -43,7 +49,8 @@ impl<'scope> EnvSlots<'scope> {
     fn cells(&self) -> &[ValueCell<'scope>] {
         match self {
             Self::Inline { len, cells } => &cells[..usize::from(*len)],
-            Self::Boxed(b) => b,
+            Self::Kept { len, cells } => Store::leaf_cells(*cells, usize::from(*len)),
+            Self::Boxed(b) => &b[1..],
         }
     }
 }
@@ -91,23 +98,21 @@ impl<'scope> Env<'scope> {
         matches!(self.slots, EnvSlots::Boxed(_))
     }
 
-    pub fn new(slots: Vec<Value<'scope>>, parent: Option<JsEnv<'scope>>) -> Self {
-        let n = slots.len();
-        let mut values = slots.into_iter();
-        Self { slots: EnvSlots::new(n, |_| values.next().unwrap_or_default()), parent, shape: None, extension: None }
-    }
-
-    pub fn context(n: usize, init: Value<'scope>, parent: Option<JsEnv<'scope>>, shape: Option<ShapeId>, extension: Option<JsObject<'scope>>) -> Self {
-        Self { slots: EnvSlots::new(n, |_| init), parent, shape, extension }
+    pub fn context(mc: &Mutation<'scope>, n: usize, init: Value<'scope>, parent: Option<JsEnv<'scope>>, shape: Option<ShapeId>, extension: Option<JsObject<'scope>>) -> Self {
+        Self { slots: EnvSlots::new(mc, n, init), parent, shape, extension }
     }
 
     pub fn len(&self) -> usize {
         self.slots.cells().len()
     }
 
-    /// Whether the variables are in the context's own memory.
-    pub(crate) fn is_inline(&self) -> bool {
-        matches!(self.slots, EnvSlots::Inline { .. })
+    /// The other object of the heap that has the variables, if that is so: none in the inner option if they are in the context's own memory.
+    pub(crate) fn kept(&self) -> Option<Option<ScopeLocal<'scope, Erased>>> {
+        match self.slots {
+            EnvSlots::Inline { .. } => Some(None),
+            EnvSlots::Kept { cells, .. } => Some(Some(cells)),
+            EnvSlots::Boxed(_) => None,
+        }
     }
 
     pub fn is_empty(&self) -> bool {

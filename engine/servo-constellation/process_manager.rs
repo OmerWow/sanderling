@@ -14,7 +14,7 @@ pub enum Process {
     Unsandboxed(Child),
     Sandboxed(u32),
     /// Sanderling: this one ends when it is dropped.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     Confined(sanderling_sandbox::Child),
 }
 
@@ -23,14 +23,18 @@ impl Process {
         match self {
             Self::Unsandboxed(child) => child.id(),
             Self::Sandboxed(pid) => *pid,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             Self::Confined(child) => child.id(),
         }
     }
 
-    fn wait(&mut self) {
+    pub(crate) fn wait(&mut self) {
         match self {
             Self::Unsandboxed(child) => {
+                // Sanderling: it has said that it is done, or has crashed. A page that has taken
+                // over its process could keep it.
+                #[cfg(target_os = "linux")]
+                let _ = child.kill();
                 let _ = child.wait();
             },
             Self::Sandboxed(_pid) => {
@@ -39,7 +43,7 @@ impl Process {
             },
             // It has said that it is done, or has crashed. A page that has taken over its process
             // could keep it, so there is no waiting.
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             Self::Confined(child) => child.end(),
         }
     }

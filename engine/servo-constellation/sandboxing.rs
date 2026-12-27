@@ -2,9 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 use std::ffi::OsStr;
-use std::{env, process};
+use std::env;
+#[cfg(not(target_os = "macos"))]
+use std::process;
 
 #[cfg(any(
     target_os = "macos",
@@ -146,7 +148,7 @@ pub fn content_process_sandbox_profile() {
 
 /// Sanderling: the time zone and the language of the computer, which the JavaScript engine looks for
 /// in the environment first. The sandbox may keep it from asking the system.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn place() -> impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)> {
     let time_zone = env::var_os("TZ").or_else(|| {
         let zone = jiff::tz::TimeZone::try_system().ok()?;
@@ -157,6 +159,14 @@ fn place() -> impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)> {
         .map(|zone| ("TZ".into(), zone))
         .into_iter()
         .chain([("LANG".into(), language.into())])
+}
+
+/// Sanderling: keeps why the sandbox does not work here, for the user.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn note_sandbox(error: Option<&impl ToString>) {
+    if let Ok(mut note) = embedder_traits::NO_SANDBOX.lock() {
+        *note = error.map(ToString::to_string);
+    }
 }
 
 /// Sanderling: the process runs in a sandbox. It can use nothing of the computer but its channels
@@ -180,18 +190,75 @@ pub fn spawn_multiprocess(
         sanderling_sandbox::error_output(),
         sanderling_sandbox::Policy::default(),
         |process| link.serve(process.try_clone()?),
-    )?;
+    );
+    note_sandbox(child.as_ref().err());
+    let child = child?;
     sender.send(content)?;
     Ok(crate::process_manager::Process::Confined(child))
+}
+
+/// Sanderling: the process locks itself in as its first step, see `run_content_process`. It can use
+/// nothing of the computer but its channels to the browser, see `gateway`.
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "macos"))]
+pub fn spawn_multiprocess(
+    content: UnprivilegedContent,
+) -> Result<crate::process_manager::Process, ipc_channel::IpcError> {
+    use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
+
+    // On macOS, shared memory arrives as a copy, and messages are always checked.
+    #[cfg(target_os = "linux")]
+    ipc_channel::ipc::expect_untrusted_messages();
+    let (server, token) = IpcOneShotServer::<Result<IpcSender<UnprivilegedContent>, String>>::new()?;
+    // Programs can have secrets in their environment. A page must not find them there.
+    let environment = ["RUST_BACKTRACE", "RUST_LOG", "LD_LIBRARY_PATH", "LD_PRELOAD"]
+        .into_iter()
+        .filter_map(|name| Some((name.into(), env::var_os(name)?)))
+        .chain(place());
+    let arguments = ["--content-process", &token];
+    let errors = sanderling_sandbox::error_output();
+    #[cfg(target_os = "linux")]
+    let mut process = {
+        let errors = errors.and_then(|errors| errors.try_clone_to_owned().ok());
+        let child = process::Command::new(content_program())
+            .args(arguments)
+            .env_clear()
+            .envs(environment)
+            .stdin(process::Stdio::null())
+            .stdout(process::Stdio::null())
+            .stderr(errors.map_or_else(process::Stdio::null, Into::into))
+            .spawn()?;
+        crate::process_manager::Process::Unsandboxed(child)
+    };
+    #[cfg(target_os = "macos")]
+    let mut process = {
+        let environment: Vec<_> = environment.collect();
+        let child =
+            sanderling_sandbox::spawn(&content_program(), &arguments, &environment, errors)?;
+        crate::process_manager::Process::Confined(child)
+    };
+    let (_receiver, answer) = server
+        .accept()
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    note_sandbox(answer.as_ref().err());
+    match answer {
+        Ok(sender) => sender.send(content)?,
+        Err(reason) => {
+            process.wait();
+            return Err(std::io::Error::other(reason).into());
+        },
+    }
+    Ok(process)
 }
 
 #[cfg(any(
     target_os = "android",
     target_env = "ohos",
-    target_arch = "arm",
-    all(target_arch = "aarch64", not(target_os = "windows")),
-    target_arch = "riscv32",
-    target_arch = "riscv64"
+    all(target_arch = "arm", not(target_os = "linux")),
+    all(target_arch = "aarch64", not(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos"
+    ))),
 ))]
 pub fn spawn_multiprocess(
     content: UnprivilegedContent,
@@ -200,7 +267,7 @@ pub fn spawn_multiprocess(
     // Note that this function can panic, due to process creation,
     // avoiding this panic would require a mechanism for dealing
     // with low-resource scenarios.
-    let (server, token) = IpcOneShotServer::<IpcSender<UnprivilegedContent>>::new()
+    let (server, token) = IpcOneShotServer::<Result<IpcSender<UnprivilegedContent>, String>>::new()
         .expect("Failed to create IPC one-shot server.");
 
     let path_to_self = content_program();
@@ -213,12 +280,15 @@ pub fn spawn_multiprocess(
         .expect("Failed to start unsandboxed child process!");
 
     let (_receiver, sender) = server.accept().expect("Server failed to accept.");
+    let sender = sender.map_err(std::io::Error::other)?;
     sender.send(content)?;
 
     Ok(crate::process_manager::Process::Unsandboxed(child))
 }
 
 #[cfg(all(
+    not(target_os = "linux"),
+    not(target_os = "macos"),
     not(target_os = "windows"),
     not(target_os = "ios"),
     not(target_os = "android"),
@@ -257,7 +327,7 @@ pub fn spawn_multiprocess(
     // Note that this function can panic, due to process creation,
     // avoiding this panic would require a mechanism for dealing
     // with low-resource scenarios.
-    let (server, token) = IpcOneShotServer::<IpcSender<UnprivilegedContent>>::new()
+    let (server, token) = IpcOneShotServer::<Result<IpcSender<UnprivilegedContent>, String>>::new()
         .expect("Failed to create IPC one-shot server.");
 
     // If there is a sandbox, use the `gaol` API to create the child process.
@@ -285,6 +355,7 @@ pub fn spawn_multiprocess(
     };
 
     let (_receiver, sender) = server.accept().expect("Server failed to accept.");
+    let sender = sender.map_err(std::io::Error::other)?;
     sender.send(content)?;
 
     Ok(process)
@@ -301,13 +372,20 @@ pub fn spawn_multiprocess(_content: UnprivilegedContent) -> Result<Process, Erro
 fn content_program() -> std::path::PathBuf {
     env::var_os(CONTENT_PROGRAM)
         .map(Into::into)
-        .unwrap_or_else(|| env::current_exe().expect("Failed to get current executor."))
+        .unwrap_or_else(|| {
+            // An update of the system can have replaced the file. This is still the program that
+            // runs, and speaks the same language as the browser.
+            if cfg!(target_os = "linux") {
+                return "/proc/self/exe".into();
+            }
+            env::current_exe().expect("Failed to get current executor.")
+        })
 }
 
 /// Sanderling: if this is set, tests run pages in processes of their own, with that program.
 pub const CONTENT_PROGRAM: &str = "SANDERLING_CONTENT_PROGRAM";
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 fn setup_common<C: CommandMethods>(command: &mut C, token: String) {
     C::arg(command, "--content-process");
     C::arg(command, token);
@@ -322,7 +400,7 @@ fn setup_common<C: CommandMethods>(command: &mut C, token: String) {
 }
 
 /// A trait to unify commands launched as multiprocess with or without a sandbox.
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 trait CommandMethods {
     /// A command line argument.
     fn arg<T>(&mut self, arg: T)
@@ -336,7 +414,7 @@ trait CommandMethods {
         U: AsRef<OsStr>;
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 impl CommandMethods for process::Command {
     fn arg<T>(&mut self, arg: T)
     where

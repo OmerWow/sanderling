@@ -83,7 +83,7 @@ fn run(page: &str, cache: &Path) {
         .env(CACHE, cache)
         .status()
         .unwrap();
-    assert!(status.success());
+    assert!(status.success(), "{status}");
 }
 
 #[test]

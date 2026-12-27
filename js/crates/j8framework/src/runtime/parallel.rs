@@ -71,8 +71,16 @@ impl Par<'_> {
     pub fn find_str(self, hay: &str, needle: &str) -> Option<usize> {
         // Most searches of a long text are for the end of the line or word at which they start
         const NEAR: usize = 1 << 14;
+        /// Texts that are searched faster than something faster is made ready.
+        const SHORT: usize = 64;
         // Both sides are UTF-8, so a byte match always starts on a char boundary
         let (hay, needle) = (hay.as_bytes(), needle.as_bytes());
+        if hay.len() < SHORT
+            && let Some((first, rest)) = needle.split_first()
+        {
+            let last = hay.len().checked_sub(needle.len())?;
+            return (0..=last).find(|&i| hay[i] == *first && hay[i + 1..].starts_with(rest));
+        }
         if hay.len() < PAR_SCAN_MIN || self.0.threads() == 1 || needle.is_empty() {
             return memchr::memmem::find(hay, needle);
         }

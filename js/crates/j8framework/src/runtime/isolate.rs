@@ -208,6 +208,7 @@ pub struct Isolate<'p> {
     stop: Arc<Termination>,
     exception: Option<ScopeGlobal<'p, ValueBrand>>,
     parked: core::cell::RefCell<Parked<'p>>,
+    counted: core::cell::Cell<crate::values::Counted>,
     async_waits: crate::backing::wait_async::AsyncWaits<'p>,
     heap_limit: Option<HeapLimit<'p>>,
     heap_room: Option<HeapRoomCallback<'p>>,
@@ -247,6 +248,7 @@ impl<'p> Isolate<'p> {
             stop,
             exception: None,
             parked: core::cell::RefCell::default(),
+            counted: core::cell::Cell::default(),
             async_waits: crate::backing::wait_async::AsyncWaits::default(),
             heap_limit: None,
             heap_room: None,
@@ -312,6 +314,8 @@ impl<'p> Isolate<'p> {
         let spawned = self.spawned.as_ref();
         let timers = self.timers.as_ref();
         let parked = &self.parked;
+        // Taken out until the end, where the generation comes back too: neither does if `f` panics.
+        let counted = core::cell::Cell::new(self.counted.take());
         let async_waits = &self.async_waits;
         let heap_limit = self.heap_limit.as_ref();
         #[cfg(all(target_os = "linux", feature = "crossheap"))]
@@ -345,6 +349,7 @@ impl<'p> Isolate<'p> {
                 allow_atomics_wait,
                 joining: crate::Visiting::default(),
                 gc_safe: core::cell::Cell::new(false),
+                counted: unsafe { rebrand_ref(&counted) },
                 handles: Vec::new(),
                 #[cfg(all(target_os = "linux", feature = "crossheap"))]
                 shares: unsafe { &mut *core::ptr::from_mut(shares).cast() },
@@ -356,6 +361,7 @@ impl<'p> Isolate<'p> {
             r
         });
         self.generation = collected;
+        self.counted.set(counted.get());
         self.exception = left.map(|g| unsafe { rebrand(g) });
         self.after_enter();
         r
@@ -391,6 +397,7 @@ impl<'p> Isolate<'p> {
             allow_atomics_wait: this.allow_atomics_wait,
             joining: crate::Visiting::default(),
             gc_safe: core::cell::Cell::new(false),
+            counted: &this.counted,
             handles: Vec::new(),
             #[cfg(all(target_os = "linux", feature = "crossheap"))]
             shares: &mut this.shares,
@@ -402,6 +409,8 @@ impl<'p> Isolate<'p> {
     /// # Safety
     /// `scope` comes from [`Isolate::open`] of this isolate, and nothing it gave out is used again.
     pub unsafe fn close(scope: Scope<'static, 'static>) {
+        // The generation is not taken over from the scope, so that the next one could give the same number to another state of the heap.
+        scope.counted.take();
         let mc: *const Mutation<'static> = scope.mc;
         drop(scope);
         let mc = unsafe { alloc::boxed::Box::from_raw(mc.cast_mut()) };

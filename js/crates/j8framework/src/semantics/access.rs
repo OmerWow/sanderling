@@ -30,7 +30,7 @@ impl<'scope> Scope<'scope, '_> {
         o
     }
 
-    pub(super) fn proto_of(&self, v: Value<'scope>) -> Option<JsObject<'scope>> {
+    pub fn proto_of(&self, v: Value<'scope>) -> Option<JsObject<'scope>> {
         match v.kind() {
             ValueKind::String(_) => Some(self.context.string_proto),
             ValueKind::Number(_) => Some(self.context.number_proto),
@@ -110,6 +110,48 @@ impl<'scope> Scope<'scope, '_> {
                 None => return Ok(Value::Undefined),
             }
         }
+    }
+
+    /// What `o` has for `key`, itself or by its prototypes: none in the inner option if it is not there, none in the outer one if finding out may run
+    /// a script or takes more than ordinary objects.
+    pub fn find_slot(&self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Option<Option<Slot<'scope>>> {
+        let mut cur = o;
+        loop {
+            // Symbols are nothing special for lists and texts.
+            let plain = || matches!(key, Key::Sym(_)) && (cur.is_array() || matches!(cur.borrow().kind, crate::ObjectKind::Primitive(_) | crate::ObjectKind::Arguments(_)));
+            if !cur.has_ordinary_properties() && !plain() {
+                return None;
+            }
+            let has = !matches!(key, Key::Sym(_)) || cur.has_symbols();
+            if has && let Some(p) = cur.own_slot(self.mc, key) {
+                return Some(Some(p.slot));
+            }
+            let Some(next) = cur.proto() else { return Some(None) };
+            cur = next;
+        }
+    }
+
+    /// As [`Self::find_slot`] for a key that is a text or a symbol.
+    pub fn find_keyed(&self, o: JsObject<'scope>, key: Value<'scope>) -> Option<Option<Slot<'scope>>> {
+        match key.kind() {
+            ValueKind::String(key) => self.find_slot(o, Key::Str(&key)),
+            ValueKind::Symbol(_) if Self::private_key(key).is_some() => None,
+            ValueKind::Symbol(key) => self.find_slot(o, Key::Sym(key)),
+            _ => None,
+        }
+    }
+
+    /// `o[key] = v` for an object that is no array, if that runs no script and there is no error: true if it is done.
+    pub fn put_quietly(&mut self, o: JsObject<'scope>, key: Value<'scope>, v: Value<'scope>) -> bool {
+        if !o.is_plain() || o.is_array() || !matches!(self.find_keyed(o, key), Some(None | Some(Slot::Data(_)))) {
+            return false;
+        }
+        match key.kind() {
+            ValueKind::String(key) => self.object_set(o, Key::Str(&key), v, o.into()),
+            ValueKind::Symbol(key) => self.object_set(o, Key::Sym(key), v, o.into()),
+            _ => return false,
+        }
+        .unwrap_or(false)
     }
 
     pub fn get(&mut self, holder: Value<'scope>, key: &str, receiver: Value<'scope>) -> Result<Value<'scope>, Error> {
@@ -434,12 +476,40 @@ impl<'scope> Scope<'scope, '_> {
         {
             return Ok(f64::from(n));
         }
+        if let Some(x) = o.as_object()
+            && let Some(ValueKind::Number(n)) = self.own_value(x, "length").map(|n| n.kind())
+        {
+            return self.to_length(n.into());
+        }
         let len = self.get_named(o, "length")?;
         self.to_length(len)
     }
 
     pub(crate) fn index_key(i: f64) -> String {
         String::from(&*number_text(i))
+    }
+
+    /// What `o` itself has under the name `key`, if it is an ordinary object or `arguments` and that is a value.
+    fn own_value(&self, o: JsObject<'scope>, key: &str) -> Option<Value<'scope>> {
+        if !o.has_ordinary_properties() && !matches!(o.borrow().kind, ObjectKind::Arguments(_)) {
+            return None;
+        }
+        if let Some(slot) = Self::mapped_slot(o, Key::Str(key)) {
+            let ObjectKind::Arguments(Some(map)) = &o.borrow().kind else { return None };
+            return Some(map.env.load(usize::from(slot)));
+        }
+        match o.own_slot(self.mc, Key::Str(key))?.slot {
+            Slot::Data(v) => Some(v),
+            Slot::Accessor { .. } => None,
+        }
+    }
+
+    /// [`Self::own_value`] for an index, of an object that is no array.
+    fn own_item(&self, o: JsObject<'scope>, i: f64) -> Option<Value<'scope>> {
+        if o.is_array() {
+            return None;
+        }
+        self.own_value(o, IndexText::new(index_of_number(i)?).as_str())
     }
 
     /// A native loop over an array-like (indexOf, join, reverse and the like) runs no script, yet may walk up to
@@ -464,6 +534,9 @@ impl<'scope> Scope<'scope, '_> {
             return Ok(v);
         }
         self.awake_for_index()?;
+        if let Some(v) = o.as_object().and_then(|x| self.own_item(x, i)) {
+            return Ok(v);
+        }
         self.get_named(o, &Self::index_key(i))
     }
 
@@ -495,6 +568,10 @@ impl<'scope> Scope<'scope, '_> {
         {
             return Ok(Some(v));
         }
+        self.awake_for_index()?;
+        if let Some(v) = self.own_item(o, i) {
+            return Ok(Some(v));
+        }
         if self.has_index(o, i)? { self.get_index(o.into(), i).map(Some) } else { Ok(None) }
     }
 
@@ -516,7 +593,7 @@ impl<'scope> Scope<'scope, '_> {
             let append = !o.non_extensible() && !o.length_readonly() && (o.sparse_length() <= n || !o.digit_keys());
             if o.is_array() {
                 let (at, items) = (n as usize, o.elements());
-                if at < items.len() {
+                if at < items.len() && !o.is_frozen_list() {
                     items.set(self.mc, at, v);
                     return Ok(());
                 }
@@ -570,7 +647,10 @@ impl<'scope> Scope<'scope, '_> {
         if !from.has_ordinary_properties() || from.has_symbols() || !to.has_ordinary_properties() || to.non_extensible() || ScopeLocal::ptr_eq(to, from) {
             return false;
         }
-        let (Some(shape), Some(above)) = (from.props().assigned_shape(), to.proto()) else { return false };
+        if from.props().is_empty() {
+            return true;
+        }
+        let (Some(shape), Some(above)) = (from.props().assigned_shape(self.mc), to.proto()) else { return false };
         let shape = shape.get().get();
         // Where a setter could be, or something that is read-only
         if above.proto().is_some() || !above.has_ordinary_properties() || (0..shape.len()).any(|i| above.position(shape.key(i)).is_some()) {
@@ -609,7 +689,7 @@ impl<'scope> Scope<'scope, '_> {
         if from.has_ordinary_properties() && !from.has_symbols() && target.is_plain() && !core::ptr::eq(ScopeLocal::get(from), ScopeLocal::get(target)) {
             let props = from.props();
             if exclude.is_empty()
-                && let Some(shape) = props.assigned_shape()
+                && let Some(shape) = props.assigned_shape(self.mc)
                 && self.takes_shape_of(target, from)
             {
                 target.fill(self.mc, shape, (0..props.len()).map(|i| Slot::Data(props.read_data(i).unwrap_or_default())));

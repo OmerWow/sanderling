@@ -348,6 +348,8 @@ fn pages_have_their_own_processes() {
     fs::write(&file, &page).unwrap();
     let port = serve(page);
 
+    // As in the browser.
+    servo::KEEPS_SPARE_PROCESS.store(true, Ordering::Relaxed);
     let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(300, 200)).unwrap());
     context.make_current().unwrap();
     let servo = ServoBuilder::default()
@@ -371,12 +373,25 @@ fn pages_have_their_own_processes() {
         (view, page)
     };
 
+    // A process waits for the first site.
+    #[cfg(target_os = "linux")]
+    let waiting = {
+        wait_until(&servo, "a process that waits", || {
+            page_processes().len() == 1
+        });
+        page_processes()
+    };
+
     // Web pages cannot show files, and find out as usual. Files can.
     let (_first_view, first) = open(Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap());
     wait_until(&servo, "a web page", || *first.title.borrow() == "no file");
     let (second_view, second) = open(Url::parse(&format!("http://localhost:{port}/")).unwrap());
     wait_until(&servo, "another site", || {
         *second.title.borrow() == "no file"
+    });
+    #[cfg(target_os = "linux")]
+    wait_until(&servo, "another one that waits", || {
+        page_processes().len() == 3
     });
     let (_third_view, third) = open(Url::from_file_path(&file).unwrap());
     wait_until(&servo, "a file", || {
@@ -386,13 +401,22 @@ fn pages_have_their_own_processes() {
     // When a process crashes, only its pages are gone.
     #[cfg(target_os = "linux")]
     {
+        // One for each page, and one that waits for the next site.
+        wait_until(&servo, "all processes", || page_processes().len() == 4);
         let processes = page_processes();
-        assert_eq!(processes.len(), 3, "{processes:?}");
-        let killed = std::process::Command::new("kill")
-            .args(["-9", &processes[0]])
-            .status();
-        assert!(killed.unwrap().success());
+        assert_eq!(processes[0], waiting[0], "{processes:?}");
+        let end = |process: &str| {
+            let killed = std::process::Command::new("kill")
+                .args(["-9", process])
+                .status();
+            assert!(killed.unwrap().success());
+        };
+        end(&processes[0]);
         wait_until(&servo, "the news of the crash", || first.has_crashed.get());
+
+        // Nothing depends on the one that waits.
+        end(&processes[2]);
+        wait_until(&servo, "the end of both", || page_processes().len() == 2);
     }
     let answer = Rc::new(RefCell::new(None));
     let result = answer.clone();

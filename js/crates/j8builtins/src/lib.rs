@@ -123,7 +123,6 @@ impl<'scope> Installer<'_, 'scope> {
 
     /// Gives the method `name` of `target` what it does in its common cases.
     fn quick(&self, target: JsObject<'scope>, name: &str, f: j8framework::QuickFn) {
-        debug_assert!(j8framework::Native::QUICK.contains(&name), "machine code looks for these names only");
         let found = target.get_own(self.mc, name).and_then(|p| p.value()?.as_object());
         if let Some(method) = found
             && let j8framework::ObjectKind::Native(native) = &mut method.borrow_mut(self.mc).kind

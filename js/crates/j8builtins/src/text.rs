@@ -59,8 +59,18 @@ impl Texts {
             let u = a.to_uint32(*v)? as u16;
             return Ok(a.unit_string(u).into());
         }
-        let mut units = Vec::with_capacity(args.len());
-        for &v in args {
+        // Most are ASCII from the first to the last.
+        let mut bytes = Vec::with_capacity(args.len());
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "the comparison confirms it is a character")]
+        bytes.extend(args.iter().map_while(|v| v.as_number().map(|x| x as u8).filter(|&b| b < 128 && v.as_number() == Some(b.into()))));
+        if bytes.len() == args.len()
+            && let Ok(text) = core::str::from_utf8(&bytes)
+        {
+            return Ok(a.try_string(text)?.into());
+        }
+        let mut units: Vec<u16> = bytes.iter().map(|&b| b.into()).collect();
+        units.reserve(args.len() - units.len());
+        for &v in &args[bytes.len()..] {
             let n = a.to_number(v)?;
             let u = j8framework::ElementKind::Uint16.encode(&j8framework::Element::Number(n));
             units.push(u16::from_le_bytes([u[0], u[1]]));
@@ -830,6 +840,10 @@ impl<'scope> Installer<'_, 'scope> {
         }
         let np = r.number_proto;
         self.method(np, "toFixed", Texts::to_fixed, 1);
+        self.quick(np, "toFixed", |a, this, args| {
+            let plain = this.as_number().is_some() && matches!(args.at(0).kind(), ValueKind::Number(_) | ValueKind::Undefined);
+            plain.then(|| Texts::to_fixed(a, this, args).ok()).flatten()
+        });
         self.method(np, "toExponential", Texts::to_exponential, 1);
         self.method(np, "toPrecision", Texts::to_precision, 1);
         self.method(np, "toLocaleString", Texts::to_locale_string, 0);
@@ -851,6 +865,7 @@ impl<'scope> Installer<'_, 'scope> {
             for (name, f, n) in math {
                 self.math_method(m, name, f, n);
             }
+            self.quick(m, "random", |a, this, args| Texts::random(a, this, args).ok());
         }
         if let Some(ctor) = self.global_fn("Symbol").as_object() {
             self.method(ctor, "for", Texts::symbol_for, 1);

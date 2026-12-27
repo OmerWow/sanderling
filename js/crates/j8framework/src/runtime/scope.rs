@@ -190,6 +190,7 @@ pub struct Scope<'scope, 'x> {
     pub(crate) allow_atomics_wait: bool,
     pub(crate) joining: Visiting<'scope>,
     pub gc_safe: core::cell::Cell<bool>,
+    pub(crate) counted: &'x core::cell::Cell<crate::values::Counted>,
     pub handles: Vec<Value<'scope>>,
     #[cfg(all(target_os = "linux", feature = "crossheap"))]
     pub shares: &'x mut crate::Shares<'x>,
@@ -199,8 +200,12 @@ pub struct Scope<'scope, 'x> {
 pub struct Visiting<'scope>(Vec<JsObject<'scope>>);
 
 impl<'scope> Visiting<'scope> {
+    pub fn has(&self, o: JsObject<'scope>) -> bool {
+        self.0.iter().any(|&v| ScopeLocal::ptr_eq(v, o))
+    }
+
     pub fn enter(&mut self, o: JsObject<'scope>) -> bool {
-        if self.0.iter().any(|&v| ScopeLocal::ptr_eq(v, o)) {
+        if self.has(o) {
             return false;
         }
         self.0.push(o);

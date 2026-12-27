@@ -2,7 +2,7 @@ use crate::ValueKind;
 use alloc::vec::Vec;
 
 use super::property::validate;
-use crate::{Descriptor, Error, ErrorKind, JsObject, Key, ObjectKind, Property, PropertyKey, Scope, Slot, Value};
+use crate::{Descriptor, Error, ErrorKind, JsObject, Key, ObjectKind, Property, PropertyKey, Scope, ScopeLocal, Slot, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trap {
@@ -41,11 +41,58 @@ impl Trap {
     }
 }
 
-impl<'scope> Scope<'scope, '_> {
-    pub(crate) fn proxy_parts(&self, o: JsObject<'scope>) -> Option<Result<(JsObject<'scope>, JsObject<'scope>), Error>> {
-        if o.is_plain() {
-            return None;
+/// The functions that end what a script does in place of [`Scope::proxy_get`] and [`Scope::proxy_set`]: they are given the target, the key, the value, what the
+/// trap returned if that is something else, and the proxy.
+pub struct ProxyChecks;
+
+impl ProxyChecks {
+    /// After reading, and after writing in strict code and in other.
+    pub fn all() -> [crate::Native; 3] {
+        let native = |f, quick| crate::Native { quick: Some(quick), ..crate::Native::function(f) };
+        [native(Self::got, Self::quickly_got), native(Self::set::<true>, Self::quickly_set), native(Self::set::<false>, Self::quickly_set)]
+    }
+
+    fn quickly_got<'scope>(_: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        let &[target, ref key, v, ..] = args else { return None };
+        Scope::is_free(target.as_object()?, Scope::key_of(key)?).then_some(v)
+    }
+
+    fn got<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let &[target, ref key, v, ..] = args else { unreachable!("nobody else has it") };
+        let (target, key) = target.as_object().zip(Scope::key_of(key)).expect("nobody else has it");
+        a.may_give(target, key, v)
+    }
+
+    fn quickly_set<'scope>(_: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        let &[target, ref key, _, done, ..] = args else { return None };
+        (done == Value::Bool(true) && Scope::is_free(target.as_object()?, Scope::key_of(key)?)).then_some(Value::Undefined)
+    }
+
+    fn set<'scope, const STRICT: bool>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let &[target, ref name, value, done, proxy, ..] = args else { unreachable!("nobody else has it") };
+        let (target, key) = target.as_object().zip(Scope::key_of(name)).expect("nobody else has it");
+        let done = a.to_boolean(done);
+        if a.may_set(target, key, value, done)? || !STRICT {
+            return Ok(Value::Undefined);
         }
+        Err(match key {
+            Key::Str(key) => a.set_failure(proxy, key),
+            Key::Sym(_) => {
+                let key = a.key_text(key);
+                a.read_only(&key)
+            }
+        })
+    }
+}
+
+impl<'scope> Scope<'scope, '_> {
+    #[inline]
+    pub(crate) fn proxy_parts(&self, o: JsObject<'scope>) -> Option<Result<(JsObject<'scope>, JsObject<'scope>), Error>> {
+        if o.is_plain() { None } else { self.parts_if_proxy(o) }
+    }
+
+    #[inline(never)]
+    fn parts_if_proxy(&self, o: JsObject<'scope>) -> Option<Result<(JsObject<'scope>, JsObject<'scope>), Error>> {
         match o.borrow().kind {
             ObjectKind::Proxy(p) => Some(match (p.target, p.handler) {
                 (Some(t), Some(h)) => Ok((t, h)),
@@ -68,9 +115,63 @@ impl<'scope> Scope<'scope, '_> {
 
     pub(crate) fn key_value(&self, key: Key<'_, 'scope>) -> Value<'scope> {
         match key {
-            Key::Str(s) => self.string(s).into(),
+            // The same one each time, by which it is quickly known what it names.
+            Key::Str(s) => self.name_text(s).into(),
             Key::Sym(s) => s.into(),
         }
+    }
+
+    /// The target and the handler of `o`, if it is a proxy that was not revoked.
+    #[inline]
+    pub fn proxy_of(o: JsObject<'scope>) -> Option<(JsObject<'scope>, JsObject<'scope>)> {
+        if o.is_plain() {
+            return None;
+        }
+        match o.borrow().kind {
+            ObjectKind::Proxy(p) => p.target.zip(p.handler),
+            _ => None,
+        }
+    }
+
+    /// What a trap gets for the property that `key` names, if that takes no conversion.
+    #[inline]
+    pub fn trap_key(&self, key: Value<'scope>) -> Option<Value<'scope>> {
+        match key.kind() {
+            ValueKind::String(_) => Some(key),
+            ValueKind::Symbol(_) if Self::private_key(key).is_none() => Some(key),
+            ValueKind::Number(x) => crate::index_of_number(x).map(|i| self.name_text(crate::IndexText::new(i).as_str()).into()),
+            _ => None,
+        }
+    }
+
+    fn key_of<'k>(key: &'k Value<'scope>) -> Option<Key<'k, 'scope>>
+    where
+        'scope: 'k,
+    {
+        match key.kind() {
+            ValueKind::String(s) => Some(Key::Str(ScopeLocal::get(s))),
+            ValueKind::Symbol(s) => Some(Key::Sym(s)),
+            _ => None,
+        }
+    }
+
+    /// Whether what a trap says about the property is all right whatever it is.
+    #[inline]
+    fn is_free(target: JsObject<'scope>, key: Key<'_, 'scope>) -> bool {
+        let named = match key {
+            Key::Str(name) => !target.is_array() || name != "length",
+            Key::Sym(_) => !target.has_symbols(),
+        };
+        named && target.is_open()
+    }
+
+    /// The property of a proxy's target that its trap has to say the truth about, if it is not configurable.
+    #[inline]
+    fn fixed(&mut self, target: JsObject<'scope>, key: Key<'_, 'scope>) -> Result<Option<Property<'scope>>, Error> {
+        if Self::is_free(target, key) {
+            return Ok(None);
+        }
+        Ok(self.get_own_property(target, key)?.filter(|property| !property.configurable))
     }
 
     fn invariant(&self, what: &str) -> Error {
@@ -246,9 +347,12 @@ impl<'scope> Scope<'scope, '_> {
         let Some(trap) = self.trap(handler, Trap::Get)? else { return self.object_get(target, key, receiver) };
         let k = self.key_value(key);
         let v = self.call(trap, handler.into(), &[target.into(), k, receiver])?;
-        if let Some(td) = self.get_own_property(target, key)?
-            && !td.configurable
-        {
+        self.may_give(target, key, v)
+    }
+
+    /// What a trap gave for a property of `target`, unless it may not.
+    fn may_give(&mut self, target: JsObject<'scope>, key: Key<'_, 'scope>, v: Value<'scope>) -> Result<Value<'scope>, Error> {
+        if let Some(td) = self.fixed(target, key)? {
             match td.slot {
                 Slot::Data(x) if !td.writable && !v.same_value(x) => return Err(self.invariant("get must report the value of a non-writable, non-configurable property")),
                 Slot::Accessor { get: None, .. } if v != Value::Undefined => return Err(self.invariant("get must report undefined for a non-configurable accessor without a getter")),
@@ -262,12 +366,16 @@ impl<'scope> Scope<'scope, '_> {
         let Some(trap) = self.trap(handler, Trap::Set)? else { return self.object_set(target, key, value, receiver) };
         let k = self.key_value(key);
         let r = self.call(trap, handler.into(), &[target.into(), k, value, receiver])?;
-        if !self.to_boolean(r) {
+        let done = self.to_boolean(r);
+        self.may_set(target, key, value, done)
+    }
+
+    /// Whether a trap set a property of `target`, which is an error if it could not be.
+    fn may_set(&mut self, target: JsObject<'scope>, key: Key<'_, 'scope>, value: Value<'scope>, done: bool) -> Result<bool, Error> {
+        if !done {
             return Ok(false);
         }
-        if let Some(td) = self.get_own_property(target, key)?
-            && !td.configurable
-        {
+        if let Some(td) = self.fixed(target, key)? {
             match td.slot {
                 Slot::Data(x) if !td.writable && !value.same_value(x) => return Err(self.invariant("cannot change a non-writable, non-configurable property")),
                 Slot::Accessor { set: None, .. } => return Err(self.invariant("cannot set a non-configurable accessor without a setter")),
@@ -300,19 +408,31 @@ impl<'scope> Scope<'scope, '_> {
         if arr.as_object().is_none() {
             return Err(self.throw(ErrorKind::Type, "ownKeys trap result must be an object"));
         }
-        let mut keys: Vec<PropertyKey<'scope>> = Vec::new();
-        for v in self.list_from_array_like(arr)? {
+        /// So many are quickly compared with each other.
+        const FEW: usize = 16;
+        let list = self.list_from_array_like(arr)?;
+        let mut seen = hashbrown::HashSet::new();
+        let many = list.len() > FEW;
+        let mut keys: Vec<PropertyKey<'scope>> = Vec::with_capacity(list.len());
+        for &v in &list {
             let k = match v.kind() {
                 ValueKind::String(s) => PropertyKey::String(s),
                 ValueKind::Symbol(s) => PropertyKey::Symbol(s),
                 _ => return Err(self.throw(ErrorKind::Type, "ownKeys trap result must contain only strings and symbols")),
             };
-            if keys.iter().any(|x| Self::same_key(x, &k)) {
+            let again = match (many, v.kind()) {
+                (true, ValueKind::String(s)) => !seen.insert(ScopeLocal::get(s)),
+                _ => keys.iter().any(|x| Self::same_key(x, &k)),
+            };
+            if again {
                 return Err(self.throw(ErrorKind::Type, "ownKeys trap result contains duplicate entries"));
             }
             keys.push(k);
         }
         let extensible = self.is_extensible(target)?;
+        if extensible && target.is_open() && !target.has_symbols() && (!target.is_array() || keys.iter().any(|k| matches!(k, PropertyKey::String(s) if &***s == "length"))) {
+            return Ok(keys);
+        }
         let target_keys = self.own_property_keys(target)?;
         let (mut configurable, mut fixed) = (Vec::new(), Vec::new());
         for k in target_keys {

@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use j8framework::ValueKind;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use j8framework::{Error, ErrorKind, JsObject, JsString, Key, MAX_STRING_LENGTH, ObjectData, ObjectKind, Property, RegExpData, Scope, Slot, SmallStr, StringTooLong, Termination, Units, Value};
 use j8framework::{LastMatch, ScopeLocal, Static};
@@ -52,21 +52,23 @@ struct Compiled {
     /// The general matcher. For a [`Compiled::plain_syntax`] literal it is made at the first match that needs it, which for most of a page's literals never comes.
     regex: OnceLock<regress::Regex>,
     atom: Option<Box<str>>,
-    /// Made once the expression has seen some text: making it takes far longer than the general matcher takes for the few short texts that most
-    /// expressions of a page ever see.
+    /// What nearly all searches use; none if the pattern is very long.
+    fast: OnceLock<Option<Box<regress::fast::Fast>>>,
+    /// Made once a search takes many steps: this one takes none back, and passes over text in bulk.
     dfa: OnceLock<Option<crate::dfa::Dfa>>,
-    /// About how much text it has seen until then.
-    seen: AtomicU32,
+    /// How many searches took many steps, up to [`Self::OFTEN`].
+    slow: AtomicU8,
     source: Box<str>,
     flags: u16,
     named: bool,
 }
 
 impl Compiled {
-    /// The text to see before `dfa` is made.
-    const MUCH_TEXT: usize = 4 << 10;
-    /// What a match counts for beside its text.
-    const PER_MATCH: usize = 64;
+    /// The steps a search may take before `dfa` is asked.
+    const STEPS: u32 = 8 << 10;
+    /// After so many searches that took more, `dfa` is asked first for texts of [`Self::MUCH_TEXT`].
+    const OFTEN: u8 = 2;
+    const MUCH_TEXT: usize = 1 << 10;
     const SYNTAX: &'static str = "\\^$.|?*+()[]{}/";
     const GLOBAL: u16 = 1;
     const IGNORE_CASE: u16 = 1 << 1;
@@ -81,7 +83,7 @@ impl Compiled {
         let bits = Self::bits(flags);
         let atom = (!source.is_empty() && !Self::on(bits, Self::IGNORE_CASE) && !source.contains(|c| Self::SYNTAX.contains(c))).then(|| source.into());
         let dfa = if atom.is_none() { OnceLock::new() } else { OnceLock::from(None) };
-        Self { regex: regex.map_or_else(OnceLock::new, OnceLock::from), atom, dfa, seen: AtomicU32::new(0), source: source.into(), flags: bits, named: source.contains("(?<") }
+        Self { regex: regex.map_or_else(OnceLock::new, OnceLock::from), atom, dfa, fast: OnceLock::new(), slow: AtomicU8::new(0), source: source.into(), flags: bits, named: source.contains("(?<") }
     }
 
     /// Whether it may have groups that capture: a parenthesis in a class or after a backslash counts too.
@@ -113,21 +115,17 @@ impl Compiled {
             && !b.windows(MOST_DIGITS + 1).any(|w| w.iter().all(u8::is_ascii_digit))
     }
 
-    /// The fast matcher, for a match in `text` bytes, if there is one or it is time to make it.
-    fn dfa(&self, text: usize) -> Option<&crate::dfa::Dfa> {
-        if let Some(made) = self.dfa.get() {
-            return made.as_ref();
-        }
-        let seen = (self.seen.load(Relaxed) as usize).saturating_add(text).saturating_add(Self::PER_MATCH);
-        self.seen.store(u32::try_from(seen).unwrap_or(u32::MAX), Relaxed);
-        if seen < Self::MUCH_TEXT {
-            return None;
-        }
+    fn fast(&self) -> Option<&regress::fast::Fast> {
+        self.fast.get_or_init(|| regress::fast::Fast::new(self.regex()).map(Box::new)).as_deref()
+    }
+
+    /// The matcher for much text, if there is one: it is made here.
+    fn dfa(&self) -> Option<&crate::dfa::Dfa> {
         self.dfa.get_or_init(|| crate::dfa::Dfa::new(&self.source, &Self::text(self.flags))).as_ref()
     }
 
     fn plain(regex: regress::Regex, source: &str, flags: &str) -> Self {
-        Self { regex: OnceLock::from(regex), atom: None, dfa: OnceLock::from(None), seen: AtomicU32::new(0), source: source.into(), flags: Self::bits(flags), named: source.contains("(?<") }
+        Self { regex: OnceLock::from(regex), atom: None, dfa: OnceLock::from(None), fast: OnceLock::new(), slow: AtomicU8::new(0), source: source.into(), flags: Self::bits(flags), named: source.contains("(?<") }
     }
 
     fn bits(flags: &str) -> u16 {
@@ -733,7 +731,7 @@ impl Regexps {
         let units = s.units();
         let mut found = None;
         while from <= units.len() {
-            let Some(m) = Self::find_in(c, &s, units, from, a.stop)?.filter(|m| !c.sticky() || m.range.start == from) else { break };
+            let Some(m) = Self::find_in(c, &s, units, from, c.sticky(), a.stop)? else { break };
             from = if m.range.is_empty() { Self::hop(units, m.range.end, c.unicode()) } else { m.range.end };
             found = Some(m);
             if kept & LastMatch::EVERY == 0 {
@@ -835,45 +833,102 @@ impl Regexps {
         }
     }
 
-    fn find(c: &Compiled, units: &[u16], start: usize, stop: &Termination) -> Result<Option<Found>, Error> {
-        let Some(m) = Self::first_match(c, units, start, stop)? else { return Ok(None) };
-        let named = m.named_groups().map(|(n, r)| (String::from(n), r)).collect();
-        Ok(Some(Found { range: m.range(), groups: m.captures, named }))
+    /// Searches with the program for single units: `take` gets the match and its groups. None if there is no such program, or the search took more
+    /// than `steps`.
+    fn quickly<U: regress::fast::Unit, R>(
+        c: &Compiled, units: &[U], start: usize, here: bool, steps: Option<u32>, stop: &Termination, take: impl FnOnce(core::ops::Range<usize>, &regress::fast::Room) -> R,
+    ) -> Result<Option<Option<R>>, Error> {
+        thread_local!(static ROOM: core::cell::Cell<Option<Box<regress::fast::Room>>> = const { core::cell::Cell::new(None) });
+        let Some(fast) = c.fast() else { return Ok(None) };
+        let mut room = ROOM.take().unwrap_or_default();
+        let found = match fast.find(units, start, here, &mut room, steps, &|| stop.observe()) {
+            Ok(found) => Ok(Some(found.map(|r| take(r, &room)))),
+            Err(regress::fast::Left::Steps) => Ok(None),
+            Err(regress::fast::Left::Halt(halt)) => Err(Self::halted(halt)),
+        };
+        room.shrink();
+        ROOM.set(Some(room));
+        found
     }
 
-    fn find_ascii(c: &Compiled, s: &str, start: usize, stop: &Termination) -> Result<Option<Found>, Error> {
+    fn found(c: &Compiled, range: core::ops::Range<usize>, groups: Vec<Option<core::ops::Range<usize>>>) -> Found {
+        if !c.named {
+            return Found { range, groups, named: Vec::new() };
+        }
+        let m = c.regex().matched(range, groups);
+        let named = m.named_groups().map(|(n, r)| (String::from(n), r)).collect();
+        Found { range: m.range(), groups: m.captures, named }
+    }
+
+    /// The first match in 16-bit units from `start` on, or if `here` the one there.
+    fn find(c: &Compiled, units: &[u16], start: usize, here: bool, stop: &Termination) -> Result<Option<Found>, Error> {
+        if !c.unicode() {
+            Self::awake(stop)?;
+            if let Some(found) = Self::quickly(c, units, start, here, None, stop, |r, room| (r, room.groups().collect()))? {
+                return Ok(found.map(|(range, groups)| Self::found(c, range, groups)));
+            }
+        }
+        let found = Self::first_match(c, units, start, stop)?.filter(|m| !here || m.range.start == start);
+        Ok(found.map(|m| Self::found(c, m.range, m.captures)))
+    }
+
+    /// As [`Self::find`] in ASCII, for whom `take` and `other` tell the rest of a match from.
+    fn seek_ascii<R>(
+        c: &Compiled, s: &str, start: usize, here: bool, stop: &Termination, take: impl Fn(core::ops::Range<usize>, &regress::fast::Room) -> R,
+        other: impl Fn(core::ops::Range<usize>, Vec<Option<core::ops::Range<usize>>>) -> R, dfa: impl Fn(&crate::dfa::Dfa) -> Option<(core::ops::Range<usize>, R)>,
+    ) -> Result<Option<R>, Error> {
+        if c.regex().asks_past_ascii() {
+            Self::awake(stop)?;
+            return Ok(None);
+        }
+        let units = s.as_bytes();
+        let kept = |d| dfa(d).filter(|(r, _)| !here || r.start == start).map(|(_, found)| found);
+        let much = || c.slow.load(Relaxed) >= Compiled::OFTEN && s.len().saturating_sub(start) >= Compiled::MUCH_TEXT;
+        match c.dfa.get() {
+            Some(None) => {}
+            Some(Some(d)) if much() => return Ok(kept(d)),
+            _ => {
+                if let Some(found) = Self::quickly(c, units, start, here, Some(Compiled::STEPS), stop, &take)? {
+                    return Ok(found);
+                }
+                if let Some(d) = c.dfa() {
+                    let times = c.slow.load(Relaxed);
+                    c.slow.store(times.saturating_add(1), Relaxed);
+                    return Ok(kept(d));
+                }
+            }
+        }
+        if let Some(found) = Self::quickly(c, units, start, here, None, stop, &take)? {
+            return Ok(found);
+        }
+        let found = c.regex().first_from(s, start, &|| stop.observe()).map_err(Self::halted)?.filter(|m| !here || m.range.start == start);
+        Ok(found.map(|m| other(m.range, m.captures)))
+    }
+
+    /// Where the text that the whole pattern is, is.
+    fn atom_at(atom: &str, s: &str, start: usize, here: bool) -> Option<core::ops::Range<usize>> {
+        let at = if here { s.get(start..)?.starts_with(atom).then_some(start) } else { Self::seek(s, atom, start) }?;
+        Some(at..at + atom.len())
+    }
+
+    fn find_ascii(c: &Compiled, s: &str, start: usize, here: bool, stop: &Termination) -> Result<Option<Found>, Error> {
         Self::awake(stop)?;
         if let Some(atom) = &c.atom {
-            let rest = &s[start..];
-            let Some(rel) = (if let [b] = atom.as_bytes() { rest.find(char::from(*b)) } else { rest.find(&**atom) }) else { return Ok(None) };
-            let at = start + rel;
-            return Ok(Some(Found { range: at..at + atom.len(), groups: Vec::new(), named: Vec::new() }));
+            return Ok(Self::atom_at(atom, s, start, here).map(|range| Found { range, groups: Vec::new(), named: Vec::new() }));
         }
-        if let Some(d) = c.dfa(s.len().saturating_sub(start)) {
-            return Ok(d.find(s, start).map(|(range, groups)| Found { range, groups, named: Vec::new() }));
-        }
-        let Some(m) = c.regex().first_from(s, start, &|| stop.observe()).map_err(Self::halted)? else { return Ok(None) };
-        let named = m.named_groups().map(|(n, r)| (String::from(n), r)).collect();
-        Ok(Some(Found { range: m.range(), groups: m.captures, named }))
+        let take = |r, room: &regress::fast::Room| Self::found(c, r, room.groups().collect());
+        Self::seek_ascii(c, s, start, here, stop, take, |r, groups| Self::found(c, r, groups), |d| d.find(s, start).map(|(r, groups)| (r.clone(), Self::found(c, r, groups))))
     }
 
-    fn span(c: &Compiled, s: &str, start: usize, stop: &Termination) -> Result<Option<core::ops::Range<usize>>, Error> {
+    fn span(c: &Compiled, s: &str, start: usize, here: bool, stop: &Termination) -> Result<Option<core::ops::Range<usize>>, Error> {
         if start > s.len() {
             return Ok(None);
         }
         Self::awake(stop)?;
         if let Some(atom) = &c.atom {
-            if !atom.is_ascii() {
-                return Ok(None);
-            }
-            let rest = &s[start..];
-            let rel = if let [b] = atom.as_bytes() { rest.find(char::from(*b)) } else { rest.find(atom.as_ref()) };
-            return Ok(rel.map(|rel| start + rel..start + rel + atom.len()));
+            return Ok(Self::atom_at(atom, s, start, here));
         }
-        if let Some(d) = c.dfa(s.len().saturating_sub(start)) {
-            return Ok(d.find_at(s, start));
-        }
-        Ok(c.regex().first_from(s, start, &|| stop.observe()).map_err(Self::halted)?.map(|m| m.range()))
+        Self::seek_ascii(c, s, start, here, stop, |r, _| r, |r, _| r, |d| d.find_at(s, start).map(|r| (r.clone(), r)))
     }
 
     fn text<'scope>(a: &Scope<'scope, '_>, units: &[u16], r: Option<core::ops::Range<usize>>) -> Value<'scope> {
@@ -899,7 +954,7 @@ impl Regexps {
 
     fn exec_from<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, last: f64, s: JsString<'scope>, direct: bool) -> Result<Value<'scope>, Error> {
         let (global, sticky, indices) = Self::with_program(o, |c| (c.global(), c.sticky(), c.indices()));
-        let ascii = s.is_ascii();
+        let ascii = s.unit_ascii();
         let units = if ascii { Cow::Borrowed(&[][..]) } else { s.units().to_wide() };
         let text = |a: &Scope<'scope, '_>, r: Option<core::ops::Range<usize>>| if ascii { r.map_or(Value::Undefined, |r| a.piece(s, &s[r]).into()) } else { Self::text(a, &units, r) };
         #[expect(clippy::cast_precision_loss, reason = "string length is far below 2^53")]
@@ -915,8 +970,8 @@ impl Regexps {
         let start = last as usize;
         let start = if !ascii && Self::with_program(o, Compiled::unicode) { Self::whole(start, |i| units.get(i).copied()) } else { start };
         let stop = a.stop;
-        let found = Self::with_program(o, |c| if ascii { Self::find_ascii(c, &s, start, stop) } else { Self::find(c, &units, start, stop) })?;
-        let Some(m) = found.filter(|m| !sticky || m.range.start == start) else {
+        let found = Self::with_program(o, |c| if ascii { Self::find_ascii(c, &s, start, sticky, stop) } else { Self::find(c, &units, start, sticky, stop) })?;
+        let Some(m) = found else {
             if global || sticky {
                 Self::write_last(a, o, direct, 0)?;
             }
@@ -1110,7 +1165,7 @@ impl Regexps {
             let (unicode, sticky, n) = (c.unicode(), c.sticky(), units.len());
             let mut start = 0usize;
             while start <= n {
-                let Some(range) = Self::locate(c, &s, units, start, stop)?.filter(|r| !sticky || r.start == start) else { break };
+                let Some(range) = Self::locate(c, &s, units, start, sticky, stop)? else { break };
                 let next = if range.is_empty() { Self::hop(units, range.end, unicode) } else { range.end };
                 items.push(a, Self::cut(a, s, units, range.start, range.end), 0).map_err(|Refused| Refused::array(a))?;
                 start = next;
@@ -1131,7 +1186,7 @@ impl Regexps {
 
     fn fast_search<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, s: JsString<'scope>) -> Result<Value<'scope>, Error> {
         let units = s.units();
-        Ok(match Self::with_program(o, |c| Ok::<_, Error>(Self::locate(c, &s, units, 0, a.stop)?.filter(|r| !c.sticky() || r.start == 0).map(|r| r.start)))? {
+        Ok(match Self::with_program(o, |c| Ok::<_, Error>(Self::locate(c, &s, units, 0, c.sticky(), a.stop)?.map(|r| r.start)))? {
             Some(i) => {
                 Self::keep(a, o, s, 0, false);
                 Self::index(i)
@@ -1157,7 +1212,7 @@ impl Regexps {
         let units = s.units();
         let mut items = Charged::new();
         if units.is_empty() {
-            let matched = Self::with_program(o, |c| Ok::<_, Error>(Self::locate(c, &s, units, 0, a.stop)?.is_some_and(|r| r.start == 0)))?;
+            let matched = Self::with_program(o, |c| Ok::<_, Error>(Self::locate(c, &s, units, 0, true, a.stop)?.is_some()))?;
             if !matched {
                 items.push(a, s.into(), 0).map_err(|Refused| Refused::array(a))?;
             }
@@ -1199,7 +1254,7 @@ impl Regexps {
         let mut q = 0usize;
         if Self::grouped(c) {
             while q < n && Self::room(items.len(), lim) {
-                let Some(m) = Self::find_in(c, &s, units, q, a.stop)? else { break };
+                let Some(m) = Self::find_in(c, &s, units, q, false, a.stop)? else { break };
                 if m.range.start < q || m.range.start >= n {
                     break;
                 }
@@ -1233,7 +1288,7 @@ impl Regexps {
             }
         } else {
             while q < n && Self::room(items.len(), lim) {
-                let Some(range) = Self::locate(c, &s, units, q, a.stop)? else { break };
+                let Some(range) = Self::locate(c, &s, units, q, false, a.stop)? else { break };
                 if range.start < q || range.start >= n {
                     break;
                 }
@@ -1298,17 +1353,25 @@ impl Regexps {
         o.set_at(a.mc, 0, Self::index(i));
     }
 
-    fn find_in(c: &Compiled, s: &str, units: Units<'_>, start: usize, stop: &Termination) -> Result<Option<Found>, Error> {
+    fn find_in(c: &Compiled, s: &str, units: Units<'_>, start: usize, here: bool, stop: &Termination) -> Result<Option<Found>, Error> {
         match units {
-            Units::Ascii(_) => Self::find_ascii(c, s, start, stop),
-            Units::Wide(w) => Self::find(c, w, start, stop),
+            Units::Ascii(_) => Self::find_ascii(c, s, start, here, stop),
+            Units::Wide(w) => Self::find(c, w, start, here, stop),
         }
     }
 
-    fn locate(c: &Compiled, s: &str, units: Units<'_>, start: usize, stop: &Termination) -> Result<Option<core::ops::Range<usize>>, Error> {
+    fn locate(c: &Compiled, s: &str, units: Units<'_>, start: usize, here: bool, stop: &Termination) -> Result<Option<core::ops::Range<usize>>, Error> {
         match units {
-            Units::Ascii(_) => Self::span(c, s, start, stop),
-            Units::Wide(w) => Ok(Self::first_match(c, w, start, stop)?.map(|m| m.range())),
+            Units::Ascii(_) => Self::span(c, s, start, here, stop),
+            Units::Wide(w) => {
+                if !c.unicode() {
+                    Self::awake(stop)?;
+                    if let Some(found) = Self::quickly(c, w, start, here, None, stop, |r, _| r)? {
+                        return Ok(found);
+                    }
+                }
+                Ok(Self::first_match(c, w, start, stop)?.map(|m| m.range()).filter(|r| !here || r.start == start))
+            }
         }
     }
 
@@ -1323,7 +1386,7 @@ impl Regexps {
                 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked not to exceed the length")]
                 let start = last as usize;
                 let start = if c.unicode() { Self::whole(start, |i| units.get(i)) } else { start };
-                let found = Self::find_in(c, &s, units, start, a.stop)?.filter(|m| !sticky || m.range.start == start);
+                let found = Self::find_in(c, &s, units, start, sticky, a.stop)?;
                 if found.is_some() {
                     Self::keep(a, o, s, start, false);
                 }
@@ -1341,8 +1404,7 @@ impl Regexps {
 
     fn seek(text: &str, needle: &str, from: usize) -> Option<usize> {
         let rest = text.get(from..)?;
-        let at = if let [b] = needle.as_bytes() { rest.find(char::from(*b)) } else { rest.find(needle) }?;
-        Some(from + at)
+        Some(from + regress::fast::find_text(rest.as_bytes(), needle.as_bytes())?)
     }
 
     /// The ASCII builders below know their output length before they write it, and refuse one past [`MAX_STRING_LENGTH`] without building it.
@@ -1360,9 +1422,12 @@ impl Regexps {
 
     /// A search can fail (the isolate is terminating): the second pass then stops and nothing is built.
     fn paint(a: &Scope<'_, '_>, text: &str, repl: &str, find: &impl Fn(usize) -> Result<Option<core::ops::Range<usize>>, Error>) -> Result<Option<SmallStr>, Error> {
+        /// So many matches are kept for the second pass, which searches for those after them again.
+        const KEPT: usize = 1 << 12;
         let n = text.len();
         let step = |r: &core::ops::Range<usize>| if r.is_empty() { r.end + 1 } else { r.end };
         let (mut at, mut prev, mut len, mut any) = (0, 0, 0, false);
+        let mut kept = Vec::new();
         while at <= n
             && let Some(r) = find(at)?
         {
@@ -1370,6 +1435,9 @@ impl Regexps {
             len += r.start - prev + repl.len();
             prev = r.end;
             at = step(&r);
+            if kept.len() < KEPT {
+                kept.push(r);
+            }
         }
         if !any {
             return Ok(None);
@@ -1377,14 +1445,20 @@ impl Regexps {
         len += n - prev;
         let len = Self::fits(len).map_err(|StringTooLong| a.string_too_long())?;
         SmallStr::try_build(len, |out| {
-            let (mut at, mut prev) = (0, 0);
-            while at <= n
-                && let Some(r) = find(at)?
-            {
+            let mut prev = 0;
+            let mut put = |r: core::ops::Range<usize>| {
                 out.push(&text[prev..r.start]);
                 out.push(repl);
                 prev = r.end;
-                at = step(&r);
+                step(&r)
+            };
+            let all = kept.len() < KEPT;
+            let mut at = kept.into_iter().fold(0, |_, r| put(r));
+            while !all
+                && at <= n
+                && let Some(r) = find(at)?
+            {
+                at = put(r);
             }
             out.push(&text[prev..]);
             Ok(())
@@ -1433,7 +1507,7 @@ impl Regexps {
                     Self::swap(text, atom, repl).map_err(|StringTooLong| a.string_too_long())?
                 } else {
                     let sticky = c.sticky();
-                    Self::paint(a, text, repl, &|at| Ok(Self::span(c, text, at, stop)?.filter(|r| !sticky || r.start == at)))?
+                    Self::paint(a, text, repl, &|at| Self::span(c, text, at, sticky, stop))?
                 };
                 Self::set_last(a, o, 0);
                 if buf.is_some() {
@@ -1447,7 +1521,7 @@ impl Regexps {
             let found = if fits {
                 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked not to exceed the length")]
                 let start = cursor as usize;
-                let found = Self::span(c, text, start, stop)?.filter(|r| !c.sticky() || r.start == start);
+                let found = Self::span(c, text, start, c.sticky(), stop)?;
                 if found.is_some() {
                     Self::keep(a, o, s, start, false);
                 }
@@ -1476,7 +1550,7 @@ impl Regexps {
         if global {
             let mut start = 0;
             while start <= units.len() {
-                let Some(m) = Self::with_program(o, |c| Ok::<_, Error>(Self::find_in(c, &s, units, start, stop)?.filter(|m| !c.sticky() || m.range.start == start)))? else { break };
+                let Some(m) = Self::with_program(o, |c| Self::find_in(c, &s, units, start, c.sticky(), stop))? else { break };
                 let next = match (m.range.is_empty(), units) {
                     (false, _) => m.range.end,
                     (true, Units::Ascii(_)) => m.range.end + 1,
@@ -1597,6 +1671,9 @@ impl Regexps {
     }
 
     fn regexp_exec<'scope>(a: &mut Scope<'scope, '_>, r: Value<'scope>, s: JsString<'scope>) -> Result<Value<'scope>, Error> {
+        if let Some((o, last)) = Self::open(a, r, false) {
+            return Self::exec_from(a, o, Self::length_from_number(last), s, true);
+        }
         let exec = a.get_named(r, "exec")?;
         if a.is_callable(exec) {
             let result = a.call(exec, r, &[s.into()])?;
@@ -1612,7 +1689,31 @@ impl Regexps {
     fn exec<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this)?;
         let s = a.to_string(args.at(0))?;
+        if let Some(last) = Self::plain_last(a, o) {
+            return Self::exec_from(a, o, Self::length_from_number(last), s, true);
+        }
         Self::builtin_exec(a, o, s)
+    }
+
+    /// The `lastIndex` of a pattern that has it where it was made with it: in its first slot, whatever it inherits.
+    fn plain_last<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>) -> Option<f64> {
+        let saved = a.context.regexp_pristine.get().as_ref()?;
+        if o.props().shape() != Some(saved.last_index) {
+            return None;
+        }
+        let Slot::Data(last) = o.props().slot(0) else { return None };
+        last.as_number()
+    }
+
+    /// [`Self::exec`] of a text, which then calls nothing. All that may stop it comes before it writes `lastIndex`.
+    fn exec1<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        let s = args.at(0).as_string()?;
+        let o = this.as_object().filter(|o| o.regexp().is_some())?;
+        let last = Self::plain_last(a, o)?;
+        if Self::with_program(o, Compiled::indices) {
+            return None;
+        }
+        Self::exec_from(a, o, Self::length_from_number(last), s, true).ok()
     }
 
     fn test1<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, arg: Value<'scope>) -> Option<Value<'scope>> {
@@ -1633,7 +1734,7 @@ impl Regexps {
     fn fast_test<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, last: f64, s: JsString<'scope>) -> Result<bool, Error> {
         Self::with_program(o, |c| {
             if !c.global() && !c.sticky() {
-                let found = Self::matches(c, &s, a.stop)?;
+                let found = Self::locate(c, &s, s.units(), 0, false, a.stop)?.is_some();
                 if found {
                     Self::keep(a, o, s, 0, false);
                 }
@@ -1648,7 +1749,7 @@ impl Regexps {
                 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked not to exceed the length")]
                 let start = cursor as usize;
                 let start = if c.unicode() { Self::whole(start, |i| units.get(i)) } else { start };
-                let found = Self::locate(c, &s, units, start, a.stop)?.filter(|r| !c.sticky() || r.start == start);
+                let found = Self::locate(c, &s, units, start, c.sticky(), a.stop)?;
                 if found.is_some() {
                     Self::keep(a, o, s, start, false);
                 }
@@ -1659,24 +1760,6 @@ impl Regexps {
             Self::set_last(a, o, found.as_ref().map_or(0, |r| r.end));
             Ok(found.is_some())
         })
-    }
-
-    fn matches(c: &Compiled, s: &j8framework::JsStr, stop: &Termination) -> Result<bool, Error> {
-        if s.unit_ascii() {
-            Self::awake(stop)?;
-            return Ok(match (&c.atom, c.dfa(s.len())) {
-                (Some(atom), _) => {
-                    if let [b] = atom.as_bytes() {
-                        s.contains(char::from(*b))
-                    } else {
-                        s.contains(atom.as_ref())
-                    }
-                }
-                (None, Some(d)) => d.is_match(s),
-                (None, None) => c.regex().first_from(s, 0, &|| stop.observe()).map_err(Self::halted)?.is_some(),
-            });
-        }
-        Ok(Self::locate(c, s, s.units(), 0, stop)?.is_some())
     }
 
     fn to_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -1851,28 +1934,25 @@ impl Regexps {
     }
 
     fn string_iterator_next<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let state = match this.kind() {
-            ValueKind::Object(o) => match o.borrow().kind {
-                ObjectKind::RegExpStringIterator { matcher, string, global, unicode, done } => Some((o, matcher, string, global, unicode, done)),
-                _ => None,
-            },
-            _ => None,
-        };
-        let Some((o, matcher, s, global, unicode, done)) = state else {
+        let Some(o) = this.as_object().filter(|o| matches!(o.borrow().kind, ObjectKind::RegExpStringIterator { .. })) else {
             return Err(a.throw(ErrorKind::Type, "%RegExpStringIterator%.next called on an incompatible receiver"));
         };
+        let found = Self::string_iterator_step(a, o)?;
+        Ok(a.iter_result(found.unwrap_or_default(), found.is_none()).into())
+    }
+
+    /// The next match of the iterator `o`, if there is one and it is such an iterator.
+    fn string_iterator_step<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>) -> Result<Option<Value<'scope>>, Error> {
+        let ObjectKind::RegExpStringIterator { matcher, string: s, global, unicode, done: false } = o.borrow().kind else { return Ok(None) };
         let finish = |a: &mut Scope<'scope, '_>| {
             if let ObjectKind::RegExpStringIterator { done, .. } = &mut o.borrow_mut(a.mc).kind {
                 *done = true;
             }
         };
-        if done {
-            return Ok(a.iter_result(Value::Undefined, true).into());
-        }
         let m = Self::regexp_exec(a, matcher.into(), s)?;
         if m == Value::Null {
             finish(a);
-            return Ok(a.iter_result(Value::Undefined, true).into());
+            return Ok(None);
         }
         if global {
             let text = a.get_index(m, 0.0)?;
@@ -1883,7 +1963,7 @@ impl Regexps {
         } else {
             finish(a);
         }
-        Ok(a.iter_result(m, false).into())
+        Ok(Some(m))
     }
 
     /// The captures of match `m` of `units`, in `captures`.
@@ -2456,6 +2536,7 @@ impl<'scope> Installer<'_, 'scope> {
             ctor.define(self.mc, name, Property { slot: Slot::Accessor { get: Some(get), set: Some(set) }, enumerable: false, writable: false, configurable: true });
         }
         self.method(proto, "exec", Regexps::exec, 1);
+        self.quick(proto, "exec", Regexps::exec1);
         self.method(proto, "test", Regexps::test, 1);
         self.quick(proto, "test", |a, this, args| Regexps::test1(a, this, *args.first()?));
         self.method(proto, "toString", Regexps::to_string, 0);
@@ -2526,6 +2607,7 @@ impl<'scope> Installer<'_, 'scope> {
         self.direct(Regexps::test, j8framework::FastCall::A1(Regexps::test1), j8framework::FastOut::Bool);
         self.direct(Regexps::replace, j8framework::FastCall::A2(Regexps::replace2), j8framework::FastOut::Value);
         self.method(r.regexp_string_iterator_proto, "next", Regexps::string_iterator_next, 0);
+        self.builtin_next(5, r.regexp_string_iterator_proto, |a, o| Regexps::string_iterator_step(a, o), None);
         let s = r.string_proto;
         self.method(s, "match", Regexps::string_match, 1);
         self.method(s, "matchAll", Regexps::match_all, 1);
@@ -2533,6 +2615,7 @@ impl<'scope> Installer<'_, 'scope> {
         self.method(s, "replace", Regexps::replace, 2);
         self.method(s, "replaceAll", Regexps::replace_all, 2);
         self.method(s, "split", Regexps::split, 2);
+        self.quick(s, "split", Strings::quick_split);
     }
 }
 

@@ -91,6 +91,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
 use std::mem::replace;
 use std::rc::{Rc, Weak};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::{process, thread};
@@ -111,6 +112,7 @@ use embedder_traits::resources::ResourceBytes;
 use embedder_traits::resources::{self, Resource};
 use embedder_traits::user_contents::{UserContentManagerId, UserContents};
 use embedder_traits::{
+    KEEPS_SPARE_PROCESS,
     AnimationState, EmbedderControlId, EmbedderControlResponse, EmbedderProxy, FocusSequenceNumber,
     GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome, JSValue,
     JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, MediaSessionActionType,
@@ -339,6 +341,11 @@ pub struct Constellation<STF, SWF> {
     /// This will be cleaned up periodically. This stores weak references so that [`EventLoop`]s
     /// can be stopped when they are no longer used.
     event_loops: Vec<Weak<EventLoop>>,
+
+    /// Added for Sanderling: a process that waits for the next site, and whether it is for private
+    /// windows. Without it, each new site would wait until a process has started. It has the rights
+    /// of no site until it gets a page.
+    spare_event_loop: Option<(bool, Rc<EventLoop>)>,
 
     /// An IPC channel for script threads to send messages to the constellation.
     /// This is the script threads' view of `script_receiver`.
@@ -733,6 +740,7 @@ where
 
                 let mut constellation: Constellation<STF, SWF> = Constellation {
                     event_loops: Default::default(),
+                    spare_event_loop: None,
                     sw_manager_sender,
                     sw_manager_receiver,
                     service_workers_pending_update: Default::default(),
@@ -850,6 +858,7 @@ where
 
     /// The main event loop for the constellation.
     fn run(&mut self) {
+        self.prepare_spare_event_loop(false);
         while !self.shutting_down || !self.pipelines.is_empty() {
             // Randomly close a pipeline if --random-pipeline-closure-probability is set
             // This is for testing the hardening of the constellation.
@@ -1030,11 +1039,39 @@ where
             return Ok(event_loop);
         }
 
-        let event_loop = EventLoop::spawn(self, is_private, &load_data.url)?;
+        let event_loop = match self.take_spare_event_loop(is_private, &load_data.url) {
+            Some(event_loop) => event_loop,
+            None => EventLoop::spawn(self, is_private, &load_data.url)?,
+        };
         if let Some(registered_domain_name) = registered_domain_name {
             self.set_event_loop(&event_loop, registered_domain_name, &webview_id);
         }
         Ok(event_loop)
+    }
+
+    /// Added for Sanderling: starts a process for the next site, if none is waiting.
+    fn prepare_spare_event_loop(&mut self, is_private: bool) {
+        let has_one = (self.spare_event_loop.as_ref()).is_some_and(|(kind, _)| *kind == is_private);
+        if has_one ||
+            self.shutting_down ||
+            !opts::get().multiprocess ||
+            !KEEPS_SPARE_PROCESS.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        match EventLoop::spawn(self, is_private, &ServoUrl::parse("about:blank").unwrap()) {
+            Ok(event_loop) => self.spare_event_loop = Some((is_private, event_loop)),
+            Err(error) => warn!("Could not start a process for the next site: {error}"),
+        }
+    }
+
+    fn take_spare_event_loop(&mut self, is_private: bool, url: &ServoUrl) -> Option<Rc<EventLoop>> {
+        let is_right = |(kind, event_loop): &mut (bool, Rc<EventLoop>)| {
+            *kind == is_private && event_loop.is_right_kind_for(url)
+        };
+        self.spare_event_loop
+            .take_if(is_right)
+            .map(|(_, event_loop)| event_loop)
     }
 
     /// Helper function for creating a pipeline
@@ -1084,7 +1121,15 @@ where
             is_private,
         ) {
             Ok(event_loop) => event_loop,
-            Err(error) => return self.handle_send_error(new_pipeline_id, error),
+            Err(error) => {
+                error!("Could not start an event loop for {new_pipeline_id:?}: {error}");
+                // Sanderling: there is no pipeline that this could be told about. Without it, the
+                // tab would load forever.
+                let reason = format!("Could not start: {error}");
+                self.constellation_to_embedder_proxy
+                    .send(ConstellationToEmbedderMsg::Panic(webview_id, reason, None));
+                return;
+            },
         };
 
         let user_content_manager_id = self
@@ -1347,6 +1392,8 @@ where
                 if let (Some(owner), Some((canvas_sender, _))) = (event_loop, self.canvas.get()) {
                     let _ = canvas_sender.send(ConstellationCanvasMsg::RemoveCanvasesOf(owner));
                 }
+                self.spare_event_loop
+                    .take_if(|(_, spare)| event_loop == Some(spare.id()));
                 let has_pages = |id| self.pipelines.values().any(|page| page.event_loop.id() == id);
                 if event_loop.is_some_and(has_pages) {
                     let reason = "The process of this page has ended".to_owned();
@@ -1564,11 +1611,8 @@ where
                 }
             },
             EmbedderToConstellationMessage::PreferencesUpdated(updates) => {
-                let event_loops = self
-                    .pipelines
-                    .values()
-                    .map(|pipeline| pipeline.event_loop.clone());
-                for event_loop in event_loops {
+                // Also those without a page yet.
+                for event_loop in self.event_loops() {
                     let _ = event_loop.send(ScriptThreadMessage::PreferencesUpdated(
                         updates
                             .iter()
@@ -2941,6 +2985,7 @@ where
             return;
         }
         self.shutting_down = true;
+        self.spare_event_loop = None;
 
         self.mem_profiler_chan.send(mem::ProfilerMsg::Exit);
 
@@ -4875,6 +4920,11 @@ where
             .get(&BrowsingContextId::from(webview_id))
             .is_some_and(|ctx| ctx.pipeline_id == pipeline_id);
         if pipeline_is_top_level_pipeline {
+            let is_private = self
+                .browsing_contexts
+                .get(&BrowsingContextId::from(webview_id))
+                .is_some_and(|context| context.is_private);
+            self.prepare_spare_event_loop(is_private);
             if !self.webview_is_navigating(webview_id) {
                 self.send_webdriver_load_status(
                     webview_id,

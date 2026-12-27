@@ -41,6 +41,24 @@ const ICON: &str = "<!DOCTYPE html><title>icon</title><body style='margin: 0; ba
       while (performance.now() - start < 1000);
     }))</script>";
 
+/// The same with a lazy image that comes at once.
+const LAZY: &str = "<!DOCTYPE html><title>lazy</title><body style='margin: 0; background: green'>
+    <img src='/now.bmp' loading=lazy width=100 height=100 style='display: block'>Text<script>
+    requestAnimationFrame(() => setTimeout(() => {
+      const start = performance.now();
+      while (performance.now() - start < 1000);
+    }))</script>";
+
+/// The same with text in a font that comes at once.
+const FONT: &str = "<!DOCTYPE html><title>font</title><style>
+    @font-face { font-family: Quick; src: url(/font.ttf) }</style>
+    <body style='margin: 0; background: green; font-family: Quick'>
+    <img src='/now.bmp' loading=lazy width=100 height=100 style='display: block'>Text<script>
+    requestAnimationFrame(() => setTimeout(() => {
+      const start = performance.now();
+      while (performance.now() - start < 1000);
+    }))</script>";
+
 const PLAIN: &str = "<title>plain</title><style>html { background: #00f }</style>";
 
 fn page_with_image(image: &str) -> String {
@@ -96,11 +114,18 @@ fn answer(mut stream: TcpStream, log: &Log) -> std::io::Result<()> {
     let (kind, body) = match path {
         "/links" => ("text/html", LINKS.as_bytes().to_vec()),
         "/icon" => ("text/html", ICON.as_bytes().to_vec()),
+        "/lazy" => ("text/html", LAZY.as_bytes().to_vec()),
+        "/font" => ("text/html", FONT.as_bytes().to_vec()),
+        "/font.ttf" => (
+            "font/ttf",
+            include_bytes!("../engine/webrender/res/Proggy.ttf").to_vec(),
+        ),
+        "/now.bmp" => ("image/bmp", red_pixel()),
         "/plain" => ("text/html", PLAIN.as_bytes().to_vec()),
         "/soon" => ("text/html", page_with_image("soon.bmp").into_bytes()),
         "/late" => ("text/html", page_with_image("late.bmp").into_bytes()),
         "/soon.bmp" => {
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(20));
             ("image/bmp", red_pixel())
         }
         "/late.bmp" => {
@@ -222,7 +247,7 @@ impl Browser {
 /// longer than the browser waits. Then the page may show without it, but not before.
 fn check_came_at_once(pictures: &[Picture], start: Instant) {
     for (image, below, shown) in pictures {
-        let has_waited = *shown - start >= Duration::from_millis(100);
+        let has_waited = *shown - start >= Duration::from_millis(50);
         assert!(
             [(BLUE, BLUE), (RED, GREEN)].contains(&(*image, *below))
                 || (*image, *below) == (GREEN, GREEN) && has_waited,
@@ -298,6 +323,36 @@ fn pages_come_at_once() {
             "{icon:?} {below:?}"
         );
     }
+
+    // So do lazy images that are in view.
+    browser.open_links();
+    pictures.borrow_mut().clear();
+    browser.open("/lazy", "lazy");
+    browser.wait_until("the page with its lazy image", || {
+        matches!(pictures.borrow().last(), Some((RED, GREEN, _)))
+    });
+    for (image, below, _) in pictures.borrow().iter() {
+        assert!(
+            [(BLUE, BLUE), (RED, GREEN)].contains(&(*image, *below)),
+            "{image:?} {below:?}"
+        );
+    }
+
+    // Neither does a font that comes at once leave them behind the script.
+    browser.open_links();
+    pictures.borrow_mut().clear();
+    browser.open("/font", "font");
+    browser.wait_until("the page with its font and image", || {
+        matches!(pictures.borrow().last(), Some((RED, GREEN, _)))
+    });
+    let first = (pictures.borrow().iter())
+        .find(|(_, below, _)| *below == GREEN)
+        .map(|(_, _, shown)| *shown);
+    let without_image = pictures.borrow().last().unwrap().2 - first.unwrap();
+    assert!(
+        without_image < Duration::from_millis(500),
+        "{without_image:?}"
+    );
 
     // An image that takes long does not hold up the rest.
     browser.open_links();

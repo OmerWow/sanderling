@@ -3,8 +3,9 @@ Sanderling VERSION, preview for macOS
 A web browser written mostly in Rust, built on the Servo engine.
 
 THIS IS A PREVIEW. DO NOT USE IT FOR BANKING, PASSWORDS OR ANYTHING PRIVATE.
-Pages do not run in a sandbox, so a malicious page that finds a bug in the
-browser could reach your files. It does not update itself on a Mac yet.
+Pages run in a sandbox, but it is new, and drawing and video still happen outside
+of it. Nobody outside the project has reviewed its security. It does not update
+itself on a Mac yet.
 
 To install it, drag Sanderling to Applications.
 

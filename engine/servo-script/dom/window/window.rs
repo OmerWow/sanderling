@@ -548,6 +548,10 @@ pub(crate) struct Window {
     /// Added for Sanderling: see [`Window::report_visible_area`].
     first_rendering: Cell<Option<Instant>>,
 
+    /// Added for Sanderling: `None` until only fonts or pictures were missing in a report, then
+    /// whether nothing has waited for them yet. See `ScriptThread::wait_for_first_pictures`.
+    wants_first_pictures: Cell<Option<bool>>,
+
     /// Visual viewport interface that is associated to this [`Window`].
     /// <https://drafts.csswg.org/cssom-view/#dom-window-visualviewport>
     visual_viewport: MutNullableDom<VisualViewport>,
@@ -3240,27 +3244,49 @@ impl Window {
         if first_rendering.elapsed() > LIMIT_FOR_VISIBLE_AREA {
             return;
         }
+        let visible_area = self.visible_area(no_gc);
+        if self.wants_first_pictures.get().is_none() &&
+            (visible_area == VisibleArea::WithoutPictures ||
+                (self.font_context().web_fonts_missing_in_layout() != 0 &&
+                    self.is_visible_area_filled()))
+        {
+            self.wants_first_pictures.set(Some(true));
+        }
         self.paint_api().report_visible_area(
             self.webview_id(),
             self.pipeline_id(),
-            self.visible_area(no_gc),
+            visible_area,
         );
     }
 
-    fn visible_area(&self, no_gc: &NoGC) -> VisibleArea {
+    /// Added for Sanderling: whether the page was just drawn for the first time, and only fonts
+    /// or pictures were missing. Says yes only once.
+    pub(crate) fn take_wants_first_pictures(&self) -> bool {
+        let is_wanted = self.wants_first_pictures.get() == Some(true);
+        if is_wanted {
+            self.wants_first_pictures.set(Some(false));
+        }
+        is_wanted
+    }
+
+    /// Added for Sanderling: more of the page may still come into view while it is parsed.
+    fn is_visible_area_filled(&self) -> bool {
+        if self.Document().ReadyState() != DocumentReadyState::Loading {
+            return true;
+        }
+        let area = self.layout.borrow().query_scrolling_area(None);
+        (area.size.height as f32) > self.viewport_details().size.height
+    }
+
+    pub(crate) fn visible_area(&self, no_gc: &NoGC) -> VisibleArea {
         // Text in another font would move everything after it.
-        if self.font_context().web_fonts_still_loading() != 0 {
+        if self.font_context().web_fonts_missing_in_layout() != 0 ||
+            !self.is_visible_area_filled()
+        {
             return VisibleArea::Unfinished;
         }
         let document = self.Document();
         let size = self.viewport_details().size;
-        // More of the page may still come into view while it is parsed.
-        if document.ReadyState() == DocumentReadyState::Loading {
-            let area = self.layout.borrow().query_scrolling_area(None);
-            if (area.size.height as f32) <= size.height {
-                return VisibleArea::Unfinished;
-            }
-        }
         let visible = Rect::from_size(Size2D::new(
             Au::from_f32_px(size.width),
             Au::from_f32_px(size.height),
@@ -4720,6 +4746,7 @@ impl Window {
             script_window_proxies: ScriptThread::window_proxies(),
             has_pending_screenshot_readiness_request: Default::default(),
             first_rendering: Default::default(),
+            wants_first_pictures: Default::default(),
             visual_viewport: Default::default(),
             weak_script_thread,
             has_changed_visual_viewport_dimension: Default::default(),

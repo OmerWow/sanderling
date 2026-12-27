@@ -117,9 +117,9 @@ fn transition_hash(key: &str, attrs: Attrs) -> u64 {
     BuildHasherDefault::<FxHasher>::default().hash_one((key, attrs.0))
 }
 
-/// Finds names among many: where each is in the list that has them.
+/// Finds names among many: where each is in the list that has them, and how many were taken out before those.
 #[derive(Clone, Default)]
-struct Index(hashbrown::HashTable<u32>);
+struct Index(hashbrown::HashTable<u32>, u32);
 
 impl Index {
     fn hash(key: &str) -> u64 {
@@ -128,7 +128,7 @@ impl Index {
 
     /// Of the `len` names that `key` gives.
     fn of<'k>(len: usize, key: impl Fn(usize) -> &'k str) -> Self {
-        let mut index = Self(hashbrown::HashTable::with_capacity(len));
+        let mut index = Self(hashbrown::HashTable::with_capacity(len), 0);
         for i in 0..len {
             index.push(i, &key);
         }
@@ -137,12 +137,32 @@ impl Index {
 
     /// Adds name `i`, which is not there yet.
     fn push<'k>(&mut self, i: usize, key: impl Fn(usize) -> &'k str) {
-        let at = u32::try_from(i).expect("fewer than 2^32 properties");
-        self.0.insert_unique(Self::hash(key(i)), at, |&i| Self::hash(key(i as usize)));
+        let (gone, at) = (self.1, u32::try_from(i).expect("fewer than 2^32 properties"));
+        self.0.insert_unique(Self::hash(key(i)), at.wrapping_add(gone), |&at| Self::hash(key(at.wrapping_sub(gone) as usize)));
+    }
+
+    /// Forgets name `i`, before it is taken out of the list, and says where those after it are then.
+    fn remove<'k>(&mut self, i: usize, key: impl Fn(usize) -> &'k str) {
+        let gone = self.1;
+        let place = |at: u32| at.wrapping_sub(gone) as usize;
+        if let Ok(entry) = self.0.find_entry(Self::hash(key(i)), |&at| place(at) == i) {
+            entry.remove();
+        }
+        // The names on one side of it get other numbers. Programs mostly take out the oldest or the newest, which has none there.
+        let (before, after) = (i, self.0.len().saturating_sub(i));
+        if before <= after {
+            self.1 = gone.wrapping_add(1);
+            if before > 0 {
+                self.0.iter_mut().filter(|at| place(**at) < i).for_each(|at| *at = at.wrapping_add(1));
+            }
+        } else if after > 0 {
+            self.0.iter_mut().filter(|at| place(**at) > i).for_each(|at| *at = at.wrapping_sub(1));
+        }
     }
 
     fn find<'k>(&self, name: &str, key: impl Fn(usize) -> &'k str) -> Option<usize> {
-        self.0.find(Self::hash(name), |&i| key(i as usize) == name).map(|&i| i as usize)
+        let place = |at: u32| at.wrapping_sub(self.1) as usize;
+        self.0.find(Self::hash(name), |&at| key(place(at)) == name).map(|&at| place(at))
     }
 }
 
@@ -166,7 +186,8 @@ pub struct Shape<'scope> {
     len: u32,
     bytes: u32,
     searches: IsoCell<u32>,
-    digit_keys: u32,
+    /// See [`Shape::DIGITS`] and [`Shape::FIXED`].
+    traits: u32,
     /// The [`Shape::id`] of the shape without keys that this comes from, or [`Shape::NOBODY`]; 0 if it comes from none.
     root: usize,
 }
@@ -306,8 +327,8 @@ impl<'scope> Shape<'scope> {
     fn build<'k>(mc: &Mutation<'scope>, root: usize, keys: impl Iterator<Item = (&'k str, Attrs)> + Clone) -> ShapeRef<'scope> {
         let n = |x: usize| u32::try_from(x).expect("a shape is smaller than 4 GiB");
         let (len, bytes) = keys.clone().fold((0, 0), |(l, b), (k, _)| (l + 1, b + k.len()));
-        let digit_keys = keys.clone().any(|(k, _)| k.as_bytes().first().is_some_and(u8::is_ascii_digit));
-        let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: n(len), bytes: n(bytes), searches: IsoCell::new(0), digit_keys: u32::from(digit_keys), root };
+        let traits = keys.clone().fold(0, |all, (key, attrs)| all | Self::traits_of(key, attrs));
+        let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: n(len), bytes: n(bytes), searches: IsoCell::new(0), traits, root };
         let fill = |t: &mut [core::mem::MaybeUninit<u8>]| {
             let (ends, rest) = t.split_at_mut(KEY_END * len);
             let (attrs, text) = rest.split_at_mut(len);
@@ -329,8 +350,8 @@ impl<'scope> Shape<'scope> {
         let end = n(bytes + key.len());
         // With one more, the store may be in more than one piece.
         let marks: &[IsoCell<u16>] = if len < INLINE + Store::WIDE { self.marks() } else { &[] };
-        let digit_keys = self.digit_keys | u32::from(key.as_bytes().first().is_some_and(u8::is_ascii_digit));
-        let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: n(len + 1), bytes: end, searches: IsoCell::new(0), digit_keys, root: self.root() };
+        let traits = self.traits | Self::traits_of(key, attrs);
+        let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: n(len + 1), bytes: end, searches: IsoCell::new(0), traits, root: self.root() };
         // SAFETY: see `table`.
         let ends = unsafe { core::slice::from_raw_parts(self.table(), KEY_END * len) };
         Self::alloc_marked(mc, s, marks, |t| {
@@ -350,7 +371,8 @@ impl<'scope> Shape<'scope> {
     /// A shape with the same keys that no object has yet, and maybe other attributes of one.
     fn alone(&self, mc: &Mutation<'scope>, other: Option<(usize, Attrs)>) -> ShapeRef<'scope> {
         let len = self.len();
-        let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: self.len, bytes: self.bytes, searches: IsoCell::new(self.searches.get()), digit_keys: self.digit_keys, root: 0 };
+        let traits = self.traits | if other.is_some_and(|(_, attrs)| !attrs.configurable()) { Self::FIXED } else { 0 };
+        let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: self.len, bytes: self.bytes, searches: IsoCell::new(self.searches.get()), traits, root: 0 };
         // SAFETY: see `table`.
         let tail = unsafe { core::slice::from_raw_parts(self.table(), (KEY_END + 1) * len + self.bytes as usize) };
         let new = Self::alloc(mc, s, |t| {
@@ -402,7 +424,17 @@ impl<'scope> Shape<'scope> {
     }
 
     pub fn digit_keys(&self) -> bool {
-        self.digit_keys != 0
+        self.traits & Self::DIGITS != 0
+    }
+
+    /// A key begins with a digit.
+    const DIGITS: u32 = 1;
+    /// A property may be one that is not configurable.
+    const FIXED: u32 = 2;
+
+    fn traits_of(key: &str, attrs: Attrs) -> u32 {
+        let digit = key.as_bytes().first().is_some_and(u8::is_ascii_digit);
+        (if digit { Self::DIGITS } else { 0 }) | if attrs.configurable() { 0 } else { Self::FIXED }
     }
 
     pub fn len(&self) -> usize {
@@ -544,6 +576,35 @@ impl<'scope> Shape<'scope> {
     /// No property has these.
     const UNPLAIN: Attrs = Attrs(u8::MAX);
 
+    /// The shape of an object that had this one when it was sealed or frozen, which is the same for all of them.
+    fn closed(&self, mc: &Mutation<'scope>, frozen: bool) -> ShapeRef<'scope> {
+        let kept = if frozen { Attrs::ENUMERABLE } else { Attrs::ENUMERABLE | Attrs::WRITABLE };
+        let keys = self.keys().map(|(key, attrs)| (key, Attrs(attrs.0 & kept)));
+        if self.keys().all(|(_, attrs)| attrs.0 & !kept == 0) {
+            return self.handle(mc);
+        }
+        self.next(mc, "", if frozen { Self::FROZEN } else { Self::SEALED }, || Self::build(mc, self.root, keys))
+    }
+
+    /// The shape of an object that was given properties with the same names by assignments, if it is known what they all start from.
+    fn opened(&self, mc: &Mutation<'scope>) -> Option<ShapeRef<'scope>> {
+        if self.root <= Self::NOBODY {
+            return None;
+        }
+        // SAFETY: this shape keeps that one.
+        let root = unsafe { ShapeKey::from_id(self.root).shape() };
+        // Where the objects start from that lost or changed a property is a shape with all that they had then.
+        if root.len() != 0 {
+            return None;
+        }
+        Some(self.next(mc, "", Self::OPEN, || self.keys().fold(root.handle(mc), |to, (key, _)| to.child(mc, key, Attrs::PLAIN))))
+    }
+
+    /// Nor these.
+    const FROZEN: Attrs = Attrs(u8::MAX - 1);
+    const SEALED: Attrs = Attrs(u8::MAX - 2);
+    const OPEN: Attrs = Attrs(u8::MAX - 3);
+
     fn next(&self, mc: &Mutation<'scope>, key: &str, attrs: Attrs, make: impl FnOnce() -> ShapeRef<'scope>) -> ShapeRef<'scope> {
         let mut ts = self.side_or_new(mc).transitions.borrow_mut();
         let hash = transition_hash(key, attrs);
@@ -591,16 +652,16 @@ impl Dict<'_> {
 #[repr(C)]
 #[cfg_attr(all(target_os = "linux", feature = "crossheap"), derive(paragc::Shared))]
 pub struct Props<'scope> {
-    // The order matters: with what comes before it in an object, all but the dictionary, which few have, is in the first 64 bytes.
+    // The order matters: with what comes before it in an object, all is in the first 64 bytes.
     shape: HandleSlot<'scope, Shape<'scope>>,
     inline: [ValueCell<'scope>; INLINE],
+    /// What has no room inline, or the dictionary: see [`Self::DICT`].
     store: GcSlot<'scope, Erased>,
-    dict: GcSlot<'scope, GcCell<'scope, Dict<'scope>>>,
 }
 
 impl Default for Props<'_> {
     fn default() -> Self {
-        Self { shape: HandleSlot::default(), store: GcSlot::default(), dict: GcSlot::default(), inline: core::array::from_fn(|_| ValueCell::new(Value::Undefined)) }
+        Self { shape: HandleSlot::default(), store: GcSlot::default(), inline: core::array::from_fn(|_| ValueCell::new(Value::Undefined)) }
     }
 }
 
@@ -608,14 +669,12 @@ unsafe impl crate::Trace for Props<'_> {
     fn trace(&self, t: &mut crate::Tracer<'_>) {
         self.shape.trace(t);
         self.store.trace(t);
-        self.dict.trace(t);
         self.inline.iter().for_each(|c| c.trace(t));
     }
 
     fn relocate(&mut self, t: &mut crate::Tracer<'_>) {
         self.shape.relocate(t);
         self.store.relocate(t);
-        self.dict.relocate(t);
         self.inline.iter_mut().for_each(|c| c.relocate(t));
     }
 }
@@ -623,9 +682,10 @@ unsafe impl crate::Trace for Props<'_> {
 impl<'scope> Props<'scope> {
     pub(crate) const SHAPE_OFFSET: usize = core::mem::offset_of!(Props<'static>, shape);
     pub(crate) const STORE_OFFSET: usize = core::mem::offset_of!(Props<'static>, store);
-    pub(crate) const DICT_OFFSET: usize = core::mem::offset_of!(Props<'static>, dict);
     pub(crate) const INLINE_OFFSET: usize = core::mem::offset_of!(Props<'static>, inline);
     pub const INLINE: usize = INLINE;
+    /// Without a shape, what the first inline cell holds if the properties are in a dictionary, which is then in the place of the store. It is nobody's value.
+    pub const DICT: u64 = crate::ValueBits::boxed(crate::ValueTag::LAZY, crate::ValueBits::PAYLOAD);
 
     /// With room for `n` properties, but in one piece: machine code takes the store of an object for that if its shape has no more than fit there.
     pub fn with_capacity(mc: &Mutation<'scope>, n: usize) -> Self {
@@ -634,11 +694,13 @@ impl<'scope> Props<'scope> {
     }
 
     fn dict_cell(&self) -> Option<&'scope GcCell<'scope, Dict<'scope>>> {
-        self.dict.get().map(ScopeLocal::get)
+        // SAFETY: that is what is there, see `with_dict`.
+        let of = |all: ScopeLocal<'scope, Erased>| unsafe { ScopeLocal::<GcCell<'scope, Dict<'scope>>>::from_raw(all.as_ptr().cast()) };
+        if self.is_dict() { self.store.get().map(|all| of(all).get()) } else { None }
     }
 
     fn store(&self) -> Option<Store<'scope>> {
-        self.store.get().map(|g| unsafe { Store::from_gc(g) })
+        if self.is_dict() { None } else { self.store.get().map(|g| unsafe { Store::from_gc(g) }) }
     }
 
     /// Where the store is, without a look at it.
@@ -696,7 +758,7 @@ impl<'scope> Props<'scope> {
 
     #[inline]
     pub fn is_dict(&self) -> bool {
-        self.dict.get().is_some()
+        self.shape.get().is_none() && self.inline[0].get().bits() == Self::DICT
     }
 
     pub fn len(&self) -> usize {
@@ -733,12 +795,26 @@ impl<'scope> Props<'scope> {
 
     #[inline]
     pub fn read_data(&self, i: usize) -> Option<Value<'scope>> {
+        debug_assert!(!self.is_dict(), "a dictionary has its values by name");
         let v = self.cell(i)?.get();
+        v.is_plain_slot().then_some(v)
+    }
+
+    /// As [`Self::read_data`], if that takes no search through a tree.
+    #[expect(clippy::inline_always, reason = "for instructions that call nothing")]
+    #[inline(always)]
+    pub fn read_near(&self, i: usize) -> Option<Value<'scope>> {
+        debug_assert!(!self.is_dict(), "a dictionary has its values by name");
+        let v = match i.checked_sub(INLINE) {
+            None => self.inline[i].get(),
+            Some(k) => self.store()?.leaf_get(k)?,
+        };
         v.is_plain_slot().then_some(v)
     }
 
     #[inline]
     pub fn write_data(&self, mc: &Mutation<'scope>, i: usize, v: Value<'scope>) -> bool {
+        debug_assert!(!self.is_dict(), "a dictionary has its values by name");
         let Some(c) = self.cell(i) else { return false };
         if c.get().as_accessor().is_some() {
             return false;
@@ -747,9 +823,23 @@ impl<'scope> Props<'scope> {
         true
     }
 
+    /// As [`Self::write_data`], if that takes no search through a tree.
+    #[expect(clippy::inline_always, reason = "see `Self::read_near`")]
+    #[inline(always)]
+    pub fn write_near(&self, mc: &Mutation<'scope>, i: usize, v: Value<'scope>) -> bool {
+        debug_assert!(!self.is_dict(), "a dictionary has its values by name");
+        let cell = match i.checked_sub(INLINE) {
+            None => Some(&self.inline[i]),
+            Some(k) => self.store().and_then(|store| store.near_cell(k)),
+        };
+        let Some(cell) = cell.filter(|cell| cell.get().is_plain_slot()) else { return false };
+        cell.set(mc, v);
+        true
+    }
+
     #[inline]
     pub fn word(&self, i: usize) -> Option<Value<'scope>> {
-        if self.dict.get().is_some() {
+        if self.is_dict() {
             return None;
         }
         Some(self.cell(i).map_or(Value::Undefined, ValueCell::get))
@@ -757,7 +847,7 @@ impl<'scope> Props<'scope> {
 
     #[inline]
     pub fn same_words(&self, slots: &[(u16, Value<'scope>)]) -> bool {
-        if self.dict.get().is_some() {
+        if self.is_dict() {
             return false;
         }
         let mut store = None;
@@ -827,11 +917,44 @@ impl<'scope> Props<'scope> {
         }
     }
 
-    /// The shape, if all properties are data that an assignment could have made, and there are no more than other objects keep a shape for.
-    pub(crate) fn assigned_shape(&self) -> Option<ShapeRef<'scope>> {
+    /// The shape that assignments of all these properties make, if they are enumerable data, and no more than other objects keep a shape for.
+    pub(crate) fn assigned_shape(&self, mc: &Mutation<'scope>) -> Option<ShapeRef<'scope>> {
         let shape = self.shape()?;
         let all = shape.get().get();
-        (all.len() <= MAX_FAST && all.attr_bytes().iter().all(|&a| a == Attrs::PLAIN.0) && (0..all.len()).all(|i| self.read_data(i).is_some())).then_some(shape)
+        if all.len() > MAX_FAST || all.attr_bytes().iter().any(|&a| !Attrs(a).enumerable()) || (0..all.len()).any(|i| self.read_data(i).is_none()) {
+            return None;
+        }
+        if all.attr_bytes().iter().all(|&a| a == Attrs::PLAIN.0) {
+            return Some(shape);
+        }
+        // Whoever gets it has as many values as there are properties here: with more names, machine code would read past them.
+        all.opened(mc).filter(|to| to.get().get().len() == all.len())
+    }
+
+    /// Seals or freezes all properties, unless this is a dictionary.
+    pub(crate) fn close(&self, mc: &Mutation<'scope>, frozen: bool) -> bool {
+        if let Some(shape) = self.shape_ref() {
+            self.shape.set(Some(shape.closed(mc, frozen)));
+        }
+        !self.is_dict()
+    }
+
+    /// Whether all properties are known to be configurable without a look at each of them.
+    #[inline]
+    pub(crate) fn is_open(&self) -> bool {
+        match self.shape_ref() {
+            Some(shape) => shape.traits & Shape::FIXED == 0,
+            None => !self.is_dict(),
+        }
+    }
+
+    /// Whether all properties are sealed, or frozen.
+    pub(crate) fn is_closed(&self, frozen: bool) -> bool {
+        let closed = |attrs: Attrs| !attrs.configurable() && !(frozen && attrs.writable());
+        match self.dict_cell() {
+            Some(d) => d.borrow().keys.iter().all(|&(_, attrs)| closed(attrs)),
+            None => self.shape_ref().is_none_or(|s| s.attr_bytes().iter().all(|&a| closed(Attrs(a)))),
+        }
     }
 
     /// Whether any property is enumerable.
@@ -859,15 +982,17 @@ impl<'scope> Props<'scope> {
     }
 
     fn with_dict(&self, mc: &Mutation<'scope>, f: impl FnOnce(&mut Dict<'scope>)) {
-        if self.dict.get().is_none() {
+        if !self.is_dict() {
             let d = mc.alloc(GcCell::new(mc, self.to_dict()));
-            self.dict.set(mc.gc_scope(), Some(d));
             self.shape.set(None);
             // Once in dictionary mode, only the dictionary should root property values.
-            self.store.set(mc.gc_scope(), None);
+            // SAFETY: it is an object of the heap, whatever kind of one.
+            self.store.set(mc.gc_scope(), Some(unsafe { ScopeLocal::from_raw(d.as_ptr().cast()) }));
             for cell in &self.inline {
                 cell.set(mc, Value::Undefined);
             }
+            // SAFETY: nothing but bits.
+            self.inline[0].set(mc, unsafe { Value::from_bits(Self::DICT) });
         }
         f(&mut self.dict_cell().expect("just converted").borrow_mut(mc));
     }
@@ -941,8 +1066,10 @@ impl<'scope> Props<'scope> {
 
     pub fn fill(&self, mc: &Mutation<'scope>, to: ShapeRef<'scope>, slots: impl IntoIterator<Item = Slot<'scope>>) {
         debug_assert!(self.shape_ref().is_none() && !self.is_dict());
+        let mut filled = 0;
         for (i, slot) in slots.into_iter().enumerate().take(to.len()) {
             let v = slot.encode(mc);
+            filled += 1;
             match i.checked_sub(INLINE) {
                 None => self.inline[i].set(mc, v),
                 Some(k) => {
@@ -954,6 +1081,7 @@ impl<'scope> Props<'scope> {
                 }
             }
         }
+        debug_assert_eq!(filled, to.len(), "each name of a shape needs its value");
         self.shape.set(Some(to));
     }
 
@@ -1000,7 +1128,6 @@ impl<'scope> Props<'scope> {
     pub(crate) fn settle(&self, mc: &Mutation<'scope>, root: usize) {
         if self.is_dict() && self.len() <= MAX_WIDE {
             let all = self.all();
-            self.dict.set(mc.gc_scope(), None);
             self.reshape(mc, root, all.into_iter());
         }
     }
@@ -1033,9 +1160,11 @@ impl<'scope> Props<'scope> {
             return self.reshape(mc, 0, all.into_iter());
         }
         self.with_dict(mc, |d| {
+            if let Some(index) = &mut d.index {
+                index.remove(i, |i| &d.keys[i].0);
+            }
             d.keys.remove(i);
             d.slots.remove(i);
-            d.reindex();
         });
     }
 

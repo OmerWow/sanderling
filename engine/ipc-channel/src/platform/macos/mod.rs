@@ -80,6 +80,7 @@ const MACH_MSG_VM_SPACE: kern_return_t = 0x00001000;
 const MACH_NOTIFY_FIRST: i32 = 64;
 const MACH_NOTIFY_NO_SENDERS: i32 = MACH_NOTIFY_FIRST + 6;
 const MACH_PORT_LIMITS_INFO: i32 = 1;
+const MACH_PORT_RECEIVE_STATUS: i32 = 2;
 const MACH_PORT_NULL: mach_port_t = 0;
 const MACH_PORT_QLIMIT_LARGE: mach_port_msgcount_t = 1024;
 const MACH_PORT_QLIMIT_MAX: mach_port_msgcount_t = MACH_PORT_QLIMIT_LARGE;
@@ -97,6 +98,8 @@ const MACH_RCV_INVALID_TYPE: kern_return_t = 0x1000400d;
 const MACH_RCV_IN_PROGRESS: kern_return_t = 0x10004001;
 const MACH_RCV_IN_PROGRESS_TIMED: kern_return_t = 0x10004011;
 const MACH_RCV_IN_SET: kern_return_t = 0x1000400a;
+/// Sanderling: `MACH_MSG_MASK`, what the kernel adds to an error in a message's body or header.
+const MACH_MSG_DETAILS: kern_return_t = 0x00003e00;
 const MACH_RCV_LARGE: i32 = 4;
 const MACH_RCV_MSG: i32 = 2;
 const MACH_RCV_PORT_CHANGED: kern_return_t = 0x10004006;
@@ -591,30 +594,61 @@ impl OsIpcChannel {
     }
 }
 
+/// Sanderling: a port that came with a message, and what the kernel says that it is. The message
+/// itself could say something else. Then the browser could take one of its own ports for a new one,
+/// and give it up twice.
 #[derive(Debug)]
 pub struct OsOpaqueIpcChannel {
     port: mach_port_t,
+    disposition: u32,
 }
 
 impl Drop for OsOpaqueIpcChannel {
     fn drop(&mut self) {
+        if !is_port(self.port) {
+            return;
+        }
         // Make sure we don't leak!
-        debug_assert!(self.port == MACH_PORT_NULL);
+        if self.disposition == MACH_MSG_TYPE_MOVE_RECEIVE {
+            let _ = mach_port_mod_release(self.port, MACH_PORT_RIGHT_RECEIVE);
+        } else {
+            // SAFETY: this right came with the message, and nothing else uses it.
+            unsafe { mach_port_deallocate(mach_task_self(), self.port) };
+        }
     }
 }
 
-impl OsOpaqueIpcChannel {
-    fn from_name(name: mach_port_t) -> OsOpaqueIpcChannel {
-        OsOpaqueIpcChannel { port: name }
-    }
+/// Whether this is one at all: neither nothing nor `MACH_PORT_DEAD`.
+fn is_port(port: mach_port_t) -> bool {
+    port != MACH_PORT_NULL && port != mach_port_t::MAX
+}
 
-    pub fn to_sender(&mut self) -> OsIpcSender {
-        OsIpcSender {
-            port: mem::replace(&mut self.port, MACH_PORT_NULL),
+impl OsOpaqueIpcChannel {
+    fn from_name(name: mach_port_t, disposition: u32) -> OsOpaqueIpcChannel {
+        OsOpaqueIpcChannel {
+            port: name,
+            disposition,
         }
     }
 
+    /// What it is not leads nowhere: sending there fails.
+    pub fn to_sender(&mut self) -> OsIpcSender {
+        let is_sender = is_port(self.port) && self.disposition == MACH_MSG_TYPE_PORT_SEND;
+        OsIpcSender {
+            port: if is_sender {
+                mem::replace(&mut self.port, MACH_PORT_NULL)
+            } else {
+                MACH_PORT_NULL
+            },
+        }
+    }
+
+    /// What it is not is a channel without a sender.
     pub fn to_receiver(&mut self) -> OsIpcReceiver {
+        if !is_port(self.port) || self.disposition != MACH_MSG_TYPE_MOVE_RECEIVE {
+            let (_, receiver) = channel().expect("Could not make a channel");
+            return receiver;
+        }
         OsIpcReceiver::from_name(mem::replace(&mut self.port, MACH_PORT_NULL))
     }
 }
@@ -641,7 +675,7 @@ impl OsIpcReceiverSet {
     }
 
     pub fn select(&mut self) -> Result<Vec<OsIpcSelectionResult>, MachError> {
-        self.selection_results(select(self.port, BlockingMode::Blocking))
+        self.selection_results(select_from_many(self.port, BlockingMode::Blocking))
             .map_err(|e| {
                 if let OsTrySelectError::IoError(e) = e {
                     e
@@ -652,14 +686,14 @@ impl OsIpcReceiverSet {
     }
 
     pub fn try_select(&mut self) -> Result<Vec<OsIpcSelectionResult>, OsTrySelectError> {
-        self.selection_results(select(self.port, BlockingMode::Nonblocking))
+        self.selection_results(select_from_many(self.port, BlockingMode::Nonblocking))
     }
 
     pub fn try_select_timeout(
         &mut self,
         duration: Duration,
     ) -> Result<Vec<OsIpcSelectionResult>, OsTrySelectError> {
-        self.selection_results(select(self.port, BlockingMode::Timeout(duration)))
+        self.selection_results(select_from_many(self.port, BlockingMode::Timeout(duration)))
     }
 
     fn selection_results(
@@ -709,6 +743,47 @@ enum BlockingMode {
     Blocking,
     Nonblocking,
     Timeout(Duration),
+}
+
+/// Sanderling: goes on after a message that makes no sense. The others in the set can come from
+/// other processes, which must not wait because of it.
+fn select_from_many(
+    port: mach_port_t,
+    blocking_mode: BlockingMode,
+) -> Result<OsIpcSelectionResult, MachError> {
+    loop {
+        match select(port, blocking_mode) {
+            Err(MachError::RcvMalformedMessage) => (),
+            result => return result,
+        }
+    }
+}
+
+/// Sanderling: whether nobody can send to this port any more. A message can say so, but only the
+/// kernel knows.
+fn has_no_senders(port: mach_port_t) -> bool {
+    // SAFETY: the struct is made of integers, and its size in integers is passed with it.
+    unsafe {
+        let mut status: mach_sys::mach_port_status = mem::zeroed();
+        let mut count = (mem::size_of_val(&status) / mem::size_of::<u32>()) as u32;
+        let result = mach_sys::mach_port_get_attributes(
+            mach_task_self(),
+            port,
+            MACH_PORT_RECEIVE_STATUS,
+            &mut status as *mut _ as *mut i32,
+            &mut count,
+        );
+        result == KERN_SUCCESS && status.mps_srights == 0
+    }
+}
+
+/// Sanderling: the error for a message that could not be received whole, such as when it has more
+/// memory than there is room for. It is gone, and the port still works.
+fn receive_error(code: mach_msg_return_t) -> MachError {
+    match code & !MACH_MSG_DETAILS {
+        MACH_RCV_BODY_ERROR | MACH_RCV_HEADER_ERROR => MachError::RcvMalformedMessage,
+        _ => MachError::from(code),
+    }
 }
 
 fn select(
@@ -773,17 +848,20 @@ fn select(
                         },
                         os_result => {
                             libc::free(allocated_buffer.unwrap() as *mut _);
-                            return Err(MachError::from(os_result));
+                            return Err(receive_error(os_result));
                         },
                     }
                 }
             },
             MACH_MSG_SUCCESS => {},
-            os_result => return Err(MachError::from(os_result)),
+            os_result => return Err(receive_error(os_result)),
         }
 
         let local_port = (*message).header.msgh_local_port;
-        if (*message).header.msgh_id == MACH_NOTIFY_NO_SENDERS {
+        if (*message).header.msgh_id == MACH_NOTIFY_NO_SENDERS && has_no_senders(local_port) {
+            if let Some(allocated_buffer) = allocated_buffer {
+                libc::free(allocated_buffer)
+            }
             return Ok(OsIpcSelectionResult::ChannelClosed(local_port as u64));
         }
 
@@ -791,7 +869,11 @@ fn select(
         // the `buffer_len`-byte buffer; `min` is defensive.
         let message_size = ((*message).header.msgh_size as usize).min(buffer_len);
         let message_bytes = slice::from_raw_parts(message as *const u8, message_size);
-        let Some(parsed) = parse_message(message_bytes) else {
+        // Sanderling: `send` always writes 0 there.
+        let parsed = ((*message).header.msgh_id == 0)
+            .then(|| parse_message(message_bytes))
+            .flatten();
+        let Some(parsed) = parsed else {
             // SAFETY: the buffer holds the message just received, which is not
             // used after this.
             destroy_message(slice::from_raw_parts_mut(message as *mut u8, message_size));
@@ -802,9 +884,9 @@ fn select(
         };
 
         let ports = parsed
-            .port_names
+            .ports
             .into_iter()
-            .map(OsOpaqueIpcChannel::from_name)
+            .map(|(name, disposition)| OsOpaqueIpcChannel::from_name(name, disposition))
             .collect();
         let shared_memory_regions = parsed
             .shared_memory_regions
@@ -833,7 +915,8 @@ fn select(
 /// names and out-of-line regions leak (payloads included) unless they are
 /// wrapped in `OsOpaqueIpcChannel` and `OsIpcSharedMemory`.
 struct ParsedMessage {
-    port_names: Vec<mach_port_t>,
+    /// With what the kernel says about each: whether it is for sending or receiving.
+    ports: Vec<(mach_port_t, u32)>,
     /// The address and size of each out-of-line region, except the one holding
     /// the payload.
     shared_memory_regions: Vec<(*mut u8, usize)>,
@@ -853,7 +936,7 @@ enum ReceivedPayload {
 /// any bytes, so every read is bounds-checked.
 fn parse_message(message: &[u8]) -> Option<ParsedMessage> {
     let mut offset = mem::size_of::<Message>();
-    let (mut port_names, mut shared_memory_regions) = (Vec::new(), Vec::new());
+    let (mut ports, mut shared_memory_regions) = (Vec::new(), Vec::new());
     for _ in 0..descriptor_count(message)? {
         // SAFETY: every descriptor type starts with the layout of
         // `mach_msg_type_descriptor_t`, which is made of integers.
@@ -862,7 +945,7 @@ fn parse_message(message: &[u8]) -> Option<ParsedMessage> {
             MACH_MSG_PORT_DESCRIPTOR if shared_memory_regions.is_empty() => {
                 // SAFETY: the descriptor is made of integers.
                 let port: mach_msg_port_descriptor_t = unsafe { read_at(message, offset) }?;
-                port_names.push(port.name);
+                ports.push((port.name, port.disposition()));
                 offset += mem::size_of::<mach_msg_port_descriptor_t>();
             },
             MACH_MSG_OOL_DESCRIPTOR => {
@@ -899,7 +982,7 @@ fn parse_message(message: &[u8]) -> Option<ParsedMessage> {
     };
 
     Some(ParsedMessage {
-        port_names,
+        ports,
         shared_memory_regions,
         payload,
     })

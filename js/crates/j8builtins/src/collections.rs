@@ -86,6 +86,9 @@ impl Collections {
         if !a.is_callable(adder) {
             return Err(a.throw(ErrorKind::Type, "'set' / 'add' of the new collection is not a function"));
         }
+        if !weak && Self::adds_plainly(adder, shape) && Self::filled(a, o, source, shape) {
+            return Ok(o.into());
+        }
         let it = a.get_iterator(source)?;
         while let Some(item) = a.iterator_step(it)? {
             let r = (|| {
@@ -106,6 +109,29 @@ impl Collections {
             }
         }
         Ok(o.into())
+    }
+
+    /// Whether `adder` is the method `set` of maps, or `add` of sets, as it was made.
+    fn adds_plainly(adder: Value<'_>, shape: Shape) -> bool {
+        let own: j8framework::NativeFn = if shape == Shape::Map { Self::map_set } else { Self::set_add };
+        adder.as_object().is_some_and(|f| matches!(&f.borrow().kind, ObjectKind::Native(n) if core::ptr::fn_addr_eq(n.f, own)))
+    }
+
+    /// Fills the new collection `o` with what the iterator of `source` would give, if no script could notice that there is none: else it stays empty.
+    fn filled<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, source: Value<'scope>, shape: Shape) -> bool {
+        let Some(list) = a.plain_list(source) else { return false };
+        if shape == Shape::Set {
+            Self::with(a, o, |c| list.into_iter().for_each(|v| c.add(v)));
+            return true;
+        }
+        // The entries that are arrays with both elements run no script when they are read.
+        let entry = |v: Value<'scope>| {
+            let e = v.as_object().filter(|e| e.is_array())?;
+            Some((e.elements().get(0)?, e.elements().get(1)?))
+        };
+        let Some(entries) = list.into_iter().map(entry).collect::<Option<alloc::vec::Vec<_>>>() else { return false };
+        Self::with(a, o, |c| entries.into_iter().for_each(|(k, v)| c.set(k, v)));
+        true
     }
 
     fn map<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -701,6 +727,8 @@ impl Installer<'_, '_> {
         self.set(set, "values", values.into());
         self.set(set, "keys", values.into());
         set.borrow_mut(self.mc).define_symbol(iter, j8framework::Property::hidden(values.into()));
+        let [of_strings, ..] = *r.walkers.get();
+        r.walkers.set(self.mc, [of_strings, Some(entries), Some(values)]);
         self.reading_getter(set, "size", Collections::size::<true>, j8framework::Reads::SetSize);
         self.method(r.collection_iterator_proto, "next", Collections::next::<false>, 0);
         self.method(r.set_iterator_proto, "next", Collections::next::<true>, 0);

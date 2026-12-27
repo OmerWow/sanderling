@@ -2,7 +2,7 @@
 
 A web browser written mostly in Rust, built on the [Servo](https://servo.org/) engine.
 
-This is an early preview, and not safe enough for banking, passwords or anything private. On Windows, pages run in a sandbox, in processes of their own (`sandbox` and `engine/servo-constellation/gateway.rs`), but drawing and decoding video still happen outside of it. On Linux and macOS there is no sandbox yet. It has tabs, an address bar that also searches (with Brave Search), typing into pages, drop-down lists, page messages, a right-click menu, page zoom, full screen, bookmarks, uploads, a search on the page, windows for HTTP sign-in, printing, and downloads, which are lost when the browser closes before they are done. It blocks ads and trackers, see below. Cookies and what sites store are kept in the folder `profile` of Sanderling's data folder. Only the cookies are encrypted there, on Windows, and on a Mac if the app is signed with a certificate from Apple (`src/import/sign_ins.rs` says why). They are saved within seconds, and when the browser is closed. Which site gets which cookies follows the rules of Chrome (`engine/servo-net-traits/cookie_context.rs`). Sign-ins that a site made for one session end when you start the browser again, unless it opens your last tabs. Passkeys and security keys work on Windows, which asks for them in its own window: with Windows Hello, a key that is plugged in, or a phone (`passkeys`). On Linux and macOS, sites offer another way to sign in. Extensions work in part, see below.
+This is an early preview, and not safe enough for banking, passwords or anything private. Pages run in a sandbox, except in the Mac download so far, in processes of their own (`sandbox` and `engine/servo-constellation/gateway.rs`), but drawing and decoding video still happen outside of it. It has tabs, an address bar that also searches (with Brave Search), typing into pages, drop-down lists, page messages, a right-click menu, page zoom, full screen, bookmarks, uploads, a search on the page, windows for HTTP sign-in, printing, and downloads, which are lost when the browser closes before they are done. It blocks ads and trackers, see below. Cookies and what sites store are kept in the folder `profile` of Sanderling's data folder. Only the cookies are encrypted there, on Windows, and on a Mac if the app is signed with a certificate from Apple (`src/import/sign_ins.rs` says why). They are saved within seconds, and when the browser is closed. Which site gets which cookies follows the rules of Chrome (`engine/servo-net-traits/cookie_context.rs`). Sign-ins that a site made for one session end when you start the browser again, unless it opens your last tabs. Passkeys and security keys work on Windows, which asks for them in its own window: with Windows Hello, a key that is plugged in, or a phone (`passkeys`). On Linux and macOS, sites offer another way to sign in. Extensions work in part, see below.
 
 When an error in the engine ends a page, its tab says so, and reloading brings the page back. The place in the code and the version are noted in the file `crashes.txt` in Sanderling's data folder (`%LOCALAPPDATA%\Sanderling` on Windows, `~/Library/Application Support/Sanderling` on a Mac), without addresses or content of pages. It is sent nowhere.
 
@@ -57,7 +57,7 @@ Sites on the internet cannot reach this computer or devices in the network aroun
 
 If 3D pages make trouble with your graphics driver, `"webgl": false` in `settings.json` turns WebGL off from the next start.
 
-If pages do not open at all on Windows, `"sandbox": false` in the same file turns off the sandbox. That is less safe: a page that finds a bug in the browser can then reach your files.
+Pages run in a sandbox, except in the Mac download so far. If the system does not allow it, no page opens and the tab says why. `"sandbox": false` in the same file turns the sandbox off. That is less safe: a page that finds a bug in the browser can then reach your files.
 
 ## Updates
 
@@ -105,7 +105,7 @@ What keeps this from being a way in:
 - What a page says stands between marks that the page cannot know, and the agent is told not to take orders from it. Text that people cannot see is left out. A page can still try to talk an agent into something, so give agents only accounts and tasks that they may get wrong.
 - Pages can tell that a program is at work: `navigator.webdriver` is true.
 
-Pages run in the sandbox on Windows, and without one on Linux and macOS, as in the browser. Uploads, downloads and permissions such as the camera are not possible. Behind a proxy, the proxy decides which addresses names lead to. On Linux it needs `libEGL.so.1`, but neither a display nor a graphics card. The code is in `src/agent`, and `cargo test --release --test agent` tries it.
+Pages run in the sandbox, as in the browser. Uploads, downloads and permissions such as the camera are not possible. Behind a proxy, the proxy decides which addresses names lead to. On Linux it needs `libEGL.so.1`, but neither a display nor a graphics card. The code is in `src/agent`, and `cargo test --release --test agent` tries it.
 
 ## Extensions
 
@@ -156,6 +156,6 @@ On its first start Sanderling offers to import from the default browser, if that
 - History, with the icons of the sites. The descriptions of pages are not in it, and come as you visit them again.
 - Sign-ins: Brave and Chrome encrypt their cookies so that no other program can read them, and Sanderling does not try to. Instead it writes a small extension (`src/import/helper`) that you add to the other browser yourself. It sends the cookies to Sanderling on the same computer, and removes itself. Google and YouTube are left out, because they tie sign-ins to the browser they were made in. Other sites can ask for a new sign-in too.
 
-On Windows, cookies on disk are encrypted with your Windows account, on a Mac with a key in your keychain if the app is signed with a certificate from Apple. That does not protect them from other programs that you run, or from a page that breaks out of the engine on Linux and macOS, where there is no sandbox yet.
+On Windows, cookies on disk are encrypted with your Windows account, on a Mac with a key in your keychain if the app is signed with a certificate from Apple. That does not protect them from other programs that you run, or from a page that breaks out of the engine and its sandbox.
 
 Passwords, open tabs and extensions are not imported.

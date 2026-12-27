@@ -354,6 +354,28 @@ const tests = {
         }
     },
 
+    /// The echo of a sound that has ended, and one that never gets any. Both once ended the thread
+    /// that makes the sound, and this never came back.
+    async echo() {
+        const context = new OfflineAudioContext(2, 24000, 48000);
+        const response = context.createBuffer(2, 4800, 48000);
+        for (const channel of [0, 1]) response.getChannelData(channel).fill(1);
+        const settings = { buffer: response, disableNormalization: true };
+        const echo = new ConvolverNode(context, settings);
+        const click = new AudioBufferSourceNode(context, { buffer: context.createBuffer(1, 1, 48000) });
+        click.buffer.getChannelData(0)[0] = 0.5;
+        click.connect(echo).connect(context.destination);
+        new ConvolverNode(context, settings).connect(context.destination);
+        click.start();
+        const sound = await Promise.race([context.startRendering(), sleep(5000)]);
+        check('it is ready', sound);
+        for (const channel of [0, 1]) {
+            const samples = sound.getChannelData(channel);
+            near('echo', samples[4000], 0.5, 0.01);
+            near('after it', samples[6000], 0, 0.01);
+        }
+    },
+
     async webAudio() {
         window.audio = new AudioContext({ sampleRate: 48000 });
         await sleep(100);

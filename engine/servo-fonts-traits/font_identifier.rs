@@ -132,7 +132,11 @@ mod platform {
 
         #[expect(unsafe_code)]
         pub fn font_data_and_index(&self) -> Option<FontDataAndIndex> {
-            let file = File::open(Path::new(&*self.path)).ok()?;
+            // Sanderling: the sandbox lets page processes open the files of most fonts, which saves
+            // copies of large ones. The browser gives them the others.
+            let Ok(file) = File::open(Path::new(&*self.path)) else {
+                return Some(crate::local_fonts::get(self)??.font);
+            };
             let mmap = unsafe { Mmap::map(&file).ok()? };
 
             // Determine index

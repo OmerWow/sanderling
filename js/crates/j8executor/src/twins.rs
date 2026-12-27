@@ -19,6 +19,34 @@ impl Executor<'_> {
     /// setter there the list that nobody is to see yet.
     const DEFINES: [&'static str; 3] = ["map", "filter", "sort"];
 
+    /// Where among them those are that do what proxies do, and after them all [`j8framework::ProxyChecks`].
+    const PROXY_GET: usize = 9;
+    const PROXY_SET: usize = 10;
+    const PROXY_CHECKS: usize = 11;
+
+    /// The twin that does what reading property `key` of the proxy `o` is, or writing `value` to it, in `strict` code or other: with the handler, for which it
+    /// is called, and its arguments. None if that is no proxy with a function of a script for it. Runs no script that anybody could see.
+    pub(crate) fn proxied<'scope>(&self, a: &mut Scope<'scope, '_>, o: Value<'scope>, key: Value<'scope>, value: Option<(Value<'scope>, bool)>) -> Option<([Value<'scope>; 2], [Value<'scope>; 5])> {
+        let (target, handler) = Scope::proxy_of(o.as_object()?)?;
+        if self.debug.is_some() || a.profiler.is_enabled() || self.wasm_tier.is_none() {
+            return None;
+        }
+        if !self.lookups.has_trap(handler, value.is_some()) {
+            return None;
+        }
+        let key = a.trap_key(key)?;
+        if a.context.twins.get().is_none() {
+            // If it fails, as the execution is to end, there are none.
+            _ = self.make_twins(a);
+        }
+        let twins = (*a.context.twins.get())?;
+        let twin = |i: usize| twins.elements().get(i);
+        Some(match value {
+            None => ([twin(Self::PROXY_GET)?, handler.into()], [target.into(), key, o, twin(Self::PROXY_CHECKS)?, Value::Undefined]),
+            Some((value, strict)) => ([twin(Self::PROXY_SET)?, handler.into()], [target.into(), key, value, o, twin(Self::PROXY_CHECKS + if strict { 1 } else { 2 })?]),
+        })
+    }
+
     /// The twin to call instead of the native function that has `twin`, with its arguments, if it can do the same. Runs no script and does not collect.
     #[inline]
     pub(crate) fn twin_for<'scope>(&self, a: &mut Scope<'scope, '_>, twin: &Twin, this: Value<'scope>, args: &[Value<'scope>]) -> Option<TwinCall<'scope>> {
@@ -69,6 +97,11 @@ impl Executor<'_> {
         let twins = self.deep(level, || self.run_script(a, main))?;
         let twins = twins.as_object();
         if let Some(twins) = twins {
+            debug_assert_eq!(twins.elements().len(), Self::PROXY_CHECKS);
+            for native in j8framework::ProxyChecks::all() {
+                let check = j8framework::ObjectData { kind: j8framework::ObjectKind::Native(native), proto: Some(a.context.function_proto), ..j8framework::ObjectData::default() };
+                twins.elements().push(a.mc, check.alloc(a.mc).into());
+            }
             for closure in twins.elements().iter().filter_map(|twin| twin.as_object()?.closure()) {
                 self.code(&closure).twin.set(true);
             }

@@ -239,14 +239,13 @@ impl<'scope> ObjectData<'scope> {
             flags: crate::IsoCell::new(0),
             owner: crate::IsoCell::new(mc.owner()),
             sparse_length: crate::IsoCell::new(0),
-            shape_root: crate::HandleSlot::default(),
             data: GcCell::empty(),
         })
     }
 
     pub fn alloc(self, mc: &Mutation<'scope>) -> JsObject<'scope> {
         let Self { kind, capacity, elements, symbols, privates, proto, sparse_length, non_extensible, length_readonly } = self;
-        let state = ObjectState { kind, symbols, privates };
+        let state = ObjectState { kind, symbols, privates, root: crate::HandleSlot::default() };
         let unit = Class::unit(&state);
         let class = Class::of(&state.kind) | unit.unwrap_or(0) | if state.symbols.is_empty() { 0 } else { Class::SYMBOLS };
         let call = Object::call_of(mc, &state.kind);
@@ -259,7 +258,6 @@ impl<'scope> ObjectData<'scope> {
             flags: crate::IsoCell::new(Object::first_flags(non_extensible, length_readonly)),
             owner: crate::IsoCell::new(mc.owner()),
             sparse_length: crate::IsoCell::new(sparse_length),
-            shape_root: crate::HandleSlot::default(),
             data: if unit.is_some() { GcCell::empty() } else { GcCell::new(mc, state) },
         });
         if !elements.is_empty() {
@@ -275,6 +273,8 @@ pub struct ObjectState<'scope> {
     pub kind: ObjectKind<'scope>,
     pub symbols: Few<(JsSymbol<'scope>, Property<'scope>)>,
     pub privates: Few<(JsSymbol<'scope>, Property<'scope>)>,
+    /// The shape that objects with this one as their prototype start from: see [`Object::root_shape`].
+    root: crate::HandleSlot<'scope, crate::Shape<'scope>>,
 }
 
 impl ObjectKind<'_> {
@@ -420,15 +420,13 @@ impl Class {
 pub struct Object<'scope> {
     #[mutable(set = write_proto)]
     proto: Option<JsObject<'scope>>,
-    #[mutable]
-    sparse_length: u32,
+    sparse_length: crate::IsoCell<u32>,
     class: crate::IsoCell<u8>,
     flags: crate::IsoCell<u8>,
     owner: crate::IsoCell<u16>,
     props: crate::Props<'scope>,
     call: GcSlot<'scope, Fast<'scope>>,
     elements: crate::ValueArray<'scope>,
-    shape_root: crate::HandleSlot<'scope, crate::Shape<'scope>>,
     data: GcCell<'scope, ObjectState<'scope>>,
 }
 
@@ -485,7 +483,6 @@ const _: () = {
     shared(|o| &o.call);
     shared(|o| &o.props);
     shared(|o| &o.elements);
-    shared(|o| &o.shape_root);
     shared(|o| &o.data);
     shared(|o| &o.sparse_length);
     shared(|o| &o.class);
@@ -508,7 +505,6 @@ unsafe impl paragc::Shared for Object<'_> {
         Self::field_edges(|o| &o.call, map, at, offset_of!(Object<'static>, call));
         Self::field_edges(|o| &o.props, map, at, offset_of!(Object<'static>, props));
         Self::field_edges(|o| &o.elements, map, at, offset_of!(Object<'static>, elements));
-        Self::field_edges(|o| &o.shape_root, map, at, offset_of!(Object<'static>, shape_root));
         Self::field_edges(|o| &o.data, map, at, offset_of!(Object<'static>, data));
     }
 
@@ -517,16 +513,16 @@ unsafe impl paragc::Shared for Object<'_> {
         let unit = class & Class::UNIT_MASK;
         let plain = class & (Class::PLAIN | Class::CALLABLE | Class::SYMBOLS) == Class::PLAIN;
         let kind = (class & Class::ARRAY == 0 && unit == Class::UNIT_ORDINARY) || (class & Class::ARRAY != 0 && unit == Class::UNIT_DERIVED);
-        plain && kind && self.call.get().is_none() && !self.data.has_value() && !self.props.is_dict() && self.shape_root.get().is_none()
+        plain && kind && self.call.get().is_none() && !self.data.has_value() && !self.props.is_dict()
     }
 }
 
 const _: () = assert!(!core::mem::needs_drop::<Object<'static>>(), "objects need no destructor: sweeping skips them");
 
 #[cfg(feature = "whole")]
-const _: () = assert!(core::mem::size_of::<Object<'static>>() == 120);
+const _: () = assert!(core::mem::size_of::<Object<'static>>() == 96);
 #[cfg(not(feature = "whole"))]
-const _: () = assert!(core::mem::size_of::<Object<'static>>() == 200);
+const _: () = assert!(core::mem::size_of::<Object<'static>>() == 176);
 
 #[cfg(not(feature = "whole"))]
 const _: () = assert!(core::mem::offset_of!(Object<'static>, proto) == 0);
@@ -541,6 +537,8 @@ const _: () = assert!(core::mem::offset_of!(Object<'static>, sparse_length) == 1
 const _: () = assert!(core::mem::offset_of!(Object<'static>, class) == 196);
 
 const _: () = assert!(Class::ARRAY == 1, "compiled code tests the array bit as bit 32 of the word at the sparse length");
+
+const _: () = assert!(Object::FLAGS_OFFSET == Object::CLASS_OFFSET + 1, "compiled code reads both at once");
 
 impl fmt::Debug for Object<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -695,7 +693,7 @@ impl<'scope> Object<'scope> {
     pub(crate) const PROTO_OFFSET: usize = core::mem::offset_of!(Object<'static>, proto);
     pub(crate) const CALL_OFFSET: usize = core::mem::offset_of!(Object<'static>, call);
     pub(crate) const PROPS_OFFSET: usize = core::mem::offset_of!(Object<'static>, props);
-    pub(crate) const ROOT_OFFSET: usize = core::mem::offset_of!(Object<'static>, shape_root);
+    pub(crate) const ROOT_OFFSET: usize = GcCell::<ObjectState<'static>>::VALUE + core::mem::offset_of!(ObjectState<'static>, root);
     pub(crate) const OWNER_OFFSET: usize = core::mem::offset_of!(Object<'static>, owner);
     pub(crate) const CLASS_OFFSET: usize = core::mem::offset_of!(Object<'static>, class);
     pub(crate) const PLAIN_BIT: u8 = Class::PLAIN;
@@ -722,7 +720,6 @@ impl<'scope> Object<'scope> {
             flags: crate::IsoCell::new(Self::FLAG_HOSTING),
             owner: crate::IsoCell::new(owner),
             sparse_length: crate::IsoCell::new(0),
-            shape_root: crate::HandleSlot::default(),
             data: GcCell::empty(),
         };
         const { assert!(core::mem::offset_of!(Hosting<'static, H>, host) == size_of::<Self>(), "data starts right after the object") };
@@ -803,6 +800,35 @@ impl<'scope> Object<'scope> {
             return ObjectState { kind: ObjectKind::Hosting, ..ObjectState::default() };
         }
         Class::unit_state(self.class(), self.fast())
+    }
+
+    /// Which of [`crate::Scope::OBJECT_TEXTS`] says of what kind this is, unless it is a proxy.
+    pub fn kind_text(&self) -> Option<usize> {
+        if self.is_array() {
+            return Some(0);
+        }
+        let of = |kind: &ObjectKind<'scope>| match kind {
+            ObjectKind::Proxy(_) => None,
+            ObjectKind::Array => Some(0),
+            ObjectKind::Arguments(_) => Some(1),
+            k if k.is_callable() => Some(2),
+            ObjectKind::Error(_) => Some(3),
+            ObjectKind::Primitive(v) => Some(match v.kind() {
+                ValueKind::Bool(_) => 4,
+                ValueKind::Number(_) => 5,
+                ValueKind::String(_) => 6,
+                _ => 9,
+            }),
+            ObjectKind::RegExp(_) => Some(7),
+            ObjectKind::Date(_) => Some(8),
+            _ => Some(9),
+        };
+        // SAFETY: nothing here runs a script, collects or changes the object.
+        match unsafe { self.peek_kind() } {
+            Some(kind) => of(kind),
+            None if self.is_callable() => Some(2),
+            None => of(&self.unit_state().kind),
+        }
     }
 
     /// What kind of object this is, unless that is one without a state of its own (an array, a function…).
@@ -999,6 +1025,9 @@ impl<'scope> Object<'scope> {
     /// An array with gaps between its elements, which are plain. It has [`Self::FLAG_DIGIT`] and a sparse length too, but none of the names of its
     /// properties is an index.
     pub(crate) const FLAG_GAPS: u8 = 64;
+    /// An array of which no element can be changed. It gets no more either, and its length is read-only. All that writes elements asks for this, or for one
+    /// of the other two.
+    pub(crate) const FLAG_FROZEN: u8 = 128;
     pub(crate) const SPARSE_OFFSET: usize = core::mem::offset_of!(Object<'static>, sparse_length);
     pub(crate) const ELEMENTS_OFFSET: usize = core::mem::offset_of!(Object<'static>, elements);
 
@@ -1049,6 +1078,47 @@ impl<'scope> Object<'scope> {
 
     pub fn set_length_readonly(&self, _: &Mutation<'scope>, on: bool) {
         self.set_flag(Self::FLAG_LENGTH_READONLY, on);
+    }
+
+    #[inline]
+    pub(crate) fn is_frozen_list(&self) -> bool {
+        self.flags() & Self::FLAG_FROZEN != 0
+    }
+
+    /// Whether what [`Self::close`] and [`Self::is_closed`] look at is all there is to the object.
+    fn is_simple(&self) -> bool {
+        // An array is plain too.
+        let whole = if self.is_array() { self.sparse_length() == 0 && !self.digit_keys() } else { self.is_plain() };
+        whole && !self.has_symbols()
+    }
+
+    /// Seals or freezes an object that is not extensible, if that is quickly done: else nothing is changed.
+    pub(crate) fn close(&self, mc: &Mutation<'scope>, frozen: bool) -> bool {
+        let list = self.is_array() && !self.elements.is_empty();
+        // Only an array of which all elements are frozen has them where others do.
+        if !self.is_simple() || self.is_wide() || list && !frozen || !self.props.close(mc, frozen) {
+            return false;
+        }
+        if self.is_array() && frozen {
+            self.set_flag(Self::FLAG_FROZEN | Self::FLAG_LENGTH_READONLY, true);
+        }
+        self.note_change();
+        true
+    }
+
+    /// Whether all properties with texts for names, but the `length` of an array, are known to be configurable without a look at each of them.
+    #[inline]
+    pub(crate) fn is_open(&self) -> bool {
+        (self.has_ordinary_properties() || self.is_array() && !self.is_frozen_list()) && self.props.is_open()
+    }
+
+    /// Whether an object that is not extensible is sealed or frozen, if that is quickly told.
+    pub(crate) fn is_closed(&self, frozen: bool) -> Option<bool> {
+        if !self.is_simple() {
+            return None;
+        }
+        let list = self.is_frozen_list() || !self.is_array() || self.elements.is_empty() && !(frozen && !self.length_readonly());
+        Some(list && self.props.is_closed(frozen))
     }
 
     pub(crate) fn digit_keys(&self) -> bool {
@@ -1109,6 +1179,15 @@ impl<'scope> Object<'scope> {
         self.class.get()
     }
 
+    /// Element `i` of an array that has it, if it takes no search to find it.
+    #[expect(clippy::inline_always, reason = "for instructions that call nothing")]
+    #[inline(always)]
+    pub fn element_near(&self, i: f64) -> Option<Value<'scope>> {
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "the comparison confirms it is an index")]
+        let at = i as u32;
+        if self.is_array() && f64::from(at) == i { self.elements.get_near(at as usize) } else { None }
+    }
+
     #[inline]
     pub fn is_array(&self) -> bool {
         self.class() & Class::ARRAY != 0
@@ -1139,6 +1218,23 @@ impl<'scope> Object<'scope> {
     #[inline]
     pub fn is_callable(&self) -> bool {
         self.class() & Class::CALLABLE != 0
+    }
+
+    /// How long an array is said to be that has not all of its elements in one piece from its start, or none of some; 0 for one that is as long as it has
+    /// elements.
+    #[inline]
+    pub fn sparse_length(&self) -> u32 {
+        let n = self.sparse_length.get();
+        if n == 0 { 0 } else { self.settled_sparse_length(n) }
+    }
+
+    /// An array that was made with a length has got all of its elements at some time, and is like any other from then on.
+    fn settled_sparse_length(&self, n: u32) -> u32 {
+        if self.elements.len() < n as usize || !self.is_array() || self.has_gaps() || self.digit_keys() || self.watched() {
+            return n;
+        }
+        self.sparse_length.set(0);
+        0
     }
 
     fn raise_sparse_length(&self, n: u32) {
@@ -1242,6 +1338,9 @@ impl<'scope> Object<'scope> {
             return false;
         }
         let (at, n) = (i as usize, self.elements.len());
+        if self.is_frozen_list() {
+            return false;
+        }
         if at < n {
             self.elements.set(mc, at, value);
             return true;
@@ -1275,7 +1374,7 @@ impl<'scope> Object<'scope> {
         const NOT: u8 = Object::FLAG_NON_EXTENSIBLE | Object::FLAG_LENGTH_READONLY | Object::FLAG_DIGIT;
         #[expect(clippy::cast_precision_loss, reason = "arrays are far shorter than 2^53")]
         let next = self.is_array() && i.as_number() == Some(self.elements.len() as f64) && self.elements.len() < u32::MAX as usize;
-        let plain = next && self.flags() & NOT == 0 && self.sparse_length() == 0 && self.proto().is_some_and(|p| ScopeLocal::ptr_eq(p, context.array_proto));
+        let plain = next && self.flags() & NOT == 0 && self.proto().is_some_and(|p| ScopeLocal::ptr_eq(p, context.array_proto));
         if !plain || !context.indexed_fast() || !context.array_proto.elements().is_empty() {
             return false;
         }
@@ -1299,7 +1398,7 @@ impl<'scope> Object<'scope> {
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "the comparison confirms it is an index")]
         let at = i as usize;
         let n = self.elements.len();
-        if !self.is_array() || self.sparse_length() != 0 || at as f64 != i || at > n {
+        if !self.is_array() || self.sparse_length() != 0 || at as f64 != i || at > n || self.is_frozen_list() {
             return false;
         }
         if at == n {
@@ -1314,7 +1413,7 @@ impl<'scope> Object<'scope> {
     pub fn move_elements(&self, mc: &Mutation<'scope>, from: u32, to: u32, count: u32) -> bool {
         let n = self.elements.len();
         let (from, to, count) = (from as usize, to as usize, count as usize);
-        if !self.is_array() || from + count > n || to > n || u32::try_from(to + count).is_err() {
+        if !self.is_array() || self.is_frozen_list() || from + count > n || to > n || u32::try_from(to + count).is_err() {
             return false;
         }
         if to + count > n {
@@ -1329,7 +1428,7 @@ impl<'scope> Object<'scope> {
 
     pub fn fill_index(&self, mc: &Mutation<'scope>, from: u32, to: u32, value: Value<'scope>) -> bool {
         let n = self.elements.len();
-        if !self.is_array() || from as usize > n || to == u32::MAX {
+        if !self.is_array() || self.is_frozen_list() || from as usize > n || to == u32::MAX {
             return false;
         }
         if to as usize > n && !self.can_append(u32::try_from(n).unwrap_or(u32::MAX)) {
@@ -1366,6 +1465,7 @@ impl<'scope> Object<'scope> {
         if !self.is_array() || from >= n {
             return;
         }
+        debug_assert!(!self.is_frozen_list(), "nothing that would need this can be done to one");
         let moved: Vec<Value<'scope>> = (from..n).map(|i| self.elements.get(i).unwrap_or_default()).collect();
         self.elements.truncate(mc, from);
         for (i, v) in (from..).zip(moved) {
@@ -1416,7 +1516,8 @@ impl<'scope> Object<'scope> {
             && let Some(i) = crate::index_of_str(k)
             && let Some(v) = self.elements.get(i as usize).or_else(|| self.between_gaps(i))
         {
-            return Some(Property::data(v));
+            let open = !self.is_frozen_list();
+            return Some(Property { writable: open, configurable: open, ..Property::data(v) });
         }
         self.get_own(mc, k)
     }
@@ -1452,6 +1553,10 @@ impl<'scope> Object<'scope> {
         let index = if self.is_array() { crate::index_of_str(k) } else { None };
         if let Some(i) = index {
             let at = i as usize;
+            if self.is_frozen_list() && at < self.elements.len() {
+                // Only what it is already gets past the checks.
+                return;
+            }
             if self.has_gaps() {
                 match (prop.slot, plain, self.elements.between_gaps(at)) {
                     (Slot::Data(v), true, Some(cell)) => return cell.set(mc, v),
@@ -1578,12 +1683,15 @@ impl<'scope> Object<'scope> {
     }
 
     pub(crate) fn root_shape(&self, mc: &Mutation<'scope>) -> crate::ShapeRef<'scope> {
-        match self.shape_root.get() {
+        // Few objects are prototypes, so this is not in each of them.
+        // SAFETY: it is in the heap, and a slot of its own, whoever borrows the rest.
+        let slot = unsafe { &(*self.data.place_or(mc, || self.unit_state())).root };
+        match slot.get() {
             Some(h) => h,
             None => {
                 // SAFETY: objects are only ever in the heap.
                 let h = crate::Shape::root_of(mc, unsafe { ScopeLocal::from_raw(self) });
-                self.shape_root.set(Some(h));
+                slot.set(Some(h));
                 h
             }
         }
@@ -1597,7 +1705,8 @@ impl<'scope> Object<'scope> {
     /// The [`crate::Shape::root`] of what a plain object with this one's prototype starts from, if there was one.
     fn root_id(&self) -> Option<usize> {
         match self.proto() {
-            Some(p) => p.get().shape_root.get().map(paragc::Handle::id),
+            // SAFETY: as in `root_shape`.
+            Some(p) => p.get().data.place().and_then(|state| unsafe { &(*state).root }.get()).map(paragc::Handle::id),
             None => Some(crate::Shape::NOBODY),
         }
     }
@@ -1658,7 +1767,6 @@ impl<'scope> Object<'scope> {
             flags: crate::IsoCell::new(0),
             owner: crate::IsoCell::new(mc.owner()),
             sparse_length: crate::IsoCell::new(0),
-            shape_root: paragc::HandleSlot::default(),
             data: GcCell::empty(),
         })
     }

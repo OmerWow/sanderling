@@ -5,7 +5,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::cell::{Cell, OnceCell, RefCell};
 
-use j8framework::{IndexText, JsObject, Mutation, Places, Scope, Slot, Value, ValueKind, Walk};
+use j8framework::{IndexText, JsObject, Mutation, Places, Scope, Slot, Trap, Value, ValueKind, Walk};
 
 use crate::ic::{self, Ic};
 
@@ -132,6 +132,8 @@ pub struct Lookups {
     /// Dictionaries by address, and how often each was read since there was another in its place.
     dicts: Dicts,
     keyed: Keyed,
+    /// The numbers of `get` and `set`, once they are asked for.
+    traps: [Cell<Name>; 2],
     pub walk: Walk,
     /// See [`Mutation::generation`].
     generation: Cell<u64>,
@@ -232,6 +234,53 @@ impl Lookups {
         }
     }
 
+    /// Whether the `handler` of a proxy has a function of a script as its trap `get`, or `set`, if looking for that shows nowhere.
+    pub fn has_trap(&self, handler: JsObject<'_>, set: bool) -> bool {
+        /// How many objects to look at.
+        const DEEP: usize = 3;
+        let of_script = |v: Value<'_>| v.as_object().is_some_and(|f| f.closure().is_some());
+        let text = if set { Trap::Set } else { Trap::Get }.name();
+        let number = &self.traps[usize::from(set)];
+        if number.get() == Name::default() {
+            number.set(self.name(text));
+        }
+        if let Some(found) = self.near(handler, number.get()) {
+            return matches!(found, Found::Value(v) if of_script(v));
+        }
+        let (mut holder, mut settled) = (handler, true);
+        for above in 0..DEEP {
+            let d = holder.get();
+            if !d.has_ordinary_properties() {
+                return false;
+            }
+            settled &= d.is_plain() && !d.props().is_dict();
+            if let Some(slot) = d.props().position(text) {
+                let found = !d.props().is_dict() && d.props().read_data(slot).is_some_and(of_script);
+                if let (true, true, Some(places), Some(tag)) = (found, settled, self.places.get(), number.get().tag(Places::NAME_READ)) {
+                    places.keep(handler, tag, above, Some(slot));
+                }
+                return found;
+            }
+            let Some(next) = d.proto() else { return false };
+            holder = next;
+        }
+        false
+    }
+
+    /// The property `name` that `v`, which is no object, gets from its prototype, if that is a value.
+    pub fn of_primitive<'scope>(&self, a: &Scope<'scope, '_>, v: Value<'scope>, name: Name, text: &str) -> Option<Value<'scope>> {
+        let (places, tag, proto) = (self.places.get()?, name.tag(Places::NAME_READ)?, a.proto_of(v)?);
+        let found = places.find_of_primitive(v, proto, tag).or_else(|| places.look_of_primitive(a.mc, v, proto, tag, text))?;
+        found.as_lazy().is_none().then_some(found)
+    }
+
+    /// As [`Self::of_primitive`], if it was found before.
+    #[inline]
+    pub fn known_of_primitive<'scope>(&self, a: &Scope<'scope, '_>, v: Value<'scope>, name: Name) -> Option<Value<'scope>> {
+        let (places, tag, proto) = (self.places.get()?, name.tag(Places::NAME_READ)?, a.proto_of(v)?);
+        places.find_of_primitive(v, proto, tag).filter(|found| found.as_lazy().is_none())
+    }
+
     /// The property of `o` was looked up without a cache, as those know only shapes. A dictionary that this happens to as often as it has properties
     /// gets a shape, which costs about as much as that did.
     pub fn note_slow<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>) {
@@ -287,7 +336,7 @@ impl Lookups {
         }
     }
 
-    /// The property `length` of the ordinary object `o`, if it or a prototype near it has one that is a value, and there are only ordinary objects up to that:
+    /// The property `length` of the ordinary object `o`, if it or a prototype near it has one that is a value, or none has one, and there are only ordinary objects up to that:
     /// others have a `length` that is not among their properties. Machine code finds it from now on.
     pub fn length<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>) -> Option<Value<'scope>> {
         /// As far as [`Ic`] goes.
@@ -311,7 +360,13 @@ impl Lookups {
                 }
                 return Some(found);
             }
-            holder = d.proto()?;
+            let Some(next) = d.proto() else {
+                if let Some(places) = self.places.get() {
+                    places.keep(o, Places::LENGTH_READ, above, None);
+                }
+                return Some(Value::Undefined);
+            };
+            holder = next;
         }
         None
     }
@@ -404,16 +459,22 @@ impl Lookups {
     /// Does `o.name = v`, if that was done to an object of this shape before.
     #[inline]
     fn set<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, name: Name, v: Value<'scope>) -> bool {
-        let (shape, above) = (Self::storing(ic::addr(o.get()), o), o.get().proto().map_or(0, |p| ic::addr(p.get())));
-        let stored = self.stored_place(mc, shape, name.known(), above).get();
         let kind = Places::kind(&o.get());
-        let done = name != Name::default() && (stored.shape, stored.name, stored.chain[0]) == (shape, name.known(), above) && Ic::store(mc, o, &stored, v);
-        if done && stored.to == 0 {
+        let Some(stored) = (name != Name::default()).then(|| self.store(mc, o, name.known(), v)).flatten() else { return false };
+        if stored.to == 0 {
             self.keep_written(o, stored.slot as usize, name);
-        } else if done && let Some(kind) = kind {
+        } else if let Some(kind) = kind {
             self.keep_added(o, kind, stored.slot as usize, name, Places::NAME_WRITTEN);
         }
-        done
+        true
+    }
+
+    /// Writes `v` to the property of `o` that `name` stands for, and says where, if that was done to an object of this shape before.
+    #[inline]
+    fn store<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, name: u64, v: Value<'scope>) -> Option<Stored> {
+        let (shape, above) = (Self::storing(ic::addr(o.get()), o), o.get().proto().map_or(0, |p| ic::addr(p.get())));
+        let stored = self.stored_place(mc, shape, name, above).get();
+        ((stored.shape, stored.name, stored.chain[0]) == (shape, name, above) && Ic::store(mc, o, &stored, v)).then_some(stored)
     }
 
     /// As [`Self::set`], for an instruction with the cache `ic`, which finds out what comes to it, unless that holds nothing yet.
@@ -451,7 +512,10 @@ impl Lookups {
 
     /// Keeps for [`Self::set`] what `ic` was just filled with by a store to `o`.
     pub fn keep_stored<'scope>(&self, mc: &Mutation<'scope>, ic: &Ic, o: JsObject<'scope>, name: Name) {
-        let name = name.known();
+        self.keep_stored_as(mc, ic, o, name.known());
+    }
+
+    fn keep_stored_as<'scope>(&self, mc: &Mutation<'scope>, ic: &Ic, o: JsObject<'scope>, name: u64) {
         if let Some(mut stored) = ic.stored(o, name) {
             stored.shape = Self::storing(stored.shape, o);
             self.stored_place(mc, stored.shape, name, stored.chain[0]).set(stored);
@@ -557,7 +621,64 @@ impl Lookups {
         true
     }
 
-    /// Does `o[key] = v`, if that is known to be a property of `o` itself.
+    /// Whether `o` has a property `key` of its own, if that is known. Machine code knows it then too.
+    pub fn owns<'scope>(&self, a: &Scope<'scope, '_>, o: Value<'scope>, key: Value<'scope>) -> Option<bool> {
+        let found = self.keyed(a, o, key)?;
+        let has = found.depth == 0 && found.kind != Kind::Absent;
+        let object = o.as_object().filter(|o| has || o.has_ordinary_properties() && !o.is_callable() && o.elements().is_empty())?;
+        if let (true, Some(places), Some(tag)) = (object.has_ordinary_properties(), self.places.get(), Places::key_tag(key)) {
+            // What is above it is looked at, as that is kept too.
+            if has || matches!(Ic::follow(object, &found), Some(Found::Value(_))) {
+                places.keep(object, tag, usize::from(found.depth), (found.kind != Kind::Absent).then_some(found.slot as usize));
+            }
+        }
+        Some(has)
+    }
+
+    /// Does `o[key] = v` for a `key` with the address `name` that `o` lacks, if objects of its shape got it before.
+    #[inline]
+    fn store_keyed<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, name: u64, key: Value<'scope>, v: Value<'scope>) -> bool {
+        let kind = Places::kind(&o.get());
+        let Some(stored) = self.store(mc, o, name, v) else { return false };
+        if let (true, Some(kind), Some(places), Some(tag)) = (stored.to != 0, kind, self.places.get(), Places::key_tag(key)) {
+            places.keep_added(o, tag ^ Places::WRITTEN_KEY, kind, stored.slot as usize);
+        }
+        true
+    }
+
+    /// What an object is like before `o[key] = v` that [`Self::set_keyed`] did not know, if that is worth keeping: the key came to objects of this shape
+    /// before, and they have no such property.
+    pub fn before_keyed(&self, a: &Scope<'_, '_>, o: Value<'_>, key: Value<'_>) -> Option<(ic::Before, u64)> {
+        let (ValueKind::Object(object), ValueKind::String(name)) = (o.kind(), key.kind()) else { return None };
+        let name = name.as_ptr().addr() as u64;
+        let Some(shape) = object.get().props().shape_id() else {
+            // One without properties lacks each key, and no lookup left a mark.
+            if ic::addr(object.get()) != ic::EMPTY || !object.is_plain() {
+                return None;
+            }
+            self.renew(a.mc);
+            let of = Self::storing(ic::EMPTY, object);
+            let came = self.keyed.0[spread(of, name, Keyed::SIZE)].replace((of, name)) == (of, name);
+            return came.then(|| (ic::Before::from(object), a.mc.generation()));
+        };
+        let found = self.place(a.mc, shape, name, || 0).get();
+        let absent = (found.shape, found.name) == (shape, name) && found.depth != Self::MARK && (found.kind == Kind::Absent || found.depth > 0);
+        (absent && object.is_plain()).then(|| (ic::Before::from(object), a.mc.generation()))
+    }
+
+    /// Keeps for [`Self::set_keyed`] that `o[key]` has just been written, which was as `before` says.
+    pub fn keep_keyed<'scope>(&self, a: &Scope<'scope, '_>, o: Value<'scope>, key: Value<'scope>, (before, generation): (ic::Before, u64)) {
+        // Shapes are known by their addresses.
+        if let (ValueKind::Object(o), ValueKind::String(key)) = (o.kind(), key.kind())
+            && a.mc.generation() == generation
+        {
+            let ic = Ic::default();
+            ic.fill_set(a.mc, o, &key, before, true);
+            self.keep_stored_as(a.mc, &ic, o, key.as_ptr().addr() as u64);
+        }
+    }
+
+    /// Does `o[key] = v`, if that is known to be a property of `o` itself, or a new one that others of its shape got before.
     #[inline]
     pub fn set_keyed<'scope>(&self, a: &Scope<'scope, '_>, o: Value<'scope>, key: Value<'scope>, v: Value<'scope>) -> bool {
         let Some(object) = o.as_object() else { return false };
@@ -565,7 +686,16 @@ impl Lookups {
             self.numbered(object, key).map(|(.., slot)| slot)
         } else {
             let key = a.primitive_text(key).map_or(key, Value::String);
-            self.keyed(a, o, key).filter(|found| found.depth == 0 && found.kind == Kind::Data).map(|found| found.slot as usize)
+            if let (true, ValueKind::String(name)) = (ic::addr(object.get()) == ic::EMPTY, key.kind()) {
+                return self.store_keyed(a.mc, object, name.as_ptr().addr() as u64, key, v);
+            }
+            let found = self.keyed(a, o, key);
+            if let (Some(found), ValueKind::String(name)) = (found, key.kind())
+                && (found.depth > 0 || found.kind == Kind::Absent)
+            {
+                return self.store_keyed(a.mc, object, name.as_ptr().addr() as u64, key, v);
+            }
+            found.filter(|found| found.depth == 0 && found.kind == Kind::Data).map(|found| found.slot as usize)
         };
         let Some(slot) = slot.filter(|&slot| object.get().props().attrs(slot).writable() && object.get().props().write_data(a.mc, slot, v)) else { return false };
         if let (true, Some(places), Some(tag)) = (object.has_ordinary_properties(), self.places.get(), Places::key_tag(key)) {

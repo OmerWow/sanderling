@@ -5,11 +5,11 @@ use super::mach_sys::{
 use super::{
     allocate_vm_pages, channel, destroy_message, mach_port_allocate, mach_port_mod_release,
     mach_task_self, mark_regions_for_deallocation, parse_message, read_at, MachError, Message,
-    OsIpcOneShotServer, OsIpcSender, OsIpcSharedMemory, ReceivedPayload, KERN_SUCCESS,
+    OsIpcOneShotServer, OsIpcReceiverSet, OsIpcSender, OsIpcSharedMemory, ReceivedPayload, KERN_SUCCESS,
     MACH_MSGH_BITS_COMPLEX, MACH_MSG_GUARDED_PORT_DESCRIPTOR, MACH_MSG_OOL_DESCRIPTOR,
     MACH_MSG_OOL_PORTS_DESCRIPTOR, MACH_MSG_OOL_VOLATILE_DESCRIPTOR, MACH_MSG_PORT_DESCRIPTOR,
     MACH_MSG_SUCCESS, MACH_MSG_TIMEOUT_NONE, MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND,
-    MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_VIRTUAL_COPY, MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE,
+    MACH_MSG_TYPE_MOVE_RECEIVE, MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_VIRTUAL_COPY, MACH_NOTIFY_NO_SENDERS, MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE,
     MACH_PORT_RIGHT_SEND, MACH_SEND_MSG,
 };
 use std::{mem, ptr, slice};
@@ -38,6 +38,7 @@ fn aligned(bytes: &[u8]) -> Vec<u64> {
 /// writes, so that tests can make it malformed.
 struct RawMessage {
     bits: u32,
+    id: i32,
     /// Everything after the header, starting with the descriptor count.
     body: Vec<u8>,
 }
@@ -47,6 +48,7 @@ impl RawMessage {
         let bits = if complex { MACH_MSGH_BITS_COMPLEX } else { 0 };
         RawMessage {
             bits,
+            id: 0,
             body: Vec::new(),
         }
         .push(&descriptor_count)
@@ -141,7 +143,7 @@ impl RawMessage {
             msgh_remote_port: remote_port,
             msgh_local_port: MACH_PORT_NULL,
             msgh_voucher_port: MACH_PORT_NULL,
-            msgh_id: 0,
+            msgh_id: self.id,
         };
         let mut bytes = as_bytes(&header).to_vec();
         bytes.extend_from_slice(&self.body);
@@ -494,7 +496,7 @@ fn parse_finds_ports_regions_and_an_inline_payload() {
 
     let parsed = parse_message(&bytes).unwrap();
 
-    assert_eq!(parsed.port_names, [7, 8]);
+    assert_eq!(parsed.ports, [(7, 0), (8, 0)]);
     assert_eq!(parsed.shared_memory_regions, [(0x1000 as *mut u8, 16)]);
     match parsed.payload {
         ReceivedPayload::Inline(range) => assert_eq!(&bytes[range], b"hi"),
@@ -624,4 +626,71 @@ fn parse_rejects_a_truncated_message() {
     for length in [0, HEADER_SIZE, HEADER_SIZE + 4, bytes.len() - 4] {
         assert!(parse_message(&bytes[..length]).is_none());
     }
+}
+
+#[test]
+fn only_the_kernel_can_say_that_there_are_no_senders() {
+    let (sender, receiver) = channel().unwrap();
+    let mut message = RawMessage::new(false, 0).inline_payload(b"closed");
+    message.id = MACH_NOTIFY_NO_SENDERS;
+    message.send(sender.port);
+
+    assert_eq!(receiver.recv().err(), Some(MachError::RcvMalformedMessage));
+    sender.send(b"still open", vec![], vec![]).unwrap();
+    assert_eq!(receiver.recv().unwrap().data, b"still open");
+    drop(sender);
+    assert_eq!(receiver.recv().err(), Some(MachError::NotifyNoSenders));
+}
+
+#[test]
+fn a_set_goes_on_after_a_malformed_message() {
+    let (bad, receiver) = channel().unwrap();
+    let (good, other) = channel().unwrap();
+    let mut set = OsIpcReceiverSet::new().unwrap();
+    set.add(receiver).unwrap();
+    let other = set.add(other).unwrap();
+    RawMessage::new(true, 0)
+        .payload(1, 10, b"hi")
+        .send(bad.port);
+    good.send(b"fine", vec![], vec![]).unwrap();
+
+    let (from, message) = set.select().unwrap().remove(0).unwrap();
+
+    assert_eq!((from, &message.data[..]), (other, &b"fine"[..]));
+}
+
+/// Another process sends the browser a right to send to one of the browser's own ports, and says
+/// that it is a receiver. For the browser both have the same number.
+#[test]
+fn a_sender_is_not_taken_for_a_receiver() {
+    let (sender, receiver) = channel().unwrap();
+    let (own_sender, own_receiver) = channel().unwrap();
+    RawMessage::new(true, 1)
+        .port(own_sender.port, MACH_MSG_TYPE_COPY_SEND as u32)
+        .inline_payload(&[])
+        .send(sender.port);
+    let mut message = receiver.recv().unwrap();
+
+    let taken = message.os_ipc_channels[0].to_receiver();
+
+    assert_eq!(taken.recv().err(), Some(MachError::NotifyNoSenders));
+    drop(taken);
+    drop(message);
+    own_sender.send(b"mine", vec![], vec![]).unwrap();
+    assert_eq!(own_receiver.recv().unwrap().data, b"mine");
+}
+
+#[test]
+fn a_receiver_is_not_taken_for_a_sender() {
+    let (sender, receiver) = channel().unwrap();
+    let port = mach_port_allocate(MACH_PORT_RIGHT_RECEIVE).unwrap();
+    RawMessage::new(true, 1)
+        .port(port, MACH_MSG_TYPE_MOVE_RECEIVE)
+        .inline_payload(&[])
+        .send(sender.port);
+    let mut message = receiver.recv().unwrap();
+
+    let taken = message.os_ipc_channels[0].to_sender();
+
+    assert!(taken.clone().send(b"x", vec![], vec![]).is_err());
 }

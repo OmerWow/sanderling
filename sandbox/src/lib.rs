@@ -1,6 +1,6 @@
-//! Starts a process with as few rights as Windows can give it, for running web pages.
+//! Starts a process with as few rights as the system can give it, for running web pages.
 //!
-//! The process gets nothing but the handles that it is given. What holds it:
+//! On Linux, see `linux.rs`, and on macOS, `macos.rs`. On Windows, the process gets nothing but the handles that it is given. What holds it:
 //!
 //! - An app container of its own. It cannot open the user's files, connect to the network, or
 //!   open other processes, those of other pages included.
@@ -8,17 +8,29 @@
 //! - Mitigation policies. Among others, the part of the Windows kernel that draws windows, which
 //!   most sandbox escapes went through, is switched off.
 
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 
+#[cfg(windows)]
 mod launch;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 
+#[cfg(windows)]
 pub use launch::{Child, Policy, spawn};
+#[cfg(target_os = "linux")]
+pub use linux::{close_inherited, confine};
+#[cfg(target_os = "macos")]
+pub use macos::{Child, confine, spawn};
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{PipeWriter, Read, Write};
+#[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, OwnedHandle, RawHandle};
 use std::sync::LazyLock;
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{
     HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
 };
@@ -28,14 +40,32 @@ const ERROR_FILE: &str = "SANDERLING_PAGE_ERRORS";
 
 /// Where page processes write what goes wrong, such as errors in the scripts of pages: a file for
 /// tests, or else the error output of this process, if it has one.
+#[cfg(unix)]
+pub fn error_output() -> Option<std::os::fd::BorrowedFd<'static>> {
+    use std::os::fd::AsFd;
+
+    static FILE: LazyLock<Option<File>> = LazyLock::new(|| {
+        let path = std::env::var_os(ERROR_FILE)?;
+        File::options().create(true).append(true).open(path).ok()
+    });
+    static PIPE: LazyLock<Option<PipeWriter>> = LazyLock::new(pass_errors_on);
+    match &*FILE {
+        Some(file) => Some(file.as_fd()),
+        None => PIPE.as_ref().map(AsFd::as_fd),
+    }
+}
+
+/// Where page processes write what goes wrong, such as errors in the scripts of pages: a file for
+/// tests, or else the error output of this process, if it has one.
+#[cfg(windows)]
 pub fn error_output() -> Option<RawHandle> {
     static OUTPUT: LazyLock<Option<OwnedHandle>> = LazyLock::new(|| {
-        let output = match std::env::var_os(ERROR_FILE) {
+        let output: OwnedHandle = match std::env::var_os(ERROR_FILE) {
             Some(path) => {
                 let file = File::options().create(true).append(true).open(path).ok()?;
                 file.into()
             }
-            None => pass_errors_on()?,
+            None => pass_errors_on()?.into(),
         };
         // SAFETY: the handle is open.
         unsafe {
@@ -52,11 +82,14 @@ pub fn error_output() -> Option<RawHandle> {
 
 /// A pipe for all page processes. They do not get our own error output, because a program that has
 /// the handle of a console can also type into it.
-fn pass_errors_on() -> Option<OwnedHandle> {
+fn pass_errors_on() -> Option<PipeWriter> {
     // There is none when the browser was not started from a console or by another program.
-    let own = std::io::stderr().as_raw_handle();
-    if own.is_null() || own == INVALID_HANDLE_VALUE {
-        return None;
+    #[cfg(windows)]
+    {
+        let own = std::io::stderr().as_raw_handle();
+        if own.is_null() || own == INVALID_HANDLE_VALUE {
+            return None;
+        }
     }
     let (reader, writer) = std::io::pipe().ok()?;
     std::thread::Builder::new()
@@ -64,7 +97,7 @@ fn pass_errors_on() -> Option<OwnedHandle> {
         .stack_size(128 * 1024)
         .spawn(move || copy_text(reader, std::io::stderr()))
         .ok()?;
-    Some(writer.into())
+    Some(writer)
 }
 
 /// Leaves out what could give orders to a console, as a page chooses some of the text.
@@ -89,6 +122,7 @@ fn copy_text(mut from: impl Read, mut to: impl Write) {
 
 /// For this process, waiting is not rounded up to 15.6 ms. `timeBeginPeriod` does the same, but
 /// belongs to a library that needs the window system.
+#[cfg(windows)]
 pub fn wait_exactly() {
     windows_link::link!("ntdll.dll" "system" fn NtSetTimerResolution(
         wanted: u32,

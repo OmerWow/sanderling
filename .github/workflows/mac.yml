@@ -78,7 +78,7 @@ jobs:
           restore-keys: mac-
       - run: python3 packaging/macos/unchanged.py before
       # Small, and without the browser: what fails here would be hard to find in it.
-      - name: Test video, sound and WebGL by themselves
+      - name: Test video, sound, WebGL and the sandbox by themselves
         id: parts
         run: |
           code=0
@@ -92,6 +92,7 @@ jobs:
           }
           RUST_LOG=info cargo test --release --locked -p sanderling-picture --no-fail-fast -- --nocapture 2>&1 | tee report/picture.txt || code=1
           cargo test --release --locked -p sanderling-shader -p sanderling-webgl --no-fail-fast 2>&1 | tee report/webgl.txt || code=1
+          cargo test --release --locked -p sanderling-sandbox -p ipc-channel --no-fail-fast 2>&1 | tee report/sandbox.txt || code=1
           exit $code
         shell: bash -o pipefail {0}
         continue-on-error: true
@@ -134,14 +135,22 @@ jobs:
       - name: Test the browser
         id: tests
         if: always() && steps.tests-build.outcome == 'success'
-        run: cargo test --release --locked --no-fail-fast 2>&1 | tee report/tests.txt
+        # With pages in the sandbox, as in the browser that people get. The second time zone is
+        # one that these Macs do not have.
+        run: |
+          export SANDERLING_CONTENT_PROGRAM="$PWD/target/release/sanderling"
+          export SANDERLING_PAGE_ERRORS="$PWD/report/page-errors.txt"
+          code=0
+          TZ=Asia/Kolkata cargo test --release --locked --test place 2>&1 | tee report/place.txt || code=1
+          cargo test --release --locked --no-fail-fast 2>&1 | tee report/tests.txt || code=1
+          exit $code
         shell: bash -o pipefail {0}
         timeout-minutes: 40
       - name: Test video more often
         if: always() && steps.tests-build.outcome == 'success'
         run: |
           for round in 1 2 3 4; do
-            cargo test --release --locked --test media 2>&1 | grep -A60 '^running'
+            SANDERLING_CONTENT_PROGRAM="$PWD/target/release/sanderling" cargo test --release --locked --test media 2>&1 | grep -A60 '^running'
           done | tee report/video.txt
           ! grep -q FAILED report/video.txt
         shell: bash -o pipefail {0}
@@ -164,6 +173,7 @@ jobs:
       - if: (success() || env.IS_TRIAL == 'true' && !cancelled()) && env.IS_PACKAGE == 'true' && steps.about.outputs.cache-hit != 'true'
         run: cargo install cargo-about --version 0.9.3 --locked --features cli --root about
       - name: Make the packages
+        id: packages
         if: (success() || env.IS_TRIAL == 'true' && !cancelled()) && steps.build.outcome == 'success' && env.IS_PACKAGE == 'true'
         env:
           SIGNING: ${{ secrets.MAC_SIGNING }}
@@ -211,6 +221,20 @@ jobs:
             target/package/macos/*.tar.zst
             target/package/macos/SHA256SUMS-macos.txt
           retention-days: 7
+      # The app as people get it: signed by us and checked by Apple, with its pages in the sandbox.
+      - name: Open pages in the signed app
+        id: signed
+        if: (success() || env.IS_TRIAL == 'true' && !cancelled()) && steps.packages.outcome == 'success'
+        run: |
+          code=0 start=$(date '+%Y-%m-%d %H:%M:%S')
+          codesign --display --verbose=2 target/package/macos/Sanderling.app 2>&1 | grep -E '^Authority|flags'
+          CI=true packaging/macos/try.sh report/signed-pages || code=1
+          # Only a page in the sandbox is refused anything.
+          log show --start "$start" --style compact --predicate 'sender == "Sandbox"' > denied.txt
+          sed -nE 's/.*Sandbox: (sanderling)\([0-9]+\) (deny.*)/\1 \2/p' denied.txt | sort | uniq -c | sort -rn | head -20
+          grep -q 'Sandbox: sanderling([0-9]*) deny' denied.txt || { echo "the pages do NOT run in the sandbox"; code=1; }
+          exit $code
+        timeout-minutes: 16
       - name: Keep what is known about failures
         if: always()
         run: cp -R "$HOME/Library/Logs/DiagnosticReports" report/crashes 2>/dev/null || true
@@ -227,6 +251,7 @@ jobs:
         run: |
           grep -hE '^test .*FAILED|^test result: FAILED|panicked at|^error' report/*.txt | sort -u | head -150 || true
           [ "${{ steps.parts.outcome }} ${{ steps.pages.outcome }}" = "success success" ]
+          [ "${{ steps.signed.outcome }}" != failure ]
 
   video:
     if: github.event_name == 'push' && contains(github.event.head_commit.message, '[mac video]')

@@ -34,6 +34,8 @@ pub struct Coroutine<'scope> {
     pub input: Value<'scope>,
     pub waiting: Waiting<'scope>,
     pub settlement: Settlement<'scope>,
+    /// Who resumes a generator for its next value only and has no use for a result object says so here, see [`Plainly`].
+    pub plainly: Plainly,
     pub promise: Option<JsObject<'scope>>,
     pub requests: Option<alloc::collections::VecDeque<Request<'scope>>>,
 }
@@ -47,10 +49,23 @@ impl<'scope> Coroutine<'scope> {
             input: Value::Undefined,
             waiting: Waiting::Nothing,
             settlement: Settlement::Nothing,
+            plainly: Plainly::No,
             promise,
             requests: async_generator.then(alloc::collections::VecDeque::new),
         }
     }
+}
+
+/// Whether a generator gives its values without an object around them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Collect)]
+#[collect(no_drop)]
+pub enum Plainly {
+    #[default]
+    No,
+    /// It may, where the object would be its own. What `yield*` passes on is another's.
+    Asked,
+    /// It did.
+    Given,
 }
 
 #[derive(Clone, Copy, Debug, Collect)]
@@ -129,8 +144,20 @@ pub type HostHook<'scope> = ScopeLocal<'scope, crate::Static<j8lockfree::AtomicR
 #[collect(no_drop)]
 pub struct Capability<'scope> {
     pub promise: Value<'scope>,
+    /// Both functions are undefined for a [plain](Self::is_plain) one.
     pub resolve: Value<'scope>,
     pub reject: Value<'scope>,
+}
+
+impl<'scope> Capability<'scope> {
+    /// For a promise of the engine that is settled where no script gets the functions for it, and once at most: it goes without them.
+    pub fn plain(promise: JsObject<'scope>) -> Self {
+        Self { promise: promise.into(), resolve: Value::Undefined, reject: Value::Undefined }
+    }
+
+    pub fn is_plain(&self) -> bool {
+        self.resolve == Value::Undefined
+    }
 }
 
 #[derive(Clone, Copy, Debug, Collect)]

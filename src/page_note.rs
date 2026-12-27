@@ -1,4 +1,5 @@
-//! What an empty tab of a private window says.
+//! What a tab without a page says: an empty one of a private window, and any while the sandbox does
+//! not work.
 
 use std::rc::Rc;
 
@@ -11,8 +12,8 @@ use crate::overlay::Room;
 use crate::strip;
 use crate::text::Fonts;
 
-const HEADING: &str = "Private window";
-const LINES: [&str; 4] = [
+pub const PRIVATE: &str = "Private window";
+pub const PRIVATE_LINES: [&str; 4] = [
     "Sanderling forgets the history, cookies and site data of private windows",
     "when you close the last one. Extensions are off here.",
     "Files you download and bookmarks you add stay.",
@@ -23,15 +24,23 @@ const TEXT_SIZE: f64 = 14.0;
 const LINE_HEIGHT: f64 = 24.0;
 const HEIGHT: f64 = 160.0;
 
-pub struct PrivateNote {
+pub struct PageNote {
+    heading: &'static str,
+    lines: [String; 4],
     canvas: Canvas,
     /// What it was drawn for: the width and the scale.
     drawn: Option<(f64, f64)>,
 }
 
-impl PrivateNote {
-    pub fn new(window: Rc<WindowRenderingContext>) -> Self {
+impl PageNote {
+    pub fn new(
+        window: Rc<WindowRenderingContext>,
+        heading: &'static str,
+        lines: [String; 4],
+    ) -> Self {
         Self {
+            heading,
+            lines,
             canvas: Canvas::new(window),
             drawn: None,
         }
@@ -47,10 +56,10 @@ impl PrivateNote {
             let height = (HEIGHT * scale).round();
             canvas.begin(width as u32, height as u32);
             canvas.fill(&Rect::new(0.0, 0.0, width, height), colors.front);
-            let heading = [(HEADING, HEADING_SIZE, HEADING_SIZE, colors.text)];
-            let lines = LINES.iter().enumerate().map(|(index, line)| {
+            let heading = [(self.heading, HEADING_SIZE, HEADING_SIZE, colors.text)];
+            let lines = self.lines.iter().enumerate().map(|(index, line)| {
                 let baseline = HEADING_SIZE + 38.0 + index as f64 * LINE_HEIGHT;
-                (*line, TEXT_SIZE, baseline, colors.faint)
+                (line.as_str(), TEXT_SIZE, baseline, colors.faint)
             });
             for (text, size, baseline, color) in heading.into_iter().chain(lines) {
                 let size = (size * scale) as f32;

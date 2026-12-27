@@ -118,5 +118,14 @@ impl Installer<'_, '_> {
         self.method(g, "isFinite", Global::is_finite, 1);
         self.method(g, "parseInt", Global::parse_int, 2);
         self.method(g, "parseFloat", Global::parse_float, 1);
+        macro_rules! quick {
+            ($($name:literal: $f:expr),*) => {
+                $(self.quick(g, $name, |a, this, args| {
+                    let plain = |v: &Value<'_>| matches!(v.kind(), ValueKind::String(_) | ValueKind::Number(_) | ValueKind::Undefined);
+                    args.iter().all(plain).then(|| $f(a, this, args).ok()).flatten()
+                });)*
+            };
+        }
+        quick!("isNaN": Global::is_nan, "isFinite": Global::is_finite, "parseInt": Global::parse_int, "parseFloat": Global::parse_float);
     }
 }

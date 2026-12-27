@@ -18,9 +18,12 @@ const MAX_TIME: f64 = 8.64e15;
 
 const MAX_YEAR: f64 = 400_000.0;
 
-const DAYS_PER_YEAR: f64 = 365.2425;
+/// The days of 400 years.
+const DAYS_PER_ERA: i64 = 146_097;
 
-const MONTH_START: [f64; 13] = [0.0, 31.0, 59.0, 90.0, 120.0, 151.0, 181.0, 212.0, 243.0, 273.0, 304.0, 334.0, 365.0];
+/// The days from the first of March of the year 0 to 1970.
+const BEFORE_1970: i64 = 719_468;
+
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -35,6 +38,17 @@ impl LocalZone {
     #[cfg(feature = "intl")]
     fn host(a: &Scope<'_, '_>) -> Self {
         Self { zone: crate::intl::Zone::host(a.platform.time_zone()) }
+    }
+
+    /// How far local time is ahead of UTC at `t`, in milliseconds.
+    #[cfg(feature = "intl")]
+    fn offset_at(a: &Scope<'_, '_>, t: f64) -> f64 {
+        f64::from(crate::intl::Zone::host_offset(a.platform.time_zone(), t)) * MS_PER_SECOND
+    }
+
+    #[cfg(not(feature = "intl"))]
+    fn offset_at(_: &Scope<'_, '_>, _: f64) -> f64 {
+        0.0
     }
 
     #[cfg(not(feature = "intl"))]
@@ -89,70 +103,70 @@ enum Setter {
 }
 
 fn modulo(a: f64, b: f64) -> f64 {
+    /// Up to it all whole numbers are exact.
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    if a.abs() < EXACT && libm::trunc(a) == a && libm::trunc(b) == b {
+        #[expect(clippy::cast_possible_truncation, reason = "both are whole and small enough")]
+        let (a, b) = (a as i64, b as i64);
+        #[expect(clippy::cast_precision_loss, reason = "it is less than `b`")]
+        let r = a.rem_euclid(b) as f64;
+        return r;
+    }
     let r = a % b;
     if r < 0.0 { r + b } else { r + 0.0 }
 }
 
 impl Dates {
     fn day(t: f64) -> f64 {
-        libm::floor(t / MS_PER_DAY)
+        Self::float(Self::int(t).div_euclid(Self::int(MS_PER_DAY)))
     }
 
-    fn days_in_year(y: f64) -> f64 {
-        if modulo(y, 4.0) != 0.0 {
-            365.0
-        } else if modulo(y, 100.0) != 0.0 {
-            366.0
-        } else if modulo(y, 400.0) != 0.0 {
-            365.0
-        } else {
-            366.0
-        }
+    /// The year, the month from 0 on and the day of the month at the time `t`. Years begin in March here, so that a leap day is the last of one, and 400 of
+    /// them always have as many days.
+    fn civil(t: f64) -> [i64; 3] {
+        let days = Self::int(t).div_euclid(Self::int(MS_PER_DAY)) + BEFORE_1970;
+        let (era, day) = (days.div_euclid(DAYS_PER_ERA), days.rem_euclid(DAYS_PER_ERA));
+        let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+        let day = day - (365 * year + year / 4 - year / 100);
+        let month = (5 * day + 2) / 153;
+        let date = day - (153 * month + 2) / 5 + 1;
+        let next = month >= 10;
+        [year + era * 400 + i64::from(next), if next { month - 10 } else { month + 2 }, date]
     }
 
-    fn day_from_year(y: f64) -> f64 {
-        365.0 * (y - 1970.0) + libm::floor((y - 1969.0) / 4.0) - libm::floor((y - 1901.0) / 100.0) + libm::floor((y - 1601.0) / 400.0)
+    /// The number of the first day of a month from 0 to 11.
+    fn day_of_month(year: i64, month: i64) -> i64 {
+        let (year, month) = if month < 2 { (year - 1, month + 10) } else { (year, month - 2) };
+        let (era, year) = (year.div_euclid(400), year.rem_euclid(400));
+        era * DAYS_PER_ERA + year * 365 + year / 4 - year / 100 + (153 * month + 2) / 5 - BEFORE_1970
     }
 
     fn year_from_time(t: f64) -> f64 {
-        let mut y = libm::floor(t / (MS_PER_DAY * DAYS_PER_YEAR)) + 1970.0;
-        while Self::day_from_year(y) * MS_PER_DAY > t {
-            y -= 1.0;
-        }
-        while Self::day_from_year(y + 1.0) * MS_PER_DAY <= t {
-            y += 1.0;
-        }
-        y
-    }
-
-    fn leap(y: f64) -> f64 {
-        if Self::days_in_year(y) == 366.0 { 1.0 } else { 0.0 }
-    }
-
-    fn month_start(m: usize, y: f64) -> f64 {
-        MONTH_START[m] + if m >= 2 { Self::leap(y) } else { 0.0 }
+        Self::float(Self::civil(t)[0])
     }
 
     fn month_and_date(t: f64) -> (f64, f64) {
-        let y = Self::year_from_time(t);
-        let d = Self::day(t) - Self::day_from_year(y);
-        let m = (0..12).rev().find(|&m| d >= Self::month_start(m, y)).unwrap_or(0);
-        #[expect(clippy::cast_precision_loss, reason = "month is less than 12")]
-        let mf = m as f64;
-        (mf, d - Self::month_start(m, y) + 1.0)
+        let [_, month, date] = Self::civil(t);
+        (Self::float(month), Self::float(date))
     }
 
     fn field(t: f64, f: Field) -> f64 {
-        match f {
-            Field::Year => Self::year_from_time(t),
-            Field::Month => Self::month_and_date(t).0,
-            Field::Date => Self::month_and_date(t).1,
-            Field::Day => modulo(Self::day(t) + 4.0, 7.0),
-            Field::Hours => modulo(libm::floor(t / MS_PER_HOUR), 24.0),
-            Field::Minutes => modulo(libm::floor(t / MS_PER_MINUTE), 60.0),
-            Field::Seconds => modulo(libm::floor(t / MS_PER_SECOND), 60.0),
-            Field::Milliseconds => modulo(t, MS_PER_SECOND),
-        }
+        let part = |of: f64, unit: f64| Self::int(t).rem_euclid(Self::int(of)) / Self::int(unit);
+        Self::float(match f {
+            Field::Year => Self::civil(t)[0],
+            Field::Month => Self::civil(t)[1],
+            Field::Date => Self::civil(t)[2],
+            Field::Day => (Self::int(t).div_euclid(Self::int(MS_PER_DAY)) + 4).rem_euclid(7),
+            Field::Hours => part(MS_PER_DAY, MS_PER_HOUR),
+            Field::Minutes => part(MS_PER_HOUR, MS_PER_MINUTE),
+            Field::Seconds => part(MS_PER_MINUTE, MS_PER_SECOND),
+            Field::Milliseconds => part(MS_PER_SECOND, 1.0),
+        })
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "days and parts of dates are far below 2^53")]
+    fn float(n: i64) -> f64 {
+        n as f64
     }
 
     fn make_time(h: f64, m: f64, s: f64, ms: f64) -> f64 {
@@ -171,9 +185,7 @@ impl Dates {
         if ym.abs() > MAX_YEAR {
             return f64::NAN;
         }
-        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "reduced modulo to [0, 12)")]
-        let mn = modulo(m, 12.0) as usize;
-        Self::day_from_year(ym) + Self::month_start(mn, ym) + dt - 1.0
+        Self::float(Self::day_of_month(Self::int(ym), Self::int(modulo(m, 12.0)))) + dt - 1.0
     }
 
     fn make_date(day: f64, time: f64) -> f64 {
@@ -220,7 +232,7 @@ impl Dates {
     }
 
     fn int(x: f64) -> i64 {
-        #[expect(clippy::cast_possible_truncation, reason = "date fields are all small integers")]
+        #[expect(clippy::cast_possible_truncation, reason = "times and parts of dates are whole and below 2^53")]
         let i = x as i64;
         i
     }
@@ -265,16 +277,15 @@ impl Dates {
     }
 
     fn local(a: &Scope<'_, '_>, t: f64) -> f64 {
-        t + LocalZone::host(a).offset(t)
+        t + LocalZone::offset_at(a, t)
     }
 
     fn utc(a: &Scope<'_, '_>, local: f64) -> f64 {
         if !local.is_finite() {
             return local;
         }
-        let zone = LocalZone::host(a);
-        let guess = local - zone.offset(local);
-        local - zone.offset(guess)
+        let guess = local - LocalZone::offset_at(a, local);
+        local - LocalZone::offset_at(a, guess)
     }
 
     fn utc_string(t: f64) -> String {
@@ -400,6 +411,24 @@ impl Dates {
         let t = if UTC { t } else { Self::local(a, t) };
         let f = [Field::Year, Field::Month, Field::Date, Field::Day, Field::Hours, Field::Minutes, Field::Seconds, Field::Milliseconds][usize::from(F)];
         Ok(Self::field(t, f).into())
+    }
+
+    /// The time of a date, if `this` is one.
+    fn quick_time(this: Value<'_>) -> Option<f64> {
+        match this.as_object()?.borrow().kind {
+            ObjectKind::Date(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    fn quick_get_time<'scope>(_: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Option<Value<'scope>> {
+        Self::quick_time(this).map(Value::from)
+    }
+
+    fn quick_get<'scope, const F: u8, const UTC: bool>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        // That it is one is all that can fail.
+        Self::quick_time(this)?;
+        Self::get::<F, UTC>(a, this, args).ok()
     }
 
     fn get_time<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -618,19 +647,22 @@ impl Installer<'_, '_> {
         self.method(ctor, "now", Dates::date_now, 0);
         self.method(ctor, "parse", Dates::date_parse, 1);
         self.method(ctor, "UTC", Dates::date_utc, 7);
-        let getters: [(&str, j8framework::NativeFn, j8framework::NativeFn); 8] = [
-            ("FullYear", Dates::get::<0, false>, Dates::get::<0, true>),
-            ("Month", Dates::get::<1, false>, Dates::get::<1, true>),
-            ("Date", Dates::get::<2, false>, Dates::get::<2, true>),
-            ("Day", Dates::get::<3, false>, Dates::get::<3, true>),
-            ("Hours", Dates::get::<4, false>, Dates::get::<4, true>),
-            ("Minutes", Dates::get::<5, false>, Dates::get::<5, true>),
-            ("Seconds", Dates::get::<6, false>, Dates::get::<6, true>),
-            ("Milliseconds", Dates::get::<7, false>, Dates::get::<7, true>),
+        let getters: [(&str, [j8framework::NativeFn; 2], [j8framework::QuickFn; 2]); 8] = [
+            ("FullYear", [Dates::get::<0, false>, Dates::get::<0, true>], [Dates::quick_get::<0, false>, Dates::quick_get::<0, true>]),
+            ("Month", [Dates::get::<1, false>, Dates::get::<1, true>], [Dates::quick_get::<1, false>, Dates::quick_get::<1, true>]),
+            ("Date", [Dates::get::<2, false>, Dates::get::<2, true>], [Dates::quick_get::<2, false>, Dates::quick_get::<2, true>]),
+            ("Day", [Dates::get::<3, false>, Dates::get::<3, true>], [Dates::quick_get::<3, false>, Dates::quick_get::<3, true>]),
+            ("Hours", [Dates::get::<4, false>, Dates::get::<4, true>], [Dates::quick_get::<4, false>, Dates::quick_get::<4, true>]),
+            ("Minutes", [Dates::get::<5, false>, Dates::get::<5, true>], [Dates::quick_get::<5, false>, Dates::quick_get::<5, true>]),
+            ("Seconds", [Dates::get::<6, false>, Dates::get::<6, true>], [Dates::quick_get::<6, false>, Dates::quick_get::<6, true>]),
+            ("Milliseconds", [Dates::get::<7, false>, Dates::get::<7, true>], [Dates::quick_get::<7, false>, Dates::quick_get::<7, true>]),
         ];
-        for (name, local, utc) in getters {
-            self.method(proto, &alloc::format!("get{name}"), local, 0);
-            self.method(proto, &alloc::format!("getUTC{name}"), utc, 0);
+        for (name, functions, quick) in getters {
+            for ((kind, f), quick) in ["get", "getUTC"].into_iter().zip(functions).zip(quick) {
+                let name = alloc::format!("{kind}{name}");
+                self.method(proto, &name, f, 0);
+                self.quick(proto, &name, quick);
+            }
         }
         let setters: [(&str, j8framework::NativeFn, j8framework::NativeFn, u32); 7] = [
             ("Milliseconds", Dates::set_milliseconds, Dates::set_utc_milliseconds, 1),
@@ -665,9 +697,12 @@ impl Installer<'_, '_> {
         for (name, f, n) in methods {
             self.method(proto, name, f, n);
         }
+        self.quick(proto, "getTime", Dates::quick_get_time);
+        self.quick(proto, "valueOf", Dates::quick_get_time);
         let utc = proto.own(self.mc, "toUTCString").unwrap_or_default();
         self.set(proto, "toGMTString", utc);
         let tp = r.named_native(self.mc, Dates::to_primitive, "[Symbol.toPrimitive]", 1);
+        r.date_primitive.set(self.mc, Some(tp));
         proto.borrow_mut(self.mc).define_symbol(r.symbols.to_primitive, Property { slot: Slot::Data(tp.into()), enumerable: false, writable: false, configurable: true });
     }
 }

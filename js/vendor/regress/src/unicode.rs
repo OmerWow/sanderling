@@ -326,8 +326,12 @@ pub(crate) fn unfold_uppercase_char(c: u32) -> Vec<u32> {
 /// Expand `c` into the code points a literal `c` matches: just `c` itself when
 /// `!icase`, otherwise the unicode (full) or legacy (uppercase) unfold set.
 pub(crate) fn expand_code_point(c: u32, icase: bool, unicode: bool) -> Vec<u32> {
-    if !icase {
+    // In Unicode mode there are others that are the same as these two.
+    let has_others = unicode && matches!(c | 0x20, 0x6B | 0x73);
+    if !icase || c < 0x80 && !u8::try_from(c).is_ok_and(|c| c.is_ascii_alphabetic()) {
         vec![c]
+    } else if c < 0x80 && !has_others {
+        vec![c, c ^ 0x20]
     } else if unicode {
         unfold_char(c)
     } else {
@@ -656,6 +660,21 @@ mod tests {
 
                 from = last;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod expansion {
+    #[test]
+    fn of_ascii_is_that_of_the_tables() {
+        for c in 0..0x80 {
+            let sorted = |mut all: Vec<u32>| {
+                all.sort_unstable();
+                all
+            };
+            assert_eq!(sorted(super::expand_code_point(c, true, true)), sorted(super::unfold_char(c)));
+            assert_eq!(sorted(super::expand_code_point(c, true, false)), sorted(super::unfold_uppercase_char(c)));
         }
     }
 }

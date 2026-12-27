@@ -222,6 +222,23 @@ impl<'scope> Scope<'scope, '_> {
         by.resolve(self, o, key)
     }
 
+    /// Whether `o` has the property `key` of its own, if that runs no script.
+    pub fn quickly_has_own(&mut self, o: Value<'scope>, key: Value<'scope>) -> Option<bool> {
+        let o = o.as_object().filter(|o| o.has_ordinary_properties() || o.is_array())?;
+        if let ValueKind::String(key) = key.kind()
+            && o.has_ordinary_properties()
+            && !o.is_callable()
+            && o.elements().is_empty()
+        {
+            return Some(o.position(&key).is_some());
+        }
+        if !matches!(key.kind(), ValueKind::String(_) | ValueKind::Number(_) | ValueKind::Symbol(_)) {
+            return None;
+        }
+        let key = self.to_property_key(key).ok()?;
+        self.has_own_property(o, key.key()).ok()
+    }
+
     pub fn has_own_property(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Result<bool, Error> {
         Ok(self.get_own_property(o, key)?.is_some())
     }
@@ -281,7 +298,7 @@ impl<'scope> Scope<'scope, '_> {
         Ok(self.ordinary_define(o, key, &desc))
     }
 
-    fn mapped_slot(o: JsObject<'scope>, key: Key<'_, 'scope>) -> Option<u16> {
+    pub(super) fn mapped_slot(o: JsObject<'scope>, key: Key<'_, 'scope>) -> Option<u16> {
         let Key::Str(k) = key else { return None };
         match &o.borrow().kind {
             ObjectKind::Arguments(Some(map)) => index_of_str(k).and_then(|i| map.slots.get(i as usize).copied().flatten()),
@@ -609,6 +626,9 @@ impl<'scope> Scope<'scope, '_> {
         if !self.prevent_extensions(o)? {
             return Ok(false);
         }
+        if o.close(self.mc, level == Integrity::Frozen) {
+            return Ok(true);
+        }
         for k in self.own_property_keys(o)? {
             let key = k.key();
             let desc = match (level, self.get_own_property(o, key)?) {
@@ -628,6 +648,9 @@ impl<'scope> Scope<'scope, '_> {
     pub fn test_integrity_level(&mut self, o: JsObject<'scope>, level: Integrity) -> Result<bool, Error> {
         if self.is_extensible(o)? {
             return Ok(false);
+        }
+        if let Some(is) = o.is_closed(level == Integrity::Frozen) {
+            return Ok(is);
         }
         for k in self.own_property_keys(o)? {
             if let Some(p) = self.get_own_property(o, k.key())?

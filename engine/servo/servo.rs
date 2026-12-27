@@ -1532,9 +1532,25 @@ fn end_with_browser(browser: GenericReceiver<()>) {
         .expect("Could not start a thread");
 }
 
+/// Sanderling: from here on, this process has nothing but its channels to the browser. It has not
+/// been told anything about a page yet.
+#[cfg(all(feature = "multiprocess", any(target_os = "linux", target_os = "macos")))]
+fn lock_in() -> std::io::Result<()> {
+    // These look at files of the system, once.
+    #[cfg(target_os = "linux")]
+    {
+        servo_base::threadboost::prepare();
+        let _ = servo_allocator::process_memory();
+    }
+    sanderling_sandbox::confine()
+}
+
 /// Content process entry point.
 #[cfg(feature = "multiprocess")]
 pub fn run_content_process(token: String) {
+    // SAFETY: nothing has run in this process yet.
+    #[cfg(target_os = "linux")]
+    unsafe { sanderling_sandbox::close_inherited() }.expect("Could not close files");
     #[cfg(target_os = "windows")]
     let unprivileged_content_receiver: ipc::IpcReceiver<UnprivilegedContent> = {
         let content_end: usize = token.parse().expect("The browser passes a number");
@@ -1545,11 +1561,17 @@ pub fn run_content_process(token: String) {
     let (unprivileged_content_sender, unprivileged_content_receiver) =
         ipc::channel::<UnprivilegedContent>().unwrap();
     #[cfg(not(target_os = "windows"))]
-    let connection_bootstrap: IpcSender<IpcSender<UnprivilegedContent>> =
+    let connection_bootstrap: IpcSender<Result<IpcSender<UnprivilegedContent>, String>> =
         IpcSender::connect(token).unwrap();
+    // The browser gives nothing to a process that is not locked in, and says why no page opens.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Err(error) = lock_in() {
+        connection_bootstrap.send(Err(error.to_string())).unwrap();
+        return;
+    }
     #[cfg(not(target_os = "windows"))]
     connection_bootstrap
-        .send(unprivileged_content_sender)
+        .send(Ok(unprivileged_content_sender))
         .unwrap();
 
     let unprivileged_content = unprivileged_content_receiver.recv().unwrap();
@@ -1575,8 +1597,13 @@ pub fn run_content_process(token: String) {
                 sanderling_media::use_host(host.clone());
             }
 
-            // Sanderling: a process in a sandbox cannot open the files of fonts.
-            if cfg!(target_os = "windows") || opts::get().sandbox {
+            // Sanderling: a process in a sandbox cannot open the files of fonts. On macOS, only those
+            // in unusual folders.
+            if cfg!(any(
+                target_os = "windows",
+                target_os = "linux",
+                target_os = "macos"
+            )) || opts::get().sandbox {
                 fonts::local_fonts::get_from(
                     new_event_loop_info
                         .initial_script_state

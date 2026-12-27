@@ -336,16 +336,80 @@ const _: () = {
 impl PartialEq for Value<'_> {
     #[inline]
     fn eq(&self, o: &Self) -> bool {
-        match (self.kind(), o.kind()) {
-            (ValueKind::Undefined, ValueKind::Undefined) | (ValueKind::Null, ValueKind::Null) | (ValueKind::Uninit, ValueKind::Uninit) => true,
-            (ValueKind::Bool(a), ValueKind::Bool(b)) => a == b,
-            (ValueKind::Number(a), ValueKind::Number(b)) => a == b,
-            (ValueKind::String(a), ValueKind::String(b)) => *a == *b,
-            (ValueKind::Object(a), ValueKind::Object(b)) => ScopeLocal::ptr_eq(a, b),
-            (ValueKind::Symbol(a), ValueKind::Symbol(b)) => ScopeLocal::ptr_eq(a, b),
-            (ValueKind::BigInt(a), ValueKind::BigInt(b)) => a.0 == b.0,
-            _ => false,
+        self.strictly_equals(*o)
+    }
+}
+
+impl Value<'_> {
+    /// `===`
+    #[expect(clippy::inline_always, reason = "measured: left to LLVM it stays a call in the interpreter's comparisons, which are many")]
+    #[inline(always)]
+    pub fn strictly_equals(self, o: Self) -> bool {
+        if let (Some(a), Some(b)) = (self.as_number(), o.as_number()) {
+            return a == b;
         }
+        self.bits == o.bits || self.same_type(o) && self.equal_contents(o)
+    }
+
+    /// Whether these two, of which at least one is not a number, are of one type.
+    #[inline]
+    pub fn same_type(self, o: Self) -> bool {
+        (self.bits ^ o.bits) >> ValueBits::TAG_SHIFT == 0
+    }
+
+    /// What `!!v` is, if that takes no call of a function.
+    #[expect(clippy::inline_always, reason = "for instructions that call nothing")]
+    #[inline(always)]
+    pub fn plainly_true(self) -> Option<bool> {
+        // Mostly it is one of these.
+        if let ValueBits::FALSE | ValueBits::TRUE = self.bits {
+            return Some(self.bits == ValueBits::TRUE);
+        }
+        Some(match self.kind() {
+            ValueKind::Undefined | ValueKind::Null | ValueKind::Uninit => false,
+            ValueKind::Bool(b) => b,
+            ValueKind::Number(x) => !(x == 0.0 || x.is_nan()),
+            ValueKind::String(s) => s.byte_len() != 0,
+            ValueKind::BigInt(_) => return None,
+            ValueKind::Symbol(_) | ValueKind::Object(_) => true,
+        })
+    }
+
+    /// `===`, if that is to be seen without a look into two texts or big numbers.
+    #[expect(clippy::inline_always, reason = "as `strictly_equals`")]
+    #[inline(always)]
+    pub fn plainly_equals(self, o: Self) -> Option<bool> {
+        if let (Some(a), Some(b)) = (self.as_number(), o.as_number()) {
+            return Some(a == b);
+        }
+        if self.bits == o.bits {
+            return Some(true);
+        }
+        if !self.same_type(o) {
+            return Some(false);
+        }
+        match (self.as_string(), o.as_string()) {
+            (Some(a), Some(b)) => (a.utf16_len() != b.utf16_len()).then_some(false),
+            _ => (self.bits >> ValueBits::TAG_SHIFT != ValueBits::boxed(ValueTag::BIGINT, 0) >> ValueBits::TAG_SHIFT).then_some(false),
+        }
+    }
+
+    /// Of texts and big numbers there may be several that are equal, of nothing else.
+    #[inline]
+    fn equal_contents(self, o: Self) -> bool {
+        #[inline(never)]
+        fn units<'s>(a: &crate::JsStr<'s>, b: &crate::JsStr<'s>) -> bool {
+            a == b
+        }
+        if let (Some(a), Some(b)) = (self.as_string(), o.as_string()) {
+            return a.utf16_len() == b.utf16_len() && units(&a, &b);
+        }
+        self.equal_big_numbers(o)
+    }
+
+    #[inline(never)]
+    fn equal_big_numbers(self, o: Self) -> bool {
+        matches!((self.kind(), o.kind()), (ValueKind::BigInt(a), ValueKind::BigInt(b)) if a.0 == b.0)
     }
 }
 
@@ -365,7 +429,9 @@ impl Value<'_> {
 
     #[inline]
     pub fn is_nullish(self) -> bool {
-        matches!(self.kind(), ValueKind::Undefined | ValueKind::Null)
+        let is = matches!(self.bits, ValueBits::UNDEFINED | ValueBits::NULL);
+        debug_assert!(is == matches!(self.kind(), ValueKind::Undefined | ValueKind::Null), "each has one form");
+        is
     }
 
     #[must_use]

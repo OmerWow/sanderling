@@ -37,6 +37,10 @@ mod linux_sysfs {
             .map(|cores| cores.into_boxed_slice())
     });
 
+    pub(super) fn prepare() {
+        LazyLock::force(&NON_LITTLE_CPU_CORES);
+    }
+
     fn parse_cpu_list() -> Result<Vec<CoreId>, String> {
         let cpu_possible_file = "/sys/devices/system/cpu/possible";
         let list = fs::read_to_string(cpu_possible_file)
@@ -134,6 +138,13 @@ mod linux_sysfs {
         }
         Ok(())
     }
+}
+
+/// Sanderling: looks up now what [`boost_thread`] needs to know, for a process that cannot open files
+/// later.
+#[cfg(target_os = "linux")]
+pub fn prepare() {
+    linux_sysfs::prepare();
 }
 
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]

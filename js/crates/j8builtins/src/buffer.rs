@@ -472,6 +472,16 @@ impl Buffers {
         Ok(a.element_value(kind.decode(bytes)))
     }
 
+    /// [`Self::get_value`] for a number in the view, as machine code asks for it.
+    fn quick_get<'scope, const K: usize>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        Scope::view_number(this.as_object()?, ElementKind::ALL[K], args.at(0).as_number()?, a.to_boolean(args.at(1))).map(Value::from)
+    }
+
+    fn quick_set<'scope, const K: usize>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        let (o, at, x) = (this.as_object()?, args.at(0).as_number()?, args.at(1).as_number()?);
+        a.view_set_number(o, ElementKind::ALL[K], at, x, a.to_boolean(args.at(2))).then_some(Value::Undefined)
+    }
+
     fn view_access<'scope>(a: &Scope<'scope, '_>, v: &ViewData<'scope>, index: usize, kind: ElementKind) -> Result<usize, Error> {
         let Some(len) = Scope::view_length(v, 1) else { return Err(a.throw(ErrorKind::Type, "DataView is out of bounds")) };
         if index + kind.size() > len {
@@ -725,6 +735,20 @@ impl<'scope> Installer<'_, 'scope> {
             Buffers::get_value::<10>,
             Buffers::get_value::<11>,
         ];
+        let quick_getters: [j8framework::QuickFn; 12] = [
+            Buffers::quick_get::<0>,
+            Buffers::quick_get::<1>,
+            Buffers::quick_get::<2>,
+            Buffers::quick_get::<3>,
+            Buffers::quick_get::<4>,
+            Buffers::quick_get::<5>,
+            Buffers::quick_get::<6>,
+            Buffers::quick_get::<7>,
+            Buffers::quick_get::<8>,
+            Buffers::quick_get::<9>,
+            Buffers::quick_get::<10>,
+            Buffers::quick_get::<11>,
+        ];
         let setters: [j8framework::NativeFn; 12] = [
             Buffers::set_value::<0>,
             Buffers::set_value::<1>,
@@ -739,12 +763,32 @@ impl<'scope> Installer<'_, 'scope> {
             Buffers::set_value::<10>,
             Buffers::set_value::<11>,
         ];
-        for ((kind, g), s) in ElementKind::ALL.into_iter().zip(getters).zip(setters) {
+        let quick_setters: [j8framework::QuickFn; 12] = [
+            Buffers::quick_set::<0>,
+            Buffers::quick_set::<1>,
+            Buffers::quick_set::<2>,
+            Buffers::quick_set::<3>,
+            Buffers::quick_set::<4>,
+            Buffers::quick_set::<5>,
+            Buffers::quick_set::<6>,
+            Buffers::quick_set::<7>,
+            Buffers::quick_set::<8>,
+            Buffers::quick_set::<9>,
+            Buffers::quick_set::<10>,
+            Buffers::quick_set::<11>,
+        ];
+        for ((kind, (g, quick_g)), (s, quick_s)) in ElementKind::ALL.into_iter().zip(getters.into_iter().zip(quick_getters)).zip(setters.into_iter().zip(quick_setters)) {
             if kind == ElementKind::Uint8Clamped {
                 continue;
             }
             self.method(dv, &alloc::format!("get{}", kind.view_name()), g, 1);
             self.method(dv, &alloc::format!("set{}", kind.view_name()), s, 2);
+            for (does, quick) in [("get", quick_g), ("set", quick_s)] {
+                let name = alloc::format!("{does}{}", kind.view_name());
+                if j8framework::Native::QUICK.contains(&&*name) {
+                    self.quick(dv, &name, quick);
+                }
+            }
         }
         tag(dv, "DataView");
         let atomics = self.plain();

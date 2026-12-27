@@ -43,6 +43,19 @@ impl<'scope> Scope<'scope, '_> {
         Ok(Value::Undefined)
     }
 
+    /// Resolves the promise of `cap` with a value or rejects it with a reason, for the only time.
+    pub fn settle_capability(&mut self, cap: &Capability<'scope>, outcome: Result<Value<'scope>, Value<'scope>>) -> Result<(), Error> {
+        match (cap.promise.as_object().filter(|_| cap.is_plain()), outcome) {
+            (Some(p), Ok(v)) => self.resolve_promise(p, v),
+            (Some(p), Err(reason)) => {
+                self.reject_promise(p, reason);
+                Ok(())
+            }
+            (None, Ok(v)) => self.call(cap.resolve, Value::Undefined, &[v]).map(drop),
+            (None, Err(reason)) => self.call(cap.reject, Value::Undefined, &[reason]).map(drop),
+        }
+    }
+
     pub fn enqueue_job(&self, job: Job<'scope>) {
         if let Some(job) = self.platform.take_job(self, job) {
             self.context.jobs.push(self.mc, job);
@@ -315,6 +328,15 @@ impl<'scope> Scope<'scope, '_> {
             Err(e) => return Err(e),
         };
         let Some(cap) = capability else { return Ok(()) };
+        if cap.is_plain() {
+            return match self.settle_capability(&cap, outcome) {
+                Err(Error::Exception) => {
+                    self.take_exception();
+                    Ok(())
+                }
+                r => r,
+            };
+        }
         let r = match outcome {
             Ok(r) => self.reenter(safe, &mut [], |a| a.call(cap.resolve, Value::Undefined, &[r])),
             Err(reason) => self.reenter(safe, &mut [], |a| a.call(cap.reject, Value::Undefined, &[reason])),

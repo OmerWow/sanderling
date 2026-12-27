@@ -909,6 +909,27 @@ impl OpenRequest {
         }
     }
 
+    /// Sanderling: stops waiting for connections whose page is gone,
+    /// optionally returning the version to upgrade to when nothing is left to wait for.
+    fn stop_waiting_for(&mut self, ids: &HashSet<Uuid>) -> Option<u64> {
+        let OpenRequest::Open {
+            version,
+            pending_close,
+            pending_versionchange,
+            pending_upgrade: None,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if pending_close.is_empty() && pending_versionchange.is_empty() {
+            return None;
+        }
+        pending_close.retain(|id| !ids.contains(id));
+        pending_versionchange.retain(|id| !ids.contains(id));
+        (*version).filter(|_| pending_close.is_empty() && pending_versionchange.is_empty())
+    }
+
     /// Abort the open request,
     /// optionally returning a version to revert to.
     fn abort(&self) -> Option<VersionUpgrade> {
@@ -1454,11 +1475,16 @@ impl IndexedDBManager {
             for id in ids.iter() {
                 self.remove_connection(&key, id);
             }
+            let was_first;
+            let mut version = None;
             {
                 let is_empty = {
                     let Some(queue) = self.connection_queues.get_mut(&key) else {
                         continue;
                     };
+                    was_first = queue
+                        .front()
+                        .is_some_and(|request| ids.contains(&request.get_id()));
                     queue.retain_mut(|open_request| {
                         if ids.contains(&open_request.get_id()) {
                             let upgrade = open_request.abort();
@@ -1472,6 +1498,9 @@ impl IndexedDBManager {
                             true
                         }
                     });
+                    if !was_first && let Some(request) = queue.front_mut() {
+                        version = request.stop_waiting_for(&ids);
+                    }
                     queue.is_empty()
                 };
                 if is_empty {
@@ -1480,6 +1509,16 @@ impl IndexedDBManager {
             }
             if let Some(upgrade) = upgrade_to_revert {
                 self.revert_aborted_upgrade(&key, &upgrade, &proxy_map);
+            }
+
+            // Sanderling: requests of other pages waited for those that are gone.
+            if was_first {
+                self.advance_connection_queue(key);
+            } else if let Some(version) = version {
+                self.upgrade_database(key.clone(), version);
+                if self.maybe_remove_front_from_queue(&key) {
+                    self.advance_connection_queue(key);
+                }
             }
         }
     }
@@ -1786,6 +1825,7 @@ impl IndexedDBManager {
                     }) {
                         debug!("Script exit during indexeddb database open {:?}", e);
                     }
+                    *processed = true;
                     return;
                 };
                 let (path, created) = match response {
@@ -1798,6 +1838,7 @@ impl IndexedDBManager {
                         }) {
                             debug!("Script exit during indexeddb database open {:?}", e);
                         }
+                        *processed = true;
                         return;
                     },
                 };
@@ -2061,6 +2102,7 @@ impl IndexedDBManager {
                 {
                     debug!("Script went away during pending database delete.");
                 }
+                *processed = true;
                 return;
             };
             if let Err(err) = response {
@@ -2072,6 +2114,7 @@ impl IndexedDBManager {
                 {
                     debug!("Script went away during pending database delete.");
                 }
+                *processed = true;
                 return;
             }
             version

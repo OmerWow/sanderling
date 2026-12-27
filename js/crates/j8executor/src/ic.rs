@@ -40,6 +40,7 @@ pub(crate) fn readable(o: JsObject<'_>) -> bool {
     o.get().is_plain() || matches!(o.borrow().kind, ObjectKind::TypedArray(..))
 }
 
+#[inline]
 fn plain(d: &Object<'_>) -> bool {
     d.is_plain() && !d.props().is_dict()
 }
@@ -628,6 +629,14 @@ impl Ic {
         }
     }
 
+    /// What came to the instruction now is nothing that a cache keeps.
+    #[inline]
+    pub fn forget(&self) {
+        if !self.is_new() {
+            self.reset();
+        }
+    }
+
     #[inline]
     pub fn note_length(&self) {
         if self.string_kind.get() == STRING_LENGTH {
@@ -644,8 +653,9 @@ impl Ic {
         }
     }
 
+    #[inline]
     pub fn string_value<'scope>(&self, proto: JsObject<'scope>) -> Option<Value<'scope>> {
-        (self.string_kind.get() == STRING_PROTO).then(|| self.probe(proto)).flatten()
+        (self.string_kind.get() == STRING_PROTO).then(|| self.get(proto)).flatten()
     }
 
     /// The export of the module that `o` stands for, if the last load found one at the same place.
@@ -715,6 +725,29 @@ impl Ic {
             n => self.holder(d.proto(), usize::from(n))?,
         };
         holder.props().read_data(slot)
+    }
+
+    /// As [`Self::get`], if that takes no call.
+    #[expect(clippy::inline_always, reason = "see `Executor::step_short`")]
+    #[inline(always)]
+    pub fn get_near<'scope>(&self, o: JsObject<'scope>) -> Option<Value<'scope>> {
+        let d = o.get();
+        if addr(d) != self.shape.get() || !d.is_plain() {
+            return None;
+        }
+        let slot = self.slot.get() as usize;
+        let depth = usize::from(self.depth.get());
+        if depth == 0 {
+            return d.props().read_near(slot);
+        }
+        let mut holder = d;
+        for shape in self.far.get()?.chain.get(..depth)? {
+            holder = holder.proto()?.get();
+            if addr(holder) != shape.get() || !plain(holder) {
+                return None;
+            }
+        }
+        holder.props().read_near(slot)
     }
 
     /// The accessor that a load or store found the last time, if `o` still leads to one there.
@@ -888,6 +921,14 @@ impl Ic {
         self.far.get().is_some_and(|far| far.varied.get() && (far.accessors.get() == MANY || far.others.borrow().len() > CASES))
     }
 
+    /// Whether an object of the shape of `o` came to the instruction before, so that there is nothing more to learn from it.
+    #[inline]
+    pub fn knows(&self, o: JsObject<'_>) -> bool {
+        let Some(far) = self.far.get() else { return false };
+        let shape = addr(o.get());
+        far.absent.get() == shape || far.others.borrow().iter().any(|met| met.found.shape == shape) || self.met_many()
+    }
+
     /// Another instruction with the same name did what this one was to do for an object of the shape `now`.
     #[inline]
     pub fn meets_known(&self, now: usize) {
@@ -898,6 +939,15 @@ impl Ic {
         if mine != 0 && mine != now {
             self.far().varied.set(true);
         }
+    }
+
+    /// The object is a proxy, whose handler may have a function for what the instruction does. Machine code is to look for one, as for a getter or a setter.
+    #[inline]
+    pub fn meets_proxy(&self, sets: bool) {
+        let far = self.far();
+        far.accessors.set(MANY);
+        far.sets.set(sets);
+        far.varied.set(true);
     }
 
     /// Fills the cache with what another instruction found, unless it holds something already: then the objects have many shapes.
@@ -996,7 +1046,8 @@ impl Ic {
             if d.props().is_dict() {
                 d.settle(mc);
             }
-            if !plain(d) {
+            // What a list or a text has at an index is not among its properties, and no shape tells of it.
+            if !plain(d) || !(d.has_ordinary_properties() || Self::name_ok(name) || name == "length") {
                 return;
             }
             c.set(addr(d));
@@ -1060,6 +1111,14 @@ impl Ic {
             o.push_to(mc, to, Slot::Data(v));
         }
         leads
+    }
+
+    /// As [`Self::set`], if the object has the property and that takes no call.
+    #[expect(clippy::inline_always, reason = "see `Executor::step_short`")]
+    #[inline(always)]
+    pub fn set_near<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, v: Value<'scope>) -> bool {
+        let d = o.get();
+        addr(d) == self.shape.get() && d.is_plain() && self.adds.get() == Adds::No && d.props().write_near(mc, self.slot.get() as usize, v)
     }
 
     pub fn fill_set<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>, name: &str, before: Before, assign: bool) {
@@ -1461,13 +1520,34 @@ pub struct Likely {
     pub quick: bool,
 }
 
+impl Likely {
+    fn of(callee: Value<'_>, this: Value<'_>) -> Self {
+        let Some(native) = callee.as_object().and_then(|o| o.native()) else { return Self::default() };
+        // `call` is as quick as the function that it calls.
+        let does = if native.forward == j8framework::Forward::Call { this.as_object().and_then(|o| o.native()) } else { Some(native) };
+        let called = native.forward == j8framework::Forward::Call && does.is_some_and(|native| native.asks == j8framework::Asks::HasOwn);
+        let asks = if called { j8framework::Asks::HasOwnCalled } else { native.asks };
+        Self { asks, reads: native.reads, quick: does.is_some_and(|native| native.quick.is_some()) }
+    }
+}
+
 /// So many functions of one call are noted, in the order in which it met them. After more it says nothing about what comes next, and there is
 /// [`CallSeen::Many`] among them.
 const FEW: usize = 4;
 
 impl CallIc {
+    /// Records a call of `func`, if that was the only function so far.
     #[inline]
-    pub fn record(&self, callee: Value<'_>) {
+    pub fn again(&self, func: FuncId) -> bool {
+        let same = matches!(self.0.get(), CallSeen::Function(seen) if seen == func);
+        if same {
+            self.1.set(self.1.get().saturating_add(1));
+        }
+        same
+    }
+
+    #[inline]
+    pub fn record(&self, callee: Value<'_>, this: Value<'_>) {
         self.1.set(self.1.get().saturating_add(1));
         let now = match callee.kind() {
             ValueKind::Object(o) => match (o.closure(), o.native()) {
@@ -1482,10 +1562,13 @@ impl CallIc {
             return;
         }
         if old == CallSeen::None {
-            self.3.set(callee.as_object().and_then(|o| o.native()).map_or_else(Default::default, |native| Likely { asks: native.asks, reads: native.reads, quick: native.quick.is_some() }));
+            self.3.set(Likely::of(callee, this));
             return self.0.set(now);
         }
         self.0.set(CallSeen::Many);
+        if matches!(now, CallSeen::Native(_)) && !self.3.get().quick && Likely::of(callee, this).quick {
+            self.3.set(Likely { quick: true, ..self.3.get() });
+        }
         let all = self.2.get_or_init(|| Box::new(Cell::new([old, CallSeen::None, CallSeen::None, CallSeen::None])));
         let mut few = all.get();
         if few.contains(&now) || few.contains(&CallSeen::Many) {
@@ -1521,9 +1604,13 @@ impl CallIc {
         self.likely().map(|likely| likely.asks).filter(|&asks| asks != j8framework::Asks::Nothing)
     }
 
-    /// The native function that it has been, if it was always that one.
+    /// The native function that it has been, if it was always that one. Of several it says no more than that one of them is quick.
     pub fn likely(&self) -> Option<Likely> {
-        matches!(self.0.get(), CallSeen::Native(_)).then(|| self.3.get())
+        match self.0.get() {
+            CallSeen::Native(_) => Some(self.3.get()),
+            CallSeen::Many => Some(Likely { quick: self.3.get().quick, ..Likely::default() }).filter(|likely| likely.quick),
+            _ => None,
+        }
     }
 
     pub fn count(&self) -> u32 {

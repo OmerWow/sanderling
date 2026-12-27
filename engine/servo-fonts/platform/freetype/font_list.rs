@@ -2,10 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::ptr;
-use std::sync::LazyLock;
 
 use fontconfig_sys::constants::{
     FC_CHARSET, FC_COLOR, FC_FAMILY, FC_FILE, FC_FONTFORMAT, FC_INDEX, FC_LANG, FC_SCALABLE, FC_SLANT, FC_SLANT_ITALIC, FC_SLANT_OBLIQUE,
@@ -21,11 +19,10 @@ use fontconfig_sys::{
     FcObjectSetCreate, FcObjectSetDestroy, FcPattern, FcPatternAddBool, FcPatternAddCharSet, FcPatternAddString, FcPatternCreate,
     FcPatternDestroy, FcPatternGetCharSet, FcPatternGetInteger, FcPatternGetString, FcResultMatch, FcSetSystem,
 };
-use fonts_traits::{FontTemplate, FontTemplateDescriptor, FontTemplateRef, LocalFontIdentifier};
-use icu_locale_core::subtags::{Language, language};
+use fonts_traits::{FontTemplate, FontTemplateDescriptor, LocalFontIdentifier};
+use icu_locale_core::subtags::language;
 use libc::{c_char, c_int};
 use log::debug;
-use parking_lot::Mutex;
 use servo_base::text::{UnicodeBlock, UnicodeBlockMethod};
 use style::Atom;
 use style::values::computed::font::GenericFontFamily;
@@ -182,8 +179,12 @@ unsafe fn font_template_from_pattern(font: *mut FcPattern) -> Option<FontTemplat
 
 /// Asks Fontconfig for a font with this character. The families above are those of a few
 /// distributions, and others have different ones.
-fn font_with_character(options: &FallbackFontSelectionOptions) -> Option<FontTemplate> {
-    let language = CString::new(options.language.as_str()).ok()?;
+pub(crate) fn font_with_character(
+    character: char,
+    is_emoji: bool,
+    language: &str,
+) -> Option<FontTemplate> {
+    let language = CString::new(language).ok()?;
     // SAFETY: Fontconfig copies what is added to a pattern, and nothing is used after it is freed.
     unsafe {
         let pattern = FcNameParse(c"sans-serif".as_ptr() as *mut FcChar8);
@@ -191,13 +192,13 @@ fn font_with_character(options: &FallbackFontSelectionOptions) -> Option<FontTem
         if pattern.is_null() || characters.is_null() {
             return None;
         }
-        FcCharSetAddChar(characters, options.character as u32);
+        FcCharSetAddChar(characters, character as u32);
         FcPatternAddCharSet(pattern, FC_CHARSET.as_ptr(), characters);
         FcPatternAddBool(pattern, FC_SCALABLE.as_ptr(), 1);
-        if options.presentation_preference == EmojiPresentationPreference::Emoji {
+        if is_emoji {
             FcPatternAddBool(pattern, FC_COLOR.as_ptr(), 1);
         }
-        if !options.language.is_unknown() {
+        if language.as_c_str() != c"und" {
             FcPatternAddString(
                 pattern,
                 FC_LANG.as_ptr(),
@@ -218,35 +219,13 @@ fn font_with_character(options: &FallbackFontSelectionOptions) -> Option<FontTem
         let mut found: *mut FcCharSet = ptr::null_mut();
         let has_character = FcPatternGetCharSet(font, FC_CHARSET.as_ptr(), 0, &mut found) ==
             FcResultMatch &&
-            FcCharSetHasChar(found, options.character as u32) != 0;
+            FcCharSetHasChar(found, character as u32) != 0;
         let template = has_character
             .then(|| font_template_from_pattern(font))
             .flatten();
         FcPatternDestroy(font);
         template
     }
-}
-
-/// Like [`font_with_character`], but remembers the answers, also for characters that no font has.
-/// Each takes about a millisecond to find, and text in a script has many of them.
-pub(crate) fn cached_font_with_character(
-    options: &FallbackFontSelectionOptions,
-) -> Option<FontTemplateRef> {
-    type Key = (char, bool, Language);
-    static ANSWERS: LazyLock<Mutex<HashMap<Key, Option<FontTemplate>>>> =
-        LazyLock::new(Default::default);
-
-    let is_emoji = options.presentation_preference == EmojiPresentationPreference::Emoji;
-    let key = (options.character, is_emoji, options.language);
-    let mut answers = ANSWERS.lock();
-    if answers.len() > 10_000 {
-        answers.clear();
-    }
-    answers
-        .entry(key)
-        .or_insert_with(|| font_with_character(options))
-        .clone()
-        .map(FontTemplateRef::new)
 }
 
 pub fn fallback_font_families(options: FallbackFontSelectionOptions) -> Vec<&'static str> {

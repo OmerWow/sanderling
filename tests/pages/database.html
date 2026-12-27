@@ -197,8 +197,37 @@
     };
   }
 
+  // Asks for a new database twice and never finishes making it, or keeps one open and says nothing when another page wants to change it.
+  function holdShared() {
+    const isMaking = location.search === "?making";
+    indexedDB.open("shared", 1).onupgradeneeded = (event) => {
+      if (!isMaking) return event.target.result.createObjectStore("things");
+      const store = event.target.result.createObjectStore("never");
+      parent.postMessage("making", "*");
+      (function again() { store.get(1).onsuccess = again; })();
+    };
+    indexedDB.open("shared", 1).onsuccess = () => parent.postMessage("open", "*");
+  }
+
+  async function pagesThatHoldOthersUp() {
+    const later = () => new Promise((_, reject) => setTimeout(reject, 5000, new Error("still waits for a page that is gone")));
+    for (const [what, version, stores] of [["making", 1, []], ["keeping", 2, ["things"]]]) {
+      const frame = document.createElement("iframe");
+      const ready = new Promise((resolve) => addEventListener("message", resolve, { once: true }));
+      frame.src = `?${what}`;
+      document.body.append(frame);
+      await ready;
+      const request = indexedDB.open("shared", version);
+      frame.remove();
+      const database = await Promise.race([result(request), later()]);
+      same(`stores after a page that was ${what} it`, [...database.objectStoreNames], stores);
+      database.close();
+      await result(indexedDB.deleteDatabase("shared"));
+    }
+  }
+
   addEventListener("load", async () => {
-    if (inFrame) return writeForever();
+    if (inFrame) return location.search === "?frame" ? writeForever() : holdShared();
     try {
       let database = await open(1, (database) => {
         const people = database.createObjectStore("people", { keyPath: "id", autoIncrement: true });
@@ -213,6 +242,7 @@
       database = await upgrades(database);
       await pageThatGoesAway(database);
       database.close();
+      await pagesThatHoldOthersUp();
     } catch (error) {
       problems.push(String(error));
     }

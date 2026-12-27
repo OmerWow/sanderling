@@ -141,7 +141,7 @@ impl Emitter {
             return Err(o);
         }
         // What a setter returns goes to a register that nobody reads: see `Code::unread`.
-        let sets = self.insns.iter().any(|w| matches!(w.op(), Some(Op::SetNamed | Op::SetNamedSloppy)));
+        let sets = self.insns.iter().any(|w| matches!(w.op(), Some(Op::SetNamed | Op::SetNamedSloppy | Op::SetKeyed | Op::SetKeyedSloppy)));
         let registers = u16::try_from(self.max + u32::from(sets)).map_err(|_| Overflow::Limits)?;
         let debug = (!self.statements.is_empty() || !self.variables.is_empty()).then(|| Box::new(DebugTable { statements: self.statements, locals: self.variables }));
         Ok(Code { insns: self.insns.into(), constants: self.constants.into(), handlers: self.handlers.into(), positions: self.positions.into(), debug, params: self.params, registers, kinds: Table::default() })

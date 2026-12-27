@@ -343,13 +343,20 @@ fn total(item: &Item) -> i64 {
     total.map_or(-1, |total| total as i64)
 }
 
+/// As `toISOString` writes it: always with three digits after the point, because extensions and
+/// `compare` put these texts in order.
 fn time(time: SystemTime) -> String {
     let time = OffsetDateTime::from(time);
-    // As exact as in JavaScript.
-    let time = time.replace_nanosecond(time.millisecond() as u32 * 1_000_000);
-    time.ok()
-        .and_then(|time| time.format(&Rfc3339).ok())
-        .unwrap_or_default()
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        time.year(),
+        u8::from(time.month()),
+        time.day(),
+        time.hour(),
+        time.minute(),
+        time.second(),
+        time.millisecond()
+    )
 }
 
 /// Those that `DownloadQuery` asks for, in its order.
@@ -523,4 +530,20 @@ fn change(old: &Item, new: &Item) -> Option<(&'static str, Value)> {
     }
     delta["id"] = new["id"].clone();
     Some(("onChanged", json!([delta])))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::*;
+
+    #[test]
+    fn times_are_in_order_as_text() {
+        let at = |milliseconds| time(UNIX_EPOCH + Duration::from_millis(milliseconds));
+        assert_eq!(at(1_766_779_200_120), "2025-12-26T20:00:00.120Z");
+        assert_eq!(at(1_766_779_200_000), "2025-12-26T20:00:00.000Z");
+        let times: Vec<_> = (0..2000).map(|it| at(1_766_779_200_000 + it)).collect();
+        assert!(times.is_sorted());
+    }
 }

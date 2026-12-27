@@ -67,6 +67,8 @@ mod os {
 
 #[cfg(all(not(feature = "force-inprocess"), target_os = "windows"))]
 pub(crate) use windows::join;
+#[cfg(all(not(feature = "force-inprocess"), target_os = "linux"))]
+pub use unix::expect_untrusted_messages;
 #[cfg(all(not(feature = "force-inprocess"), target_os = "windows"))]
 pub use windows::Link;
 

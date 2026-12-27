@@ -3,8 +3,8 @@ Sanderling VERSION, preview for Linux
 A web browser written mostly in Rust, built on the Servo engine.
 
 THIS IS A PREVIEW. DO NOT USE IT FOR BANKING, PASSWORDS OR ANYTHING PRIVATE.
-Pages do not run in a sandbox, so a malicious page that finds a bug in the
-browser could reach your files. Cookies are kept in ~/.local/share/sanderling
+Pages run in a sandbox, but it is new, and drawing and video still happen outside
+of it. Nobody outside the project has reviewed its security. Cookies are kept in ~/.local/share/sanderling
 without encryption. It does not update itself either.
 
 It needs a 64-bit Intel or AMD processor, glibc 2.35 or later (Ubuntu 22.04,

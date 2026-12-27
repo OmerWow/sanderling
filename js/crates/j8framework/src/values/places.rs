@@ -81,8 +81,35 @@ impl Current {
 
 /// What there is instead of a property, if no object of all that were searched has one.
 static NOTHING: u64 = ValueBits::UNDEFINED;
-/// What there is by the tag of a function, see [`Places::keep_instance`].
-static IS_INSTANCE: [u64; 2] = [ValueBits::FALSE, ValueBits::TRUE];
+/// What there is by the tag of a function, see [`Places::keep_instance`]: whether objects are instances of it, as long as the word at `at` is `want`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct Instance {
+    is: u64,
+    at: *const u64,
+    want: u64,
+}
+
+// SAFETY: the shared ones are for a word that nobody changes.
+unsafe impl Sync for Instance {}
+// SAFETY: the others go with the table they are in, as do the objects that the words are in.
+unsafe impl Send for Instance {}
+
+impl Instance {
+    pub const IS: usize = core::mem::offset_of!(Self, is);
+    pub const AT: usize = core::mem::offset_of!(Self, at);
+    pub const WANT: usize = core::mem::offset_of!(Self, want);
+    /// So many are kept at a time for functions that may get another prototype.
+    const KEPT: usize = 128;
+    /// Those for functions that keep their prototype.
+    const ALWAYS: [Self; 2] = [Self::always(ValueBits::FALSE), Self::always(ValueBits::TRUE)];
+
+    const fn always(is: u64) -> Self {
+        Self { is, at: &raw const NOTHING, want: ValueBits::UNDEFINED }
+    }
+}
+
+static IS_INSTANCE: [Instance; 2] = Instance::ALWAYS;
 
 /// A property that instructions found in objects of one shape, as long as [`Places::stamp`] is the same.
 #[derive(Clone, Copy, Default)]
@@ -393,6 +420,34 @@ pub struct Places {
     stamp: Cell<u64>,
     pairs: Pairs,
     pub shared: Shared,
+    instances: Instances,
+}
+
+/// Those that [`Places::keep_instance`] made since `changes` was this, one after the other.
+struct Instances {
+    changes: Cell<u64>,
+    used: Cell<usize>,
+    kept: [Cell<core::mem::MaybeUninit<Instance>>; Instance::KEPT],
+}
+
+impl Instances {
+    /// The address of one like `new`, if there is room for it.
+    fn address(&self, new: Instance) -> Option<*const Instance> {
+        if self.changes.replace(CHANGES.get()) != CHANGES.get() {
+            // Nothing leads to them any more.
+            self.used.set(0);
+        }
+        let used = self.used.get();
+        // SAFETY: so many were written.
+        let same = |kept: &&Cell<core::mem::MaybeUninit<Instance>>| unsafe { kept.get().assume_init() } == new;
+        if let Some(kept) = self.kept[..used].iter().find(same) {
+            return Some(kept.as_ptr().cast());
+        }
+        let next = self.kept.get(used)?;
+        next.set(core::mem::MaybeUninit::new(new));
+        self.used.set(used + 1);
+        Some(next.as_ptr().cast_const().cast())
+    }
 }
 
 #[repr(C, align(64))]
@@ -539,6 +594,9 @@ impl Places {
     pub fn keep(&self, o: JsObject<'_>, tag: u64, above: usize, slot: Option<usize>) {
         let d = o.get();
         let Some(shape) = Self::kind(d) else { return };
+        if self.has(d, shape, tag, slot.filter(|_| above == 0)) {
+            return;
+        }
         let (cell, with);
         if let Some(slot) = slot.filter(|_| above == 0) {
             // All objects of the shape have a store of one piece then, if they have one.
@@ -571,6 +629,17 @@ impl Places {
         self.set(shape, tag, cell, with);
     }
 
+    /// Whether that is here: `own` is the slot of the property if it is one of `d` itself.
+    #[inline]
+    fn has(&self, d: &Object<'_>, shape: usize, tag: u64, own: Option<usize>) -> bool {
+        let want = shape as u64 | self.stamp.get();
+        self.changes.get() == CHANGES.get()
+            && self.pair(shape, tag).iter().map(Cell::get).find(|place| (place.shape, place.tag) == (want, tag)).is_some_and(|place| match own {
+                Some(slot) => (place.cell, place.with) == (Place::own(slot), 0),
+                None => place.cell & Place::OWN == 0 && place.with == d.proto().map_or(0, |p| p.as_ptr().addr()) as u64,
+            })
+    }
+
     /// Keeps for machine code that the instruction with `tag` has just given `o`, for which [`Self::kind`] was `kind`, the property in `slot`. If that was
     /// an assignment, none of the objects above `o` is anything but plain, and none has the property, or the first that does has it as data that may be written.
     pub fn keep_added(&self, o: JsObject<'_>, tag: u64, kind: usize, slot: usize) {
@@ -591,8 +660,8 @@ impl Places {
     }
 
     /// Keeps whether objects like `o` are instances of `f`. The tag is `f` as a value then, which no other tag is. As for [`Self::keep`], the
-    /// caller has just found it so, `f` has to be watched if that depends on it, and no object above `o` asks a proxy.
-    pub(crate) fn keep_instance(&self, o: JsObject<'_>, f: JsObject<'_>, is: bool) {
+    /// caller has just found it so, `f` has to be watched, and no object above `o` asks a proxy. Unless it `stays`, `f` may get another prototype.
+    pub(crate) fn keep_instance(&self, o: JsObject<'_>, f: JsObject<'_>, is: bool, stays: bool) {
         let d = o.get();
         let Some(shape) = Self::kind(d) else { return };
         let tag = Value::from(f).bits();
@@ -602,7 +671,18 @@ impl Places {
             p.get().watch();
             above = p.get().proto();
         }
-        let cell = (&raw const IS_INSTANCE[usize::from(is)]).expose_provenance();
+        let mut kept = &raw const IS_INSTANCE[usize::from(is)];
+        if !stays {
+            // The record leads into its storage, which must not move unnoticed: `Function.prototype` can be asked for too, which nobody watches otherwise.
+            f.get().watch();
+            let props = f.get().props();
+            let Some(at) = props.position("prototype").and_then(|slot| props.place(slot)) else { return };
+            // SAFETY: the cell of a property that is there.
+            let want = unsafe { &*at }.get().bits();
+            let Some(made) = self.instances.address(Instance { is: if is { ValueBits::TRUE } else { ValueBits::FALSE }, at: at.cast(), want }) else { return };
+            kept = made;
+        }
+        let cell = kept.expose_provenance();
         self.set(shape, tag, cell as u64, proto);
     }
 
@@ -613,6 +693,55 @@ impl Places {
     pub(crate) fn keep_no_instance(&self, f: JsObject<'_>) {
         let tag = Value::from(f).bits();
         self.set(Self::NO_OBJECT, tag, 0, 0);
+    }
+
+    /// What stands in [`Place::shape`] for a value that is a text, a number or a boolean value and has the prototype `proto`: each page has its own. No
+    /// other address there is odd.
+    fn primitive(v: Value<'_>, proto: JsObject<'_>) -> Option<usize> {
+        let known = matches!(v.kind(), crate::ValueKind::String(_) | crate::ValueKind::Number(_) | crate::ValueKind::Bool(_));
+        known.then(|| proto.as_ptr().addr() | 1)
+    }
+
+    /// As [`Self::find`] for what no object is, and has the prototype `proto`.
+    #[inline]
+    pub fn find_of_primitive<'scope>(&self, v: Value<'scope>, proto: JsObject<'scope>, tag: u64) -> Option<Value<'scope>> {
+        let kind = Self::primitive(v, proto)?;
+        let want = kind as u64 | self.stamp.get();
+        let place = self.pair(kind, tag).iter().map(Cell::get).find(|place| (place.shape, place.tag) == (want, tag))?;
+        if self.changes.get() != CHANGES.get() {
+            return None;
+        }
+        // SAFETY: as in `find`.
+        Some(unsafe { &*core::ptr::with_exposed_provenance::<ValueCell<'scope>>(place.cell as usize) }.get())
+    }
+
+    /// Looks up property `text` of `v`, a text, a number or a boolean value, whose prototype is `proto`, and keeps it for [`Self::find_of_primitive`], if
+    /// there is a value or nothing at all.
+    pub fn look_of_primitive<'scope>(&self, mc: &crate::Mutation<'scope>, v: Value<'scope>, proto: JsObject<'scope>, tag: u64, text: &str) -> Option<Value<'scope>> {
+        let kind = Self::primitive(v, proto)?;
+        // A text has these itself.
+        if v.as_string().is_some() && (text == "length" || crate::index_of_str(text).is_some()) {
+            return None;
+        }
+        let mut holder = proto;
+        let (found, cell) = loop {
+            let d = holder.get();
+            // The first one stands for an empty text, a number or a boolean value, which no other name finds.
+            if !core::ptr::eq(d, proto.get()) && !(d.is_plain() && d.has_ordinary_properties()) {
+                return None;
+            }
+            if d.props().is_dict() {
+                d.settle(mc);
+            }
+            d.watch();
+            if let Some(i) = d.props().position(text) {
+                break (d.props().read_data(i)?, d.props().place(i)?.expose_provenance());
+            }
+            let Some(next) = d.proto() else { break (Value::Undefined, (&raw const NOTHING).expose_provenance()) };
+            holder = next;
+        };
+        self.set(kind, tag, cell as u64, 0);
+        Some(found)
     }
 
     /// The functions that tags are of go, or a stamp is about to come again.

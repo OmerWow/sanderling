@@ -55,7 +55,7 @@ impl Arrays {
     }
 
     fn species_create<'scope>(a: &mut Scope<'scope, '_>, original: JsObject<'scope>, len: f64) -> Result<(JsObject<'scope>, bool), Error> {
-        if a.makes_plainly(original) || !a.is_array(original.into())? {
+        if a.starts_plainly(original) || !a.is_array(original.into())? {
             return Ok((Self::create(a, len, None)?, true));
         }
         let mut c = a.get_named(original.into(), "constructor")?;
@@ -79,6 +79,9 @@ impl Arrays {
     }
 
     fn set_length<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, n: f64) -> Result<(), Error> {
+        if !o.length_readonly() && o.array_length().is_some_and(|len| f64::from(len) == n) {
+            return Ok(());
+        }
         a.set_named(o.into(), "length", n.into())
     }
 
@@ -252,6 +255,11 @@ impl Arrays {
         o.is_array() && !o.non_extensible() && !o.length_readonly() && o.sparse_length() == 0 && Self::indexed_clean(a, o)
     }
 
+    /// Whether all elements of `o` are in one piece, and it inherits none.
+    fn is_whole<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>) -> bool {
+        o.is_array() && o.sparse_length() == 0 && Self::indexed_clean(a, o)
+    }
+
     fn dense_array<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>) -> Option<JsObject<'scope>> {
         let o = this.as_object()?;
         Self::dense_object(a, o).then_some(o)
@@ -326,7 +334,21 @@ impl Arrays {
     fn quick_index_of<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
         let &[want] = args else { return None };
         #[expect(clippy::cast_precision_loss, reason = "array length is at most 2^32")]
-        Some(Self::seek(a, this, |v| v == want)?.map_or(-1.0, |i| i as f64).into())
+        Some(match want.kind() {
+            // The most common kinds need less of a look.
+            ValueKind::Number(want) => Self::seek(a, this, |v| v.as_number() == Some(want)),
+            ValueKind::Object(want) => Self::seek(a, this, |v| v.as_object().is_some_and(|o| j8framework::ScopeLocal::ptr_eq(o, want))),
+            _ => Self::seek(a, this, |v| v == want),
+        }?.map_or(-1.0, |i| i as f64).into())
+    }
+
+    fn quick_at<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        let &[i] = args else { return None };
+        let (o, i) = (Self::dense_array(a, this)?, i.as_number()?);
+        #[expect(clippy::cast_precision_loss, reason = "array length is at most 2^32")]
+        let k = if i < 0.0 { o.elements().len() as f64 + i } else { i };
+        // One that is no whole number is for the others.
+        o.elements().get(Self::span(k)? as usize)
     }
 
     fn quick_includes<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
@@ -415,7 +437,7 @@ impl Arrays {
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "both are integers from 0 to the array's length")]
             let (from, count) = (k as usize, count as usize);
             a.work(count / Self::ELEMENTS_PER_UNIT)?;
-            let items = o.elements().iter().skip(from).take(count).collect();
+            let items = o.elements().copied(from, count);
             return Ok(a.array(items).into());
         }
         let (arr, _) = Self::species_create(a, o, count)?;
@@ -466,6 +488,53 @@ impl Arrays {
         Ok(removed.into())
     }
 
+    /// The most elements that a quick way moves: it gives no chance to stop.
+    const QUICK: usize = 4096;
+
+    fn quick_splice<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        let &[start, count, ref items @ ..] = args else { return None };
+        let (o, start, count) = (Self::dense_array(a, this)?, start.as_number()?, count.as_number()?);
+        let elements = o.elements();
+        let len = elements.len();
+        if len > Self::QUICK || start.is_nan() || count.is_nan() || !a.makes_plainly(o) {
+            return None;
+        }
+        #[expect(clippy::cast_precision_loss, reason = "the length is small")]
+        let length = len as f64;
+        let start = if start < 0.0 { (length + start.trunc()).max(0.0) } else { start.trunc().min(length) };
+        let count = count.trunc().clamp(0.0, length - start);
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "they are integers from 0 to the array's length")]
+        let (start, count) = (start as usize, count as usize);
+        let removed = a.array(elements.copied(start, count));
+        o.elements().splice(a.mc, start, count, items);
+        Some(removed.into())
+    }
+
+    fn quick_concat<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        let o = Self::dense_array(a, this)?;
+        if !a.makes_plainly(o) {
+            return None;
+        }
+        let mut all = Vec::new();
+        for v in core::iter::once(this).chain(args.iter().copied()) {
+            let Some(o) = v.as_object() else {
+                all.push(v);
+                continue;
+            };
+            let Some(None) = a.find_slot(o, j8framework::Key::Sym(a.context.symbols.is_concat_spreadable)) else { return None };
+            if !o.is_array() {
+                all.push(v);
+                continue;
+            }
+            let elements = o.elements();
+            if !Self::is_whole(a, o) || all.len() + elements.len() > Self::QUICK {
+                return None;
+            }
+            all.extend(elements.to_vec());
+        }
+        Some(a.array(all).into())
+    }
+
     /// [`Self::splice`] for a list that still has `len` elements, all in one piece, if nothing would show how it is done.
     fn splice_plainly<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, [len, start, count]: [f64; 3], items: &[Value<'scope>]) -> Result<Option<JsObject<'scope>>, Error> {
         let elements = o.elements();
@@ -476,19 +545,8 @@ impl Arrays {
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "they are integers from 0 to the array's length")]
         let (len, start, count) = (len as usize, start as usize, count as usize);
         a.work(len / Self::ELEMENTS_PER_UNIT)?;
-        let removed = a.array(elements.iter().skip(start).take(count).collect());
-        let elements = o.elements();
-        if items.len() == count {
-            for (i, &v) in items.iter().enumerate() {
-                elements.set(a.mc, start + i, v);
-            }
-            return Ok(Some(removed));
-        }
-        let rest: alloc::vec::Vec<_> = elements.iter().skip(start + count).collect();
-        elements.truncate(a.mc, start);
-        for &v in items.iter().chain(&rest) {
-            elements.push(a.mc, v);
-        }
+        let removed = a.array(elements.copied(start, count));
+        o.elements().splice(a.mc, start, count, items);
         Ok(Some(removed))
     }
 
@@ -507,8 +565,9 @@ impl Arrays {
     }
 
     fn spreadable<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>) -> Result<bool, Error> {
-        if v.as_object().is_none() {
-            return Ok(false);
+        let Some(o) = v.as_object() else { return Ok(false) };
+        if a.spreads_plainly(o) {
+            return Ok(true);
         }
         let s = a.get_symbol(v, a.context.symbols.is_concat_spreadable, v)?;
         if s != Value::Undefined {
@@ -519,7 +578,7 @@ impl Arrays {
 
     fn concat<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = a.to_object(this)?;
-        let (arr, _) = Self::species_create(a, o, 0.0)?;
+        let (arr, own) = Self::species_create(a, o, 0.0)?;
         let mut n = 0.0;
         for e in core::iter::once(Value::Object(o)).chain(args.iter().copied()) {
             if Self::spreadable(a, e)? {
@@ -527,6 +586,14 @@ impl Arrays {
                 let len = a.length_of_array_like(e)?;
                 if n + len > MAX_LENGTH {
                     return Err(a.throw(ErrorKind::Type, "Concatenation exceeds 2^53 - 1 length"));
+                }
+                let elements = eo.elements();
+                #[expect(clippy::cast_precision_loss, reason = "array length is at most 2^32")]
+                if own && Self::is_whole(a, eo) && elements.len() as f64 == len && Self::dense_object(a, arr) && arr.elements().len() as f64 == n && n + len <= MAX_ARRAY_LENGTH {
+                    a.work(elements.len() / Self::ELEMENTS_PER_UNIT)?;
+                    arr.elements().append(a.mc, &elements.to_vec());
+                    n += len;
+                    continue;
                 }
                 let mut k = 0.0;
                 while k < len {
@@ -556,7 +623,9 @@ impl Arrays {
             v => a.to_string(Value::from(v))?,
         };
         Self::pay(a, o)?;
-        if let Some(joined) = Self::join_plain(a, o, len, sep) {
+        if !a.joining().has(o)
+            && let Some(joined) = Self::join_plain(a, o, len, sep)
+        {
             return joined;
         }
         Self::unless_joining(a, o, |a| {
@@ -575,6 +644,19 @@ impl Arrays {
             }
             Ok(out)
         })
+    }
+
+    /// [`Self::join`] of a list of primitives.
+    fn quick_join<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        let o = this.as_object().filter(|&o| o.is_array() && !a.joining().has(o))?;
+        let sep = match args.at(0).kind() {
+            ValueKind::Undefined => a.string(","),
+            ValueKind::String(sep) => sep,
+            _ => return None,
+        };
+        #[expect(clippy::cast_precision_loss, reason = "element count is far below 2^53")]
+        let len = o.elements().len() as f64;
+        Self::join_plain(a, o, len, sep)?.ok()
     }
 
     fn unless_joining<'scope, 'x>(a: &mut Scope<'scope, 'x>, o: JsObject<'scope>, join: impl FnOnce(&mut Scope<'scope, 'x>) -> Result<TextBuilder, Error>) -> Result<Value<'scope>, Error> {
@@ -648,6 +730,13 @@ impl Arrays {
     fn reverse<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, len) = Self::target(a, this)?;
         Self::pay(a, o)?;
+        #[expect(clippy::cast_precision_loss, reason = "array length is at most 2^32")]
+        if Self::dense_object(a, o) && o.elements().len() as f64 == len {
+            let mut all = o.elements().to_vec();
+            all.reverse();
+            o.elements().overwrite(a.mc, 0, &all);
+            return Ok(o.into());
+        }
         let middle = libm::floor(len / 2.0);
         let mut lower = 0.0;
         while lower != middle {
@@ -1083,6 +1172,19 @@ impl Arrays {
         Ok(acc)
     }
 
+    /// What `filter(Boolean)` does for the array `o`, given the new array for the result. False, and nothing done, if not all elements are in one piece.
+    fn keep_true<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, len: f64, arr: JsObject<'scope>) -> Result<bool, Error> {
+        let elements = o.elements();
+        #[expect(clippy::cast_precision_loss, reason = "array length is at most 2^32")]
+        if !Self::is_whole(a, o) || elements.len() as f64 != len || !Self::dense_object(a, arr) || arr.elements().len() != 0 {
+            return Ok(false);
+        }
+        a.work(elements.len() / Self::ELEMENTS_PER_UNIT)?;
+        let kept: Vec<_> = elements.to_vec().into_iter().filter(|&v| a.to_boolean(v)).collect();
+        arr.elements().append(a.mc, &kept);
+        Ok(true)
+    }
+
     fn visit<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], how: Visit) -> Result<Value<'scope>, Error> {
         let (o, len) = Self::target(a, this)?;
         let (f, this_arg) = (args.at(0), args.at(1));
@@ -1098,6 +1200,12 @@ impl Arrays {
             }
             _ => (None, false),
         };
+        if let (Visit::Filter, true, Some(arr)) = (&how, fresh, out)
+            && f.as_object().and_then(|f| f.native()).is_some_and(|n| core::ptr::fn_addr_eq(n.f, crate::object::Objects::boolean as j8framework::NativeFn))
+            && Self::keep_true(a, o, len, arr)?
+        {
+            return Ok(arr.into());
+        }
         let mut cb = a.callback(f, this_arg);
         let (mut o, mut out) = (o, out);
         let mut to = 0.0;
@@ -1592,6 +1700,13 @@ impl Arrays {
 
     fn to_reversed<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, len) = Self::target(a, this)?;
+        #[expect(clippy::cast_precision_loss, reason = "array length is at most 2^32")]
+        if Self::is_whole(a, o) && o.elements().len() as f64 == len {
+            a.work(o.elements().len() / Self::ELEMENTS_PER_UNIT)?;
+            let mut items = o.elements().to_vec();
+            items.reverse();
+            return Ok(a.array(items).into());
+        }
         let arr = Self::create(a, len, None)?;
         let mut k = 0.0;
         while k < len {
@@ -1716,8 +1831,12 @@ impl Installer<'_, '_> {
         const { &Arrays::TWINS }.iter().for_each(|(name, twin)| self.twin(proto, name, twin));
         self.quick(proto, "push", Arrays::quick_push);
         self.asking(proto, "push", j8framework::Asks::Push);
+        self.quick(proto, "join", Arrays::quick_join);
         self.quick(proto, "pop", |a, this, _| Arrays::pop0(a, this));
+        self.quick(proto, "splice", Arrays::quick_splice);
+        self.quick(proto, "concat", Arrays::quick_concat);
         self.quick(proto, "indexOf", Arrays::quick_index_of);
+        self.quick(proto, "at", Arrays::quick_at);
         self.quick(proto, "includes", Arrays::quick_includes);
         self.method(proto, "with", Arrays::with, 2);
         let unscopables = ObjectData::default().alloc(self.mc);

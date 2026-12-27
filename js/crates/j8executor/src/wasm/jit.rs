@@ -467,7 +467,7 @@ impl WasmJit {
             registers: code.registers,
             memory64: code.memory64,
             imports: code.imports,
-            entries: code.entries,
+            entries: code.entries(),
             globals: &code.globals,
             this: Arc::as_ptr(code) as usize as u64,
             step: Self::step as *const () as usize as u64,

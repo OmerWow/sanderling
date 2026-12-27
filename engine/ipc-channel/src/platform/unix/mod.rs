@@ -32,7 +32,7 @@ use std::ops::{Deref, RangeFrom};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
@@ -672,7 +672,12 @@ impl Drop for OsOpaqueIpcChannel {
         // The `OsOpaqueIpcChannel` objects should always be used,
         // i.e. converted with `to_sender()` or `to_receiver()` --
         // so the value should already be unset before the object gets dropped.
-        debug_assert!(self.fd == -1);
+        //
+        // Sanderling: a page that has taken over its process can send more than belongs to the
+        // message.
+        if self.fd != -1 {
+            unsafe { libc::close(self.fd) };
+        }
     }
 }
 
@@ -841,10 +846,31 @@ impl BackingStore {
         self.fd
     }
 
+    /// Sanderling: whether nobody can make it shorter, as reading what is no longer there would end
+    /// this process, and whether there is room for it.
+    #[cfg(target_os = "linux")]
+    fn is_sound(&self) -> bool {
+        // SAFETY: this only asks. The first one fails for what is not shared memory.
+        let (seals, length) = unsafe {
+            (
+                libc::fcntl(self.fd, libc::F_GET_SEALS),
+                libc::lseek(self.fd, 0, libc::SEEK_END),
+            )
+        };
+        seals != -1
+            && seals & libc::F_SEAL_SHRINK != 0
+            && (0..=LARGEST_SHARED_MEMORY).contains(&length)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn is_sound(&self) -> bool {
+        true
+    }
+
     pub unsafe fn map_file(&self, length: Option<size_t>) -> (*mut u8, size_t) {
         let length = length.unwrap_or_else(|| {
             let mut st = mem::MaybeUninit::uninit();
-            if libc::fstat(self.fd, st.as_mut_ptr()) != 0 {
+            if stat(self.fd, st.as_mut_ptr()) != 0 {
                 panic!("error stating fd {}: {}", self.fd, UnixError::last());
             }
             st.assume_init().st_size as size_t
@@ -952,10 +978,22 @@ impl OsIpcSharedMemory {
         OsIpcSharedMemory { ptr, length, store }
     }
 
-    unsafe fn from_fd(fd: c_int) -> OsIpcSharedMemory {
+    unsafe fn from_fd(fd: c_int) -> Result<OsIpcSharedMemory, UnixError> {
         let store = BackingStore::from_fd(fd);
+        if expects_untrusted_messages() && !store.is_sound() {
+            return Err(UnixError::ChannelClosed);
+        }
         let (ptr, length) = store.map_file(None);
-        OsIpcSharedMemory::from_raw_parts(ptr, length, store)
+        Ok(OsIpcSharedMemory::from_raw_parts(ptr, length, store))
+    }
+
+    /// Sanderling: a copy if a content process could change this one.
+    pub fn into_unchanging(self) -> OsIpcSharedMemory {
+        if expects_untrusted_messages() {
+            OsIpcSharedMemory::from_bytes(&self)
+        } else {
+            self
+        }
     }
 
     pub fn from_byte(byte: u8, length: usize) -> OsIpcSharedMemory {
@@ -1060,6 +1098,32 @@ enum BlockingMode {
     Timeout(Duration),
 }
 
+/// Sanderling: whether this is the browser and pages have processes of their own. A page that has
+/// taken over its process can send anything.
+static EXPECTS_UNTRUSTED: AtomicBool = AtomicBool::new(false);
+
+pub fn expect_untrusted_messages() {
+    EXPECTS_UNTRUSTED.store(true, Ordering::Relaxed);
+}
+
+fn expects_untrusted_messages() -> bool {
+    EXPECTS_UNTRUSTED.load(Ordering::Relaxed)
+}
+
+/// Sanderling: no real message is longer.
+const LONGEST_MESSAGE: usize = 1 << 30;
+
+/// Sanderling: nor uses more memory in one piece.
+#[cfg(target_os = "linux")]
+const LARGEST_SHARED_MEMORY: off_t = 1 << 32;
+
+/// Sanderling: how long the browser waits for the rest of a message.
+const PATIENCE: libc::timeval = libc::timeval {
+    tv_sec: 10,
+    tv_usec: 0,
+};
+
+/// Sanderling: a message that makes no sense counts as the end of its channel. The others go on.
 #[allow(clippy::uninit_vec, clippy::type_complexity)]
 fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError> {
     let (mut channels, mut shared_memory_regions) = (Vec::new(), Vec::new());
@@ -1144,9 +1208,17 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
             blocking_mode = BlockingMode::Blocking;
         }
 
-        main_data_buffer
-            .set_len(bytes_read - mem::size_of_val(&fragment_size) - mem::size_of_val(&total_size));
+        // As published, a message without the second number led to a length below zero.
+        let Some(length) = bytes_read
+            .checked_sub(mem::size_of_val(&fragment_size) + mem::size_of_val(&total_size))
+        else {
+            return Err(UnixError::ChannelClosed);
+        };
+        main_data_buffer.set_len(length);
     }
+    let shared_memory_regions = shared_memory_regions
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
 
     if total_size == main_data_buffer.len() {
         // Fast path: no fragments.
@@ -1161,7 +1233,23 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
     //
     // The initial fragment carries the receive end of a dedicated channel
     // through which all the remaining fragments will be coming in.
-    let dedicated_rx = channels.pop().unwrap().to_receiver();
+    let dedicated_rx = match channels.pop() {
+        Some(mut channel) if (main_data_buffer.len()..LONGEST_MESSAGE).contains(&total_size) => {
+            channel.to_receiver()
+        },
+        _ => return Err(UnixError::ChannelClosed),
+    };
+    if expects_untrusted_messages() {
+        unsafe {
+            setsockopt(
+                dedicated_rx.fd.get(),
+                SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                &PATIENCE as *const _ as *const c_void,
+                mem::size_of_val(&PATIENCE) as socklen_t,
+            )
+        };
+    }
 
     // Extend the buffer to hold the entire message, without initialising the memory.
     let len = main_data_buffer.len();
@@ -1197,6 +1285,10 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
         match result.cmp(&0) {
             cmp::Ordering::Greater => continue,
             cmp::Ordering::Equal => return Err(UnixError::ChannelClosed),
+            // It has not come in time.
+            cmp::Ordering::Less if expects_untrusted_messages() => {
+                return Err(UnixError::ChannelClosed);
+            },
             cmp::Ordering::Less => return Err(UnixError::last()),
         }
     }
@@ -1232,8 +1324,19 @@ unsafe fn memfd_create(name: *const c_char, flags: c_uint) -> Result<c_int, Unix
 
 fn create_shmem(name: CString, length: usize) -> c_int {
     unsafe {
-        let fd = memfd_create(name.as_ptr(), libc::MFD_CLOEXEC).unwrap();
+        #[cfg(target_os = "linux")]
+        let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+        #[cfg(not(target_os = "linux"))]
+        let flags = libc::MFD_CLOEXEC;
+        let fd = memfd_create(name.as_ptr(), flags).unwrap();
         assert_eq!(libc::ftruncate(fd, length as off_t), 0);
+        // Sanderling: from now on it keeps this length, whoever has it.
+        #[cfg(target_os = "linux")]
+        libc::fcntl(
+            fd,
+            libc::F_ADD_SEALS,
+            libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL,
+        );
         fd
     }
 }
@@ -1320,9 +1423,122 @@ impl UnixCmsg {
 fn is_socket(fd: c_int) -> bool {
     unsafe {
         let mut st = mem::MaybeUninit::uninit();
-        if libc::fstat(fd, st.as_mut_ptr()) != 0 {
+        if stat(fd, st.as_mut_ptr()) != 0 {
             return false;
         }
         (st.assume_init().st_mode & S_IFMT) == S_IFSOCK
+    }
+}
+
+/// Sanderling: the C library may use a call that can also look at other files, which a page's
+/// process must not do.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+unsafe fn stat(fd: c_int, result: *mut libc::stat) -> c_int {
+    libc::syscall(libc::SYS_fstat, fd, result) as c_int
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+unsafe fn stat(fd: c_int, result: *mut libc::stat) -> c_int {
+    libc::fstat(fd, result)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod untrusted {
+    use super::*;
+
+    /// Sends what a page could send that has taken over its process.
+    fn send(sender: &OsIpcSender, numbers: &[usize], bytes: &[u8], fds: &[c_int]) {
+        let mut data: Vec<u8> = numbers.iter().flat_map(|n| n.to_ne_bytes()).collect();
+        data.extend_from_slice(bytes);
+        let mut iovec = [iovec {
+            iov_base: data.as_mut_ptr().cast(),
+            iov_len: data.len(),
+        }];
+        let size = mem::size_of_val(fds);
+        unsafe {
+            let space = CMSG_SPACE(size as c_uint) as usize;
+            let mut buffer = vec![0_usize; space.div_ceil(mem::size_of::<usize>())];
+            let header = buffer.as_mut_ptr().cast::<cmsghdr>();
+            let mut message = new_msghdr(&mut iovec, header, space as MsgControlLen);
+            if fds.is_empty() {
+                message.msg_control = ptr::null_mut();
+                message.msg_controllen = 0;
+            } else {
+                (*header).cmsg_len = CMSG_LEN(size as c_uint) as MsgControlLen;
+                (*header).cmsg_level = SOL_SOCKET;
+                (*header).cmsg_type = libc::SCM_RIGHTS;
+                ptr::copy_nonoverlapping(fds.as_ptr(), CMSG_DATA(header).cast(), fds.len());
+            }
+            assert_eq!(sendmsg(sender.fd.0, &message, 0), data.len() as isize);
+        }
+    }
+
+    fn is_refused(numbers: &[usize], bytes: &[u8], fds: &[c_int]) {
+        expect_untrusted_messages();
+        let (sender, receiver) = channel().unwrap();
+        send(&sender, numbers, bytes, fds);
+        assert!(matches!(receiver.recv(), Err(UnixError::ChannelClosed)));
+
+        // The other channels of a set go on.
+        let mut set = OsIpcReceiverSet::new().unwrap();
+        let (good_sender, good_receiver) = channel().unwrap();
+        let bad = set.add(receiver).unwrap();
+        let good = set.add(good_receiver).unwrap();
+        send(&sender, numbers, bytes, fds);
+        good_sender.send(b"good", vec![], vec![]).unwrap();
+        let (mut is_closed, mut has_come) = (false, false);
+        while !(is_closed && has_come) {
+            for result in set.select().unwrap() {
+                match result {
+                    OsIpcSelectionResult::ChannelClosed(id) => is_closed |= id == bad,
+                    OsIpcSelectionResult::DataReceived(id, message) => {
+                        assert_eq!((id, &message.data[..]), (good, &b"good"[..]));
+                        has_come = true;
+                    },
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn too_short_messages() {
+        is_refused(&[8], b"", &[]);
+        is_refused(&[12], b"abcd", &[]);
+    }
+
+    #[test]
+    fn wrong_lengths() {
+        // Shorter than what has come, longer without a channel for the rest, and far too long.
+        is_refused(&[20, 1], b"abcd", &[]);
+        is_refused(&[20, 100], b"abcd", &[]);
+        let (_sender, rest) = channel().unwrap();
+        is_refused(&[20, usize::MAX], b"abcd", &[rest.fd.get()]);
+    }
+
+    #[test]
+    fn shared_memory_that_can_get_shorter() {
+        let fd = unsafe { libc::memfd_create(c"test".as_ptr(), libc::MFD_ALLOW_SEALING) };
+        assert_eq!(unsafe { libc::ftruncate(fd, 4096) }, 0);
+        is_refused(&[20, 4], b"abcd", &[fd]);
+        unsafe {
+            // Too large for any memory.
+            libc::ftruncate(fd, 1 << 40);
+            libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK);
+        }
+        is_refused(&[20, 4], b"abcd", &[fd]);
+        let not_memory = std::fs::File::open("/dev/zero").unwrap();
+        is_refused(&[20, 4], b"abcd", &[not_memory.as_raw_fd()]);
+        unsafe { libc::close(fd) };
+    }
+
+    #[test]
+    fn our_shared_memory_keeps_its_length() {
+        expect_untrusted_messages();
+        let (sender, receiver) = channel().unwrap();
+        let memory = OsIpcSharedMemory::from_bytes(&[7; 5000]);
+        assert_eq!(unsafe { libc::ftruncate(memory.store.fd(), 1) }, -1);
+        sender.send(b"abcd", vec![], vec![memory]).unwrap();
+        let message = receiver.recv().unwrap();
+        assert_eq!(message.os_ipc_shared_memory_regions[0][..], [7; 5000]);
     }
 }

@@ -29,6 +29,7 @@ pub use module::{Evaluation, ImportEntry, ImportName, ModuleInfo, ModuleKind, Mo
 pub use numbers::{IndexText, number_text};
 pub(crate) use numbers::{MAX_SAFE_INTEGER, index_of_number, index_of_str, parse_number};
 pub use operators::{BinaryOp, CompareOp, Numbers, UnaryOp};
+pub use proxy::{ProxyChecks, Trap};
 pub use property::{Descriptor, Integrity, Key, PropertyKey};
 pub use strings::KeptString;
 pub use typed::{Element, f16_to_f64, f64_to_f16};

@@ -32,6 +32,26 @@ struct Named {
 // To look a name up takes far longer than to write the rest of a date.
 thread_local!(static NAMES: RefCell<Vec<(Named, String)>> = const { RefCell::new(Vec::new()) });
 
+/// The host's zone as it was last asked for, and the spans of time looked at in it, the latest first.
+struct Host {
+    name: Option<String>,
+    zone: Zone,
+    spans: Vec<Span>,
+}
+
+/// From `from` until before `to`, in milliseconds, local time is `offset` seconds ahead.
+#[derive(Clone, Copy)]
+struct Span {
+    from: i64,
+    to: i64,
+    offset: i32,
+}
+
+/// The dates of a page are of a few years mostly, each with two spans.
+const SPANS_KEPT: usize = 16;
+
+thread_local!(static HOST: RefCell<Option<Host>> = const { RefCell::new(None) });
+
 #[derive(Clone)]
 pub(crate) enum Zone {
     Utc,
@@ -84,6 +104,49 @@ impl Zone {
 
     pub(crate) fn host(platform_zone: Option<String>) -> Self {
         platform_zone.and_then(|z| Self::parse(&z)).unwrap_or(Self::Utc)
+    }
+
+    /// [`Self::offset_seconds`] of the zone that [`Self::host`] gives. Dates ask for it with each of their parts.
+    pub(crate) fn host_offset(platform_zone: Option<String>, ms: f64) -> i32 {
+        #[expect(clippy::cast_possible_truncation, reason = "time values are within ±8.64e15")]
+        let at = ms as i64;
+        HOST.with_borrow_mut(|host| {
+            let kept = match host {
+                Some(kept) if kept.name == platform_zone => kept,
+                _ => host.insert(Host { zone: Self::host(platform_zone.clone()), name: platform_zone, spans: Vec::new() }),
+            };
+            if let Some(i) = kept.spans.iter().position(|span| (span.from..span.to).contains(&at)) {
+                kept.spans[..=i].rotate_right(1);
+                return kept.spans[0].offset;
+            }
+            let span = kept.zone.span(at);
+            kept.spans.truncate(SPANS_KEPT - 1);
+            kept.spans.insert(0, span);
+            span.offset
+        })
+    }
+
+    /// The time around `ms` with the same offset, or a part of it.
+    fn span(&self, ms: i64) -> Span {
+        let Self::Named(_, tz) = self else {
+            #[expect(clippy::cast_precision_loss, reason = "time values are within ±8.64e15")]
+            let offset = self.offset_seconds(ms as f64);
+            return Span { from: i64::MIN, to: i64::MAX, offset };
+        };
+        // All transitions are at whole seconds.
+        let second = ms.div_euclid(1000);
+        let (Ok(at), Ok(next)) = (jiff::Timestamp::from_second(second), jiff::Timestamp::from_second(second + 1)) else {
+            #[expect(clippy::cast_precision_loss, reason = "time values are within ±8.64e15")]
+            let offset = self.offset_seconds(ms as f64);
+            return Span { from: ms, to: ms.saturating_add(1), offset };
+        };
+        let from = tz.preceding(next).next();
+        let to = tz.following(at).next();
+        Span {
+            from: from.map_or(jiff::Timestamp::MIN.as_millisecond(), |t| t.timestamp().as_millisecond()),
+            to: to.map_or(jiff::Timestamp::MAX.as_millisecond(), |t| t.timestamp().as_millisecond()),
+            offset: tz.to_offset(at).seconds(),
+        }
     }
 
     pub(crate) fn identifier(&self) -> String {
@@ -142,5 +205,39 @@ impl Zone {
             Self::Offset(_) => ZoneId::UNKNOWN,
             Self::Named(name, _) => ZoneId::from_iana_id(name),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Zone;
+    use alloc::string::String;
+
+    /// The spans kept give the offset that the zone does, at any time and in any order.
+    #[test]
+    fn spans() {
+        let mut seed = 0x1234_5678_9abc_def1_u64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for name in Zone::names() {
+            let zone = Zone::host(Some(name.clone()));
+            for _ in 0..200 {
+                // Up to 10, 100, and all the years that dates have, around 1970.
+                let years = [10, 100, 20_000, 270_000][usize::try_from(random() % 4).unwrap()];
+                let ms = (random() % (years * 2 * 31_556_952_000)) as i64 - (years * 31_556_952_000) as i64;
+                assert_eq!(Zone::host_offset(Some(name.clone()), ms as f64), zone.offset_seconds(ms as f64), "{name} at {ms}");
+                let span = zone.span(ms);
+                assert!((span.from..span.to).contains(&ms) || zone.offset_seconds(ms as f64) == 0, "{name} at {ms}");
+                for at in [span.from - 1, span.from, span.to - 1, span.to] {
+                    assert_eq!(Zone::host_offset(Some(name.clone()), at as f64), zone.offset_seconds(at as f64), "{name} at {at}");
+                }
+            }
+        }
+        assert_eq!(Zone::host_offset(None, 0.0), 0);
+        assert_eq!(Zone::host_offset(Some(String::from("+01:00")), 0.0), 3600);
     }
 }

@@ -16,6 +16,7 @@ use servo::{
 };
 use url::Url;
 
+use crate::no_sandbox;
 use super::mcp::Content;
 use super::pages::Pages;
 use super::requests::{self, Outcome, Requests};
@@ -191,6 +192,11 @@ impl<'a> Session<'a> {
         let page = page.ok_or("No page is open yet. Use `open` first.")?;
         let tabs = self.pages.tabs.borrow();
         match &tabs[self.pages.active.get()].crash {
+            Some(_) if let Some(reason) = no_sandbox::reason() => Err(format!(
+                "{}. {}",
+                no_sandbox::HEADING,
+                no_sandbox::lines(&reason).join(" ")
+            )),
             Some(_) => Err("This page crashed. Open it again, or go elsewhere.".into()),
             None => Ok(page),
         }

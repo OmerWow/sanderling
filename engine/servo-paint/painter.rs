@@ -6,6 +6,7 @@ use std::cell::{Cell, LazyCell};
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
@@ -117,6 +118,15 @@ impl NotificationHandler for ReleaseSharedImage {
     }
 }
 
+/// Added for Sanderling: notes that WebRender has built a frame.
+struct FrameBuilt(Arc<AtomicBool>);
+
+impl NotificationHandler for FrameBuilt {
+    fn notify(&self, _: Checkpoint) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// with a particular [`RenderingContext`].
 pub(crate) struct Painter {
     /// The [`RenderingContext`] instance that webrender targets, which is the viewport.
@@ -169,6 +179,10 @@ pub(crate) struct Painter {
 
     /// Whether the renderer still has to delete the textures of [`Self::release_memory`].
     is_releasing_memory: Cell<bool>,
+
+    /// Whether WebRender has built the frame that [`Self::release_memory`] asks for. Until then the
+    /// renderer must not hear of the release, or it has nothing to show.
+    is_frame_after_release_built: Arc<AtomicBool>,
     /// Added for Sanderling: whether the user will see pages here. See [`Self::warm_up`].
     pub(crate) wants_warm_up: bool,
 
@@ -372,6 +386,7 @@ impl Painter {
             #[cfg(feature = "webgl")]
             webgl_importer,
             is_releasing_memory: Cell::default(),
+            is_frame_after_release_built: Default::default(),
             wants_warm_up: false,
             pending_frames: Default::default(),
             late_frame: Default::default(),
@@ -601,7 +616,12 @@ impl Painter {
             None,
             time_profiler_channel.clone(),
             || {
-                if let Some(renderer) = self.webrender_renderer.as_mut() {
+                // Changed for Sanderling: until there is a frame that was built after memory was
+                // released, paint the old one again, whose textures are still there.
+                let is_frame_missing = self.is_frame_after_release_missing();
+                if let Some(renderer) = self.webrender_renderer.as_mut() &&
+                    !is_frame_missing
+                {
                     renderer.update();
                 }
 
@@ -656,14 +676,27 @@ impl Painter {
         self.webrender_api.notify_memory_pressure();
         // WebRender takes the frame that it has for good, although its tiles are gone. Only a new
         // scene makes it build another.
-        self.send_root_pipeline_display_list();
+        let is_built = Arc::new(AtomicBool::new(false));
+        self.is_frame_after_release_built = is_built.clone();
         self.is_releasing_memory.set(true);
+        let mut transaction = Transaction::new();
+        self.send_root_pipeline_display_list_in_transaction(&mut transaction);
+        transaction.notify(NotificationRequest::new(
+            Checkpoint::FrameBuilt,
+            Box::new(FrameBuilt(is_built)),
+        ));
+        self.generate_frame(&mut transaction, RenderReasons::SCENE);
+        self.send_transaction(transaction);
+    }
+
+    fn is_frame_after_release_missing(&self) -> bool {
+        self.is_releasing_memory.get() && !self.is_frame_after_release_built.load(Ordering::Acquire)
     }
 
     /// The textures go when the renderer hears of it. Without a visible page there is no painting
     /// that would tell it.
     pub(crate) fn finish_releasing_memory(&mut self) {
-        if !self.is_releasing_memory.take() {
+        if self.is_frame_after_release_missing() || !self.is_releasing_memory.take() {
             return;
         }
         if let Err(error) = self.rendering_context.make_current() {

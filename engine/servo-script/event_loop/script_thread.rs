@@ -78,7 +78,7 @@ use net_traits::{
     FetchMetadata, FetchResponseMsg, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
     ResourceThreads, ResourceTimingType,
 };
-use paint_api::{CrossProcessPaintApi, PinchZoomInfos, PipelineExitSource};
+use paint_api::{CrossProcessPaintApi, PinchZoomInfos, PipelineExitSource, VisibleArea};
 use percent_encoding::percent_decode;
 use profile_traits::mem::{ProcessReports, ReportsChan, perform_memory_report};
 use profile_traits::time::ProfilerCategory;
@@ -214,6 +214,11 @@ unsafe_no_jsmanaged_fields!(TaskQueue<MainThreadScriptMsg>);
 
 /// Added for Sanderling: the shortest time between two pictures of the page while messages wait.
 const PAUSE_BETWEEN_RENDERINGS: Duration = Duration::from_millis(50);
+
+/// Added for Sanderling: how long the scripts of a page wait for the fonts and pictures of its first
+/// drawing, and how long for the next one of them. Those in the cache are there by then.
+const FIRST_PICTURES_LIMIT: Duration = Duration::from_millis(30);
+const NEXT_PICTURE_LIMIT: Duration = Duration::from_millis(12);
 
 /// Added for Sanderling: the longest such time, unless a rendering takes more than half of it.
 const LONGEST_PAUSE_BETWEEN_RENDERINGS: Duration = Duration::from_millis(200);
@@ -1571,6 +1576,7 @@ impl ScriptThread {
             // Clear this as early as possible so that any callbacks that
             // trigger new reasons for updating the rendering don't get lost.
             document.clear_rendering_update_reasons();
+            document.use_arrived_fonts();
 
             // TODO(#31581): The steps in the "Revealing the document" section need to be implemented
             // `process_pending_input_events` handles the focusing steps as well as other events
@@ -1666,6 +1672,7 @@ impl ScriptThread {
             if document.update_the_rendering(cx).0.needs_frame() {
                 painters_generating_frames.insert(document.webview_id().into());
             }
+            document.load_lazy_images_in_view(cx);
 
             // > 23. For each doc of docs, process top layer removals given doc.
             document.overlay_handler().process_top_layer_removals(cx);
@@ -1816,15 +1823,23 @@ impl ScriptThread {
                 .last_render_opportunity_time
                 .set(Some(started));
             script_thread.take_finished_images(cx);
-            if document.needs_rendering_update(cx.no_gc()) &&
-                document.update_the_rendering(cx).0.needs_frame()
-            {
-                window
-                    .paint_api()
-                    .generate_frame(vec![window.webview_id().into()]);
-            }
+            document.use_arrived_fonts();
+            script_thread.render_without_scripts(cx, document);
             script_thread.last_rendering_duration.set(started.elapsed());
+            script_thread.wait_for_first_pictures(cx, true);
         });
+    }
+
+    fn render_without_scripts(&self, cx: &mut JSContext, document: &Document) {
+        if document.needs_rendering_update(cx.no_gc()) &&
+            document.update_the_rendering(cx).0.needs_frame()
+        {
+            let window = document.window();
+            window
+                .paint_api()
+                .generate_frame(vec![window.webview_id().into()]);
+        }
+        document.load_lazy_images_in_view(cx);
     }
 
     fn is_time_to_render_while_loading(&self) -> bool {
@@ -1854,6 +1869,58 @@ impl ScriptThread {
         let started = Instant::now();
         self.update_the_rendering(cx);
         self.last_rendering_duration.set(started.elapsed());
+    }
+
+    /// Added for Sanderling: right after a page was drawn for the first time, its scripts often keep
+    /// this thread busy for long. The painter waits for fonts and pictures, but not for that long.
+    /// Those that are in the cache come within a few milliseconds, so take them first and draw again.
+    ///
+    /// No script may run if `is_parsing`.
+    fn wait_for_first_pictures(&self, cx: &mut JSContext, is_parsing: bool) {
+        let document = self
+            .documents
+            .borrow()
+            .iter()
+            .map(|(_, document)| document)
+            .find(|document| {
+                document.window().take_wants_first_pictures() && document.is_fully_active()
+            });
+        let Some(document) = document else {
+            return;
+        };
+        let _step = Step::new("first pictures");
+        // The page may have been drawn in the middle of parsing. Images hear of their address only
+        // after that.
+        document.load_lazy_images_in_view(cx);
+        let end = Instant::now() + FIRST_PICTURES_LIMIT;
+        document
+            .window()
+            .font_context()
+            .wait_for_web_fonts(NEXT_PICTURE_LIMIT, end);
+        let mut has_news = document.use_arrived_fonts();
+        loop {
+            let limit = end
+                .saturating_duration_since(Instant::now())
+                .min(NEXT_PICTURE_LIMIT);
+            let Ok(message) = self.receivers.image_cache_receiver.recv_timeout(limit) else {
+                break;
+            };
+            self.handle_msg_from_image_cache(cx, message);
+            self.take_finished_images(cx);
+            has_news = true;
+            if document.window().visible_area(cx.no_gc()) == VisibleArea::Complete {
+                break;
+            }
+        }
+        if has_news {
+            let started = Instant::now();
+            if is_parsing {
+                self.render_without_scripts(cx, &document);
+            } else {
+                self.update_the_rendering(cx);
+            }
+            self.last_rendering_duration.set(started.elapsed());
+        }
     }
 
     /// Handle incoming messages from other tasks and the task queue.
@@ -1932,6 +1999,7 @@ impl ScriptThread {
                 return result;
             }
             self.render_between_messages(cx);
+            self.wait_for_first_pictures(cx, false);
         }
         debug!("Done processing messages");
 
@@ -1949,6 +2017,7 @@ impl ScriptThread {
             self.last_rendering_duration.set(started.elapsed());
             built_any_display_lists
         };
+        self.wait_for_first_pictures(cx, false);
 
         self.leave_room_while_loading(cx);
         self.tidy_up_after_load(cx);
@@ -4027,12 +4096,10 @@ impl ScriptThread {
         };
 
         // TODO: This should only dirty nodes that are waiting for a web font to finish loading!
-        document.fonts_changed();
-
-        document
-            .window()
-            .font_context()
-            .decrement_count_of_loading_fonts_by_one();
+        // Changed for Sanderling: unless a rendering has used it already.
+        if document.window().font_context().handle_web_font_message() {
+            document.fonts_changed();
+        }
     }
 
     /// Handles a worklet being loaded by triggering a relayout of the page. Does nothing if the

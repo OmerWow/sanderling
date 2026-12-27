@@ -22,6 +22,7 @@ mod bindings;
 mod cache;
 mod debug;
 mod event_loop;
+mod evals;
 mod given;
 mod ic;
 mod interp;
@@ -85,6 +86,8 @@ const CHECK_STEPS: usize = 32768;
 const NO_IC: u32 = u32::MAX;
 
 const NO_KIND: u8 = u8::MAX;
+/// In its place if there was none, but a proxy.
+const PROXY_KIND: u8 = u8::MAX - 1;
 
 /// A frame whose result nobody reads: the bottom frame of an execution.
 const NO_RESULT: usize = usize::MAX;
@@ -102,6 +105,8 @@ struct ExecutionData {
     forwards: bool,
     params: u16,
     registers: u16,
+    /// What this is made for, which goes at the same time.
+    code: Arc<j8bytecode::Code>,
     ics: Table<ic::Ic>,
     /// The names of the properties that those are for, once asked for.
     names: Table<Cell<lookups::Name>>,
@@ -109,7 +114,7 @@ struct ExecutionData {
     imports: Table<bindings::Import>,
     /// The string constants loaded so far, by constant index.
     strings: Table<KeptString>,
-    /// The feedback of each instruction, by instruction index: an index into `ics` for property feedback, into
+    /// The feedback of each instruction, by instruction index: an index into `ics` for property feedback, into `calls` for a plain call, into
     /// `globals` for global feedback, into `imports` for imports, into `types` for a type history, into `loops` for a back-edge counter, `NO_IC`
     /// for none.
     feedback: Table<u32>,
@@ -151,8 +156,9 @@ impl ExecutionData {
     }
 
     #[cold]
-    fn new(code: &j8bytecode::Code) -> Self {
+    fn new(code: &Arc<j8bytecode::Code>) -> Self {
         let (mut properties, mut globals, mut types, mut loops, mut kinds, mut imports, mut images) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
+        let mut calls = 0u32;
         let next = |count: &mut u32| {
             let i = *count;
             *count += 1;
@@ -161,7 +167,14 @@ impl ExecutionData {
         let feedback = code
             .insns
             .iter()
-            .map(|w| match w.op() {
+            .map(|w| {
+                if Self::is_call(w) {
+                    calls += 1;
+                }
+                (w.op(), calls)
+            })
+            .map(|(op, calls)| match op {
+                Some(Op::Call) => calls - 1,
                 Some(Op::GetNamed | Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed | Op::CallNamed) => next(&mut properties),
                 Some(Op::LoadGlobal | Op::LoadGlobalTypeof | Op::StoreGlobal | Op::StoreGlobalSloppy | Op::CallGlobal) => next(&mut globals),
                 Some(Op::LoadModule) => next(&mut imports),
@@ -184,6 +197,7 @@ impl ExecutionData {
             });
         let generator = code.insns.iter().take(4).find(|w| w.op() == Some(Op::LoadNewTarget)).map(|w| w.d());
         Self {
+            code: Arc::clone(code),
             feedback,
             ics: (0..properties).map(|_| ic::Ic::default()).collect(),
             names: (0..properties).map(|_| Cell::default()).collect(),
@@ -230,9 +244,14 @@ impl ExecutionData {
     /// From now on the instructions record what they call.
     fn record_calls(&self, code: &j8bytecode::Code) {
         self.calls.get_or_init(|| {
-            let calls = code.insns.iter().zip(0..).filter(|(w, _)| matches!(w.op(), Some(Op::Call | Op::CallNamed | Op::CallGlobal | Op::Construct)));
+            let calls = code.insns.iter().zip(0..).filter(|(w, _)| Self::is_call(w));
             calls.map(|(_, pc)| (pc, ic::CallIc::default())).collect()
         });
+    }
+
+    /// Whether there is call feedback for the instruction.
+    fn is_call(w: &j8bytecode::Insn) -> bool {
+        matches!(w.op(), Some(Op::Call | Op::CallNamed | Op::CallGlobal | Op::Construct))
     }
 
     /// Of the instruction at `pc`, which makes something.
@@ -246,6 +265,17 @@ impl ExecutionData {
         &self.ics[self.feedback[pc] as usize]
     }
 
+    /// As [`Self::property_ic`], for the handler of an instruction that has one.
+    ///
+    /// # Safety
+    /// `pc` is one of the function's instructions.
+    #[inline]
+    unsafe fn property_ic_here(&self, pc: usize) -> &ic::Ic {
+        debug_assert!(pc < self.feedback.len(), "feedback for each instruction");
+        // SAFETY: `ExecutionData::new` makes the feedback of each instruction, and the list never changes its length.
+        &self.ics[unsafe { *self.feedback.get_unchecked(pc) } as usize]
+    }
+
     /// The number of `name`, which is that of the property instruction at `pc`.
     #[inline]
     fn property_name(&self, exe: &Executor<'_>, pc: usize, name: &str) -> lookups::Name {
@@ -254,6 +284,12 @@ impl ExecutionData {
             known.set(exe.lookups.name(name));
         }
         known.get()
+    }
+
+    /// The number of the name of the property that instruction `pc` is for, or 0 if nobody asked for it yet.
+    #[inline]
+    fn known_name(&self, pc: usize) -> lookups::Name {
+        self.names[self.feedback[pc] as usize].get()
     }
 
     #[inline]
@@ -276,6 +312,15 @@ impl ExecutionData {
         }
         if self.heat.is_made() {
             exe.views.keep(o, false);
+        }
+    }
+
+    /// Instruction `pc` reads or writes a property of `o` that it takes some looking for.
+    #[inline]
+    fn found_other(&self, pc: usize, o: Value<'_>) {
+        let kind = &self.kinds[self.feedback[pc] as usize];
+        if kind.get() != PROXY_KIND && o.as_object().is_some_and(|o| Scope::proxy_of(o).is_some()) {
+            kind.set(PROXY_KIND);
         }
     }
 
@@ -528,8 +573,17 @@ impl Loaded {
 
     #[inline]
     fn prepared(&self) -> &ExecutionData {
+        match self.prepared.get() {
+            Some(prepared) => prepared,
+            None => self.prepare(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare(&self) -> &ExecutionData {
         self.prepared.get_or_init(|| {
-            let code = self.bytecode();
+            let code = self.body().code.get().expect("a function has its code while it runs");
             if self.wraps_this.get() && !code.insns.iter().any(|w| w.names(Self::THIS)) {
                 self.wraps_this.set(false);
             }
@@ -547,7 +601,7 @@ impl Loaded {
     #[inline]
     fn block_context<'scope>(&self, a: &Scope<'scope, '_>, k: usize, parent: Option<JsEnv<'scope>>) -> Value<'scope> {
         let (shape, n) = self.scope_shape(k).map_or((None, 0), |(s, n)| (Some(s), n as usize));
-        Value::context(Env::context(n, Value::Undefined, parent, shape, None).alloc(a.mc))
+        Value::context(Env::context(a.mc, n, Value::Undefined, parent, shape, None).alloc(a.mc))
     }
 
     fn add_shape(table: &SegVec<ContextShape>, s: &ScopeInfo) -> ShapeId {
@@ -820,6 +874,24 @@ impl<'scope> State<'scope> {
         Some(done)
     }
 
+    /// Has the running frame give `v` to the one that called it, as [`Self::returned`]. False, and nothing done, if that is not all there is to it.
+    #[expect(clippy::inline_always, reason = "see `Executor::step_short`")]
+    #[inline(always)]
+    fn return_short(&mut self, v: Value<'scope>) -> bool {
+        let [.., caller, done] = &self.frames[..] else { return false };
+        let (top, to) = (caller.top(), caller.base.wrapping_add(done.ret));
+        if done.construct || self.regs.capacity() < top {
+            return false;
+        }
+        let side = done.side;
+        self.frames.truncate(self.frames.len() - 1);
+        self.side.truncate(side);
+        // SAFETY: there is room for so many.
+        unsafe { fill(&mut self.regs, top) };
+        self.regs[to] = v;
+        true
+    }
+
     fn returned(&mut self, v: Value<'scope>) -> Flow<'scope> {
         match self.pop_frame() {
             Some(done) => {
@@ -829,6 +901,45 @@ impl<'scope> State<'scope> {
             }
             None => Flow::Done(Outcome::Return(v)),
         }
+    }
+}
+
+/// Makes `regs` `len` long, the new ones undefined.
+///
+/// # Safety
+/// The vector has room for them: unlike `resize` this calls nothing.
+#[inline]
+unsafe fn fill(regs: &mut Vec<Value<'_>>, len: usize) {
+    debug_assert!(len <= regs.capacity(), "room for the registers");
+    const AT_ONCE: usize = 4;
+    let mut i = regs.len();
+    let to = regs.as_mut_ptr();
+    // Some more than asked for, if there is room.
+    if regs.capacity() >= len + AT_ONCE {
+        while i < len {
+            // SAFETY: it is in the vector's memory.
+            unsafe { to.add(i).cast::<[Value<'_>; AT_ONCE]>().write([Value::Undefined; AT_ONCE]) };
+            i += AT_ONCE;
+        }
+    }
+    while i < len {
+        // SAFETY: the caller says that it is in the vector's memory.
+        unsafe { to.add(i).write(Value::Undefined) };
+        i += 1;
+    }
+    // SAFETY: all are written now, and values need no drop.
+    unsafe { regs.set_len(len) };
+}
+
+/// # Safety
+/// The vector has room for it: unlike `push` this calls nothing.
+#[inline]
+unsafe fn put<T>(all: &mut Vec<T>, v: T) {
+    debug_assert!(all.len() < all.capacity(), "room for one more");
+    // SAFETY: the caller says that it is in the vector's memory, and it is written before it counts.
+    unsafe {
+        all.as_mut_ptr().add(all.len()).write(v);
+        all.set_len(all.len() + 1);
     }
 }
 
@@ -1068,6 +1179,7 @@ pub struct Executor<'p> {
     interrupts: interrupt::Interrupts<'p>,
     /// The scripts that made others by `eval`, if the embedder has an import hook.
     origins: RefCell<alloc::collections::BTreeMap<u32, u32>>,
+    evals: RefCell<evals::Evals>,
     /// The scripts with functions left for their first call that have not run yet.
     fresh: RefCell<Vec<(FuncId, Arc<dyn j8bytecode::Deferred>)>>,
     /// How an embedder that loads modules itself takes part in them.
@@ -1432,7 +1544,8 @@ impl Executor<'_> {
 
     /// As [`Self::open`] for the common call, of a function that ran before and has its arguments in place. False if it is not one.
     #[expect(clippy::too_many_arguments, reason = "the parts of a call")]
-    #[inline]
+    #[expect(clippy::inline_always, reason = "there are few places, and each has another `how`")]
+    #[inline(always)]
     fn open_in_place<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, func: FuncId, callee: Value<'scope>, this: Value<'scope>, argc: usize, how: Opening<'scope>, base: usize, ret: usize) -> bool {
         let Some(prepared) = loaded.prepared.get() else { return false };
         let (new_target, constructed) = match how {
@@ -1470,6 +1583,73 @@ impl Executor<'_> {
         let ret = st.result(ret);
         st.frames.push(Frame { func, loaded: LoadedRef::from(loaded), pc: 0, insn: 0, base, registers: top - base, ret, side, argc, note: Frame::SLOW, construct: matches!(how, Opening::Construct(_)) });
         true
+    }
+
+    /// Whether an execution can go on in another frame with nothing to charge, to grant or to look at: then [`Self::goes_on`] would only say so.
+    #[inline]
+    fn runs_on(&self, budget: &Budget<'_>) -> bool {
+        self.owed.get() == 0 && budget.tick > 0 && !budget.interrupted && self.tier.is_none() && self.debug.is_none()
+    }
+
+    /// As [`Self::call_in_place`] for the running [`Op::Call`] or [`Op::CallNamed`] `w`, which it records too, if that takes no call of the engine's own
+    /// functions. False, and nothing done, if it does.
+    #[expect(clippy::inline_always, reason = "see `Executor::step_short`")]
+    #[inline(always)]
+    fn call_short<'scope, const NAMED: bool>(&self, a: &Scope<'scope, '_>, st: &mut State<'scope>, prepared: &ExecutionData, w: j8bytecode::Insn, caller: &Frame, window: &interp::Window<'scope>) -> bool {
+        let insn = caller.insn;
+        let (argc, base) = (usize::from(w.a()), caller.base + usize::from(w.b()));
+        let this = window.get(w.b() + 1);
+        let callee = if NAMED {
+            let Some(v) = this.as_object().and_then(|o| prepared.property_ic(insn).get_near(o)) else { return false };
+            v
+        } else {
+            window.get(w.b())
+        };
+        let Some(closure) = callee.as_object().and_then(|o| o.closure()) else { return false };
+        let Some(code) = closure.code else { return false };
+        // SAFETY: the code of a function that is alive is, and nothing here collects.
+        let loaded: &Loaded = unsafe { code.get() };
+        let Some(own) = loaded.prepared.get() else { return false };
+        let receiver = if !loaded.wraps_this.get() || this.as_object().is_some() {
+            this
+        } else if this.is_nullish() {
+            Value::Object(a.context.global_this())
+        } else {
+            return false;
+        };
+        let params = usize::from(own.params);
+        let registers = usize::from(own.registers).max(2 + params);
+        let room = st.regs.capacity() >= base + registers && st.side.capacity() - st.side.len() >= 2 && st.frames.len() < st.frames.capacity();
+        if loaded.class_constructor || own.keeps_args || !room || st.level() + 1 >= STACK_LIMIT || a.profiler.is_enabled() || !self.stays_cold(own) {
+            return false;
+        }
+        if let Some(calls) = prepared.calls.get() {
+            let seen = if NAMED { prepared.call_ic(insn) } else { calls.get(prepared.feedback[insn] as usize).map(|(_, seen)| seen) };
+            debug_assert!(NAMED || calls[prepared.feedback[insn] as usize].0 as usize == insn, "the feedback of this call");
+            if !seen.is_some_and(|seen| seen.again(closure.func)) {
+                return false;
+            }
+        }
+        window.set(w.b(), callee);
+        window.set(w.b() + 1, receiver);
+        st.regs.truncate(base + 2 + argc.min(params));
+        let (side, ret) = (st.side.len(), usize::from(if NAMED { w.b() } else { w.d() }));
+        // SAFETY: there is room, see above.
+        unsafe {
+            fill(&mut st.regs, base + registers);
+            put(&mut st.side, Value::Undefined);
+            put(&mut st.side, Value::Uninit);
+            put(&mut st.frames, Frame { func: closure.func, loaded: LoadedRef::from(loaded), pc: 0, insn: 0, base, registers, ret, side, argc, note: Frame::SLOW, construct: false });
+        }
+        true
+    }
+
+    /// Calls the function in the window at `base`, if all goes as mostly. False if it does not, and nothing is done.
+    #[expect(clippy::too_many_arguments, reason = "the parts of a call")]
+    #[inline(never)]
+    fn call_in_place<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, callee: Value<'scope>, this: Value<'scope>, argc: usize, base: usize, ret: usize) -> bool {
+        let Some(closure) = callee.as_object().and_then(|o| o.closure()) else { return false };
+        st.level() + 1 < STACK_LIMIT && self.open_in_place(a, st, self.code(&closure), closure.func, callee, this, argc, Opening::Call, base, ret)
     }
 
     fn env_index(slot: u16) -> usize {
@@ -2160,7 +2340,7 @@ impl Executor<'_> {
                 return Err(a.throw(ErrorKind::Syntax, &alloc::format!("Identifier '{name}' has already been declared")));
             }
         }
-        let env = Env::context(shape.names.len(), Value::Uninit, None, Some(id), None).alloc(a.mc);
+        let env = Env::context(a.mc, shape.names.len(), Value::Uninit, None, Some(id), None).alloc(a.mc);
         a.context.script_contexts.update(a.mc, |v| {
             let mut v = v.clone();
             v.push(env);
@@ -2345,19 +2525,23 @@ impl Executor<'_> {
                 prepared.record_types(loaded.bytecode());
             }
             let insns = &loaded.bytecode().insns;
+            // Handlers go straight to that of the next instruction only if they are given the code: a debugger is asked before each.
+            let given = if self.debug.is_some() { &[][..] } else { &insns[..] };
+            let mut core = interp::Core { exe: self, a: &mut *a, budget: &mut *budget, generation };
             loop {
                 let f = st.f_mut();
                 let at = f.pc;
                 f.insn = at;
                 f.pc = at + 1;
-                let Some(&w) = insns.get(at) else { return Err(a.throw(ErrorKind::Syntax, "ran past the end of the code")) };
+                let Some(&w) = insns.get(at) else { return Err(core.a.throw(ErrorKind::Syntax, "ran past the end of the code")) };
                 if self.debug.is_some() && prepared.is_armed(at) {
-                    self.debug_break(a, st, st.level(), false);
+                    self.debug_break(core.a, st, st.level(), false);
                 }
-                budget.tick -= 1;
+                core.budget.tick -= 1;
                 let Some(h) = prepared.handlers.get(at).map(|h| h.get().handler()) else { unreachable!("one handler per instruction") };
-                match h(self, a, st, loaded, prepared, w, budget, generation, insns)? {
-                    Flow::Next if a.mc.generation() == generation => {}
+                let (f, window) = st.place();
+                match h(&mut core, st, prepared, w, f, window, given)? {
+                    Flow::Next if core.a.mc.generation() == generation => {}
                     Flow::Next | Flow::Frame | Flow::Turn => break,
                     Flow::Pause => return Ok(None),
                     Flow::Done(o) => return Ok(Some(o)),
@@ -2381,7 +2565,9 @@ impl Executor<'_> {
     /// Whether another frame may run without a look at the budget and the stop flags, and without a tier or a debugger that wants to know.
     #[inline]
     fn goes_on(&self, a: &Scope<'_, '_>, st: &State<'_>, budget: &mut Budget<'_>) -> bool {
-        self.top_up(a, st, budget);
+        if self.owed.get() != 0 || budget.tick <= 0 {
+            self.top_up(a, st, budget);
+        }
         budget.tick > 0 && !budget.interrupted && self.tier.is_none() && self.debug.is_none()
     }
 
@@ -2685,6 +2871,13 @@ impl Executor<'_> {
         found
     }
 
+    /// What a function of the engine gives that has a quick way for these arguments, which are in the registers from `first` on.
+    #[inline]
+    fn quickly<'scope>(a: &mut Scope<'scope, '_>, st: &State<'scope>, callee: Value<'scope>, this: Value<'scope>, first: usize, count: usize) -> Option<Value<'scope>> {
+        let quick = callee.as_object()?.native()?.quick?;
+        quick(a, this, &st.regs[first..first + count])
+    }
+
     /// Calls `callee` with the window at `base`; the result goes to `ret`.
     fn call_from<'scope>(
         &self,
@@ -2696,11 +2889,20 @@ impl Executor<'_> {
         base: usize,
         ret: usize,
     ) -> Result<Flow<'scope>, Error> {
+        let native = callee.as_object().and_then(|o| o.native());
+        if let Args::Regs { first, count } = args
+            && let Some(quick) = native.and_then(|n| n.quick)
+            && let Some(v) = quick(a, this, &st.regs[first..first + count])
+        {
+            st.regs[ret] = v;
+            return Ok(Flow::Next);
+        }
         let level = Self::within(a, st.level() + 1)?;
         let named = callee;
         let (mut callee, mut this, mut args) = (callee, this, args);
         if let Args::Regs { first, count } = args
             && first == base + 2
+            && native.is_none_or(|n| n.forward != j8framework::Forward::No)
             && callee.as_object().is_some_and(|o| o.closure().is_none())
         {
             (st.regs[base], st.regs[base + 1]) = (callee, this);
@@ -2867,7 +3069,11 @@ impl Executor<'_> {
     }
 
     fn name_at(loaded: &Loaded, k: usize) -> &str {
-        match loaded.bytecode().constants.get(k) {
+        Self::text_in(loaded.bytecode(), k)
+    }
+
+    fn text_in(code: &j8bytecode::Code, k: usize) -> &str {
+        match code.constants.get(k) {
             Some(Constant::String(s)) => s,
             _ => "",
         }
@@ -3018,7 +3224,7 @@ impl Executor<'_> {
             }
             Intrinsic::GeneratorGetResumeMode => {
                 let Some(co) = arg(0).as_object() else { unreachable!("a generator object") };
-                Ok(Value::Number(Self::coroutine(co, |c| if matches!(c.waiting, j8framework::Waiting::Rethrow) { RESUME_RETHROW } else { f64::from(c.mode) })))
+                Ok(Self::resume_mode(co))
             }
             Intrinsic::AsyncGeneratorAwait | Intrinsic::AsyncGeneratorYieldWithAwait => {
                 let Some(co) = arg(0).as_object() else { unreachable!("a generator object") };
@@ -3038,7 +3244,7 @@ impl Executor<'_> {
                 });
                 Ok(Value::Undefined)
             }
-            Intrinsic::GeneratorYieldResult => Ok(a.iter_result(arg(0), false).into()),
+            Intrinsic::GeneratorYieldResult => Ok(Self::yield_result(a, arg(0), arg(1))),
             Intrinsic::GeneratorClose => {
                 if let Some(co) = arg(0).as_object() {
                     Self::coroutine_mut(a, co, |c| c.state = j8framework::CoroutineState::Completed);
@@ -3314,36 +3520,50 @@ impl Executor<'_> {
         }
     }
 
-    /// An execution of a generator's function that ran before, unless its `this` has to be made.
-    fn open_again<'scope>(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, loaded: &Loaded, func: FuncId, callee: Value<'scope>) -> Option<State<'scope>> {
+    /// How a generator was resumed last.
+    fn resume_mode<'scope>(co: JsObject<'scope>) -> Value<'scope> {
+        Value::Number(Self::coroutine(co, |c| if matches!(c.waiting, j8framework::Waiting::Rethrow) { RESUME_RETHROW } else { f64::from(c.mode) }))
+    }
+
+    /// What generator `g` gives for its value `v`: a result object, or `v` itself if whoever resumed it said so.
+    fn yield_result<'scope>(a: &Scope<'scope, '_>, v: Value<'scope>, g: Value<'scope>) -> Value<'scope> {
+        let plain = g.as_object().is_some_and(|co| {
+            Self::coroutine_mut(a, co, |c| {
+                let asked = c.plainly == j8framework::Plainly::Asked;
+                if asked {
+                    c.plainly = j8framework::Plainly::Given;
+                }
+                asked
+            })
+        });
+        if plain { v } else { a.iter_result(v, false).into() }
+    }
+
+    /// An execution of a generator's function that ran before, from where it was.
+    fn open_again<'scope>(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, loaded: &Loaded, func: FuncId) -> Option<State<'scope>> {
         let prepared = loaded.prepared.get()?;
-        let mut this = Self::coroutine(co, |c| c.frame.params.first().copied()).unwrap_or_default();
-        if loaded.wraps_this.get() && this.as_object().is_none() {
-            if !this.is_nullish() {
-                return None;
-            }
-            this = Value::Object(a.context.global_this());
-        }
+        let at = Self::coroutine(co, |c| c.frame.continuation) as usize;
+        let resume = loaded.bytecode().insns.get(at).filter(|w| w.op() == Some(Op::ResumeGenerator) && self.tier.is_none())?;
         a.profiler.enter(func);
         if !prepared.heat.is_made() {
             self.warm(loaded, prepared);
         }
         let mut st = self.state(a);
-        let params = usize::from(prepared.params);
-        let top = usize::from(prepared.registers).max(2 + params);
+        let top = usize::from(prepared.registers).max(2 + usize::from(prepared.params));
         st.regs.reserve(top);
-        st.regs.extend_from_slice(&[callee, this]);
         st.side.extend_from_slice(&[co.into(), Value::Uninit]);
         let argc = Self::coroutine(co, |c| {
             let args = c.frame.params.get(1..).unwrap_or_default();
-            st.regs.extend_from_slice(&args[..args.len().min(params)]);
             if prepared.keeps_args {
                 st.side.extend_from_slice(args);
             }
+            // What the function would do first: find where it was, and take back its registers.
+            st.regs.extend_from_slice(&c.frame.regs);
+            st.regs.resize(top, Value::Undefined);
+            st.regs[usize::from(resume.d())] = c.input;
             args.len()
         });
-        st.regs.resize(top, Value::Undefined);
-        st.frames.push(Frame { func, loaded: LoadedRef::from(loaded), pc: 0, insn: 0, base: 0, registers: top, ret: NO_RESULT, side: 0, argc, note: Frame::SLOW, construct: false });
+        st.frames.push(Frame { func, loaded: LoadedRef::from(loaded), pc: at + 1, insn: 0, base: 0, registers: top, ret: NO_RESULT, side: 0, argc, note: Frame::SLOW, construct: false });
         Some(st)
     }
 
@@ -3384,7 +3604,7 @@ impl Executor<'_> {
         }
         let callee = Self::coroutine(co, |c| c.frame.closure);
         let Some(closure) = callee.as_object().and_then(|o| o.closure()) else { unreachable!("a generator's function") };
-        if let Some(st) = self.open_again(a, co, self.function(closure.func), closure.func, callee) {
+        if let Some(st) = self.open_again(a, co, self.function(closure.func), closure.func) {
             return Ok(Resumed::Frame(st, level));
         }
         let params = Self::coroutine(co, |c| c.frame.params.clone());
@@ -3585,13 +3805,20 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
 
     fn eval_code(&self, a: &mut Scope<'scope, '_>, src: &str, kind: j8framework::CodeKind, hidden: bool) -> Result<Value<'scope>, Error> {
         let safe = a.gc_safe.replace(false);
-        let file = Executor::source_url(src).unwrap_or(EVAL_FILE);
-        let module = match CodeUnit::compile_eval(&j8framework::Source { text: src, file }, kind, hidden, self.debug_info()) {
-            Ok(m) => m,
-            Err(e) => return Err(a.raise(e)),
+        let main = match self.known_eval(a, src, kind, hidden) {
+            Some(main) => main,
+            None => {
+                let file = Executor::source_url(src).unwrap_or(EVAL_FILE);
+                let module = match CodeUnit::compile_eval(&j8framework::Source { text: src, file }, kind, hidden, self.debug_info()) {
+                    Ok(m) => m,
+                    Err(e) => return Err(a.raise(e)),
+                };
+                let main = self.load_script(a.mc, module, file, src.into());
+                self.remember_origin(main);
+                self.keep_eval(a, src, kind, hidden, main);
+                main
+            }
         };
-        let main = self.load_script(a.mc, module, file, src.into());
-        self.remember_origin(main);
         let level = self.deeper(a)?;
         self.deep(level, || self.run_script_from(a, main, safe))
     }

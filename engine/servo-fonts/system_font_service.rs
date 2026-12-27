@@ -4,7 +4,7 @@
 
 use std::borrow::ToOwned;
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::thread;
 
 use app_units::Au;
@@ -72,6 +72,9 @@ pub struct SystemFontService {
     #[ignore_malloc_size_of = "Not on the heap"]
     font_data: HashMap<LocalFontIdentifier, LocalFontData>,
 
+    /// Sanderling: fonts that were offered for one character. They may not be in `local_families`.
+    fonts_with_characters: HashSet<LocalFontIdentifier>,
+
     /// This is an optimization that allows the [`SystemFontService`] to send font data to
     /// `Paint` asynchronously for creating WebRender fonts, while immediately
     /// returning a font key for that data. Once the free keys are exhausted, the
@@ -105,6 +108,7 @@ impl SystemFontService {
                     font_instances: HashMap::new(),
                     generic_fonts: Default::default(),
                     font_data: HashMap::new(),
+                    fonts_with_characters: HashSet::new(),
                     free_font_keys: Default::default(),
                     free_font_instance_keys: Default::default(),
                 };
@@ -174,6 +178,16 @@ impl SystemFontService {
                 SystemFontServiceMessage::GetFontData(identifier, result_sender) => {
                     let _ = result_sender.send(self.get_font_data(identifier));
                 },
+                SystemFontServiceMessage::GetFontWithCharacter(
+                    character,
+                    is_emoji,
+                    language,
+                    result_sender,
+                ) => {
+                    let _ = result_sender.send(self.get_font_with_character(
+                        character, is_emoji, &language,
+                    ));
+                },
                 SystemFontServiceMessage::PrefetchFontKeys(painter_id) => {
                     self.fetch_font_keys_if_needed(painter_id);
                 },
@@ -239,7 +253,7 @@ impl SystemFontService {
         if let Some(data) = self.font_data.get(&identifier) {
             return Some(data.clone());
         }
-        let is_known = self.local_families.families.values().any(|family| {
+        let is_known = self.fonts_with_characters.contains(&identifier) || self.local_families.families.values().any(|family| {
             family.templates.iter().any(|template| {
                 matches!(&*template.identifier(), FontIdentifier::Local(known) if *known == identifier)
             })
@@ -256,6 +270,27 @@ impl SystemFontService {
         };
         self.font_data.insert(identifier, data.clone());
         Some(data)
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    fn get_font_with_character(
+        &mut self,
+        character: char,
+        is_emoji: bool,
+        language: &str,
+    ) -> Option<FontTemplate> {
+        let template =
+            crate::platform::font_list::font_with_character(character, is_emoji, language)?;
+        if let FontIdentifier::Local(identifier) = &template.identifier {
+            self.fonts_with_characters.insert(identifier.clone());
+        }
+        Some(template)
+    }
+
+    /// The other systems do not ask.
+    #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
+    fn get_font_with_character(&mut self, _: char, _: bool, _: &str) -> Option<FontTemplate> {
+        None
     }
 
     #[servo_tracing::instrument(skip_all)]

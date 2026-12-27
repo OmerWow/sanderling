@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::printing::Paper;
 
-const FILE: &str = "settings.json";
+pub const FILE: &str = "settings.json";
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
@@ -45,7 +45,7 @@ pub struct Settings {
     pub local_network_allowed_on: Vec<String>,
     /// Whether pages can use WebGL. None is yes. For drivers that it does not work with.
     pub webgl: Option<bool>,
-    /// Whether pages run in a sandbox, on Windows. None is yes. For computers where it does not
+    /// Whether pages run in a sandbox. None is yes. For computers where it does not
     /// work: without it, a page that takes over the engine can reach everything the user can.
     pub sandbox: Option<bool>,
     /// Whether the pages that the user goes to are kept. None is yes.

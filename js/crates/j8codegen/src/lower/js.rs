@@ -525,8 +525,8 @@ impl<'g> Lower<'g> {
                 let exotic = self.icmp32("eq", &plain, 0);
                 self.exit_if(&exotic, *fs, Reason::Shape);
                 if shape.is_none() {
-                    let d = self.load(&p, Layout::OBJECT_DICT, "i64")?;
-                    let has = self.icmp64("ne", &d, 0);
+                    let first = self.load(&p, Layout::OBJECT_INLINE, "i64")?;
+                    let has = self.icmp64("eq", &first, Layout::DICT);
                     self.exit_if(&has, *fs, Reason::Shape);
                 }
             }
@@ -588,7 +588,7 @@ impl<'g> Lower<'g> {
                 let c = self.word(*c);
                 let k = *i as usize * Layout::CELL;
                 let boxed = self.load(&c, Layout::ENV_BOXED_PTR, "i64")?;
-                let at = self.int(Rep::I64, k as u64);
+                let at = self.int(Rep::I64, (Layout::STORE_CELLS + k) as u64);
                 let boxed = self.temp(&format!("llvm.add {boxed}, {at} : i64"));
                 let at = self.int(Rep::I64, (Layout::ENV_INLINE_CELLS + k) as u64);
                 let inline = self.temp(&format!("llvm.add {c}, {at} : i64"));

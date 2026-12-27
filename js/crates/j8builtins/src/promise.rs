@@ -76,6 +76,11 @@ impl Promises {
         Ok(Capability { promise, resolve: s[0], reject: s[1] })
     }
 
+    /// [`Self::new_capability`] for a promise that is settled with [`Scope::settle_capability`], and once at most.
+    fn private_capability<'scope>(a: &mut Scope<'scope, '_>, c: Value<'scope>) -> Result<Capability<'scope>, Error> {
+        if Self::is_intrinsic(a, c) { Ok(Capability::plain(a.new_promise())) } else { Self::new_capability(a, c) }
+    }
+
     fn resolve_with<'scope>(a: &mut Scope<'scope, '_>, c: Value<'scope>, x: Value<'scope>) -> Result<Value<'scope>, Error> {
         if Scope::is_promise(x) {
             let xc = a.get_named(x, "constructor")?;
@@ -83,8 +88,8 @@ impl Promises {
                 return Ok(x);
             }
         }
-        let cap = Self::new_capability(a, c)?;
-        a.call(cap.resolve, Value::Undefined, &[x])?;
+        let cap = Self::private_capability(a, c)?;
+        a.settle_capability(&cap, Ok(x))?;
         Ok(cap.promise)
     }
 
@@ -126,8 +131,8 @@ impl Promises {
     }
 
     fn reject<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let cap = Self::new_capability(a, this)?;
-        a.call(cap.reject, Value::Undefined, &[args.at(0)])?;
+        let cap = Self::private_capability(a, this)?;
+        a.settle_capability(&cap, Err(args.at(0)))?;
         Ok(cap.promise)
     }
 
@@ -142,15 +147,13 @@ impl Promises {
 
     fn try_<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let c = Self::this_object(a, this)?;
-        let cap = Self::new_capability(a, c)?;
-        match a.call(args.at(0), Value::Undefined, args.get(1..).unwrap_or(&[])) {
-            Ok(v) => a.call(cap.resolve, Value::Undefined, &[v])?,
-            Err(Error::Exception) => {
-                let reason = a.take_exception();
-                a.call(cap.reject, Value::Undefined, &[reason])?
-            }
+        let cap = Self::private_capability(a, c)?;
+        let outcome = match a.call(args.at(0), Value::Undefined, args.get(1..).unwrap_or(&[])) {
+            Ok(v) => Ok(v),
+            Err(Error::Exception) => Err(a.take_exception()),
             Err(e) => return Err(e),
         };
+        a.settle_capability(&cap, outcome)?;
         Ok(cap.promise)
     }
 
@@ -164,7 +167,7 @@ impl Promises {
     fn then<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let p = Self::this_promise(a, this)?;
         let c = Buffers::species_constructor(a, this, a.context.promise_ctor.into())?;
-        let cap = Self::new_capability(a, c)?;
+        let cap = Self::private_capability(a, c)?;
         a.perform_then(p, Reaction::Then { on_fulfilled: args.at(0), on_rejected: args.at(1), capability: Some(cap) });
         Ok(cap.promise)
     }

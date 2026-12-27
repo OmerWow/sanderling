@@ -1,5 +1,5 @@
 use j8framework::ValueKind;
-use j8framework::{Error, ErrorKind, IterKind, IteratorState, ObjectKind, Property, Resume, Scope, Slot, Step, SymbolData, Value};
+use j8framework::{CoroutineState, Error, ErrorKind, IterKind, IteratorState, JsObject, ObjectKind, Plainly, Property, Resume, Scope, Slot, Step, SymbolData, Value};
 
 use crate::{Args, Installer};
 
@@ -97,6 +97,33 @@ impl Iters {
         .into())
     }
 
+    /// The next value of a generator, for a loop over it, which sees no result object.
+    fn generator_step<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>) -> Result<Option<Value<'scope>>, Error> {
+        let mc = a.mc;
+        let plainly = |to| o.on_coroutine_mut(mc, |c| core::mem::replace(&mut c.plainly, to)).unwrap_or_default();
+        // One that runs already throws, and is not to notice.
+        let asks = o.on_coroutine(|c| c.promise.is_none() && c.requests.is_none() && c.state == CoroutineState::Suspended) == Some(true);
+        if !asks {
+            let r = Self::resume(a, o.into(), Resume::Next, Value::Undefined)?;
+            return Self::taken_apart(a, r);
+        }
+        plainly(Plainly::Asked);
+        let step = a.resume(o, Resume::Next, Value::Undefined);
+        let given = plainly(Plainly::No) == Plainly::Given;
+        match step? {
+            Step::Yield(v) if given => Ok(Some(v)),
+            Step::Yield(r) => Self::taken_apart(a, r),
+            Step::Done(_) => Ok(None),
+            Step::Await(_) => unreachable!("generators do not await"),
+        }
+    }
+
+    /// The value in the result object of a generator, or none if that says it is done.
+    fn taken_apart<'scope>(a: &mut Scope<'scope, '_>, r: Value<'scope>) -> Result<Option<Value<'scope>>, Error> {
+        let done = a.get_named(r, "done")?;
+        if a.to_boolean(done) { Ok(None) } else { Ok(Some(a.get_named(r, "value")?)) }
+    }
+
     fn generator_next<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         Self::resume(a, this, Resume::Next, args.at(0))
     }
@@ -137,11 +164,13 @@ impl<'scope> Installer<'_, 'scope> {
         self.method(r.array_proto, "keys", Iters::keys, 0);
         self.method(r.array_proto, "entries", Iters::entries, 0);
         self.method(r.array_iterator_proto, "next", Iters::array_next, 0);
-        r.symbol_method(self.mc, r.string_proto, sym.iterator, Iters::string_iterator, 0);
+        let of_strings = r.symbol_method(self.mc, r.string_proto, sym.iterator, Iters::string_iterator, 0);
+        r.walkers.set(self.mc, [Some(of_strings), None, None]);
         self.method(r.string_iterator_proto, "next", Iters::string_next, 0);
         self.builtin_next(0, r.array_iterator_proto, |a, o| a.array_iter_step(o), None);
         self.builtin_next(1, r.string_iterator_proto, |a, o| a.string_iter_step(o), None);
         self.method(r.generator_proto, "next", Iters::generator_next, 1);
+        self.builtin_next(4, r.generator_proto, |a, o| Iters::generator_step(a, o), None);
         self.method(r.generator_proto, "return", Iters::generator_return, 1);
         self.method(r.generator_proto, "throw", Iters::generator_throw, 1);
     }

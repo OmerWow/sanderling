@@ -59,9 +59,13 @@ pub struct StorePath {
 }
 
 impl<'scope> Store<'scope> {
-    fn leaf(mc: &Mutation<'scope>, cap: usize, init: &[Value<'scope>]) -> Self {
+    pub(crate) fn leaf(mc: &Mutation<'scope>, cap: usize, init: &[Value<'scope>]) -> Self {
         fn make<'scope, const N: usize>(mc: &Mutation<'scope>, init: &[Value<'scope>]) -> ScopeLocal<'scope, Erased> {
-            erase(mc.alloc_shareable(Leaf::<N> { head: N, cells: core::array::from_fn(|i| ValueCell::new(init.get(i).copied().unwrap_or_default())) }))
+            let cells = match init.first_chunk::<N>() {
+                Some(full) => ValueCell::full(full),
+                None => core::array::from_fn(|i| ValueCell::new(init.get(i).copied().unwrap_or_default())),
+            };
+            erase(mc.alloc_shareable(Leaf::<N> { head: N, cells }))
         }
         Self(match cap.max(init.len()).max(MIN_LEAF).next_power_of_two() {
             2 => make::<2>(mc, init),
@@ -76,6 +80,22 @@ impl<'scope> Store<'scope> {
             1024 => make::<1024>(mc, init),
             n => unreachable!("leaves hold at most {WIDE} cells, asked for {n}"),
         })
+    }
+
+    pub(crate) fn memory(self) -> ScopeLocal<'scope, Erased> {
+        self.0
+    }
+
+    /// The first `n` cells of a leaf, whose memory that is.
+    #[inline]
+    pub(crate) fn leaf_cells<'a>(leaf: ScopeLocal<'scope, Erased>, n: usize) -> &'a [ValueCell<'scope>]
+    where
+        'scope: 'a,
+    {
+        let store = Self(leaf);
+        assert!(store.is_leaf() && n <= store.head());
+        // SAFETY: there are as many as the first word says.
+        unsafe { core::slice::from_raw_parts(store.0.as_ptr().cast::<usize>().add(1).cast(), n) }
     }
 
     fn node(mc: &Mutation<'scope>, level: usize, first: Option<Self>) -> Self {
@@ -107,6 +127,19 @@ impl<'scope> Store<'scope> {
     fn leaf_cell(self, i: usize) -> &'scope ValueCell<'scope> {
         debug_assert!(self.is_leaf() && i < self.head());
         unsafe { &*self.0.as_ptr().cast::<usize>().add(1).cast::<ValueCell<'scope>>().add(i) }
+    }
+
+    /// The value of cell `i`, if this is a leaf that has it.
+    #[inline]
+    pub(crate) fn leaf_get(self, i: usize) -> Option<Value<'scope>> {
+        // The head of a node is larger than any index, and that of a leaf is how many cells there are.
+        self.near_cell(i).map(ValueCell::get)
+    }
+
+    /// Cell `i`, as for [`Self::leaf_get`].
+    #[inline]
+    pub(crate) fn near_cell(self, i: usize) -> Option<&'scope ValueCell<'scope>> {
+        (self.is_leaf() && i < self.head()).then(|| self.leaf_cell(i))
     }
 
     #[inline]
@@ -261,10 +294,27 @@ impl<'scope> Store<'scope> {
             return Some(Self::leaf(mc, values.len(), values));
         }
         let s = Self::leaf(mc, FAN, &values[..FAN]).grown(mc, values.len(), FAN);
-        for (i, &v) in values.iter().enumerate().skip(FAN) {
-            s.cell_mut(mc, i).set(mc, v);
-        }
+        s.write(mc, FAN, &values[FAN..]);
         Some(s)
+    }
+
+    /// Writes values to as many cells from `at` on, for which there is room.
+    fn write(self, mc: &Mutation<'scope>, mut at: usize, mut values: &[Value<'scope>]) {
+        while !values.is_empty() {
+            if at & (FAN - 1) == 0 && self.head() == NODE + 1 {
+                let piece = self.kid(at >> FAN_BITS);
+                if piece.get().is_none() {
+                    let (now, rest) = values.split_at(values.len().min(FAN));
+                    piece.set(mc.gc_scope(), Some(Self::leaf(mc, FAN, now).0));
+                    (at, values) = (at + now.len(), rest);
+                    continue;
+                }
+            }
+            let run = self.run_mut(mc, at);
+            let (now, rest) = values.split_at(values.len().min(run.len()));
+            run.iter().zip(now).for_each(|(cell, &v)| cell.set(mc, v));
+            (at, values) = (at + now.len(), rest);
+        }
     }
 
     pub fn reserve(mc: &Mutation<'scope>, n: usize) -> Self {
@@ -578,6 +628,28 @@ impl<'scope> ValueArray<'scope> {
         Some(self.store()?.cell(i).map_or(Value::Undefined, ValueCell::get))
     }
 
+    /// As [`Self::get`], for instructions that call nothing. None also for an element that has no memory yet.
+    #[expect(clippy::inline_always, reason = "it is a loop, which the compiler would keep apart")]
+    #[inline(always)]
+    pub(crate) fn get_near(&self, i: usize) -> Option<Value<'scope>> {
+        if i >= self.len() {
+            return None;
+        }
+        let mut store = self.store()?;
+        if store.is_leaf() {
+            return store.leaf_get(i);
+        }
+        let mut level = store.head() - NODE;
+        if level > 3 || i >> (FAN_BITS as usize * (level + 1)) != 0 {
+            return None;
+        }
+        while level > 0 {
+            store = Store(store.kid((i >> (FAN_BITS as usize * level)) % FAN).get()?);
+            level -= 1;
+        }
+        store.leaf_get(i % FAN)
+    }
+
     /// The elements from `i` on that lie next to one another in memory: at least one, unless there is none.
     pub fn piece(&self, i: usize) -> &'scope [ValueCell<'scope>] {
         let left = self.len().saturating_sub(i);
@@ -595,6 +667,24 @@ impl<'scope> ValueArray<'scope> {
         }
     }
 
+    /// Copies the values of cells that lie next to one another to as many others, as if all at once.
+    #[inline]
+    #[cfg_attr(feature = "whole", expect(unused_variables, reason = "without young collections nobody needs to know what is written"))]
+    fn move_run(mc: &Mutation<'scope>, source: &[ValueCell<'scope>], target: &[ValueCell<'scope>]) {
+        debug_assert!(source.len() == target.len());
+        #[cfg(feature = "whole")]
+        // SAFETY: both have so many cells, a cell may be written through a shared reference, and only this thread uses the elements of its objects.
+        unsafe {
+            core::ptr::copy(source.as_ptr(), target.as_ptr().cast_mut(), source.len());
+        }
+        #[cfg(not(feature = "whole"))]
+        if target.as_ptr() <= source.as_ptr() {
+            target.iter().zip(source).for_each(|(t, v)| t.set(mc, v.get()));
+        } else {
+            target.iter().zip(source).rev().for_each(|(t, v)| t.set(mc, v.get()));
+        }
+    }
+
     /// Copies `count` values at `from` to `to`, as if all at once. Both ranges are within the array.
     pub(crate) fn move_within(&self, mc: &Mutation<'scope>, from: usize, to: usize, count: usize) {
         debug_assert!(from.max(to) + count <= self.len());
@@ -606,13 +696,13 @@ impl<'scope> ValueArray<'scope> {
             let n = if to < from {
                 let (source, target) = (s.run_mut(mc, from + done), s.run_mut(mc, to + done));
                 let n = left.min(source.len()).min(target.len());
-                target[..n].iter().zip(source).for_each(|(t, v)| t.set(mc, v.get()));
+                Self::move_run(mc, &source[..n], &target[..n]);
                 n
             } else {
                 let before = |end: usize| if s.is_leaf() { end } else { (end - 1) % FAN + 1 };
                 let n = left.min(before(from + left)).min(before(to + left));
                 let (source, target) = (s.run_mut(mc, from + left - n), s.run_mut(mc, to + left - n));
-                target[..n].iter().zip(source).rev().for_each(|(t, v)| t.set(mc, v.get()));
+                Self::move_run(mc, &source[..n], &target[..n]);
                 n
             };
             done += n;
@@ -701,14 +791,51 @@ impl<'scope> ValueArray<'scope> {
         if n >= old {
             return;
         }
-        self.len.set(u32::try_from(n).expect("array length fits u32"));
-        if let Some(s) = self.store() {
-            for i in n..old {
-                if let Some(c) = s.cell(i) {
-                    c.set(mc, Value::Undefined);
+        let mut i = n;
+        while i < old {
+            match self.piece(i) {
+                [] => i += 1,
+                cells => {
+                    cells.iter().for_each(|c| c.set(mc, Value::Undefined));
+                    i += cells.len();
                 }
             }
         }
+        self.len.set(u32::try_from(n).expect("array length fits u32"));
+    }
+
+    /// Writes values over as many elements from `at` on.
+    pub fn overwrite(&self, mc: &Mutation<'scope>, at: usize, values: &[Value<'scope>]) {
+        debug_assert!(at + values.len() <= self.len());
+        if let Some(s) = self.store() {
+            s.write(mc, at, values);
+        }
+    }
+
+    /// Adds elements at the end.
+    pub fn append(&self, mc: &Mutation<'scope>, values: &[Value<'scope>]) {
+        if self.root.get().is_none() {
+            self.replace(mc, values);
+        } else if let [first, rest @ ..] = values {
+            self.push(mc, *first);
+            let n = self.len();
+            if !rest.is_empty() {
+                self.reserve(mc, n + rest.len()).write(mc, n, rest);
+                self.len.set(u32::try_from(n + rest.len()).expect("array length fits u32"));
+            }
+        }
+    }
+
+    /// Puts `values` in place of `count` elements from `at` on; those after them move.
+    pub fn splice(&self, mc: &Mutation<'scope>, at: usize, count: usize, values: &[Value<'scope>]) {
+        let n = self.len();
+        let after = n - at - count;
+        if values.len() > count {
+            self.append(mc, &alloc::vec![Value::Undefined; values.len() - count]);
+        }
+        self.move_within(mc, at + count, at + values.len(), after);
+        self.overwrite(mc, at, values);
+        self.truncate(mc, at + values.len() + after);
     }
 
     /// Makes room for `n` elements in all, if that is known before they come.
@@ -733,11 +860,7 @@ impl<'scope> ValueArray<'scope> {
     pub fn remove(&self, mc: &Mutation<'scope>, i: usize) -> Value<'scope> {
         let n = self.len();
         let v = self.get(i).unwrap_or_default();
-        if let Some(s) = self.store() {
-            for k in i + 1..n {
-                s.cell_mut(mc, k - 1).set(mc, s.cell(k).map_or(Value::Undefined, ValueCell::get));
-            }
-        }
+        self.move_within(mc, i + 1, i, (n - 1).saturating_sub(i));
         self.truncate(mc, n - 1);
         v
     }
@@ -754,6 +877,18 @@ impl<'scope> ValueArray<'scope> {
         out
     }
 
+    /// The `count` elements from `from` on.
+    pub fn copied(&self, from: usize, count: usize) -> alloc::vec::Vec<Value<'scope>> {
+        let mut out = alloc::vec::Vec::with_capacity(count);
+        while out.len() < count {
+            match self.piece(from + out.len()) {
+                [] => out.push(Value::Undefined),
+                piece => ValueCell::read(&piece[..piece.len().min(count - out.len())], &mut out),
+            }
+        }
+        out
+    }
+
     /// Appends the elements to `out`, which a caller may keep and reuse instead of making a vector for each array.
     pub fn extend_into(&self, out: &mut alloc::vec::Vec<Value<'scope>>) {
         let (n, from) = (self.len(), out.len());
@@ -761,7 +896,7 @@ impl<'scope> ValueArray<'scope> {
         while out.len() - from < n {
             match self.piece(out.len() - from) {
                 [] => out.push(Value::Undefined),
-                piece => out.extend(piece.iter().map(ValueCell::get)),
+                piece => ValueCell::read(piece, out),
             }
         }
     }

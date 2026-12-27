@@ -3,7 +3,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use j8framework::ValueKind;
 
-use j8framework::{Error, ErrorKind, JsString, Scope, Units, Value};
+use j8framework::{Error, ErrorKind, JsStr, JsString, Scope, Units, Value};
 use memchr::memmem;
 
 use crate::charged::{Charged, Refused};
@@ -31,6 +31,24 @@ macro_rules! quick_text {
 }
 pub(crate) use quick_text;
 
+/// As [`quick_text`], where `$short` says what the native gives for two short texts of ASCII only, without a word about where to begin.
+macro_rules! quick_search {
+    ($f:expr, $short:expr) => {
+        |a, this, args| {
+            if let [n] = args
+                && let (Some(s), Some(n)) = (this.as_string(), n.as_string())
+                && s.byte_len() <= SHORT
+                && s.unit_ascii()
+                && n.unit_ascii()
+            {
+                return Some($short(a, &**s, &**n));
+            }
+            let usual: j8framework::QuickFn = quick_text!($f);
+            usual(a, this, args)
+        }
+    };
+}
+
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
 impl Strings {
@@ -39,10 +57,6 @@ impl Strings {
             return Err(a.throw(ErrorKind::Type, "String.prototype method called on null or undefined"));
         }
         a.to_string(this)
-    }
-
-    fn units<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>) -> Result<Vec<u16>, Error> {
-        Ok(Self::this(a, this)?.encode_utf16().collect())
     }
 
     fn cut<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, r: core::ops::Range<usize>) -> JsString<'scope> {
@@ -113,6 +127,17 @@ impl Strings {
         if Self::has_case(&s, upper) {
             return Ok(s.into());
         }
+        // A short one is mapped in place, without a detour.
+        let mut few = [0; SHORT];
+        if let Some(to) = few.get_mut(..s.len())
+            && s.is_ascii()
+        {
+            to.copy_from_slice(s.as_bytes());
+            if upper { to.make_ascii_uppercase() } else { to.make_ascii_lowercase() }
+            if let Ok(mapped) = core::str::from_utf8(to) {
+                return Ok(a.string(mapped).into());
+            }
+        }
         if s.utf16_len() > j8framework::MAX_STRING_LENGTH / 3 && Self::mapped_units(s, upper) > j8framework::MAX_STRING_LENGTH {
             return Err(a.string_too_long());
         }
@@ -139,6 +164,12 @@ impl Strings {
     }
 
     fn trim_units<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, start: bool, end: bool) -> Value<'scope> {
+        if let Units::Ascii(b) = s.units() {
+            let space = |b: &u8| Self::is_space(char::from(*b));
+            let lo = if start { b.iter().take_while(|b| space(b)).count() } else { 0 };
+            let hi = if end { b.len() - b[lo..].iter().rev().take_while(|b| space(b)).count() } else { b.len() };
+            return Self::cut(a, s, lo..hi).into();
+        }
         let w: Vec<u16> = s.encode_utf16().collect();
         let space = |u: &u16| char::from_u32(u32::from(*u)).is_some_and(Self::is_space);
         let lo = if start { w.iter().take_while(|u| space(u)).count() } else { 0 };
@@ -303,9 +334,7 @@ impl Strings {
         if s.unit_ascii() {
             return Ok(s[from..].starts_with(&**n).into());
         }
-        let u = s.units();
-        let n: Vec<u16> = n.encode_utf16().collect();
-        Ok((from + n.len() <= len && n.iter().enumerate().all(|(i, &c)| u.get(from + i) == Some(c))).into())
+        Ok((from + n.utf16_len() <= len && Self::has_at(&s, from, &n)).into())
     }
 
     fn ends_with<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -315,9 +344,15 @@ impl Strings {
         if s.unit_ascii() {
             return Ok(s[..end].ends_with(&**n).into());
         }
-        let u = s.units();
-        let n: Vec<u16> = n.encode_utf16().collect();
-        Ok((n.len() <= end && n.iter().enumerate().all(|(i, &c)| u.get(end - n.len() + i) == Some(c))).into())
+        Ok((n.utf16_len() <= end && Self::has_at(&s, end - n.utf16_len(), &n)).into())
+    }
+
+    /// Whether the units of `n` are in `s` from `at` on, which has as many there.
+    fn has_at(s: &JsStr<'_>, at: usize, n: &JsStr<'_>) -> bool {
+        match (s.units(), n.units()) {
+            (Units::Wide(s), Units::Wide(n)) => s[at..].starts_with(n),
+            (s, n) => (0..n.len()).all(|i| s.get(at + i) == n.get(i)),
+        }
     }
 
     fn slice<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -418,6 +453,12 @@ impl Strings {
         Ok(a.array(items).into())
     }
 
+    /// [`Self::split`] of a text by a text.
+    pub(crate) fn quick_split<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        let plain = this.as_string().is_some() && args.at(0).as_string().is_some() && matches!(args.at(1).kind(), ValueKind::Undefined | ValueKind::Number(_));
+        plain.then(|| Self::split(a, this, args).ok()).flatten()
+    }
+
     /// Where there are halves of pairs, which have no UTF-8.
     fn split_units<'scope>(a: &Scope<'scope, '_>, text: &[u16], sep: &[u16], limit: usize, put: &mut impl FnMut(&Scope<'scope, '_>, Value<'scope>) -> Result<(), Error>) -> Result<(), Error> {
         a.work_on(size_of_val(text))?;
@@ -483,25 +524,67 @@ impl Strings {
     }
 
     fn pad<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], start: bool) -> Result<Value<'scope>, Error> {
-        let u = Self::units(a, this)?;
+        let s = Self::this(a, this)?;
         let target = libm::trunc(a.to_number(args.at(0))?);
-        let fill: Vec<u16> = match args.at(1).kind() {
-            ValueKind::Undefined => alloc::vec![u16::from(b' ')],
-            v => a.to_string(Value::from(v))?.encode_utf16().collect(),
+        let fill = match args.at(1).kind() {
+            ValueKind::Undefined => a.string(" "),
+            v => a.to_string(Value::from(v))?,
         };
         #[expect(clippy::cast_precision_loss, reason = "length comparison; precision is sufficient")]
-        let len = u.len() as f64;
+        let len = s.utf16_len() as f64;
         if target.is_nan() || target <= len || fill.is_empty() {
-            return Ok(Self::from_units(a, &u));
+            return Ok(s.into());
         }
         if target > MAX_STRING_LENGTH {
             return Err(a.throw(ErrorKind::Range, "Invalid string length"));
         }
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked to be in (len, string limit]")]
         let target = target as usize;
+        if s.is_ascii() && fill.is_ascii() {
+            let pad = fill.chars().cycle().take(target - s.len());
+            let mut out = String::with_capacity(target);
+            if start {
+                out.extend(pad);
+                out.push_str(&s);
+            } else {
+                out.push_str(&s);
+                out.extend(pad);
+            }
+            return Ok(a.try_string(&out)?.into());
+        }
+        let u: Vec<u16> = s.encode_utf16().collect();
+        let fill: Vec<u16> = fill.encode_utf16().collect();
         let pad: Vec<u16> = fill.iter().copied().cycle().take(target - u.len()).collect();
         let out = if start { [pad, u].concat() } else { [u, pad].concat() };
         Ok(a.try_string_units(&out)?.into())
+    }
+
+    /// [`Self::pad`] for ASCII texts that are short afterwards.
+    fn quick_pad<'scope, const START: bool>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        const SHORT: usize = 64;
+        let s = this.as_string().filter(|s| s.is_ascii())?;
+        let target = args.first()?.as_number()?;
+        let given = match args.get(1).filter(|&&v| v != Value::Undefined) {
+            Some(fill) => Some(fill.as_string().filter(|fill| fill.is_ascii() && !fill.is_empty())?),
+            None => None,
+        };
+        let fill = given.as_ref().map_or(" ", |fill| fill.as_str()).as_bytes();
+        if !(0.0..=64.0).contains(&target) {
+            return None;
+        }
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "from 0 to 64")]
+        let target = target as usize;
+        if target <= s.len() {
+            return Some(this);
+        }
+        let more = target - s.len();
+        let mut text = [0u8; SHORT];
+        let (own, pad) = if START { (more, 0) } else { (0, s.len()) };
+        text[own..own + s.len()].copy_from_slice(s.as_bytes());
+        for (to, &b) in text[pad..pad + more].iter_mut().zip(fill.iter().cycle()) {
+            *to = b;
+        }
+        Some(a.name_text(core::str::from_utf8(&text[..target]).ok()?).into())
     }
 
     fn pad_start<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -550,6 +633,18 @@ impl Strings {
         const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "in [0, radix)")]
         let digit = |d: f64| d as usize;
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss, clippy::float_cmp, reason = "it is compared")]
+        if (x as u64) as f64 == x && x <= MAX_SAFE_INTEGER {
+            let (mut left, radix, mut all) = (x as u64, radix as u64, Vec::with_capacity(16));
+            loop {
+                all.push(DIGITS[(left % radix) as usize]);
+                left /= radix;
+                if left == 0 {
+                    all.reverse();
+                    return all;
+                }
+            }
+        }
         let mut int = libm::trunc(x);
         let mut frac = x - int;
         let mut delta = (0.5 * (x.next_up() - x)).max(0f64.next_up());
@@ -670,15 +765,19 @@ impl Installer<'_, '_> {
             }
         }
         self.quick(proto, "charAt", quick_text!(Strings::char_at));
-        self.quick(proto, "indexOf", quick_text!(Strings::index_of));
+        self.quick(proto, "indexOf", quick_search!(Strings::index_of, |a: &mut Scope<'_, '_>, s: &str, n: &str| a.par().find_str(s, n).map_or(Value::Number(-1.0), Strings::count)));
         self.quick(proto, "lastIndexOf", quick_text!(Strings::last_index_of));
-        self.quick(proto, "includes", quick_text!(Strings::includes));
-        self.quick(proto, "startsWith", quick_text!(Strings::starts_with));
-        self.quick(proto, "endsWith", quick_text!(Strings::ends_with));
+        self.quick(proto, "includes", quick_search!(Strings::includes, |a: &mut Scope<'_, '_>, s: &str, n: &str| a.par().find_str(s, n).is_some().into()));
+        self.quick(proto, "startsWith", quick_search!(Strings::starts_with, |_: &mut Scope<'_, '_>, s: &str, n: &str| s.starts_with(n).into()));
+        self.quick(proto, "endsWith", quick_search!(Strings::ends_with, |_: &mut Scope<'_, '_>, s: &str, n: &str| s.ends_with(n).into()));
         self.quick(proto, "slice", quick_text!(Strings::slice));
         self.quick(proto, "substring", quick_text!(Strings::substring));
         self.quick(proto, "at", quick_text!(Strings::at));
         self.quick(proto, "toLowerCase", quick_text!(Strings::to_lower_case));
+        self.quick(proto, "toUpperCase", quick_text!(Strings::to_upper_case));
+        self.quick(proto, "trim", quick_text!(Strings::trim));
+        self.quick(proto, "padStart", Strings::quick_pad::<true>);
+        self.quick(proto, "padEnd", Strings::quick_pad::<false>);
     }
 
     pub(crate) fn number(&mut self) {

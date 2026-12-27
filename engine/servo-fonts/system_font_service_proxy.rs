@@ -5,8 +5,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
-use fonts_traits::{SystemFontServiceMessage, SystemFontServiceProxySender};
+use fonts_traits::{FontTemplate, SystemFontServiceMessage, SystemFontServiceProxySender};
 use hashlink::LruCache;
+use icu_locale_core::subtags::Language;
 use log::debug;
 use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::{Mutex, RwLock};
@@ -19,6 +20,8 @@ use webrender_api::{
 };
 
 use crate::font_context::FontCacheKey;
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+use crate::{EmojiPresentationPreference, FallbackFontSelectionOptions};
 use crate::{FontDescriptor, FontIdentifier, FontRef, FontTemplateRef, SkrifaFont};
 
 const SYSTEM_FONT_CACHE_CAPACITY: usize = 256;
@@ -72,6 +75,10 @@ pub struct SystemFontServiceProxy {
     templates: RwLock<HashMap<FontTemplateCacheKey, Vec<FontTemplateRef>>>,
     system_font_cache: Mutex<LruCache<FontCacheKey, Option<FontRef>>>,
     skrifa_fonts: RwLock<HashMap<FontIdentifier, SkrifaFontCacheEntry>>,
+    /// Sanderling: the answers of [`Self::font_with_character`], also for characters that no font
+    /// has. Each takes about a millisecond to find, and text in a script has many of them.
+    #[ignore_malloc_size_of = "Small"]
+    fonts_with_characters: Mutex<HashMap<(char, bool, Language), Option<FontTemplate>>>,
 }
 
 impl SystemFontServiceProxy {
@@ -81,6 +88,7 @@ impl SystemFontServiceProxy {
             templates: Default::default(),
             system_font_cache: Mutex::new(LruCache::new(SYSTEM_FONT_CACHE_CAPACITY)),
             skrifa_fonts: Default::default(),
+            fonts_with_characters: Default::default(),
         }
         .into()
     }
@@ -175,6 +183,39 @@ impl SystemFontServiceProxy {
         self.templates.write().insert(cache_key, templates.clone());
 
         templates
+    }
+
+    /// Sanderling: asks the system for a font with this character. The fallback families that Servo
+    /// knows are those of a few Linux distributions, and others have different ones.
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    pub(crate) fn font_with_character(
+        &self,
+        options: &FallbackFontSelectionOptions,
+    ) -> Option<FontTemplateRef> {
+        let is_emoji = options.presentation_preference == EmojiPresentationPreference::Emoji;
+        let key = (options.character, is_emoji, options.language);
+        let known = self.fonts_with_characters.lock().get(&key).cloned();
+        if let Some(answer) = known {
+            return answer.map(FontTemplateRef::new);
+        }
+
+        let (sender, receiver) = generic_channel::channel()?;
+        self.sender
+            .send(SystemFontServiceMessage::GetFontWithCharacter(
+                options.character,
+                is_emoji,
+                options.language.as_str().to_owned(),
+                sender,
+            ))
+            .ok()?;
+        let answer = receiver.recv().ok()?;
+
+        let mut answers = self.fonts_with_characters.lock();
+        if answers.len() > 10_000 {
+            answers.clear();
+        }
+        answers.insert(key, answer.clone());
+        answer.map(FontTemplateRef::new)
     }
 
     pub fn generate_font_key(&self, painter_id: PainterId) -> FontKey {

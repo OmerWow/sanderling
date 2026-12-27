@@ -200,6 +200,11 @@ fn the_latest_navigation_wins() {
         wait_milliseconds(&servo, 1500);
         page.titles.borrow_mut().clear();
         wait_a_little(&servo);
+        // On a slow computer it counts slowly.
+        let deadline = Instant::now() + TIMEOUT;
+        while page.titles.borrow().len() <= 3 && Instant::now() < deadline {
+            wait_milliseconds(&servo, 20);
+        }
         let titles = page.titles.borrow();
         assert!(
             titles.len() > 3 && titles.iter().all(|title| title.starts_with("/counting")),

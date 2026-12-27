@@ -350,6 +350,7 @@ fn video_and_sound_play() {
     browser.run(&format!("'jumps', {patience}"));
     browser.run("'sourceErrors'");
     browser.run("'pageLoad'");
+    browser.run("'echo'");
     browser.run("'webAudio'");
     browser.click();
     browser.run("'webAudioAfterClick'");

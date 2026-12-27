@@ -44,7 +44,16 @@ pub use crate::platform::*;
 /// what the JavaScript engine and the graphics driver claimed. Takes some microseconds.
 #[cfg(target_os = "linux")]
 pub fn process_memory() -> Option<usize> {
-    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    use std::fs::File;
+    use std::os::unix::fs::FileExt;
+    use std::sync::OnceLock;
+
+    // It stays open, because a page process cannot open it any more once it is locked in.
+    static FILE: OnceLock<Option<File>> = OnceLock::new();
+    let file = FILE.get_or_init(|| File::open("/proc/self/statm").ok());
+    let mut bytes = [0; 128];
+    let length = file.as_ref()?.read_at(&mut bytes, 0).ok()?;
+    let statm = std::str::from_utf8(&bytes[..length]).ok()?;
     let mut pages = statm.split_whitespace().skip(1).map(str::parse::<usize>);
     let (resident, shared) = (pages.next()?.ok()?, pages.next()?.ok()?);
     // SAFETY: This only reads a constant of the system.

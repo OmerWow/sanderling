@@ -35,6 +35,10 @@ pub enum SystemFontServiceMessage {
     ),
     /// Sanderling: for processes that cannot open files.
     GetFontData(LocalFontIdentifier, GenericSender<Option<LocalFontData>>),
+    /// Sanderling: a font with this character, for text in the language with this code. Processes
+    /// that cannot open files cannot ask the system themselves. The other argument is whether an
+    /// emoji with colors is wanted.
+    GetFontWithCharacter(char, bool, String, GenericSender<Option<FontTemplate>>),
     PrefetchFontKeys(PainterId),
     GetFontKey(PainterId, GenericSender<FontKey>),
     GetFontInstanceKey(PainterId, GenericSender<FontInstanceKey>),

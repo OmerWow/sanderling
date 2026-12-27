@@ -339,22 +339,23 @@ impl MachineCtx {
     /// As for [`Self::settle`].
     #[inline(never)]
     unsafe fn settle_all(&self) {
-        /// The frame after `f` for the function in register `win` of that, which made the call `pc`.
+        /// The frame after `f` for the function in the window of that, for the call `pc`. If `registers` does not say how many it has, they are those
+        /// of its machine code.
         ///
         /// # Safety
         /// There is room for it, and the function is there, with machine code.
-        unsafe fn above(regs: *const j8framework::Value<'_>, f: *mut Frame, pc: u32, [win, argc, ret]: [usize; 3], [merged, construct]: [bool; 2]) -> *mut Frame {
+        #[inline]
+        unsafe fn above(regs: *const j8framework::Value<'_>, f: *mut Frame, pc: u32, Opens { win, argc, ret, construct, registers }: Opens) -> *mut Frame {
             // SAFETY: the caller's.
             unsafe {
                 (*f).insn = pc as usize;
                 (*f).pc = pc as usize + 1;
-                let base = (*f).base + win;
+                let base = (*f).base + win as usize;
                 let closure = (*regs.add(base)).as_object().and_then(|o| o.closure()).expect("a function");
                 let loaded = crate::LoadedRef(closure.code.expect("it has machine code"));
-                let prepared = loaded.get().prepared();
-                let registers = if merged { usize::from(prepared.registers).max(2 + usize::from(prepared.params)) } else { prepared.heat.registers.get().into() };
+                let registers = registers.map_or_else(|| loaded.get().prepared().heat.registers.get().into(), |n| n.get() as usize);
                 let next = f.add(1);
-                next.write(Frame { loaded, func: closure.func, construct, side: Frame::NO_HEADER, argc, registers, ret, pc: Frame::ENTERED[0], insn: Frame::ENTERED[1], base, note: Frame::noted(construct) });
+                next.write(Frame { loaded, func: closure.func, construct, side: Frame::NO_HEADER, argc: argc as usize, registers, ret: ret as usize, pc: Frame::ENTERED[0], insn: Frame::ENTERED[1], base, note: Frame::noted(construct) });
                 next
             }
         }
@@ -381,10 +382,9 @@ impl MachineCtx {
                             chain[i] = chain[i - 1] - (*sites.add(chain[i - 1])).up as usize;
                         }
                         for &number in chain[..(*f).pc].iter().rev() {
-                            let pc = (*sites.add(number)).pc;
-                            let code = (*f).loaded.get().bytecode();
-                            let window = Site::window(code, pc);
-                            f = above(regs, f, pc, window.map(|n| n as usize), [true, code.insns[pc as usize].op() == Some(Op::Construct)]);
+                            let site = &*sites.add(number);
+                            let opens = site.opens.get().unwrap_or_else(|| site.learn(regs, &*f));
+                            f = above(regs, f, site.pc, opens);
                         }
                     }
                     Frame::OVER => {
@@ -397,7 +397,7 @@ impl MachineCtx {
                     }
                     _ => {
                         let call = &*core::ptr::with_exposed_provenance::<Direct>(note as usize);
-                        f = above(regs, f, call.pc, [call.win, call.argc, call.ret].map(usize::from), [false, call.construct]);
+                        f = above(regs, f, call.pc, Opens { win: call.win.into(), argc: call.argc.into(), ret: call.ret.into(), construct: call.construct, registers: None });
                     }
                 }
                 if f != self.frame {
@@ -468,6 +468,8 @@ pub struct Helpers {
     getter: Call,
     /// The property that a [`Op::GetNamed`] or [`Op::CallNamed`] is for in an object, given the instruction and the object's address; [`ValueBits::UNINIT`] if it takes more to find.
     find: Find,
+    /// As `find` for an instruction of a merged function, which needs no frame for that: given the address of the function's data, with the instruction from [`Self::PC_SHIFT`] on.
+    find_in: Answer,
     /// The import that an [`Op::LoadModule`] is for, or [`ValueBits::UNINIT`].
     import: Import,
     /// Returns what is in a register: given the instruction, twice. Gives [`MachineCtx::NEXT`] if that is to machine code, and then
@@ -502,12 +504,23 @@ pub struct Helpers {
     next: Next,
     /// The parts of a template as one string, given how many there are and the address of the first one; [`ValueBits::UNINIT`] if that is not a short one.
     join: Find,
+    /// The sum of two values if one is a string; [`ValueBits::UNINIT`] if the interpreter is to add them.
+    add: Answer,
+    /// Which of two values that are no objects is less: [`Self::LESS`], [`Self::EQUAL`], [`Self::GREATER`] or [`Self::UNORDERED`], or 0 if it takes more to find.
+    order: Answer,
     /// Does a call of [`j8bytecode::v8::Runtime::StepEntry`] with the registers at the address that is given, as that does; [`ValueBits::UNINIT`] if the interpreter is to.
     entry: Find,
+    /// With 0 how the generator in the register at the address that is given was resumed, and with 1 what it gives for the value in that register: the
+    /// generator is in the next one then. As the calls of [`j8bytecode::v8::Runtime`] for these.
+    yields: Find,
     /// The element or property of an object for a key, both given as values, for [`Op::GetKeyed`]; [`ValueBits::UNINIT`] if it takes more to find.
     keyed: Answer,
     /// What [`Op::ArgumentsAt`] gives for its number and a key; [`ValueBits::UNINIT`] if it takes more to find.
     argument: Answer,
+    /// The array with the names for an [`Op::ForInEnumerate`] over a value, the other one is ignored; [`ValueBits::UNINIT`] if it takes more to find.
+    names: Answer,
+    /// Whether an object has a property for a key of its own; [`ValueBits::UNINIT`] if it takes more to find.
+    owns: Answer,
     /// As `keyed`, but not for typed arrays: the instruction met none yet, and is to know of them.
     keyed_other: Answer,
     /// Does an [`Op::SetKeyed`] if that calls nothing, given [`Self::set_places`], the address of the window and the register with the key: 1, or 0 if the
@@ -515,6 +528,11 @@ pub struct Helpers {
     set_keyed: Next,
     /// Gives an object room for a property more: takes the number of its place outside the object, and the object. Returns where these are, or 0 if it takes more.
     room: Next,
+    /// `x in y` and `x instanceof y` for two values; [`ValueBits::UNINIT`] if it takes a script or more to find out.
+    has: Answer,
+    instance: Answer,
+    /// `x == y` likewise.
+    loosely: Answer,
     /// What each of [`j8framework::Asks`] gives for a map or set and a key; [`ValueBits::UNINIT`] if the call has to be made.
     answers: [Answer; j8framework::Asks::ALL.len()],
     /// Looks for what [`ic::Reaches`] is about again, given the address of the table; what it gives means nothing.
@@ -553,11 +571,21 @@ impl Helpers {
     pub const QUICK: usize = core::mem::offset_of!(Self, quick);
     pub const NEXT: usize = core::mem::offset_of!(Self, next);
     pub const JOIN: usize = core::mem::offset_of!(Self, join);
+    pub const ADD: usize = core::mem::offset_of!(Self, add);
+    pub const ORDER: usize = core::mem::offset_of!(Self, order);
+    pub const LESS: i64 = 1;
+    pub const EQUAL: i64 = 2;
+    pub const GREATER: i64 = 4;
+    pub const UNORDERED: i64 = 8;
     pub const ENTRY: usize = core::mem::offset_of!(Self, entry);
+    pub const YIELDS: usize = core::mem::offset_of!(Self, yields);
     pub const KEYED: usize = core::mem::offset_of!(Self, keyed);
     pub const KEYED_OTHER: usize = core::mem::offset_of!(Self, keyed_other);
     pub const SET_KEYED: usize = core::mem::offset_of!(Self, set_keyed);
     pub const ROOM: usize = core::mem::offset_of!(Self, room);
+    pub const HAS: usize = core::mem::offset_of!(Self, has);
+    pub const INSTANCE: usize = core::mem::offset_of!(Self, instance);
+    pub const LOOSELY: usize = core::mem::offset_of!(Self, loosely);
     pub const ANSWERS: usize = core::mem::offset_of!(Self, answers);
     pub const DIRECT: usize = core::mem::offset_of!(Self, direct);
     pub const REACH: usize = core::mem::offset_of!(Self, reach);
@@ -566,6 +594,11 @@ impl Helpers {
     pub const VIEW: usize = core::mem::offset_of!(Self, view);
     pub const WORKS: usize = core::mem::offset_of!(Self, works);
     pub const ARGUMENT: usize = core::mem::offset_of!(Self, argument);
+    pub const NAMES: usize = core::mem::offset_of!(Self, names);
+    /// Where the instruction is in what [`Self::find_in`] gets, above the address of the function's data.
+    pub const PC_SHIFT: u32 = 48;
+    pub const FIND_IN: usize = core::mem::offset_of!(Self, find_in);
+    pub const OWNS: usize = core::mem::offset_of!(Self, owns);
     pub const NOT_SPREAD: u32 = u32::MAX;
     /// With the number of arguments for [`Self::spread`]: it is for an [`Op::CallArguments`], or with the other an [`Op::ApplyArguments`].
     pub const GIVEN: u32 = 1 << 31;
@@ -586,7 +619,7 @@ impl Helpers {
     }
 }
 
-static HELPERS: Helpers = Helpers { same_text, call: Executor::machine_call, construct: Executor::machine_construct, getter: Executor::machine_getter, find: Executor::machine_find, import, leave: Executor::machine_return, global, global_of, site: Executor::machine_site, apart: Executor::machine_apart, stray: Executor::machine_stray, missed: Executor::machine_missed, misses: Executor::machine_misses, length: Executor::machine_length, spread: Executor::machine_spread, quick: Executor::machine_quick, next: Executor::machine_next, join, entry, keyed: Executor::machine_keyed::<true>, keyed_other: Executor::machine_keyed::<false>, argument: Executor::machine_argument, set_keyed: Executor::machine_set_keyed, room: Executor::machine_room, answers: [answer::<0>, answer::<1>, answer::<2>, answer::<3>, answer::<4>, answer::<5>, answer::<6>, answer::<7>, answer::<8>, answer::<9>], reach, direct, ahead, ahead_of, view, works: [work::<0>, work::<1>, work::<2>, work::<3>, work::<4>, work::<5>, work::<6>, work::<7>, work::<8>, work::<9>, work::<10>, work::<11>, work::<12>, work::<13>, work::<14>, work::<15>] };
+static HELPERS: Helpers = Helpers { same_text, call: Executor::machine_call, construct: Executor::machine_construct, getter: Executor::machine_getter, find: Executor::machine_find, find_in: Executor::machine_find_in, import, leave: Executor::machine_return, global, global_of, site: Executor::machine_site, apart: Executor::machine_apart, stray: Executor::machine_stray, missed: Executor::machine_missed, misses: Executor::machine_misses, length: Executor::machine_length, spread: Executor::machine_spread, quick: Executor::machine_quick, next: Executor::machine_next, join, add, order, entry, yields: Executor::machine_yields, keyed: Executor::machine_keyed::<true>, keyed_other: Executor::machine_keyed::<false>, argument: Executor::machine_argument, names, owns, set_keyed: Executor::machine_set_keyed, room: Executor::machine_room, has, instance, loosely, answers: [answer::<0>, answer::<1>, answer::<2>, answer::<3>, answer::<4>, answer::<5>, answer::<6>, answer::<7>, answer::<8>, answer::<9>, answer::<10>, answer::<11>, answer::<12>, answer::<13>], reach, direct, ahead, ahead_of, view, works: [work::<0>, work::<1>, work::<2>, work::<3>, work::<4>, work::<5>, work::<6>, work::<7>, work::<8>, work::<9>, work::<10>, work::<11>, work::<12>, work::<13>, work::<14>, work::<15>] };
 
 native! {
     /// See [`Helpers::answers`]: the one with number `WHICH`. It runs no script, collects nothing and changes nothing that a script can see.
@@ -599,6 +632,57 @@ native! {
 
 
 native! {
+    /// See [`Helpers::has`].
+    fn has[](ctx: *mut MachineCtx, key: u64, of: u64) -> u64 {
+        // SAFETY: the machine code's, which gives values. Nothing here runs a script or collects.
+        let (exe, a, key, of) = unsafe { (&*(*ctx).exe.cast::<Executor<'_>>(), &*(*ctx).a.cast::<Scope<'_, '_>>(), j8framework::Value::from_bits(key), j8framework::Value::from_bits(of)) };
+        let known = exe.lookups.has_keyed(a, of, key).or_else(|| a.find_keyed(of.as_object()?, key).map(|found| found.is_some()));
+        known.map_or(ValueBits::UNINIT, |has| j8framework::Value::from(has).bits())
+    }
+}
+
+native! {
+    /// See [`Helpers::names`].
+    fn names[](ctx: *mut MachineCtx, of: u64, _other: u64) -> u64 {
+        // SAFETY: the machine code's, which gives values. Nothing here runs a script or collects.
+        let (a, of) = unsafe { (&mut *(*ctx).a.cast::<Scope<'_, '_>>(), j8framework::Value::from_bits(of)) };
+        a.known_for_in_keys(of).ok().flatten().map_or(ValueBits::UNINIT, |names| j8framework::Value::from(names).bits())
+    }
+}
+
+native! {
+    /// See [`Helpers::owns`].
+    fn owns[](ctx: *mut MachineCtx, of: u64, key: u64) -> u64 {
+        // SAFETY: the machine code's, which gives values. Nothing here runs a script or collects.
+        let (exe, a, of, key) = unsafe { (&*(*ctx).exe.cast::<Executor<'_>>(), &mut *(*ctx).a.cast::<Scope<'_, '_>>(), j8framework::Value::from_bits(of), j8framework::Value::from_bits(key)) };
+        let known = exe.lookups.owns(a, of, key).or_else(|| a.quickly_has_own(of, key));
+        known.map_or(ValueBits::UNINIT, |has| j8framework::Value::from(has).bits())
+    }
+}
+
+native! {
+    /// See [`Helpers::instance`].
+    fn instance[](ctx: *mut MachineCtx, x: u64, y: u64) -> u64 {
+        // SAFETY: the machine code's, which gives values. Nothing here runs a script or collects.
+        let (exe, a, x, y) = unsafe { (&*(*ctx).exe.cast::<Executor<'_>>(), &*(*ctx).a.cast::<Scope<'_, '_>>(), j8framework::Value::from_bits(x), j8framework::Value::from_bits(y)) };
+        a.find_instance(x, y, exe.lookups.places()).map_or(ValueBits::UNINIT, |is| j8framework::Value::from(is).bits())
+    }
+}
+
+native! {
+    /// See [`Helpers::loosely`].
+    fn loosely[](ctx: *mut MachineCtx, x: u64, y: u64) -> u64 {
+        // SAFETY: the machine code's, which gives values.
+        let (a, x, y) = unsafe { (&mut *(*ctx).a.cast::<Scope<'_, '_>>(), j8framework::Value::from_bits(x), j8framework::Value::from_bits(y)) };
+        // An object may have functions that say what it is as a text or a number.
+        if x.as_object().is_some() != y.as_object().is_some() {
+            return ValueBits::UNINIT;
+        }
+        a.loose_equals(x, y).map_or(ValueBits::UNINIT, |same| j8framework::Value::from(same).bits())
+    }
+}
+
+native! {
     /// See [`Helpers::join`].
     fn join[](ctx: *mut MachineCtx, count: u32, parts: u64) -> u64 {
         // SAFETY: the machine code's, whose registers have that many. Nothing here runs a script or collects.
@@ -607,6 +691,54 @@ native! {
             (&*(*ctx).a.cast::<Scope<'_, '_>>(), core::slice::from_raw_parts(parts, count as usize))
         };
         a.join_short(parts).map_or(ValueBits::UNINIT, |text| j8framework::Value::from(text).bits())
+    }
+}
+
+/// The number that a value is taken as, if it is one or something as simple.
+#[inline]
+fn counted(v: j8framework::Value<'_>) -> Option<f64> {
+    match v.kind() {
+        ValueKind::Number(x) => Some(x),
+        ValueKind::Bool(b) => Some(f64::from(u8::from(b))),
+        ValueKind::Null => Some(0.0),
+        ValueKind::Undefined => Some(f64::NAN),
+        _ => None,
+    }
+}
+
+native! {
+    /// See [`Helpers::order`].
+    fn order[](_ctx: *mut MachineCtx, x: u64, y: u64) -> u64 {
+        // SAFETY: the machine code's, which gives values. Nothing here runs a script or collects.
+        let (x, y) = unsafe { (j8framework::Value::from_bits(x), j8framework::Value::from_bits(y)) };
+        let order = match (x.as_string(), y.as_string()) {
+            (Some(x), Some(y)) => Some(x.order(&y)),
+            (None, None) => {
+                let (Some(x), Some(y)) = (counted(x), counted(y)) else { return 0 };
+                x.partial_cmp(&y)
+            }
+            _ => return 0,
+        };
+        let order = match order {
+            Some(core::cmp::Ordering::Less) => Helpers::LESS,
+            Some(core::cmp::Ordering::Equal) => Helpers::EQUAL,
+            Some(core::cmp::Ordering::Greater) => Helpers::GREATER,
+            None => Helpers::UNORDERED,
+        };
+        order.cast_unsigned()
+    }
+}
+
+native! {
+    /// See [`Helpers::add`].
+    fn add[](ctx: *mut MachineCtx, x: u64, y: u64) -> u64 {
+        // SAFETY: the machine code's, which gives values. Nothing here runs a script or collects.
+        let (a, x, y) = unsafe { (&*(*ctx).a.cast::<Scope<'_, '_>>(), j8framework::Value::from_bits(x), j8framework::Value::from_bits(y)) };
+        // To count what is true is common.
+        if let (Some(x), Some(y)) = (counted(x), counted(y)) {
+            return j8framework::Value::from(x + y).bits();
+        }
+        a.add_texts(x, y).map_or(ValueBits::UNINIT, j8framework::Value::bits)
     }
 }
 
@@ -789,6 +921,17 @@ impl Machine {
 /// Whether some bytecode is the one that was merged.
 type Same = Arc<dyn Fn(&Code) -> bool + Send + Sync>;
 
+/// What the frame of a call is made of, next to its function.
+#[derive(Clone, Copy)]
+struct Opens {
+    /// The first register of the window, the number of arguments and the register for the result, all of the caller's.
+    win: u32,
+    argc: u32,
+    ret: u32,
+    construct: bool,
+    registers: Option<core::num::NonZero<u32>>,
+}
+
 /// A call that machine code has the callee's instructions for: it runs them on the call's window without a frame, as long as each has its
 /// common case. What it goes by is the code of the function that is called, so that all closures of that one are good.
 #[repr(C)]
@@ -808,6 +951,8 @@ pub struct Site {
     /// The call, and which site before this one the function was merged at that makes it; 0 if it is the one that has the machine code.
     pc: u32,
     up: u32,
+    /// What its frame is made of, once one was needed: the same for all functions with that bytecode.
+    opens: Cell<Option<Opens>>,
     /// The bytecode that was merged, once it is known.
     merged: OnceBox<Arc<Code>>,
     /// The last function that was found to have `code`, as a value, and where what it is made up of is; [`Callee::NONE`] since the last collection.
@@ -846,6 +991,7 @@ impl Site {
             others: Cell::new(0),
             pc,
             up,
+            opens: Cell::new(None),
             merged,
             callee: Cell::new(Callee::NONE),
             closure: Cell::new(0),
@@ -869,6 +1015,27 @@ impl Site {
             Some(Op::SetNamed | Op::SetNamedSloppy) => [u32::try_from(Executor::getter_window(caller)).unwrap_or(0), 1, u32::from(caller.unread())],
             Some(Op::Call | Op::Construct) => [win, argc, d],
             _ => [win, argc, win],
+        }
+    }
+
+    /// Notes [`Self::opens`], given the frame of the caller. The function is in the window.
+    ///
+    /// # Safety
+    /// It is the caller, `regs` are the registers of the execution, and the function has machine code.
+    #[cold]
+    #[inline(never)]
+    unsafe fn learn(&self, regs: *const j8framework::Value<'_>, caller: &Frame) -> Opens {
+        // SAFETY: the caller's.
+        unsafe {
+            let code = caller.loaded.get().bytecode();
+            let [win, argc, ret] = Self::window(code, self.pc);
+            let closure = (*regs.add(caller.base + win as usize)).as_object().and_then(|o| o.closure()).expect("a function");
+            let loaded = crate::LoadedRef(closure.code.expect("it has machine code"));
+            let callee = loaded.get().prepared();
+            let registers = u32::from(callee.registers).max(2 + u32::from(callee.params));
+            let opens = Opens { win, argc, ret, construct: code.insns[self.pc as usize].op() == Some(Op::Construct), registers: core::num::NonZero::new(registers) };
+            self.opens.set(Some(opens));
+            opens
         }
     }
 
@@ -914,11 +1081,10 @@ impl CallLayout {
     pub const IMAGES: usize = core::mem::offset_of!(ExecutionData, images) + Table::<j8framework::Image>::START;
     pub const SITES: usize = core::mem::offset_of!(ExecutionData, heat) + core::mem::offset_of!(Heat, sites);
 
-    /// Of a [`Callee`], one of a table with so many: its place there is the function's value, shifted by one and by the other of these and combined.
+    /// Of a [`Callee`], one of a table with so many: its place there is the code of the function, shifted by one and by the other of these and combined.
     pub const CALLEE: usize = size_of::<Callee>();
     pub const CALLEES: usize = Callees::SIZE;
     pub const PLACE: [i64; 2] = [4, 14];
-    pub const CALLEE_WORD: usize = core::mem::offset_of!(Callee, word);
     pub const CALLEE_DIRECT: usize = core::mem::offset_of!(Callee, direct);
     pub const CALLEE_DATA: usize = core::mem::offset_of!(Callee, data);
     pub const CALLEE_CODE: usize = core::mem::offset_of!(Callee, code);
@@ -926,7 +1092,6 @@ impl CallLayout {
     pub const CALLEE_REGISTERS: usize = core::mem::offset_of!(Callee, registers);
     pub const CALLEE_PARAMS: usize = core::mem::offset_of!(Callee, params);
     pub const CALLEE_WRAPS_THIS: usize = core::mem::offset_of!(Callee, wraps_this);
-    pub const CALLEE_KNOWN: usize = core::mem::offset_of!(Callee, known);
 
     /// Of a frame, whose fields are words but the function's number and whether it constructs.
     pub const FRAME: usize = size_of::<Frame>();
@@ -978,20 +1143,18 @@ impl InContext {
     }
 }
 
-/// A function that machine code called, with all it takes to call it again: from the function that would be five places in memory one after the other.
+/// The code of functions that machine code called, with all it takes to call them again: from a function that would be three more places in memory one after the other.
 #[repr(C, align(64))]
 struct Callee {
-    /// The function, as a value, or [`Callee::NONE`].
-    word: u64,
+    /// The functions' [`j8framework::Code`], or [`Callee::NONE`]. Theirs is all here but for the context that each was made in.
+    code: u64,
     /// The rest is as in [`CallLayout`].
+    func: u64,
     direct: u64,
     data: u64,
-    code: u64,
-    func: u64,
     registers: u16,
     params: u16,
     wraps_this: bool,
-    known: InContext,
 }
 
 impl Callee {
@@ -1123,7 +1286,7 @@ impl Callees {
     }
 
     fn none() -> Callee {
-        Callee { word: Callee::NONE, direct: 0, data: 0, code: 0, func: 0, registers: 0, params: 0, wraps_this: false, known: InContext::NONE }
+        Callee { direct: 0, data: 0, code: Callee::NONE, func: 0, registers: 0, params: 0, wraps_this: false }
     }
 }
 
@@ -1261,7 +1424,7 @@ impl Source {
         let (mut shapes, mut cases) = (Vec::new(), Vec::new());
         if let Some(kept) = kept {
             let missed: alloc::collections::BTreeSet<_> = all_missed.iter().filter(|&&pc| is_property(pc)).map(|&pc| prepared.feedback[pc as usize]).collect();
-            let calls: alloc::collections::BTreeMap<_, _> = prepared.calls.get().into_iter().flatten().filter(|(pc, _)| loaded.bytecode().insns[*pc as usize].op() == Some(Op::CallNamed)).map(|(pc, seen)| (prepared.feedback[*pc as usize], seen.asks())).collect();
+            let calls: alloc::collections::BTreeMap<_, _> = prepared.calls.get().into_iter().flatten().filter(|(pc, _)| loaded.bytecode().insns[*pc as usize].op() == Some(Op::CallNamed)).map(|(pc, seen)| (prepared.feedback[*pc as usize], seen.asks().filter(|&asks| asks != j8framework::Asks::HasOwnCalled))).collect();
             for (ic, i) in prepared.ics.iter().zip(0..) {
                 let one = ic.shapes(kept, calls.get(&i).copied()).filter(|_| !missed.contains(&i));
                 cases.push(if one.is_some() { Vec::new() } else { ic.cases(kept) });
@@ -1279,7 +1442,7 @@ impl Source {
             trusts,
             missed: all_missed,
             code: loaded.shared_bytecode(),
-            caches: prepared.feedback.iter().copied().collect(),
+            caches: prepared.feedback.iter().zip(&loaded.bytecode().insns).map(|(&i, w)| if w.op() == Some(Op::Call) { NO_IC } else { i }).collect(),
             hints: prepared.ics.iter().map(ic::Ic::hint).collect(),
             kinds: prepared.kinds.iter().map(Cell::get).collect(),
             globals: prepared.globals.iter().map(ic::GlobalIc::is_data).collect(),
@@ -1665,6 +1828,17 @@ impl Executor<'_> {
         if n >= self.machine_threshold.0 {
             self.hot(loaded, prepared);
         }
+    }
+
+    /// As [`Self::warm`]. False, and nothing counted, if there is more to do than to count.
+    #[inline]
+    pub(crate) fn stays_cold(&self, prepared: &ExecutionData) -> bool {
+        let n = prepared.heat.count.get().wrapping_add(1);
+        let cold = prepared.heat.is_made() || n < self.machine_threshold.0;
+        if cold && !prepared.heat.is_made() {
+            prepared.heat.count.set(n);
+        }
+        cold
     }
 
     /// The interpreter took a back edge of the running function.
@@ -2161,7 +2335,7 @@ impl Executor<'_> {
         let proto = match prototype.get(class) {
             Some(proto) => proto.as_object()?,
             // Many classes may extend this one.
-            None if class.has_ordinary_properties() => class.props().read_data(class.props().position("prototype")?)?.as_object()?,
+            None if class.has_ordinary_properties() && !class.props().is_dict() => class.props().read_data(class.props().position("prototype")?)?.as_object()?,
             None => return None,
         };
         Some(j8framework::ObjectData::ordinary(a.mc, Some(proto), exe.instance_size(loaded, class)).into())
@@ -2189,7 +2363,7 @@ impl Executor<'_> {
     #[inline]
     unsafe fn call_native(ctx: &mut MachineCtx, pc: usize, win: usize, argc: usize, ret: usize) -> Option<usize> {
         // SAFETY: the caller's.
-        let (exe, a, st, budget) = unsafe { (&*ctx.exe.cast::<Executor<'_>>(), &mut *ctx.a.cast::<Scope<'_, '_>>(), ctx.state(), &mut *ctx.budget.cast::<Budget<'_>>()) };
+        let (exe, a, st) = unsafe { (&*ctx.exe.cast::<Executor<'_>>(), &mut *ctx.a.cast::<Scope<'_, '_>>(), ctx.state()) };
         let level = st.level() + 1;
         let f = st.f_mut();
         let (base, ret) = (f.base + win, f.base + ret);
@@ -2395,19 +2569,32 @@ impl Executor<'_> {
             let (win, mut argc, ret) = (win as usize, argc as usize, ret as usize);
             // SAFETY: the machine code's.
             unsafe {
-                if let Some(enter) = Self::open_forwarded(&mut *ctx, pc as usize, win, argc, ret) {
-                    return enter.0.get();
+                let native = Self::callee(&*ctx, win).1[0].as_object().and_then(|o| o.native());
+                if let Some(native) = native {
+                    if native.forward == j8framework::Forward::Call
+                        && let Some(enter) = Self::open_forwarded(&mut *ctx, pc as usize, win, argc, ret)
+                    {
+                        return enter.0.get();
+                    }
+                    if native.twin.is_some()
+                        && let Some(enter) = Self::open_twin(&mut *ctx, pc as usize, win, argc, ret)
+                    {
+                        return enter.0.get();
+                    }
                 }
-                if let Some(enter) = Self::open_twin(&mut *ctx, pc as usize, win, argc, ret) {
-                    return enter.0.get();
-                }
-                if let Some(status) = Self::call_native(&mut *ctx, pc as usize, win, argc, ret) {
+                let plain = |ctx: &MachineCtx| Self::callee(ctx, win).1[0].as_object().is_some_and(|o| o.closure().is_some());
+                if !plain(&*ctx)
+                    && native.is_none_or(|native| native.forward == j8framework::Forward::No)
+                    && let Some(status) = Self::call_native(&mut *ctx, pc as usize, win, argc, ret)
+                {
                     return status;
                 }
                 if let Some(count) = Self::unwrap_for_machine(&mut *ctx, win, argc) {
                     argc = count;
-                    let closure = Self::callee(&*ctx, win).1[0].as_object().is_some_and(|o| o.closure().is_some());
-                    if !closure && let Some(status) = Self::call_native(&mut *ctx, pc as usize, win, argc, ret) {
+                    if let Some(enter) = Self::open_twin(&mut *ctx, pc as usize, win, argc, ret) {
+                        return enter.0.get();
+                    }
+                    if !plain(&*ctx) && let Some(status) = Self::call_native(&mut *ctx, pc as usize, win, argc, ret) {
                         return status;
                     }
                 }
@@ -2455,6 +2642,54 @@ impl Executor<'_> {
                     }),
                 }
             }
+        }
+    }
+
+    /// Opens the frame of the function that does what instruction `pc` is, `w`, for the proxy `of`, at `top`. None if `of` is another object.
+    ///
+    /// # Safety
+    /// As for [`Self::for_machine`].
+    #[inline]
+    unsafe fn open_proxied<'scope>(ctx: *mut MachineCtx, (pc, w): (u32, Insn), of: j8framework::Value<'scope>, (base, top): (usize, usize), ret: usize) -> Option<usize> {
+        /// How many registers it takes for the call.
+        const WINDOW: usize = 7;
+        if of.as_object().is_none_or(|o| o.is_plain()) {
+            return None;
+        }
+        // SAFETY: the caller's.
+        unsafe {
+            let (exe, a, (_, prepared)) = (&*(*ctx).exe.cast::<Executor<'_>>(), &mut *(*ctx).a.cast::<Scope<'scope, '_>>(), (*ctx).running());
+            let st = (*ctx).state();
+            let register = |r: u16| st.regs[base + usize::from(r)];
+            let given = register(w.d());
+            let (key, value) = match w.op()? {
+                Op::GetNamed => (None, None),
+                Op::SetNamed => (None, Some((given, true))),
+                Op::SetNamedSloppy => (None, Some((given, false))),
+                Op::GetKeyed => (Some(register(w.b())), None),
+                Op::SetKeyed => (Some(register(w.b())), Some((given, true))),
+                Op::SetKeyedSloppy => (Some(register(w.b())), Some((given, false))),
+                _ => return None,
+            };
+            let key = match (key, prepared.code.constants.get(usize::from(w.b()))) {
+                (Some(key), _) => key,
+                (None, Some(j8bytecode::Constant::String(s))) => a.kept_name(&prepared.strings[usize::from(w.b())], s).into(),
+                (None, _) => return None,
+            };
+            let ([twin, handler], args) = exe.proxied(a, of, key, value)?;
+            let argc = args.len() - usize::from(value.is_none());
+            if st.regs.capacity() >= top + WINDOW {
+                st.regs.as_mut_ptr().add(top + 2).cast::<[j8framework::Value<'_>; 5]>().write(args);
+                if let Some(enter) = Self::open_known::<false>(&mut *ctx, pc as usize, top, [twin, handler], argc, ret) {
+                    return Some(enter.0.get());
+                }
+            }
+            let ([twin, handler], args) = ([twin, handler].map(j8framework::Value::bits), args.map(j8framework::Value::bits));
+            // The values are of the scope that runs.
+            Some(Self::for_call(ctx, pc, &mut |exe, a, st, _, _, _, budget| {
+                let ([twin, handler], args) = ([twin, handler].map(|v| j8framework::Value::from_bits(v)), args.map(|v| j8framework::Value::from_bits(v)));
+                Self::served(budget, exe.call_from(a, st, twin, handler, crate::Args::Values(&args[..argc]), top, ret))
+            }))
         }
     }
 
@@ -2509,8 +2744,18 @@ impl Executor<'_> {
                 let (base, [of, _]) = Self::callee(&*ctx, (x & !Helpers::IN_PLACE) as usize);
                 let top = base + registers as usize;
                 let w = (*ctx).running().0.bytecode().insns[pc as usize];
+                if let Some(entered) = Self::open_proxied(ctx, (pc, w), of, (base, top), base + ret as usize) {
+                    return entered;
+                }
                 if let Some(op @ (Op::SetNamed | Op::SetNamedSloppy)) = w.op() {
                     return Self::call_setter(ctx, (pc, op, w.d().into()), of, (base, top), base + ret as usize);
+                }
+                // The others only come here if they may meet a proxy, which this is not.
+                match w.op() {
+                    Some(Op::GetKeyed) => return Self::for_machine(ctx, pc, false, |exe, a, st, loaded, prepared, w, budget| exe.step_op::<{ Op::GetKeyed.code() }, false>(a, st, loaded, prepared, w, budget)) as usize,
+                    Some(Op::SetKeyed) => return Self::for_machine(ctx, pc, false, |exe, a, st, loaded, prepared, w, budget| exe.step_op::<{ Op::SetKeyed.code() }, false>(a, st, loaded, prepared, w, budget)) as usize,
+                    Some(Op::SetKeyedSloppy) => return Self::for_machine(ctx, pc, false, |exe, a, st, loaded, prepared, w, budget| exe.step_op::<{ Op::SetKeyedSloppy.code() }, false>(a, st, loaded, prepared, w, budget)) as usize,
+                    _ => {}
                 }
                 let getter = match of.as_object().and_then(|o| Self::found_at(&*ctx, o, pc)) {
                     Some(Found::Getter(getter)) => Some(getter),
@@ -2553,58 +2798,82 @@ impl Executor<'_> {
         /// See [`Helpers::find`].
         fn machine_find[](ctx: *mut MachineCtx, pc: u32, of: u64) -> u64 {
             // SAFETY: the machine code's, which gives a value.
-            let (exe, a, loaded, prepared, of) = unsafe {
+            let (exe, a, prepared, of) = unsafe {
                 let ctx = &*ctx;
-                let (loaded, prepared) = ctx.running();
-                (&*ctx.exe.cast::<Executor<'_>>(), &*ctx.a.cast::<Scope<'_, '_>>(), loaded, prepared, j8framework::Value::from_bits(of))
+                (&*ctx.exe.cast::<Executor<'_>>(), &*ctx.a.cast::<Scope<'_, '_>>(), ctx.running().1, j8framework::Value::from_bits(of))
             };
-            let Some(w) = loaded.bytecode().insns.get(pc as usize) else { return ValueBits::UNINIT };
-            let name = Self::name_at(loaded, usize::from(if w.op() == Some(Op::CallNamed) { w.d() } else { w.b() }));
-            let number = prepared.property_name(exe, pc as usize, name);
-            let ic = prepared.property_ic(pc as usize);
-            if let Some(o) = of.as_object().filter(|_| ic.met_many()) && let Some(found) = exe.lookups.near(o, number) {
-                return match found {
-                    Found::Value(v) => {
-                        exe.lookups.share(o, number, name);
-                        v.bits()
-                    }
-                    Found::Getter(getter) => exe.find_given(a, o, getter, number, name),
-                };
-            }
-            let o = match of.kind() {
-                ValueKind::Object(o) => o,
-                ValueKind::String(_) => return ic.string_value(a.context.string_proto).map_or(ValueBits::UNINIT, j8framework::Value::bits),
-                _ => return ValueBits::UNINIT,
+            exe.find_for(a, prepared, pc, of)
+        }
+    }
+
+    native! {
+        /// See [`Helpers::find_in`].
+        fn machine_find_in[](ctx: *mut MachineCtx, at: u64, of: u64) -> u64 {
+            // SAFETY: the machine code's, which got the address from the site of the function, and gives a value.
+            let (exe, a, prepared, of) = unsafe {
+                let prepared = core::ptr::with_exposed_provenance::<ExecutionData>((at & ((1 << Helpers::PC_SHIFT) - 1)) as usize);
+                (&*(*ctx).exe.cast::<Executor<'_>>(), &*(*ctx).a.cast::<Scope<'_, '_>>(), &*prepared, j8framework::Value::from_bits(of))
             };
-            if name == "length" && let Some(v) = exe.lookups.length(a.mc, o) {
-                return v.bits();
-            }
-            if let Some(v) = ic.keep_export(a.mc, o, name) {
-                return v.bits();
-            }
-            if let Some(v) = ic.get(o) {
-                if o.get().is_plain() {
-                    exe.lookups.keep_found(ic, o, number);
-                    exe.lookups.share(o, number, name);
-                }
-                return v.bits();
-            }
-            if ic.absent(o) {
-                exe.lookups.keep_found(ic, o, number);
-                exe.lookups.share(o, number, name);
-                return ValueBits::UNDEFINED;
-            }
-            if let Some(getter) = ic.accessor(o).and_then(|found| found.get) {
-                return exe.find_given(a, o, getter, number, name);
-            }
-            match exe.lookups.get(a, ic, o, number) {
-                Some(Found::Value(v)) => {
-                    exe.lookups.share(o, number, name);
+            exe.find_for(a, prepared, (at >> Helpers::PC_SHIFT) as u32, of)
+        }
+    }
+
+    /// The property that instruction `pc` of the function with `prepared` is for of `of`: see [`Helpers::find`]. Nothing here runs a script or collects.
+    fn find_for<'scope>(&self, a: &Scope<'scope, '_>, prepared: &ExecutionData, pc: u32, of: j8framework::Value<'scope>) -> u64 {
+        let Some(w) = prepared.code.insns.get(pc as usize) else { return ValueBits::UNINIT };
+        if of.as_object().is_none() && let Some(v) = self.lookups.known_of_primitive(a, of, prepared.known_name(pc as usize)) {
+            return v.bits();
+        }
+        let name = Self::text_in(&prepared.code, usize::from(if w.op() == Some(Op::CallNamed) { w.d() } else { w.b() }));
+        let number = prepared.property_name(self, pc as usize, name);
+        let ic = prepared.property_ic(pc as usize);
+        if let Some(o) = of.as_object().filter(|_| ic.met_many()) && let Some(found) = self.lookups.near(o, number) {
+            return match found {
+                Found::Value(v) => {
+                    self.lookups.share(o, number, name);
                     v.bits()
                 }
-                Some(Found::Getter(getter)) => exe.find_given(a, o, getter, number, name),
-                None => ValueBits::UNINIT,
+                Found::Getter(getter) => self.find_given(a, o, getter, number, name),
+            };
+        }
+        let o = match of.kind() {
+            ValueKind::Object(o) => o,
+            ValueKind::String(_) => return ic.string_value(a.context.string_proto).or_else(|| self.lookups.of_primitive(a, of, number, name)).map_or(ValueBits::UNINIT, j8framework::Value::bits),
+            _ => return self.lookups.of_primitive(a, of, number, name).map_or(ValueBits::UNINIT, j8framework::Value::bits),
+        };
+        if name == "length" {
+            if let Some(length) = o.array_length() {
+                return j8framework::Value::from(f64::from(length)).bits();
             }
+            if let Some(v) = self.lookups.length(a.mc, o) {
+                return v.bits();
+            }
+        }
+        if let Some(v) = ic.keep_export(a.mc, o, name) {
+            return v.bits();
+        }
+        if let Some(v) = ic.get(o) {
+            if o.get().is_plain() {
+                self.lookups.keep_found(ic, o, number);
+                self.lookups.share(o, number, name);
+            }
+            return v.bits();
+        }
+        if ic.absent(o) {
+            self.lookups.keep_found(ic, o, number);
+            self.lookups.share(o, number, name);
+            return ValueBits::UNDEFINED;
+        }
+        if let Some(getter) = ic.accessor(o).and_then(|found| found.get) {
+            return self.find_given(a, o, getter, number, name);
+        }
+        match self.lookups.get(a, ic, o, number) {
+            Some(Found::Value(v)) => {
+                self.lookups.share(o, number, name);
+                v.bits()
+            }
+            Some(Found::Getter(getter)) => self.find_given(a, o, getter, number, name),
+            None => ValueBits::UNINIT,
         }
     }
 
@@ -2662,6 +2931,21 @@ impl Executor<'_> {
     }
 
     native! {
+        /// See [`Helpers::yields`].
+        fn machine_yields[](ctx: *mut MachineCtx, gives: u32, parts: u64) -> u64 {
+            // SAFETY: the machine code's, whose registers have so many there. Nothing here runs a script or collects.
+            unsafe {
+                let parts = core::ptr::with_exposed_provenance::<j8framework::Value<'_>>(usize::try_from(parts).unwrap_or(0));
+                if gives == 0 {
+                    let Some(co) = (*parts).as_object() else { unreachable!("a generator object") };
+                    return Self::resume_mode(co).bits();
+                }
+                Self::yield_result(&*(*ctx).a.cast::<Scope<'_, '_>>(), *parts, *parts.add(1)).bits()
+            }
+        }
+    }
+
+    native! {
         /// See [`Helpers::argument`].
         fn machine_argument[](ctx: *mut MachineCtx, from: u64, key: u64) -> u64 {
             // SAFETY: the machine code's, which runs in the frame of the function that has the arguments.
@@ -2693,10 +2977,16 @@ impl Executor<'_> {
                 Some(v)
             } else if let Some(v) = Scope::private_field(of, key) {
                 Some(v)
-            } else if let Some(Found::Value(v)) = exe.lookups.get_keyed(a, of, key) {
-                Some(v)
             } else {
-                None
+                match exe.lookups.get_keyed(a, of, key) {
+                    Some(Found::Value(v)) => Some(v),
+                    Some(Found::Getter(_)) => None,
+                    None => match a.find_keyed(o, key) {
+                        Some(None) => Some(j8framework::Value::Undefined),
+                        Some(Some(j8framework::Slot::Data(v))) => Some(v),
+                        Some(Some(j8framework::Slot::Accessor { .. })) | None => None,
+                    },
+                }
             };
             found.map_or(ValueBits::UNINIT, j8framework::Value::bits)
         }
@@ -2709,7 +2999,7 @@ impl Executor<'_> {
             let (exe, a, [value, of, key]) = unsafe {
                 let window = core::ptr::with_exposed_provenance::<j8framework::Value<'_>>(usize::try_from(window).unwrap_or(0));
                 let ctx = &*ctx;
-                (&*ctx.exe.cast::<Executor<'_>>(), &*ctx.a.cast::<Scope<'_, '_>>(), [places as usize & 0xFFFF, places as usize >> 16, key as usize].map(|r| *window.add(r)))
+                (&*ctx.exe.cast::<Executor<'_>>(), &mut *ctx.a.cast::<Scope<'_, '_>>(), [places as usize & 0xFFFF, places as usize >> 16, key as usize].map(|r| *window.add(r)))
             };
             let Some(o) = of.as_object() else { return 0 };
             if o.put_next_element(a.mc, &a.context, key, value) || o.put_element(a.mc, key, value) || a.set_private_field(of, key, value) {
@@ -2719,7 +3009,15 @@ impl Executor<'_> {
                 exe.views.keep(o, false);
                 return 1;
             }
-            exe.lookups.set_keyed(a, of, key, value).into()
+            if exe.lookups.set_keyed(a, of, key, value) {
+                return 1;
+            }
+            let before = exe.lookups.before_keyed(a, of, key);
+            let done = a.put_quietly(o, key, value);
+            if let (true, Some(before)) = (done, before) {
+                exe.lookups.keep_keyed(a, of, key, before);
+            }
+            done.into()
         }
     }
 
@@ -2736,13 +3034,12 @@ impl Executor<'_> {
         /// See [`Helpers::length`].
         fn machine_length[](ctx: *mut MachineCtx, pc: u32, of: u64) -> u64 {
             // SAFETY: the machine code's, which gives a value.
-            let (exe, prepared, of) = unsafe {
-                let ctx = &*ctx;
-                (&*ctx.exe.cast::<Executor<'_>>(), ctx.running().1, j8framework::Value::from_bits(of))
-            };
-            let Some(o) = of.as_object() else { return 0 };
+            let (exe, of) = unsafe { (&*(*ctx).exe.cast::<Executor<'_>>(), j8framework::Value::from_bits(of)) };
+            // Whatever these have for a length, no typed array is among them.
+            let Some(o) = of.as_object().filter(|o| !o.is_plain()) else { return 0 };
             let plain = ic::Ic::has_plain_length(o);
-            if !plain && !prepared.property_ic(pc as usize).reads_length(o) {
+            // SAFETY: the machine code's.
+            if !plain && !unsafe { (*ctx).running() }.1.property_ic(pc as usize).reads_length(o) {
                 return 0;
             }
             exe.views.keep(o, plain).map_or(0, |view| view.expose_provenance() as u64)
@@ -2799,6 +3096,14 @@ impl Executor<'_> {
                 let v = st.regs[f.base + from as usize];
                 let flow = st.returned(v);
                 here.left = Some(Ok(core::mem::transmute::<Flow<'_>, Flow<'static>>(flow)));
+                return MachineCtx::LEAVE as usize;
+            }
+            // The caller does not wait in machine code, but may have some.
+            let st = here.state();
+            if !f.construct && st.return_short(st.regs[f.base + from as usize]) {
+                if !here.turn(&*here.exe.cast::<Executor<'_>>(), &*here.a.cast::<Scope<'_, '_>>(), st, &mut *here.budget.cast::<Budget<'_>>()) {
+                    here.left = Some(Ok(Flow::Turn));
+                }
                 return MachineCtx::LEAVE as usize;
             }
         }
@@ -3023,6 +3328,11 @@ impl Source {
     pub fn image(&self, pc: usize) -> Option<(usize, j8framework::Form)> {
         let at = self.cache(pc)? as usize;
         self.images.get(at).filter(|form| form.kind != j8framework::ImageKind::None).map(|&form| (at, form))
+    }
+
+    /// Whether the instruction at `pc` met a proxy, and none of these.
+    pub fn meets_proxies(&self, pc: usize) -> bool {
+        self.cache(pc).and_then(|i| self.kinds.get(i as usize)) == Some(&crate::PROXY_KIND)
     }
 
     /// The kind of typed array the instruction at `pc` last found numbers in.

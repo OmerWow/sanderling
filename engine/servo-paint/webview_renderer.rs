@@ -154,11 +154,11 @@ pub(crate) const HOLDING_LIMIT: Duration = Duration::from_millis(500);
 
 /// How long a page that has something to show waits for the rest of what can be seen of it, so that
 /// it comes in one piece. From then on, [`HOLDING_LIMIT`] does not count any more.
-pub(crate) const COMPLETION_LIMIT: Duration = Duration::from_millis(150);
+pub(crate) const COMPLETION_LIMIT: Duration = Duration::from_millis(100);
 
 /// The same if only pictures are missing. They have their place already, so nothing jumps when they
 /// come. Those from the cache are there by then.
-pub(crate) const PICTURES_LIMIT: Duration = Duration::from_millis(100);
+pub(crate) const PICTURES_LIMIT: Duration = Duration::from_millis(50);
 
 struct HeldPage {
     /// `None` if there was no page before, as in a new tab.

@@ -261,6 +261,8 @@ pub struct Tracer<'t> {
     reach: Reach,
     /// The object being scanned
     current: usize,
+    /// How many copies deep in references that are followed at once it is, and how many there were since the last item from the queue: see [`CHAIN`]
+    chain: (u8, u16),
     /// Where a worker other than the thread that called for the collection leaves objects for it (see [`Tracer::leave_to_caller`])
     later: Option<&'t Injector<usize>>,
 }
@@ -569,6 +571,7 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
             work,
             epoch,
             copier,
+            chain: (0, 0),
             count: None,
             decs: None,
             exclusive: false,
@@ -728,7 +731,7 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
                         w.reached(header);
                     }
                     if !no_edges {
-                        self.work.push(to.expose_provenance());
+                        self.follow_copy(to);
                     }
                     to
                 }
@@ -760,6 +763,31 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
     }
 
     fn scan(&mut self, item: usize) {
+        self.chain = (0, 0);
+        self.scan_one(item);
+    }
+}
+
+/// So many objects at most are copied one after the other along references, each right after the one that refers to it, and so many in all for one item of the
+/// queue: the more, the better they lie for whoever follows the references later, but nobody else can take them over.
+const CHAIN: (u8, u16) = if cfg!(feature = "whole") { (24, 512) } else { (0, 0) };
+
+impl Tracer<'_> {
+    /// Goes on with what the new copy of an object refers to: at once, so that it comes to lie right after that, or later from the queue if this has gone on for long.
+    fn follow_copy(&mut self, to: *const Header) {
+        let (depth, all) = self.chain;
+        if depth >= CHAIN.0 || all >= CHAIN.1 {
+            self.work.push(to.expose_provenance());
+            return;
+        }
+        let current = self.current;
+        self.chain = (depth + 1, all + 1);
+        self.scan_one(to.expose_provenance());
+        self.chain.0 = depth;
+        self.current = current;
+    }
+
+    fn scan_one(&mut self, item: usize) {
         #[cfg(crossheap)]
         if item & PROMOTED_ITEM != 0 {
             let old = core::ptr::with_exposed_provenance::<Header>(item & !PROMOTED_ITEM);

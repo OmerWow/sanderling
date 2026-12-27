@@ -487,6 +487,21 @@ impl IntersectionObserver {
         }
     }
 
+    /// Added for Sanderling: does the part of the lazy load callback that is about images. The rest
+    /// waits for its task.
+    pub(crate) fn load_images_in_view(&self, cx: &mut JSContext) {
+        let images: Vec<_> = self
+            .queued_entries
+            .borrow()
+            .iter()
+            .filter(|entry| entry.IsIntersecting())
+            .filter_map(|entry| DomRoot::downcast::<HTMLImageElement>(entry.Target()))
+            .collect();
+        for image in images {
+            image.resume_lazy_load(cx);
+        }
+    }
+
     /// Connect the observer itself into owner doc if it is unconnected.
     /// If the [`IntersectionObserver`] is already connected, do nothing.
     fn connect_to_owner(&self) {

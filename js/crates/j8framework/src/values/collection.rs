@@ -21,13 +21,22 @@ struct Index(hashbrown::HashTable<Place>);
 impl Index {
     /// Keys that are the same have the same hash. That of objects and symbols is of their address, which a collection may change.
     fn hash(key: Value<'_>) -> u32 {
+        /// Only the upper bits of numbers and addresses differ, or some in the middle: all bits of the hash have something of them.
+        fn word(bits: u64) -> u32 {
+            let product = u128::from(bits) * 0x9e37_79b9_7f4a_7c15;
+            #[expect(clippy::cast_possible_truncation, reason = "both halves are in it")]
+            let both = (product >> 64) as u64 ^ product as u64;
+            #[expect(clippy::cast_possible_truncation, reason = "both halves are in it")]
+            let both = (both ^ both >> 32) as u32;
+            both
+        }
         let mut h = rustc_hash::FxHasher::default();
         match key.kind() {
-            ValueKind::Number(x) => h.write_u64(if x.is_nan() { f64::NAN } else { x + 0.0 }.to_bits()),
+            ValueKind::Number(x) => return word(if x.is_nan() { f64::NAN } else { x + 0.0 }.to_bits()),
             ValueKind::String(s) => h.write(s.as_bytes()),
             ValueKind::BigInt(b) => b.0.hash(&mut h),
-            ValueKind::Symbol(s) => h.write_usize(ScopeLocal::as_ptr(s) as usize),
-            ValueKind::Object(o) => h.write_usize(ScopeLocal::as_ptr(o).cast::<u8>() as usize),
+            ValueKind::Symbol(s) => return word(ScopeLocal::as_ptr(s) as usize as u64),
+            ValueKind::Object(o) => return word(ScopeLocal::as_ptr(o).cast::<u8>() as usize as u64),
             ValueKind::Bool(b) => h.write_u8(b.into()),
             ValueKind::Null => h.write_u8(2),
             ValueKind::Undefined | ValueKind::Uninit => h.write_u8(3),

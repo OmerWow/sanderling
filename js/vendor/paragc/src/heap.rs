@@ -45,7 +45,7 @@ use crate::layout::State;
 #[cfg(crossheap)]
 use crate::layout::{ATTACH_CAP, ATTACH_OFF, Attachment, BlockState, Entry, Kind, MAP_CAP, PAGE, PHEADER, PHeader, Segment, Super, TYPE_CAP, TypeEntry, WindowLayout};
 use crate::layout::{
-    BLOCK, Block, EVACUATE_LIVE, EVACUATE_LIVE_SHRINKING, EVACUATE_MAX, EVACUATE_MIN, FRAG_DEN, FRAG_NUM, GRANULE, GROWTH, GROWTH_EXTERNAL, GROWTH_LIVE, HEADER, Header, LARGE, LINE, MAX_EPOCH, MAX_OBJECT, MIN_SPARE_BLOCKS, MIN_TRIGGER, OVERFLOW_TRIES, Pages, WARM_CYCLES, YOUNG_COPY_DEN, YOUNG_COPY_NUM, YOUNG_PER_FULL, YOUNG_PER_FULL_RC,
+    BLOCK, Block, EVACUATE_LIVE, EVACUATE_LIVE_SHRINKING, EVACUATE_MAX, EVACUATE_MIN, FRAG_DEN, FRAG_NUM, GRANULE, GROWTH, GROWTH_EXTERNAL, GROWTH_LIVE, HEADER, Header, LARGE, LINE, MAX_EPOCH, MAX_OBJECT, MIN_SPARE_BLOCKS, MIN_TRIGGER, ORDER_LIVE, OVERFLOW_TRIES, Pages, WARM_CYCLES, YOUNG_COPY_DEN, YOUNG_COPY_NUM, YOUNG_PER_FULL, YOUNG_PER_FULL_RC,
 };
 use crate::mark::Marking;
 #[cfg(crossheap)]
@@ -156,6 +156,11 @@ pub struct Heap<'heap> {
     on_collect: Option<LimitHook<'heap>>,
     /// Blocks taken in each of the last [`WARM_CYCLES`] rounds (caps the warm pool of [`Pages`])
     recent: [usize; WARM_CYCLES],
+    /// Live bytes before the last collection, and when everything was last put in order: see [`Heap::order_due`]
+    settled: usize,
+    ordered: usize,
+    /// Whether [`Heap::order_due`] ever says yes: not if J8_ORDER is 0 in the environment
+    orders: bool,
     /// This collection was started by [`Heap::collect_if_needed`] (automatic, by allocation volume): only these keep a warm pool of [`Pages`]
     automatic: bool,
     /// Bytes taken before the last collection when it was a young collection (surviving young bytes after sweeping divided by it is the survival rate); 0 after a full collection
@@ -450,6 +455,9 @@ impl<'heap> Heap<'heap> {
             collect_armed: AtomicBool::new(true),
             on_collect: None,
             recent: [0; WARM_CYCLES],
+            settled: 0,
+            ordered: 0,
+            orders: cfg!(feature = "whole") && std::env::var_os("J8_ORDER").is_none_or(|v| v != "0"),
             young_allocated: 0,
             automatic: false,
             evacuated: (0, 0),
@@ -778,6 +786,27 @@ impl<'heap> Heap<'heap> {
             }
         }
         picked
+    }
+
+    /// Whether this collection is to move everything: objects that refer to each other then lie one after the other, which makes scripts faster that go through many
+    /// more of them than fit near the processor. That takes about as long as copying it all, so it is only done once a page has built what it is made of (there is
+    /// not much more alive than one collection earlier), and again when there is a good deal more.
+    fn order_due(&mut self) -> bool {
+        let live = self.sweeper.live();
+        let before = core::mem::replace(&mut self.settled, live);
+        self.ordered = self.ordered.min(live);
+        let due = self.orders && ORDER_LIVE.contains(&live) && live <= before + before / 8 && live > self.ordered + self.ordered / 4;
+        if due {
+            self.ordered = live;
+        }
+        due
+    }
+
+    /// Everything moves, into empty blocks. Returns the number of blocks to evacuate.
+    fn pick_all(&self, available: &[Block], targets: &Injector<Block>) -> usize {
+        available.iter().filter(|b| b.live_since_sweep() == Some(0)).for_each(|&b| targets.push(b));
+        let used = self.blocks.iter().filter(|b| b.live_since_sweep() != Some(0));
+        used.map(|b| b.set_evacuate()).count()
     }
 
     /// Write barrier: an old value overwritten during concurrent marking is marked (with the lines it spans) and put on the grey queue if not yet marked (preserving the snapshot).
@@ -1309,6 +1338,7 @@ impl<'heap> Heap<'heap> {
         let roots = unsafe { self.roots.settle() };
         let marking = *self.marking.get_mut();
         let epoch = if marking == 0 { self.next_epoch() } else { marking };
+        let in_order = marking == 0 && !*self.shrinking.get_mut() && self.order_due();
         let pool = self.pool.get_or_init(|| Pool::new(self.threads));
         let workers = pool.sized(self.blocks.len() + self.large.len());
         // Swept available blocks unused since: without concurrent marking, the sparse ones are picked for evacuation and the rest become destinations
@@ -1316,6 +1346,7 @@ impl<'heap> Heap<'heap> {
         let targets = Injector::new();
         let mut evacuate = match marking {
             0 if *self.shrinking.get_mut() => self.pick_shrinking(&available, &targets),
+            0 if in_order => self.pick_all(&available, &targets),
             0 => Self::pick_evacuation(&available, &targets),
             _ => 0,
         };

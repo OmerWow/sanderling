@@ -26,13 +26,27 @@ impl<'scope> Scope<'scope, '_> {
         if len > Self::MOST_ARGUMENTS {
             return Err(self.throw(ErrorKind::Range, "Invalid array length"));
         }
-        let mut out = Vec::new();
-        let mut i = 0.0;
+        // What lies next to one another is read at once: that runs no script.
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "at most MOST_ARGUMENTS")]
+        let mut out = self.first_items(v, len as usize);
+        let mut i = out.len() as f64;
         while i < len {
             out.push(self.get_index(v, i)?);
             i += 1.0;
         }
         Ok(out)
+    }
+
+    /// The first items of an array or typed array, `most` at most and maybe none, as [`Self::get_index`] gives them.
+    fn first_items(&self, v: Value<'scope>, most: usize) -> Vec<Value<'scope>> {
+        let Some(o) = v.as_object() else { return Vec::new() };
+        if o.is_array() {
+            return o.elements().copied(0, most.min(o.elements().len()));
+        }
+        let Some((kind, view)) = Self::typed_array(o) else { return Vec::new() };
+        let Some(n) = Self::view_length(&view, kind.size()) else { return Vec::new() };
+        let mut numbers = Vec::new();
+        if Self::typed_load_numbers(kind, &view, 0, n.min(most), &mut numbers) { numbers.into_iter().map(Value::Number).collect() } else { Vec::new() }
     }
 
     pub fn get_iterator(&mut self, v: Value<'scope>) -> Result<IterRecord<'scope>, Error> {
@@ -198,13 +212,34 @@ impl<'scope> Scope<'scope, '_> {
 
     /// Whether nothing would show that a method of the array `o` makes its result without asking `o.constructor[Symbol.species]`: that is what it was.
     pub fn makes_plainly(&self, o: JsObject<'scope>) -> bool {
+        o.is_array()
+            && o.proto().is_some_and(|p| ScopeLocal::ptr_eq(p, self.context.array_proto))
+            && (o.props().is_empty() || o.own_slot(self.mc, Key::Str("constructor")).is_none())
+            && self.arrays_make_plainly()
+    }
+
+    /// As [`Self::makes_plainly`], also for the prototype of arrays itself, which is an array too: some call `Array.prototype.concat(a, b)`.
+    pub fn starts_plainly(&self, o: JsObject<'scope>) -> bool {
+        if ScopeLocal::ptr_eq(o, self.context.array_proto) { o.is_array() && self.arrays_make_plainly() } else { self.makes_plainly(o) }
+    }
+
+    /// Whether `Array.prototype.constructor` is what it was, and what that has for `Symbol.species`.
+    fn arrays_make_plainly(&self) -> bool {
         let c = self.context;
         let Some([array, species]) = *c.array_makers.get() else { return false };
-        o.is_array()
-            && o.proto().is_some_and(|p| ScopeLocal::ptr_eq(p, c.array_proto))
-            && (o.props().is_empty() || o.own_slot(self.mc, Key::Str("constructor")).is_none())
-            && matches!(c.array_proto.own_slot(self.mc, Key::Str("constructor")).map(|p| p.slot), Some(Slot::Data(f)) if f.as_object().is_some_and(|f| ScopeLocal::ptr_eq(f, array)))
+        c.known_shapes.constructor(self.mc, c.array_proto).and_then(Value::as_object).is_some_and(|f| ScopeLocal::ptr_eq(f, array))
             && matches!(array.own_slot(self.mc, Key::Sym(c.symbols.species)).map(|p| p.slot), Some(Slot::Accessor { get: Some(f), .. }) if ScopeLocal::ptr_eq(f, species))
+    }
+
+    /// Whether `o` is an array that `concat` takes the elements of, and nothing says otherwise.
+    pub fn spreads_plainly(&self, o: JsObject<'scope>) -> bool {
+        let c = self.context;
+        let silent = |o: JsObject<'scope>| o.own_slot(self.mc, Key::Sym(c.symbols.is_concat_spreadable)).is_none();
+        let above = if ScopeLocal::ptr_eq(o, c.array_proto) { Some(o) } else { o.proto().filter(|_| !o.has_symbols()) };
+        o.is_array()
+            && above.is_some_and(|p| ScopeLocal::ptr_eq(p, c.array_proto))
+            && c.array_proto.proto().is_some_and(|p| ScopeLocal::ptr_eq(p, c.object_proto) && silent(p))
+            && silent(c.array_proto)
     }
 
     /// The element `index` of an array that is [iterated plainly](Self::iterates_plainly), or `None` at its end.
@@ -321,14 +356,40 @@ impl<'scope> Scope<'scope, '_> {
     /// The next entry, or that there is none, if the iterator is a built-in one of entries and nothing would show that they are no arrays.
     pub fn step_entry(&mut self, iterator: Value<'scope>, next: Value<'scope>, walk: &crate::Walk) -> Result<Option<Option<[Value<'scope>; 2]>>, Error> {
         let Some((n, o)) = next.as_object().zip(iterator.as_object()) else { return Ok(None) };
-        if !matches!(o.borrow().kind, ObjectKind::CollectionIterator { kind: IterKind::Entries, .. }) {
-            return Ok(None);
+        let of_array = match o.borrow().kind {
+            ObjectKind::CollectionIterator { kind: IterKind::Entries, .. } => None,
+            ObjectKind::Iterator(IteratorState::Array { target, index, kind: IterKind::Entries }) => Some((target, index)),
+            _ => return Ok(None),
+        };
+        if let Some((target, index)) = of_array {
+            let own = self.context.builtin_nexts.get()[0].is_some_and(|b| ScopeLocal::ptr_eq(b.next, n));
+            return Ok(if own && self.arrays_are_plain(walk).is_some() { self.array_entry(o, target, index) } else { None });
         }
         let known = self.context.builtin_nexts.get().iter().flatten().find(|b| ScopeLocal::ptr_eq(b.next, n)).and_then(|b| b.entry);
         match known.filter(|_| self.arrays_are_plain(walk).is_some()) {
             Some(entry) => entry(self, o).map(Some),
             None => Ok(None),
         }
+    }
+
+    /// [`Self::step_entry`] for iterator `o` of an array or typed array that has the element at `index` itself, or is over: else a script might run.
+    fn array_entry(&self, o: JsObject<'scope>, target: Option<Value<'scope>>, index: usize) -> Option<Option<[Value<'scope>; 2]>> {
+        let Some(target) = target else { return Some(None) };
+        let array = target.as_object()?;
+        #[expect(clippy::cast_precision_loss, reason = "the length is far below 2^53")]
+        let i = index as f64;
+        let found = if array.is_array() { array.elements().get(index) } else { Self::typed_number(array, i).map(Value::Number) };
+        if found.is_none() && !(array.is_array() && array.sparse_length() == 0) {
+            return None;
+        }
+        if let ObjectKind::Iterator(IteratorState::Array { target, index, .. }) = &mut o.borrow_mut(self.mc).kind {
+            if found.is_some() {
+                *index += 1;
+            } else {
+                *target = None;
+            }
+        }
+        Some(found.map(|v| [i.into(), v]))
     }
 
     pub fn iterator_step(&mut self, it: IterRecord<'scope>) -> Result<Option<Value<'scope>>, Error> {
@@ -394,8 +455,54 @@ impl<'scope> Scope<'scope, '_> {
         self.builtin_iterator(IteratorState::Array { target: Some(target), index: 0, kind })
     }
 
-    /// The elements of `v`, if it is an array or typed array that is [iterated plainly](Self::iterates_plainly) and has them next to one another.
+    /// Whether nothing would show that the iteration of a string, map or set goes without an iterator: `proto`, its prototype, has the `Symbol.iterator`
+    /// that it was made with, and the prototype of such iterators the `next`. `which` says where both are kept.
+    fn starts_and_steps(&self, proto: JsObject<'scope>, which: usize, iterators: JsObject<'scope>, next: usize) -> bool {
+        let c = self.context;
+        self.starts_with(proto, c.walkers.get()[which])
+            && matches!(
+                (iterators.own_slot(self.mc, Key::Str("next")).map(|p| p.slot), c.builtin_nexts.get()[next]),
+                (Some(Slot::Data(f)), Some(own)) if f.as_object().is_some_and(|f| ScopeLocal::ptr_eq(f, own.next))
+            )
+    }
+
+    /// What the iterator of a string would give, if nothing would show that there is none.
+    fn plain_text(&self, s: JsString<'scope>) -> Option<Vec<Value<'scope>>> {
+        let c = self.context;
+        if !s.is_ascii() || !self.starts_and_steps(c.string_proto, 0, c.string_iterator_proto, 1) {
+            return None;
+        }
+        Some(s.as_bytes().iter().map(|&b| self.unit_string(b.into()).into()).collect())
+    }
+
+    /// The same for a map or set.
+    fn plain_collection(&self, o: JsObject<'scope>) -> Option<Vec<Value<'scope>>> {
+        let c = self.context;
+        if o.has_symbols() {
+            return None;
+        }
+        let (proto, state) = (o.proto()?, o.borrow());
+        match &state.kind {
+            ObjectKind::Set(all) if !all.weak && ScopeLocal::ptr_eq(proto, c.set_proto) && self.starts_and_steps(proto, 2, c.set_iterator_proto, 3) => {
+                Some(all.entries().iter().flatten().map(|&(k, _)| k).collect())
+            }
+            ObjectKind::Map(all) if !all.weak && ScopeLocal::ptr_eq(proto, c.map_proto) && self.starts_and_steps(proto, 1, c.collection_iterator_proto, 2) => {
+                let entries: Vec<_> = all.entries().iter().flatten().copied().collect();
+                drop(state);
+                Some(entries.into_iter().map(|(k, v)| self.array_from_slice(&[k, v]).into()).collect())
+            }
+            _ => None,
+        }
+    }
+
+    /// The elements of `v`, if it is an array or typed array that is [iterated plainly](Self::iterates_plainly) and has them next to one another, or an
+    /// ASCII string, map or set for which it is so.
     pub fn plain_list(&self, v: Value<'scope>) -> Option<Vec<Value<'scope>>> {
+        match v.kind() {
+            ValueKind::String(s) => return self.plain_text(s),
+            ValueKind::Object(o) if !o.is_array() && matches!(o.borrow().kind, ObjectKind::Map(_) | ObjectKind::Set(_)) => return self.plain_collection(o),
+            _ => {}
+        }
         let o = v.as_object().filter(|_| self.iterates_plainly(v))?;
         if o.is_array() {
             return (o.sparse_length() == 0).then(|| o.elements().to_vec());
@@ -490,18 +597,27 @@ impl<'scope> Scope<'scope, '_> {
 
     /// The names that a `for`-`in` loop over `v` goes through, in an array that no script may get.
     pub fn for_in_keys(&mut self, v: Value<'scope>) -> Result<JsObject<'scope>, Error> {
-        if let Some(o) = v.as_object()
-            && !self.inherits_enumerable(o)?
-            && let Some(names) = self.own_enumerable_array(o)
-        {
+        if let Some(names) = self.known_for_in_keys(v)? {
             return Ok(names);
         }
         let keys = self.for_in_list(v)?;
         Ok(self.array(keys))
     }
 
+    /// As [`Self::for_in_keys`] for ordinary objects that inherit nothing for it. It runs no code.
+    pub fn known_for_in_keys(&mut self, v: Value<'scope>) -> Result<Option<JsObject<'scope>>, Error> {
+        let Some(o) = v.as_object() else { return Ok(None) };
+        Ok(if self.inherits_enumerable(o)? { None } else { self.own_enumerable_array(o) })
+    }
+
     fn for_in_list(&mut self, v: Value<'scope>) -> Result<Vec<Value<'scope>>, Error> {
+        /// Up to so many comparisons, looking at one name after the other takes less than a table of them.
+        const FEW: usize = 256;
+        /// A chain of more objects than this that comes to one of them again goes around through a proxy: it ends as one without end does, only sooner.
+        const LONG: u32 = 1000;
         let mut seen: Vec<JsString<'scope>> = Vec::new();
+        // The first of them, by what they say, as many as were needed so far.
+        let (mut table, mut tabled) = (hashbrown::HashSet::<&'scope crate::JsStr<'scope>>::new(), 0);
         let mut out = Vec::new();
         if v.is_nullish() {
             return Ok(out);
@@ -509,13 +625,29 @@ impl<'scope> Scope<'scope, '_> {
         let o = self.to_object(v)?;
         let mut cur = Some(o);
         let mut steps = 0;
+        let mut met = None;
         while let Some(o) = cur {
             self.count_prototype(&mut steps)?;
+            if steps > LONG {
+                if met.is_some_and(|met| ScopeLocal::ptr_eq(met, o)) {
+                    return Err(self.throw(ErrorKind::Range, "Maximum call stack size exceeded"));
+                }
+                if steps.is_power_of_two() {
+                    met = Some(o);
+                }
+            }
             // The keys of one object differ from one another
             let nearer = seen.len();
-            for k in self.own_property_keys(o)? {
+            let keys = self.own_property_keys(o)?;
+            let many = nearer.saturating_mul(keys.len()) > FEW;
+            if many {
+                table.extend(seen[tabled..].iter().map(|s| ScopeLocal::get(*s)));
+                tabled = nearer;
+            }
+            for k in keys {
                 let PropertyKey::String(s) = k else { continue };
-                if seen[..nearer].iter().any(|x| **x == *s) {
+                let again = if many { table.contains(ScopeLocal::get(s)) } else { seen[..nearer].iter().any(|x| **x == *s) };
+                if again {
                     continue;
                 }
                 seen.push(s);

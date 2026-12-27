@@ -72,7 +72,7 @@ impl<'scope> Scope<'scope, '_> {
         self.throw(ErrorKind::Type, &format!("Cannot {verb} properties of {what} ({doing} '{key}')"))
     }
 
-    pub(super) fn set_failure(&self, target: Value<'scope>, key: &str) -> Error {
+    pub(crate) fn set_failure(&self, target: Value<'scope>, key: &str) -> Error {
         if let Some(o) = target.as_object() {
             let d = o.borrow();
             if d.object().non_extensible() && d.own_slot(self.mc, Key::Str(key)).is_none() {
@@ -82,7 +82,7 @@ impl<'scope> Scope<'scope, '_> {
         self.read_only(key)
     }
 
-    pub(super) fn read_only(&self, key: &str) -> Error {
+    pub(crate) fn read_only(&self, key: &str) -> Error {
         self.throw(ErrorKind::Type, &format!("Cannot assign to read only property '{key}'"))
     }
 

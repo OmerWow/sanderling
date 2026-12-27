@@ -23,16 +23,17 @@ mod keys;
 #[cfg(target_os = "macos")]
 mod mac;
 mod menu;
+mod no_sandbox;
 mod notice;
 mod notices;
 mod on_screen;
 mod overlay;
+mod page_note;
 mod picture;
 mod popup;
 mod print_window;
 mod printing;
 mod private;
-mod private_note;
 mod running;
 mod session;
 mod settings;

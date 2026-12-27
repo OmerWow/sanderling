@@ -55,6 +55,9 @@ struct Emitter {
 
     // Whether the current node is within a lookbehind.
     in_lookbehind: bool,
+
+    // The capture groups that the current node is in.
+    open: Vec<CaptureGroupID>,
 }
 
 impl Emitter {
@@ -271,7 +274,10 @@ impl Emitter {
                         _ => panic!("Should be a Jump instruction"),
                     }
                 }
-                Emitter::EndCaptureGroup { group } => self.emit_insn(Insn::EndCaptureGroup(group)),
+                Emitter::EndCaptureGroup { group } => {
+                    self.open.pop();
+                    self.emit_insn(Insn::EndCaptureGroup(group))
+                }
                 Emitter::Node(node) => match node {
                     Node::Empty => {}
                     Node::Goal => self.emit_insn(Insn::Goal),
@@ -356,6 +362,7 @@ impl Emitter {
                         }
                         self.group_names[at] = name.as_deref().unwrap_or("").into();
                         self.emit_insn(Insn::BeginCaptureGroup(group));
+                        self.open.push(group);
                         stack.push(Emitter::EndCaptureGroup { group });
                         stack.push(Emitter::Node(contents));
                     }
@@ -402,10 +409,11 @@ impl Emitter {
                     &Node::BackRef { group, icase } => {
                         debug_assert!(group >= 1, "Group should not be zero");
                         // -1 because \1 matches the first capture group, which has index 0.
-                        self.emit_insn(Insn::BackRef {
-                            group: group - 1,
-                            icase,
-                        })
+                        let group = group - 1;
+                        // A group that is not at its end yet holds nothing, which is always there once more.
+                        if !self.open.iter().any(|&open| u32::from(open) == group) {
+                            self.emit_insn(Insn::BackRef { group, icase })
+                        }
                     }
 
                     Node::ByteSet(bytes) => self.emit_byte_set_insn(bytes),
@@ -451,6 +459,7 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
         next_loop_id: 0,
         group_names: Vec::new(),
         in_lookbehind: false,
+        open: Vec::new(),
         result: CompiledRegex {
             insns: Vec::new(),
             brackets: Vec::new(),
@@ -460,6 +469,7 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
             flags: n.flags,
             start_pred: startpredicate::predicate_for_re(n),
             start: crate::start::Start::new(n),
+            past_ascii: n.node.asks_past_ascii(),
         },
     };
     emitter.emit_node(&n.node);

@@ -24,6 +24,7 @@ use vello_cpu::Pixmap;
 use winit::dpi::PhysicalSize;
 
 use crate::full_screen_note;
+use crate::no_sandbox;
 use crate::on_screen;
 use crate::picture;
 use crate::session::{Saved, SavedTab};
@@ -48,6 +49,8 @@ const ASLEEP: &str = "about:blank#sanderling-asleep";
 /// also waits until the user has done nothing for as long as `CALM`.
 const RELEASE_AFTER: Duration = Duration::from_secs(4);
 const CALM: Duration = Duration::from_secs(2);
+/// While the page in view is loading, that would hold it up, so it waits up to this much longer.
+const RELEASE_LIMIT: Duration = Duration::from_secs(20);
 /// Answers with where a page is scrolled to, or with null if it has something that would be lost.
 const MAY_SLEEP: &str = r#"(() => {
   const isEdited = (field) => {
@@ -187,6 +190,8 @@ struct Tab {
     title: String,
     icon: Option<Arc<Pixmap>>,
     is_loading: bool,
+    /// Why there is no page, if the sandbox does not work.
+    no_sandbox: Option<String>,
     /// Whether the `<head>` of the page that loads is there.
     has_head: bool,
     /// Until when the strip shows that the user has clicked a link, if nothing else happens.
@@ -482,6 +487,12 @@ impl Tabs {
         tabs.get(self.active.get()).map(name).unwrap_or_default()
     }
 
+    /// Why the active tab has no page, if the sandbox does not work.
+    pub fn no_sandbox(&self) -> Option<String> {
+        let tabs = self.tabs.borrow();
+        tabs.get(self.active.get())?.no_sandbox.clone()
+    }
+
     pub fn views(&self) -> Vec<TabView> {
         let tabs = self.tabs.borrow();
         tabs.iter()
@@ -651,6 +662,7 @@ impl Tabs {
             tab.title.clear();
             tab.icon = None;
             tab.is_loading = true;
+            tab.no_sandbox = None;
             tab.is_waiting = false;
             tab.sleep = Sleep::Awake;
             tab.scrolled_to = None;
@@ -833,6 +845,8 @@ impl Tabs {
             let release_at = release_at.max(self.used_at.get() + CALM);
             if release_at > now {
                 at(release_at);
+            } else if self.is_loading() && now < release_at + RELEASE_LIMIT {
+                at(now + CALM);
             } else {
                 self.release_at.set(None);
                 self.servo.release_memory();
@@ -914,6 +928,11 @@ impl Tabs {
     pub fn note_use(&self) {
         self.used_at.set(Instant::now());
         memory::note_use();
+    }
+
+    /// Whether the active tab is loading a page.
+    fn is_loading(&self) -> bool {
+        (self.tabs.borrow().get(self.active.get())).is_some_and(|tab| tab.is_loading)
     }
 
     /// Gives memory back once the user pauses.
@@ -1489,9 +1508,17 @@ impl WebViewDelegate for Tabs {
 
     /// The tab stays, and reloading brings its page back.
     fn notify_crashed(&self, webview: WebView, reason: String, _: Option<String>) {
-        eprintln!("sanderling: a page crashed: {reason}");
+        let no_sandbox = no_sandbox::reason();
+        match &no_sandbox {
+            Some(reason) => eprintln!("sanderling: no sandbox, so no page: {reason}"),
+            None => eprintln!("sanderling: a page crashed: {reason}"),
+        }
         self.update(&webview, |tab| {
-            tab.title = "This page crashed. Reload it to try again.".into();
+            tab.title = match no_sandbox {
+                Some(_) => no_sandbox::HEADING.into(),
+                None => "This page crashed. Reload it to try again.".into(),
+            };
+            tab.no_sandbox = no_sandbox;
             tab.icon = None;
             tab.is_loading = false;
             if let Some(webview) = tab.webview.take() {

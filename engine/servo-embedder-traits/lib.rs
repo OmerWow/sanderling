@@ -494,6 +494,15 @@ pub struct WorldDocumentId(pub PipelineId);
 /// Set it before the first page.
 pub static IS_AUTOMATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Added for Sanderling: why the process of a page could not be locked into the sandbox, if the last
+/// one that was started could not. It got no page then.
+pub static NO_SANDBOX: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Added for Sanderling: whether a process waits for the next site, if pages have processes of their
+/// own. Set this before the engine starts.
+pub static KEEPS_SPARE_PROCESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Sanderling: a message from a script in an isolated world.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct WorldMessage {

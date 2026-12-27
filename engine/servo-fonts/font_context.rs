@@ -9,6 +9,7 @@ use std::hash::{Hash, Hasher};
 use std::iter;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use app_units::Au;
 use content_security_policy::Violation;
@@ -30,7 +31,7 @@ use net_traits::{
     CoreResourceThread, FetchResponseMsg, ResourceFetchTiming, ResourceThreads, fetch_async,
 };
 use paint_api::CrossProcessPaintApi;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_arc::Arc as ServoArc;
 use servo_base::id::{PainterId, WebViewId};
@@ -181,6 +182,12 @@ pub struct FontContext {
 
     /// The number of fonts that are currently loading.
     number_of_loading_web_fonts: AtomicUsize,
+
+    /// Added for Sanderling: the web fonts that have arrived, but whose message the script thread
+    /// has not handled yet.
+    arrived_web_fonts: Mutex<ArrivedWebFonts>,
+    #[ignore_malloc_size_of = "Does not own memory"]
+    web_font_arrived: Condvar,
 }
 
 /// A callback that will be invoked on the Fetch thread if a web font download
@@ -269,11 +276,67 @@ impl FontContext {
             known_font_face_rules: Default::default(),
             font_feature_value_map: Default::default(),
             number_of_loading_web_fonts: Default::default(),
+            arrived_web_fonts: Default::default(),
+            web_font_arrived: Default::default(),
         }
+    }
+
+    pub(crate) fn system_font_service_proxy(&self) -> &SystemFontServiceProxy {
+        &self.system_font_service_proxy
     }
 
     pub fn web_fonts_still_loading(&self) -> usize {
         self.number_of_loading_web_fonts.load(Ordering::SeqCst)
+    }
+
+    /// Added for Sanderling: like [`Self::web_fonts_still_loading`], without the fonts that the
+    /// next layout uses already. See [`Self::take_arrived_web_fonts`].
+    pub fn web_fonts_missing_in_layout(&self) -> usize {
+        self.web_fonts_still_loading()
+            .saturating_sub(self.arrived_web_fonts.lock().taken)
+    }
+
+    /// Added for Sanderling: whether fonts have arrived that layout does not know of yet. The
+    /// messages about them can be behind scripts that take long, so a rendering asks here.
+    pub fn take_arrived_web_fonts(&self) -> bool {
+        let mut arrived = self.arrived_web_fonts.lock();
+        let has_new_fonts = arrived.taken < arrived.all;
+        arrived.taken = arrived.all;
+        has_new_fonts
+    }
+
+    /// Added for Sanderling: wait until all fonts that are loading have arrived, but no longer
+    /// than `limit` for the next one, and not after `end`.
+    pub fn wait_for_web_fonts(&self, limit: Duration, end: Instant) {
+        let mut arrived = self.arrived_web_fonts.lock();
+        while arrived.all < self.web_fonts_still_loading() {
+            let next = end.min(Instant::now() + limit);
+            if self
+                .web_font_arrived
+                .wait_until(&mut arrived, next)
+                .timed_out()
+            {
+                break;
+            }
+        }
+    }
+
+    /// Added for Sanderling: tell the script thread that a font of a stylesheet can be used.
+    fn announce_web_font(&self, callback: &StylesheetWebFontLoadFinishedCallback) {
+        self.arrived_web_fonts.lock().all += 1;
+        self.web_font_arrived.notify_all();
+        callback(WebFontLoadEvent::LoadedSuccessfully);
+    }
+
+    /// Added for Sanderling: the script thread handles the message about a font that has arrived.
+    /// Returns whether layout does not know of the font yet.
+    pub fn handle_web_font_message(&self) -> bool {
+        self.decrement_count_of_loading_fonts_by_one();
+        let mut arrived = self.arrived_web_fonts.lock();
+        arrived.all = arrived.all.saturating_sub(1);
+        let is_known = arrived.taken > 0;
+        arrived.taken = arrived.taken.saturating_sub(1);
+        !is_known
     }
 
     fn get_font_data(&self, identifier: &FontIdentifier) -> Option<FontData> {
@@ -763,6 +826,15 @@ impl FontContext {
     }
 }
 
+/// Added for Sanderling: see [`FontContext::take_arrived_web_fonts`].
+#[derive(Default, MallocSizeOf)]
+struct ArrivedWebFonts {
+    /// How many have arrived.
+    all: usize,
+    /// How many of those layout knows of.
+    taken: usize,
+}
+
 /// Tracks the progress of loading a single `@font-face` rule by trying all specified
 /// sources in order.
 #[derive(MallocSizeOf)]
@@ -827,7 +899,7 @@ impl WebFontDownloadState {
                 // Note: We intentionally do not call decrement_count_of_loading_fonts_by_one here.
                 // That is handled in the callback, which avoids document.fonts.ready being resolved
                 // prematurely.
-                (initiator.callback)(WebFontLoadEvent::LoadedSuccessfully);
+                self.font_context.announce_web_font(&initiator.callback);
             },
             WebFontLoadInitiator::Script(callback) => {
                 self.font_context.decrement_count_of_loading_fonts_by_one();
@@ -848,7 +920,7 @@ impl WebFontDownloadState {
                 if fonts_on_demand.has_family(&family_name) {
                     self.font_context
                         .invalidate_font_groups_after_web_font_load();
-                    (initiator.callback)(WebFontLoadEvent::LoadedSuccessfully);
+                    self.font_context.announce_web_font(&initiator.callback);
                     return;
                 }
 

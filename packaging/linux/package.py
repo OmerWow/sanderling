@@ -33,7 +33,7 @@ OLDEST_CXX = (3, 4, 30)
 SUMMARY = "Web browser on the Servo engine (preview)"
 DESCRIPTION = """\
 Sanderling is a web browser written mostly in Rust. It blocks ads and trackers.
-This is a preview: pages do not run in a sandbox yet, so do not use it for
+This is a preview whose security nobody else has reviewed, so do not use it for
 banking, passwords or anything private."""
 WEBSITE = "https://sanderlingbrowser.com"
 MAINTAINER = "Sanderling <social@sanderlingbrowser.com>"

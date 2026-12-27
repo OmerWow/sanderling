@@ -218,6 +218,13 @@ pub unsafe fn join_browser<T>(
     })
 }
 
+/// Sanderling: from now on, messages can come from content processes, which can be under the control
+/// of a page.
+#[cfg(all(not(feature = "force-inprocess"), target_os = "linux"))]
+pub fn expect_untrusted_messages() {
+    platform::expect_untrusted_messages();
+}
+
 impl<T> IpcReceiver<T>
 where
     T: for<'de> Deserialize<'de> + Serialize,
@@ -607,7 +614,7 @@ thread_local! {
 }
 
 /// Sanderling: shared memory that `deserialize` reads stays shared, also if it comes from a content
-/// process on Windows. That process can change it at any time, so this is only for bytes that are
+/// process. That process can change it at any time, so this is only for bytes that are
 /// harmless whatever they are, such as pixels. Other memory from there is copied.
 pub fn keep_shared<T>(deserialize: impl FnOnce() -> T) -> T {
     let before = KEEP_SHARED.replace(true);
@@ -637,7 +644,7 @@ impl<'de> Deserialize<'de> for IpcSharedMemory {
             },
         ).map_err(D::Error::custom)?;
 
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let os_shared_memory = if KEEP_SHARED.get() {
             os_shared_memory
         } else {

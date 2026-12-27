@@ -110,4 +110,11 @@
     for (let i = 0; i < n; i++) this[i] = from[i];
     return this;
   },
+  // What a proxy does if its handler, which is `this` here, has a function of a script for it. `check` is one of `ProxyChecks`.
+  function get(target, key, proxy, check) {
+    return check(target, key, this.get(target, key, proxy));
+  },
+  function set(target, key, value, proxy, check) {
+    check(target, key, value, this.set(target, key, value, proxy), proxy);
+  },
 ];

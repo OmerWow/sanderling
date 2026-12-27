@@ -196,10 +196,7 @@ impl<'scope> Scope<'scope, '_> {
                 Numeric::Number(x) => f64::from(!modulo_u32(x).cast_signed()).into(),
                 Numeric::BigInt(b) => self.try_bigint(!&b.0)?,
             },
-            UnaryOp::Typeof => {
-                let name = self.type_of(v);
-                self.type_name(name).unwrap_or_else(|| self.string(name)).into()
-            }
+            UnaryOp::Typeof => self.type_string(v).into(),
             UnaryOp::Void => Value::Undefined,
         })
     }
@@ -254,10 +251,11 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    /// As [`Self::instance_of`], and keeps in `places` what came of it, if that is the same for all objects like `v` until something changes.
-    pub fn instance_of_kept(&mut self, v: Value<'scope>, f: Value<'scope>, places: &crate::Places) -> Result<bool, Error> {
-        let Some((is, stays)) = self.plain_has_instance(f, v) else { return self.instance_of(v, f) };
-        if let (true, Some(f)) = (stays, f.as_object())
+    /// [`Self::instance_of`], if that runs no script. Keeps in `places` what came of it, if that is the same for all objects like `v` until something
+    /// changes.
+    pub fn find_instance(&self, v: Value<'scope>, f: Value<'scope>, places: &crate::Places) -> Option<bool> {
+        let (is, stays) = self.plain_has_instance(f, v)?;
+        if let Some(f) = f.as_object()
             && v.as_object().is_none_or(|o| o.is_plain() || o.is_array())
         {
             let mut cur = f;
@@ -267,11 +265,19 @@ impl<'scope> Scope<'scope, '_> {
                 cur = next;
             }
             match v.as_object() {
-                Some(o) => places.keep_instance(o, f, is),
+                Some(o) => places.keep_instance(o, f, is, stays),
                 None => places.keep_no_instance(f),
             }
         }
-        Ok(is)
+        Some(is)
+    }
+
+    /// As [`Self::instance_of`], and keeps in `places` what [`Self::find_instance`] does.
+    pub fn instance_of_kept(&mut self, v: Value<'scope>, f: Value<'scope>, places: &crate::Places) -> Result<bool, Error> {
+        match self.find_instance(v, f, places) {
+            Some(is) => Ok(is),
+            None => self.instance_of(v, f),
+        }
     }
 
     pub fn ordinary_has_instance(&mut self, f: Value<'scope>, v: Value<'scope>) -> Result<bool, Error> {

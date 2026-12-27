@@ -175,6 +175,8 @@ mod codepointset;
 mod cursor;
 mod emit;
 mod exec;
+#[cfg(feature = "utf16")]
+pub mod fast;
 mod indexing;
 mod insn;
 mod ir;

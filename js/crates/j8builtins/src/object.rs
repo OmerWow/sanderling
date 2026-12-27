@@ -69,7 +69,7 @@ impl Objects {
         if matches!(kind, IterKind::Keys)
             && let Some(names) = a.own_enumerable_array(o)
         {
-            return Ok(a.array_from_slice(&names.elements().to_vec()).into());
+            return Ok(Self::copy_of(a, names).into());
         }
         if let Some(properties) = a.own_enumerable_data(o) {
             let items = properties.into_iter().map(|(name, value)| if matches!(kind, IterKind::Values) { value } else { a.array_from_slice(&[name, value]).into() }).collect();
@@ -213,10 +213,43 @@ impl Objects {
         Ok(out.into())
     }
 
+    /// A list for the script with what is in `names`, which no script may get.
+    fn copy_of<'scope>(a: &Scope<'scope, '_>, names: JsObject<'scope>) -> JsObject<'scope> {
+        let names = names.elements();
+        let mut few = [Value::Undefined; 16];
+        if names.len() <= few.len() {
+            few.iter_mut().zip(0..names.len()).for_each(|(to, i)| *to = names.get(i).unwrap_or_default());
+            return a.array_from_slice(&few[..names.len()]);
+        }
+        a.array_from_slice(&names.to_vec())
+    }
+
+    /// `Object.keys` if the names are known from the shape.
+    fn quick_keys<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        let names = a.own_enumerable_array(args.at(0).as_object()?)?;
+        Some(Self::copy_of(a, names).into())
+    }
+
+    /// `Object.getOwnPropertySymbols` if there are none.
+    fn quick_no_symbols<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        let o = args.at(0).as_object()?;
+        ((o.has_ordinary_properties() || o.is_array()) && !o.has_symbols()).then(|| a.array_from_slice(&[]).into())
+    }
+
+    /// `Object.create` without properties.
+    fn quick_create<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        let proto = match args.at(0).kind() {
+            ValueKind::Object(o) => Some(o),
+            ValueKind::Null => None,
+            _ => return None,
+        };
+        (args.at(1) == Value::Undefined).then(|| ObjectData { proto, ..ObjectData::default() }.alloc(a.mc).into())
+    }
+
     fn own_keys_of<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>, symbols: bool) -> Result<Value<'scope>, Error> {
         let o = a.to_object(v)?;
         if !symbols && let Some(names) = a.own_names_array(o)? {
-            return Ok(a.array_from_slice(&names.elements().to_vec()).into());
+            return Ok(Self::copy_of(a, names).into());
         }
         let keys = a.own_property_keys(o)?.into_iter().filter(|k| matches!(k, PropertyKey::Symbol(_)) == symbols).map(Value::from).collect();
         Ok(a.array(keys).into())
@@ -361,31 +394,50 @@ impl Objects {
 
     fn to_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let builtin = match this.kind() {
-            ValueKind::Undefined | ValueKind::Uninit => return Ok(a.string("[object Undefined]").into()),
-            ValueKind::Null => return Ok(a.string("[object Null]").into()),
+            ValueKind::Undefined | ValueKind::Uninit => 10,
+            ValueKind::Null => 11,
             _ => {
                 let o = a.to_object(this)?;
-                let is_array = a.is_array(o.into())?;
-                let tag = match &o.borrow().kind {
-                    _ if is_array => "Array",
-                    ObjectKind::Arguments(_) => "Arguments",
-                    k if k.is_callable() => "Function",
-                    ObjectKind::Error(_) => "Error",
-                    ObjectKind::Primitive(v) if matches!(v.kind(), ValueKind::Bool(_)) => "Boolean",
-                    ObjectKind::Primitive(v) if v.is_number() => "Number",
-                    ObjectKind::Primitive(v) if matches!(v.kind(), ValueKind::String(_)) => "String",
-                    ObjectKind::RegExp(_) => "RegExp",
-                    ObjectKind::Date(_) => "Date",
-                    _ => "Object",
-                };
+                let builtin = Self::builtin_text(a, o)?;
                 let t = a.get_symbol(o.into(), a.context.symbols.to_string_tag, o.into())?;
                 if let ValueKind::String(s) = t.kind() {
                     return Ok(a.string(&alloc::format!("[object {}]", &**s)).into());
                 }
-                tag
+                builtin
             }
         };
-        Ok(a.string(&alloc::format!("[object {builtin}]")).into())
+        Ok(a.object_text(builtin).into())
+    }
+
+    /// What says of which kind `o` is, if it does not say so itself: one of [`Scope::OBJECT_TEXTS`].
+    fn builtin_text<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>) -> Result<usize, Error> {
+        if let Some(at) = o.get().kind_text() {
+            return Ok(at);
+        }
+        Ok(if a.is_array(o.into())? { 0 } else if o.is_callable() { 2 } else { 9 })
+    }
+
+    /// As [`Self::to_string`], if that runs no script.
+    fn quickly_text<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Option<Value<'scope>> {
+        let (of, builtin) = match this.kind() {
+            ValueKind::Undefined => return Some(a.object_text(10).into()),
+            ValueKind::Null => return Some(a.object_text(11).into()),
+            ValueKind::Object(o) => (o, None),
+            ValueKind::Bool(_) => (a.context.boolean_proto, Some(4)),
+            ValueKind::Number(_) => (a.context.number_proto, Some(5)),
+            ValueKind::String(_) => (a.context.string_proto, Some(6)),
+            _ => return None,
+        };
+        match a.find_slot(of, j8framework::Key::Sym(a.context.symbols.to_string_tag))? {
+            Some(Slot::Data(v)) if v.as_string().is_none() => {}
+            None => {}
+            Some(_) => return None,
+        }
+        let builtin = match builtin {
+            Some(builtin) => builtin,
+            None => Self::builtin_text(a, of).ok()?,
+        };
+        Some(a.object_text(builtin).into())
     }
 
     fn to_locale_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -399,11 +451,29 @@ impl Objects {
         Ok(a.has_own_property(o, key.key())?.into())
     }
 
+    /// `f.call(this, …)` for a native `f` that has a quick way, and is not this one: that would take more of the stack for each argument, and nobody asks
+    /// how much is left.
+    fn quickly_called<'scope>(a: &mut Scope<'scope, '_>, f: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        let quick = f.as_object()?.native().filter(|native| native.forward == j8framework::Forward::No)?.quick?;
+        let (&this, args) = args.split_first()?;
+        quick(a, this, args)
+    }
+
     fn quick_has_own_property<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
-        let o = this.as_object().filter(|o| o.is_plain())?;
-        let key = args.at(0).as_string()?;
-        let key = a.to_property_key(key.into()).ok()?;
-        a.has_own_property(o, key.key()).ok().map(Value::from)
+        a.quickly_has_own(this, args.at(0)).map(Value::from)
+    }
+
+    pub(crate) fn quickly_above<'scope>(_: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        args.at(0).as_object().filter(|o| o.is_plain()).map(|o| Value::from_proto(o.proto()))
+    }
+
+    pub(crate) fn quickly_open<'scope>(_: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        args.at(0).as_object().filter(|o| o.is_plain()).map(|o| (!o.non_extensible()).into())
+    }
+
+    fn quickly_closed<'scope, const FROZEN: bool>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        args.at(0).as_object().filter(|o| o.is_plain())?;
+        if FROZEN { Self::is_frozen(a, this, args) } else { Self::is_sealed(a, this, args) }.ok()
     }
 
     fn is_prototype_of<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -545,16 +615,19 @@ impl Objects {
                 length = (n - k).max(0.0);
             }
         }
+        const BOUND: &str = "bound ";
+        let mut short = [0; 32];
         let name = match (a.get_named(this, "name")?).kind() {
-            ValueKind::String(s) => alloc::format!("bound {}", &**s),
-            _ => alloc::string::String::from("bound "),
+            ValueKind::String(s) if s.is_ascii() && s.len() <= short.len() - BOUND.len() => {
+                let (start, rest) = short.split_at_mut(BOUND.len());
+                start.copy_from_slice(BOUND.as_bytes());
+                rest[..s.len()].copy_from_slice(s.as_bytes());
+                a.name_text(core::str::from_utf8(&short[..BOUND.len() + s.len()]).unwrap_or(BOUND))
+            }
+            ValueKind::String(s) => a.try_string(&alloc::format!("{BOUND}{}", &**s))?,
+            _ => a.name_text(BOUND),
         };
-        let prop = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: false, configurable: true };
-        let n = a.try_string(&name)?;
-        let d = f.borrow_mut(a.mc);
-        f.define(a.mc, "length", prop(length.into()));
-        f.define(a.mc, "name", prop(n.into()));
-        drop(d);
+        a.context.name_with(a.mc, f, name.into(), length);
         Ok(f.into())
     }
 
@@ -590,7 +663,7 @@ impl Objects {
         Ok(a.ordinary_has_instance(this, args.at(0))?.into())
     }
 
-    fn boolean<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    pub(crate) fn boolean<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let new_target = a.new_target;
         let b = a.to_boolean(args.at(0));
         a.wrap_primitive(new_target, b.into(), a.context.boolean_proto)
@@ -645,6 +718,16 @@ impl Installer<'_, '_> {
         for (name, f, n) in statics {
             self.method(ctor, name, f, n);
         }
+        self.quick_call(ctor, |_, _, args| args.at(0).as_object().map(Value::from));
+        self.quick(ctor, "getPrototypeOf", Objects::quickly_above);
+        self.quick(ctor, "keys", Objects::quick_keys);
+        self.quick(ctor, "getOwnPropertySymbols", Objects::quick_no_symbols);
+        self.quick(ctor, "create", Objects::quick_create);
+        self.quick(ctor, "hasOwn", |a, _, args| a.quickly_has_own(args.at(0), args.at(1)).map(Value::from));
+        self.quick(ctor, "is", |a, this, args| Objects::is(a, this, args).ok());
+        self.quick(ctor, "isExtensible", Objects::quickly_open);
+        self.quick(ctor, "isFrozen", Objects::quickly_closed::<true>);
+        self.quick(ctor, "isSealed", Objects::quickly_closed::<false>);
         let methods: [(&str, j8framework::NativeFn, u32); 10] = [
             ("hasOwnProperty", Objects::has_own_property, 1),
             ("isPrototypeOf", Objects::is_prototype_of, 1),
@@ -660,6 +743,10 @@ impl Installer<'_, '_> {
         for (name, f, n) in methods {
             self.method(proto, name, f, n);
         }
+        self.quick(proto, "toString", Objects::quickly_text);
+        self.quick(proto, "hasOwnProperty", Objects::quick_has_own_property);
+        self.asking(proto, "hasOwnProperty", j8framework::Asks::HasOwn);
+        self.asking(ctor, "hasOwn", j8framework::Asks::HasOwnOf);
         let get = self.context.named_native(self.mc, Objects::proto_getter, "get __proto__", 0);
         let set = self.context.named_native(self.mc, Objects::proto_setter, "set __proto__", 1);
         proto.define(self.mc, "__proto__", Property { slot: Slot::Accessor { get: Some(get), set: Some(set) }, enumerable: false, writable: false, configurable: true });
@@ -677,6 +764,7 @@ impl Installer<'_, '_> {
                 && let ObjectKind::Native(n) = &mut f.borrow_mut(self.mc).kind
             {
                 n.forward = forward;
+                n.quick = (forward == j8framework::Forward::Call).then_some(Objects::quickly_called);
             }
         }
         self.method(proto, "bind", Objects::bind, 1);

@@ -28,11 +28,12 @@ pub struct Code {
     pub memory64: Option<bool>,
     /// Imported functions of the module.
     pub imports: u32,
-    /// The module's machine entries (`WasmCompiled::entries`), by defined function.
-    pub entries: u64,
+    /// The module's machine entries (`WasmCompiled::entries`), by defined function. Shared: a thread that compiles this may note its entry when the
+    /// module is gone.
+    entries: Arc<[AtomicU64]>,
     /// The type of each global of the module.
     pub globals: Arc<[j8bytecode::WasmValType]>,
-    /// This function's machine entry in `entries`, if it is a defined function.
+    /// Which of `entries` is this function's, if it is a defined function.
     entry: Option<usize>,
     /// The machine code, once compiled (zero entries if it could not be).
     pub machine: OnceBox<WasmMachine>,
@@ -45,7 +46,7 @@ pub struct Code {
 }
 
 impl Code {
-    fn new(f: &j8bytecode::WasmFunction, memory64: Option<bool>, imports: u32, entries: &[AtomicU64], globals: &Arc<[j8bytecode::WasmValType]>, index: Option<usize>) -> Self {
+    fn new(f: &j8bytecode::WasmFunction, memory64: Option<bool>, imports: u32, entries: &Arc<[AtomicU64]>, globals: &Arc<[j8bytecode::WasmValType]>, index: Option<usize>) -> Self {
         let outputs = f.code.insns.iter().filter(|w| w.op() == Some(j8bytecode::Op::ReturnN)).map(|w| u32::from(w.b())).max().unwrap_or(0);
         Self {
             code: f.code.clone(),
@@ -56,9 +57,9 @@ impl Code {
             outputs,
             memory64,
             imports,
-            entries: entries.as_ptr() as usize as u64,
+            entries: Arc::clone(entries),
             globals: Arc::clone(globals),
-            entry: index.and_then(|i| entries.get(i.checked_sub(imports as usize)?)).map(|cell| core::ptr::from_ref(cell) as usize),
+            entry: index.and_then(|i| i.checked_sub(imports as usize)),
             machine: OnceBox::default(),
             memory: OnceBox::default(),
             asked: AtomicBool::new(false),
@@ -69,8 +70,12 @@ impl Code {
 
     /// The word holding this function's machine entry, which calls from machine code read.
     pub fn entry(&self) -> Option<&AtomicU64> {
-        // SAFETY: the cell is in the module's `entries`, which outlive every `Code` the module made.
-        self.entry.map(|a| unsafe { &*(a as *const AtomicU64) })
+        self.entries.get(self.entry?)
+    }
+
+    /// Where the machine entries of the module's functions are, for machine code: they stay there as long as this does.
+    pub fn entries(&self) -> u64 {
+        self.entries.as_ptr() as usize as u64
     }
 }
 
@@ -79,7 +84,7 @@ pub struct WasmCompiled {
     code: Box<[OnceBox<Arc<Code>>]>,
     inits: Box<[OnceBox<Arc<Code>>]>,
     /// The machine entry of each defined function, zero until it has one.
-    entries: Box<[AtomicU64]>,
+    entries: Arc<[AtomicU64]>,
     imports: u32,
     /// The type of each global, imported ones first.
     globals: Arc<[j8bytecode::WasmValType]>,

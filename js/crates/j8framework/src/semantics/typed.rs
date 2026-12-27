@@ -520,9 +520,15 @@ impl<'scope> Scope<'scope, '_> {
         Self::typed_array(o).is_some_and(|(_, view)| Self::buffer_is_immutable(view.buffer))
     }
 
+    #[inline]
     pub(crate) fn typed_numeric(o: JsObject<'scope>, key: Key<'_, 'scope>) -> Option<f64> {
+        if o.is_plain() { None } else { Self::numeric_if_typed(o, key) }
+    }
+
+    #[inline(never)]
+    fn numeric_if_typed(o: JsObject<'scope>, key: Key<'_, 'scope>) -> Option<f64> {
         let Key::Str(k) = key else { return None };
-        if o.is_plain() || !matches!(o.borrow().kind, ObjectKind::TypedArray(..)) {
+        if !matches!(o.borrow().kind, ObjectKind::TypedArray(..)) {
             return None;
         }
         canonical_numeric(k)

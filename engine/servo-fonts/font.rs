@@ -703,14 +703,16 @@ impl Font {
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     pub(crate) fn find_fallback_using_system_font_api(
         &self,
+        font_context: &FontContext,
         options: &FallbackFontSelectionOptions,
     ) -> Option<FontTemplateRef> {
-        crate::platform::font_list::cached_font_with_character(options)
+        font_context.system_font_service_proxy().font_with_character(options)
     }
 
     #[cfg(not(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")))))]
     pub(crate) fn find_fallback_using_system_font_api(
         &self,
+        _: &FontContext,
         _: &FallbackFontSelectionOptions,
     ) -> Option<FontTemplateRef> {
         None
@@ -893,7 +895,7 @@ impl FontGroup {
         let first_font = self.first(font_context);
         if let Some(fallback_template) = first_font
             .as_ref()
-            .and_then(|font| font.find_fallback_using_system_font_api(&options)) &&
+            .and_then(|font| font.find_fallback_using_system_font_api(font_context, &options)) &&
             let Some(fallback_font) = font_context.font(fallback_template, &self.descriptor) &&
             // An emoji without colors is better than a box.
             fallback_font.has_glyph_for(options.character)

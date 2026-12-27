@@ -29,6 +29,9 @@ pub enum ImageKind {
     /// As the last two, but outside of all contexts.
     OuterFunction,
     OuterContext,
+    /// A context whose variables are in another object, and one outside of all.
+    WideContext,
+    WideOuterContext,
     /// Nothing: it is a constructor whose parent makes the object.
     Above,
 }
@@ -63,20 +66,21 @@ impl Form {
             ImageKind::Store => Some(Layout::ROOM_HEADER + Layout::OBJECT_STORE),
             ImageKind::Elements => Some(Layout::ROOM_HEADER + Layout::ARRAY_ROOT),
             ImageKind::Function | ImageKind::OuterFunction => Some(Layout::ROOM_HEADER + Layout::OBJECT_CALL),
+            ImageKind::WideContext | ImageKind::WideOuterContext => Some(Layout::ROOM_HEADER + Layout::ENV_BOXED_PTR),
             ImageKind::None | ImageKind::Above | ImageKind::Single | ImageKind::Context | ImageKind::OuterContext => None,
         }
     }
 
     /// Whether there was no context that the object could be made in.
     pub const fn is_outer(self) -> bool {
-        matches!(self.kind, ImageKind::OuterFunction | ImageKind::OuterContext)
+        matches!(self.kind, ImageKind::OuterFunction | ImageKind::OuterContext | ImageKind::WideOuterContext)
     }
 
     /// Where the address of the context goes that the object is made in, in bytes.
     pub const fn context(self) -> Option<usize> {
         match self.kind {
             ImageKind::Function => Some(self.first as usize * 8 + Layout::ROOM_HEADER + Layout::FAST_CLOSURE + Layout::CLOSURE_ENV),
-            ImageKind::Context => Some(Layout::ROOM_HEADER + Layout::ENV_PARENT),
+            ImageKind::Context | ImageKind::WideContext => Some(Layout::ROOM_HEADER + Layout::ENV_PARENT),
             _ => None,
         }
     }
@@ -276,20 +280,33 @@ impl Image {
             }
             _ => return None,
         };
+        Self::link(form, from, to)
+    }
+
+    /// Puts the distance where the first object of a form refers to the second one, which is at `from`.
+    fn link(form: Form, from: usize, to: &mut [MaybeUninit<u64>]) -> Option<Form> {
         let link = to.get_mut(form.link()? / 8)?;
         // SAFETY: a reference of the first object, which is all there.
         let word = unsafe { link.assume_init() };
         // What a reference has in its upper bits stays.
-        *link = MaybeUninit::new(word.wrapping_sub(from as u64).wrapping_add((usize::from(first) * 8 + Layout::ROOM_HEADER) as u64));
+        *link = MaybeUninit::new(word.wrapping_sub(from as u64).wrapping_add((usize::from(form.first) * 8 + Layout::ROOM_HEADER) as u64));
         Some(form)
     }
 
     fn of_context<'scope>(env: JsEnv<'scope>, outer: bool, to: &mut Vec<MaybeUninit<u64>>) -> Option<Form> {
-        let plain = env.get().is_inline() && env.get().extension.is_none() && env.get().values().iter().all(|v| v.as_object().is_none());
+        let kept = env.get().kept()?;
+        let plain = env.get().extension.is_none() && env.get().values().iter().all(|v| v.as_object().is_none());
         if !plain {
             return None;
         }
-        Some(Form { kind: if outer { ImageKind::OuterContext } else { ImageKind::Context }, first: Self::add(env, to)?, second: 0, through: false })
+        let first = Self::add(env, to)?;
+        match kept {
+            None => Some(Form { kind: if outer { ImageKind::OuterContext } else { ImageKind::Context }, first, second: 0, through: false }),
+            Some(cells) => {
+                let kind = if outer { ImageKind::WideOuterContext } else { ImageKind::WideContext };
+                Self::link(Form { kind, first, second: Self::add(cells, to)?, through: false }, cells.as_ptr().addr(), to)
+            }
+        }
     }
 }
 

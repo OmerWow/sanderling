@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use j8bytecode::{Amid, Arg, Constant, FeedbackKind, Fmt, Insn, Intrinsic, LiteralValue, NativeContextIndex, Op, Runtime};
 use j8framework::{Accessor, BinaryOp, CompareOp, ContextKind, ContextShape, Env, Error, ErrorKind, FuncId, JsObject, Numbers, ObjectData, Property, Scope, ShapeId, Slot, UnaryOp, Value, ValueKind};
 
-use crate::{Args, Budget, ExecutionData, Executor, Flow, Found, Halt, Loaded, State, ic, lookups, machine};
+use crate::{Args, Budget, ExecutionData, Executor, Flow, Found, Frame, Halt, Loaded, State, ic, lookups, machine};
 
 /// The kinds `istype` tests, by its immediate.
 const TYPE_NAMES: [&str; 8] = ["number", "string", "symbol", "boolean", "bigint", "undefined", "function", "object"];
@@ -60,7 +60,13 @@ impl Executor<'_> {
             // ---- moves and constants ----
             Op::Mov => st.regs[d] = st.regs[x],
             Op::LoadInt => st.regs[d] = Value::Number(f64::from(w.imm32().cast_signed())),
-            Op::LoadConst => st.regs[d] = Self::pool_value(a, loaded, w.imm32() as usize),
+            Op::LoadConst => {
+                let k = w.imm32() as usize;
+                st.regs[d] = match prepared.strings.get(k).and_then(j8framework::KeptString::get) {
+                    Some(text) => text.into(),
+                    None => Self::pool_value(a, loaded, k),
+                };
+            }
             Op::LoadUndefined => st.regs[d] = Value::Undefined,
             Op::LoadNull => st.regs[d] = Value::Null,
             Op::LoadTrue => st.regs[d] = Value::Bool(true),
@@ -176,6 +182,10 @@ impl Executor<'_> {
                 }
             }
             Op::Return => {
+                if !f.construct {
+                    let v = st.regs[x];
+                    return Ok(st.returned(v));
+                }
                 // The check belongs to [[Construct]], after the body: no handler of this frame catches it.
                 let v = match Self::constructed(a, st, loaded, st.regs[x]) {
                     Ok(v) => v,
@@ -238,8 +248,7 @@ impl Executor<'_> {
             // ---- properties ----
             Op::GetNamed => {
                 let obj = st.regs[x];
-                let name = Self::name_at(loaded, k);
-                st.regs[d] = self.get_named(a, prepared, f.insn, obj, name)?;
+                st.regs[d] = self.get_named(a, loaded, prepared, f.insn, obj, k)?;
             }
             Op::SetNamed | Op::SetNamedSloppy => {
                 let (obj, v) = (st.regs[x], st.regs[d]);
@@ -261,6 +270,9 @@ impl Executor<'_> {
                             a.call(s.into(), obj, &[v])?;
                         } else if !ic.is_new() && let Some(s) = self.lookups.setter(a.mc, ob, prepared.property_name(self, f.insn, name)) {
                             a.call(s.into(), obj, &[v])?;
+                        } else if Scope::proxy_of(ob).is_some() {
+                            ic.meets_proxy(true);
+                            a.put_named(obj, name, v, op == Op::SetNamed)?;
                         } else if !self.lookups.set_for(a.mc, ic, ob, prepared.property_name(self, f.insn, name), v) {
                             let number = prepared.property_name(self, f.insn, name);
                             let before = ic::Before::from(ob);
@@ -326,7 +338,10 @@ impl Executor<'_> {
                     None => match self.lookups.get_keyed(a, o, key) {
                         Some(lookups::Found::Value(v)) => v,
                         Some(lookups::Found::Getter(g)) => a.call(g.into(), o, &[])?,
-                        None => a.get_keyed(o, key)?,
+                        None => {
+                            prepared.found_other(f.insn, o);
+                            a.get_keyed(o, key)?
+                        }
                     },
                 };
             }
@@ -338,7 +353,14 @@ impl Executor<'_> {
                 }
             }
             Op::SetKeyed | Op::SetKeyedSloppy if self.lookups.set_keyed(a, st.regs[x], st.regs[y], st.regs[d]) => {}
-            Op::SetKeyed | Op::SetKeyedSloppy => a.put_keyed(st.regs[x], st.regs[y], st.regs[d], op == Op::SetKeyed)?,
+            Op::SetKeyed | Op::SetKeyedSloppy => {
+                prepared.found_other(f.insn, st.regs[x]);
+                let before = self.lookups.before_keyed(a, st.regs[x], st.regs[y]);
+                a.put_keyed(st.regs[x], st.regs[y], st.regs[d], op == Op::SetKeyed)?;
+                if let Some(before) = before {
+                    self.lookups.keep_keyed(a, st.regs[x], st.regs[y], before);
+                }
+            }
             Op::SetInArrayLiteral if st.regs[x].as_object().zip(st.regs[y].as_number()).is_some_and(|(o, i)| o.put_new_element(a.mc, i, st.regs[d])) => {}
             Op::DefineKeyed | Op::DefineInLiteral | Op::SetInArrayLiteral | Op::DefineInLiteralNamed | Op::DefineKeyedNamed => {
                 let (v, key) = (st.regs[d], st.regs[y]);
@@ -432,7 +454,7 @@ impl Executor<'_> {
                 let (shape, n) = loaded.scope_shape(k).map_or((None, 0), |(s, n)| (Some(s), n as usize));
                 let extension = loaded.extension.then(|| ObjectData::default().alloc(a.mc));
                 let parent = st.regs[x].as_context();
-                let made = Value::context(Env::context(n, Value::Undefined, parent, shape, extension).alloc(a.mc));
+                let made = Value::context(Env::context(a.mc, n, Value::Undefined, parent, shape, extension).alloc(a.mc));
                 prepared.image(f.insn).note(a, made, parent);
                 st.regs[d] = made;
             }
@@ -444,14 +466,14 @@ impl Executor<'_> {
             }
             Op::NewCatchContext => {
                 let (shape, n) = loaded.scope_shape(k).map_or((None, 1), |(s, n)| (Some(s), (n as usize).max(1)));
-                let e = Env::context(n, Value::Undefined, st.regs[d].as_context(), shape, None).alloc(a.mc);
+                let e = Env::context(a.mc, n, Value::Undefined, st.regs[d].as_context(), shape, None).alloc(a.mc);
                 Env::set(e, a.mc, 0, st.regs[x]);
                 st.regs[d] = Value::context(e);
             }
             Op::NewWithContext => {
                 let obj = st.regs[x].as_object();
                 let shape = Some(self.with_shape());
-                st.regs[d] = Value::context(Env::context(0, Value::Undefined, st.regs[d].as_context(), shape, obj).alloc(a.mc));
+                st.regs[d] = Value::context(Env::context(a.mc, 0, Value::Undefined, st.regs[d].as_context(), shape, obj).alloc(a.mc));
             }
             Op::ContextOf => st.regs[d] = st.regs[x].as_object().and_then(|o| o.closure()).and_then(|c| c.env).map_or(Value::Undefined, Value::context),
             Op::LoadNewTarget => st.regs[d] = f.new_target(&st.side, &st.regs),
@@ -529,16 +551,29 @@ impl Executor<'_> {
             Op::Call => {
                 let (argc, win) = (usize::from(w.a()), y);
                 let (callee, this) = (st.regs[win], st.regs[win + 1]);
-                Self::record_call(prepared, f.insn, callee);
+                Self::record_call(prepared, f.insn, callee, this);
+                if let Some(v) = Self::quickly(a, st, callee, this, win + 2, argc) {
+                    st.regs[d] = v;
+                    return Self::served(budget, Ok(Flow::Next));
+                }
+                if self.call_in_place(a, st, callee, this, argc, win, d) {
+                    return Ok(Flow::Turn);
+                }
                 return Self::served(budget, self.call_from(a, st, callee, this, Args::Regs { first: win + 2, count: argc }, win, d));
             }
             Op::CallNamed => {
                 let (argc, win) = (usize::from(w.a()), y);
                 let receiver = st.regs[win + 1];
-                let name = Self::name_at(loaded, usize::from(w.d()));
-                let callee = self.get_named(a, prepared, f.insn, receiver, name)?;
+                let callee = self.get_named(a, loaded, prepared, f.insn, receiver, usize::from(w.d()))?;
                 st.regs[win] = callee;
-                Self::record_call(prepared, f.insn, callee);
+                Self::record_call(prepared, f.insn, callee, receiver);
+                if let Some(v) = Self::quickly(a, st, callee, receiver, win + 2, argc) {
+                    st.regs[win] = v;
+                    return Self::served(budget, Ok(Flow::Next));
+                }
+                if self.call_in_place(a, st, callee, receiver, argc, win, win) {
+                    return Ok(Flow::Turn);
+                }
                 return Self::served(budget, self.call_from(a, st, callee, receiver, Args::Regs { first: win + 2, count: argc }, win, win));
             }
             Op::CallGlobal => {
@@ -547,7 +582,7 @@ impl Executor<'_> {
                 let callee = self.global_load(a, prepared.global_ic(f.insn), name, false)?;
                 st.regs[win] = callee;
                 st.regs[win + 1] = Value::Undefined;
-                Self::record_call(prepared, f.insn, callee);
+                Self::record_call(prepared, f.insn, callee, Value::Undefined);
                 return Self::served(budget, self.call_from(a, st, callee, Value::Undefined, Args::Regs { first: win + 2, count: argc }, win, win));
             }
             Op::CallSpread => {
@@ -591,7 +626,7 @@ impl Executor<'_> {
                 let callee = self.maker(class);
                 st.regs[win] = callee;
                 if op == Op::Construct {
-                    Self::record_call(prepared, f.insn, callee);
+                    Self::record_call(prepared, f.insn, callee, new_target);
                 }
                 let spread;
                 let placed = if op == Op::ConstructSpread { Self::spread_in_place(a, &mut st.regs, win + 2, argc, usize::MAX) } else { None };
@@ -830,9 +865,9 @@ impl Executor<'_> {
 
     /// Call feedback (Discussion #153, 6d).
     #[inline]
-    fn record_call(prepared: &ExecutionData, pc: usize, callee: Value<'_>) {
+    fn record_call(prepared: &ExecutionData, pc: usize, callee: Value<'_>, this: Value<'_>) {
         if let Some(ic) = prepared.call_ic(pc) {
-            ic.record(callee);
+            ic.record(callee, this);
         }
     }
 
@@ -843,6 +878,18 @@ impl Executor<'_> {
         let n = c.get().saturating_add(1);
         c.set(n);
         n
+    }
+
+    /// What [`Op::JumpLoop`] does while there is nothing to look at. False, and nothing done, if there is.
+    #[expect(clippy::inline_always, reason = "see `Self::step_short`")]
+    #[inline(always)]
+    fn loop_short(&self, prepared: &ExecutionData, f: &mut Frame, w: Insn) -> bool {
+        let goes = !prepared.heat.is_made() && self.stays_cold(prepared);
+        if goes {
+            Self::count_loop(prepared, f.insn);
+            f.pc = f.insn.wrapping_add_signed(w.off().into());
+        }
+        goes
     }
 
     fn back_edge<'scope>(&self, a: &mut Scope<'scope, '_>, st: &State<'scope>, budget: &mut Budget<'_>) -> Flow<'scope> {
@@ -863,9 +910,191 @@ impl Executor<'_> {
         }
     }
 
+    /// Whether there is a short way for the operation: [`Self::step_short`].
+    pub(crate) const fn is_short(op: Op) -> bool {
+        matches!(
+            op,
+            Op::Mov
+                | Op::LoadInt
+                | Op::LoadConst
+                | Op::LoadUndefined
+                | Op::Sub
+                | Op::AddImm
+                | Op::Seq
+                | Op::Sne
+                | Op::LooseEq
+                | Op::JumpIfEq
+                | Op::JumpIfNe
+                | Op::JumpIfLt
+                | Op::JumpIfNotLt
+                | Op::Slt
+                | Op::Sle
+                | Op::Sgt
+                | Op::Sge
+                | Op::Jump
+                | Op::JumpIfLe
+                | Op::JumpIfGt
+                | Op::JumpIfGe
+                | Op::JumpIfNotLe
+                | Op::JumpIfNotGt
+                | Op::JumpIfNotGe
+                | Op::JumpIfEqImm
+                | Op::JumpIfNeImm
+                | Op::JumpIfLtImm
+                | Op::JumpIfLeImm
+                | Op::JumpIfGtImm
+                | Op::JumpIfGeImm
+                | Op::JumpIfNotLtImm
+                | Op::JumpIfNotLeImm
+                | Op::JumpIfNotGtImm
+                | Op::JumpIfNotGeImm
+                | Op::JumpIfTrue
+                | Op::JumpIfFalse
+                | Op::LogicalNot
+                | Op::ContextOf
+                | Op::ContextUp
+                | Op::GetNamed
+                | Op::SetNamed
+                | Op::SetNamedSloppy
+                | Op::GetKeyed
+                | Op::LoadContext
+                | Op::StoreContext
+                | Op::LoadNull
+                | Op::LoadTrue
+                | Op::LoadFalse
+                | Op::LoadHole
+                | Op::Add
+                | Op::Mul
+                | Op::And
+                | Op::Or
+                | Op::Xor
+                | Op::AndImm
+                | Op::OrImm
+                | Op::Call
+                | Op::CallNamed
+                | Op::Return
+                | Op::JumpLoop
+                | Op::TypeOf
+        )
+    }
+
+    /// Does what the operation does in its most common case, which calls no function: a handler with nothing else has no registers to save. False, and
+    /// nothing done, in all others. As with [`Self::step_op`] the operation is a constant in each copy.
+    #[expect(clippy::inline_always, reason = "one copy per instruction is the point: OP is a constant in each")]
+    #[inline(always)]
+    fn step_short<'scope, const OP: u16>(a: &Scope<'scope, '_>, f: &mut Frame, regs: &Window<'scope>, prepared: &ExecutionData, w: Insn) -> bool {
+        let insn = f.insn;
+        let (x, y) = (w.a(), w.b());
+        let branch = |f: &mut Frame, take: bool| {
+            if take {
+                // Before the first instruction is where there is none, as after the last.
+                f.pc = insn.wrapping_add_signed(w.off().into());
+            }
+        };
+        let numbers = |regs: &Window<'scope>| Some((regs.get(x).as_number()?, regs.get(y).as_number()?));
+        let with_imm = |regs: &Window<'scope>| Some((regs.get(x).as_number()?, f64::from(w.b().cast_signed())));
+        // What the operations on bits take a number for: the last bits of it, if it is whole and not too large.
+        let whole = |v: Value<'scope>| v.as_number().and_then(|x| Some(x as i64).filter(|&i| i as f64 == x && i != i64::MAX).map(|i| i as i32));
+        let bits = |regs: &Window<'scope>| Some((whole(regs.get(x))?, whole(regs.get(y))?));
+        let bits_imm = |regs: &Window<'scope>| Some((whole(regs.get(x))?, i32::from(w.imm16())));
+        let value = match const { Self::op_of(OP) } {
+            Op::Mov => Some(regs.get(x)),
+            Op::LoadInt => Some(Value::Number(f64::from(w.imm32().cast_signed()))),
+            Op::LoadUndefined => Some(Value::Undefined),
+            Op::LoadConst => prepared.strings.get(w.imm32() as usize).and_then(j8framework::KeptString::get).map(Value::from),
+            Op::LoadNull => Some(Value::Null),
+            Op::LoadTrue => Some(Value::Bool(true)),
+            Op::LoadFalse => Some(Value::Bool(false)),
+            Op::LoadHole => Some(Value::Uninit),
+            Op::Add => numbers(regs).map(|(x, y)| Value::Number(x + y)),
+            Op::Sub => numbers(regs).map(|(x, y)| Value::Number(x - y)),
+            Op::Mul => numbers(regs).map(|(x, y)| Value::Number(x * y)),
+            Op::And => bits(regs).map(|(x, y)| Value::Number((x & y).into())),
+            Op::Or => bits(regs).map(|(x, y)| Value::Number((x | y).into())),
+            Op::Xor => bits(regs).map(|(x, y)| Value::Number((x ^ y).into())),
+            Op::AndImm => bits_imm(regs).map(|(x, y)| Value::Number((x & y).into())),
+            Op::OrImm => bits_imm(regs).map(|(x, y)| Value::Number((x | y).into())),
+            Op::AddImm => regs.get(x).as_number().map(|x| Value::Number(x + f64::from(w.imm16()))),
+            Op::Seq => regs.get(x).plainly_equals(regs.get(y)).map(Value::Bool),
+            Op::Sne => regs.get(x).plainly_equals(regs.get(y)).map(|is| Value::Bool(!is)),
+            Op::LooseEq => {
+                let (l, r) = (regs.get(x), regs.get(y));
+                Self::nullish_equals(l, r).or_else(|| if l.same_type(r) { l.plainly_equals(r) } else { None }).map(Value::Bool)
+            }
+            Op::Slt => numbers(regs).map(|(x, y)| Value::Bool(x < y)),
+            Op::Sle => numbers(regs).map(|(x, y)| Value::Bool(x <= y)),
+            Op::Sgt => numbers(regs).map(|(x, y)| Value::Bool(x > y)),
+            Op::Sge => numbers(regs).map(|(x, y)| Value::Bool(x >= y)),
+            Op::TypeOf => a.known_type(regs.get(x)),
+            Op::LogicalNot => regs.get(x).plainly_true().map(|is| Value::Bool(!is)),
+            Op::ContextOf => Some(regs.get(x).as_object().and_then(|o| o.closure()).and_then(|c| c.env).map_or(Value::Undefined, Value::context)),
+            Op::ContextUp => (0..w.b()).try_fold(regs.get(x).as_context(), |e, _| Some(e?.parent)).flatten().map(Value::context),
+            // SAFETY: it is the running instruction.
+            Op::GetNamed => regs.get(x).as_object().and_then(|o| unsafe { prepared.property_ic_here(insn) }.get_near(o)),
+            Op::GetKeyed => regs.get(x).as_object().zip(regs.get(y).as_number()).and_then(|(o, i)| o.get().element_near(i)),
+            Op::LoadContext => regs.get(x).as_context().map(|e| e.load(Self::env_index(w.b()))),
+            // These have no result.
+            Op::SetNamed | Op::SetNamedSloppy => {
+                // SAFETY: it is the running instruction.
+                return regs.get(x).as_object().is_some_and(|o| unsafe { prepared.property_ic_here(insn) }.set_near(a.mc, o, regs.get(w.d())));
+            }
+            Op::StoreContext => {
+                let Some(e) = regs.get(x).as_context() else { return false };
+                Env::set(e, a.mc, Self::env_index(w.b()), regs.get(w.d()));
+                return true;
+            }
+            op => {
+                let take = match op {
+                    Op::JumpIfEq => regs.get(x).plainly_equals(regs.get(y)),
+                    Op::JumpIfNe => regs.get(x).plainly_equals(regs.get(y)).map(|is| !is),
+                    Op::Jump => Some(true),
+                    Op::JumpIfTrue => regs.get(x).plainly_true(),
+                    Op::JumpIfFalse => regs.get(x).plainly_true().map(|is| !is),
+                    Op::JumpIfLt => numbers(regs).map(|(x, y)| x < y),
+                    Op::JumpIfLe => numbers(regs).map(|(x, y)| x <= y),
+                    Op::JumpIfGt => numbers(regs).map(|(x, y)| x > y),
+                    Op::JumpIfGe => numbers(regs).map(|(x, y)| x >= y),
+                    // Neither is so for what is not a number.
+                    Op::JumpIfNotLt => numbers(regs).map(|(x, y)| !(x < y)),
+                    Op::JumpIfNotLe => numbers(regs).map(|(x, y)| !(x <= y)),
+                    Op::JumpIfNotGt => numbers(regs).map(|(x, y)| !(x > y)),
+                    Op::JumpIfNotGe => numbers(regs).map(|(x, y)| !(x >= y)),
+                    Op::JumpIfEqImm => with_imm(regs).map(|(x, y)| x == y),
+                    Op::JumpIfNeImm => with_imm(regs).map(|(x, y)| x != y),
+                    Op::JumpIfLtImm => with_imm(regs).map(|(x, y)| x < y),
+                    Op::JumpIfLeImm => with_imm(regs).map(|(x, y)| x <= y),
+                    Op::JumpIfGtImm => with_imm(regs).map(|(x, y)| x > y),
+                    Op::JumpIfGeImm => with_imm(regs).map(|(x, y)| x >= y),
+                    Op::JumpIfNotLtImm => with_imm(regs).map(|(x, y)| !(x < y)),
+                    Op::JumpIfNotLeImm => with_imm(regs).map(|(x, y)| !(x <= y)),
+                    Op::JumpIfNotGtImm => with_imm(regs).map(|(x, y)| !(x > y)),
+                    Op::JumpIfNotGeImm => with_imm(regs).map(|(x, y)| !(x >= y)),
+                    _ => None,
+                };
+                let Some(take) = take else { return false };
+                branch(f, take);
+                return true;
+            }
+        };
+        let Some(v) = value else { return false };
+        regs.set(w.d(), v);
+        true
+    }
+
+    /// `==`, if one of them is null or undefined.
+    #[expect(clippy::inline_always, reason = "as `step_short`")]
+    #[inline(always)]
+    fn nullish_equals(l: Value<'_>, r: Value<'_>) -> Option<bool> {
+        (l.is_nullish() || r.is_nullish()).then(|| l.is_nullish() == r.is_nullish())
+    }
+
+    #[inline]
     fn compare<'scope>(a: &mut Scope<'scope, '_>, op: CompareOp, l: Value<'scope>, r: Value<'scope>) -> Result<bool, Error> {
         match (l.as_number(), r.as_number()) {
             (Some(x), Some(y)) => Ok(op.numbers(x, y)),
+            _ if op == CompareOp::StrictEq => Ok(l.strictly_equals(r)),
+            _ if op == CompareOp::Eq && let Some(equal) = Self::nullish_equals(l, r) => Ok(equal),
+            _ if op == CompareOp::Eq && l.same_type(r) => Ok(l.strictly_equals(r)),
             _ => a.compare(op, l, r),
         }
     }
@@ -897,12 +1126,22 @@ impl Executor<'_> {
         }
     }
 
-    #[inline]
-    fn get_named<'scope>(&self, a: &mut Scope<'scope, '_>, prepared: &ExecutionData, pc: usize, obj: Value<'scope>, name: &str) -> Result<Value<'scope>, Error> {
-        match obj.as_object().and_then(|o| prepared.property_ic(pc).get(o)) {
-            Some(v) => Ok(v),
-            None => self.get_named_slowly(a, prepared, pc, obj, name),
+    /// The property with the name in constant `k`, for the instruction at `pc`.
+    #[expect(clippy::inline_always, reason = "it is most of what the instructions do that have it")]
+    #[inline(always)]
+    fn get_named<'scope>(&self, a: &mut Scope<'scope, '_>, loaded: &Loaded, prepared: &ExecutionData, pc: usize, obj: Value<'scope>, k: usize) -> Result<Value<'scope>, Error> {
+        if let Some(o) = obj.as_object()
+            && let ic = prepared.property_ic(pc)
+            && let Some(v) = ic.get(o).or_else(|| if ic.knows(o) { self.lookups.near(o, prepared.known_name(pc))?.value() } else { None })
+        {
+            return Ok(v);
         }
+        if let ValueKind::String(_) = obj.kind()
+            && let Some(v) = prepared.property_ic(pc).string_value(a.context.string_proto)
+        {
+            return Ok(v);
+        }
+        self.get_named_slowly(a, prepared, pc, obj, Self::name_at(loaded, k))
     }
 
     #[inline(never)]
@@ -910,6 +1149,11 @@ impl Executor<'_> {
         let ic = prepared.property_ic(pc);
         Ok(match obj.kind() {
             ValueKind::Object(ob) => {
+                // Of arrays there is nothing to keep, and compiled code knows this by itself.
+                if let Some(n) = ob.array_length().filter(|_| name == "length") {
+                    ic.forget();
+                    return Ok(f64::from(n).into());
+                }
                 if let Some(v) = ic.export(ob, name) {
                     return Ok(v);
                 }
@@ -919,7 +1163,14 @@ impl Executor<'_> {
                 match ic.accessor(ob) {
                     Some(Accessor { get: Some(g), .. }) => self.get_by(a, Some(ic), g, ob)?,
                     Some(_) => Value::Undefined,
-                    None if ic.absent(ob) => Value::Undefined,
+                    None if ic.absent(ob) => {
+                        self.lookups.keep_found(ic, ob, prepared.property_name(self, pc, name));
+                        Value::Undefined
+                    }
+                    None if Scope::proxy_of(ob).is_some() => {
+                        ic.meets_proxy(false);
+                        a.get_named(obj, name)?
+                    }
                     None => match self.lookups.get(a, ic, ob, prepared.property_name(self, pc, name)) {
                         Some(lookups::Found::Value(v)) => v,
                         Some(lookups::Found::Getter(g)) => self.get_by(a, None, g, ob)?,
@@ -937,7 +1188,7 @@ impl Executor<'_> {
                 ic.note_length();
                 f64::from(u32::try_from(s.utf16_len()).unwrap_or(u32::MAX)).into()
             }
-            ValueKind::String(_) => match ic.string_value(a.context.string_proto) {
+            ValueKind::String(_) => match ic.string_value(a.context.string_proto).or_else(|| if ic.is_new() { None } else { self.lookups.of_primitive(a, obj, prepared.property_name(self, pc, name), name) }) {
                 Some(v) => v,
                 None => {
                     let v = a.get_named(obj, name)?;
@@ -1155,38 +1406,104 @@ macro_rules! threaded {
     };
 }
 
+/// What runs the instructions, beside the frame: what only the longer handlers need.
+pub(crate) struct Core<'c, 'p, 'scope, 'x, 'b> {
+    pub exe: &'c Executor<'p>,
+    pub a: &'c mut Scope<'scope, 'x>,
+    pub budget: &'c mut Budget<'b>,
+    /// The collector's, that the loop loaded the code at.
+    pub generation: u64,
+}
+
+/// The registers of the running frame. Whoever makes one says that they stay where they are, and all are there that the instructions of its function name,
+/// as machine code has it too.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub(crate) struct Window<'scope>(core::ptr::NonNull<Value<'scope>>);
+
+impl<'scope> Window<'scope> {
+    #[expect(clippy::inline_always, reason = "it is one instruction")]
+    #[inline(always)]
+    pub(crate) fn get(&self, r: u16) -> Value<'scope> {
+        // SAFETY: who made this.
+        unsafe { self.0.add(r.into()).read() }
+    }
+
+    #[expect(clippy::inline_always, reason = "it is one instruction")]
+    #[inline(always)]
+    pub(crate) fn set(&self, r: u16, v: Value<'scope>) {
+        // SAFETY: who made this.
+        unsafe { self.0.add(r.into()).write(v) }
+    }
+}
+
+/// The running frame and its registers.
+pub(crate) type Place<'scope> = (core::ptr::NonNull<Frame>, Window<'scope>);
+
+impl<'scope> State<'scope> {
+    /// Good until a frame is opened or left, or there are more registers.
+    #[inline]
+    pub(crate) fn place(&mut self) -> Place<'scope> {
+        let f = self.frames.last_mut().expect("a running frame");
+        let window = &mut self.regs[f.base..];
+        debug_assert!(window.len() >= f.registers, "all registers of the frame");
+        let first = core::ptr::NonNull::from(window).cast();
+        (core::ptr::NonNull::from(f), Window(first))
+    }
+}
+
 /// One instruction's handler, chosen when the function is prepared (direct threading): `step_op` for its operation and
-/// tier, or [`unsupported`]. The number is the collector's generation the loop loaded the code at, the slice is the code.
+/// tier, or [`unsupported`]. It gets the running frame and its registers, see [`State::place`], and the code.
 #[cfg(tail_calls)]
-pub(crate) type Handler =
-    for<'p, 'scope, 'x, 'b> extern "rust-preserve-none" fn(&Executor<'p>, &mut Scope<'scope, 'x>, &mut State<'scope>, &Loaded, &ExecutionData, Insn, &mut Budget<'b>, u64, &[Insn]) -> Result<Flow<'scope>, Error>;
+pub(crate) type Handler = for<'c, 'p, 'scope, 'x, 'b> extern "rust-preserve-none" fn(
+    &mut Core<'c, 'p, 'scope, 'x, 'b>,
+    &mut State<'scope>,
+    &ExecutionData,
+    Insn,
+    core::ptr::NonNull<Frame>,
+    Window<'scope>,
+    &[Insn],
+) -> Result<Flow<'scope>, Error>;
 #[cfg(not(tail_calls))]
 pub(crate) type Handler =
-    for<'p, 'scope, 'x, 'b> fn(&Executor<'p>, &mut Scope<'scope, 'x>, &mut State<'scope>, &Loaded, &ExecutionData, Insn, &mut Budget<'b>, u64, &[Insn]) -> Result<Flow<'scope>, Error>;
+    for<'c, 'p, 'scope, 'x, 'b> fn(&mut Core<'c, 'p, 'scope, 'x, 'b>, &mut State<'scope>, &ExecutionData, Insn, core::ptr::NonNull<Frame>, Window<'scope>, &[Insn]) -> Result<Flow<'scope>, Error>;
+
+/// Jumps to the handler of the next instruction of the running frame `f`, unless there is none.
+#[cfg(tail_calls)]
+macro_rules! next_in {
+    ($core:ident, $st:ident, $prepared:ident, $f:ident, $window:ident, $insns:ident) => {
+        // SAFETY: it is the running frame, which nobody else looks at now.
+        let frame = unsafe { &mut *$f.as_ptr() };
+        let at = frame.pc;
+        // With a debugger there are none: see `Executor::run`.
+        if let Some(&w) = $insns.get(at) {
+            debug_assert!(at < $prepared.handlers.len(), "one handler per instruction");
+            debug_assert!($st.place() == ($f, $window), "the running frame");
+            // SAFETY: `ExecutionData::new` makes one handler for each instruction of the code, and neither list ever changes its length.
+            let h = unsafe { $prepared.handlers.get_unchecked(at) }.get().handler();
+            frame.insn = at;
+            frame.pc = at + 1;
+            $core.budget.tick -= 1;
+            tail!(h($core, $st, $prepared, w, $f, $window, $insns));
+        }
+    };
+}
 
 /// Jumps to the handler of the instruction that comes after one with this outcome, unless that is for [`Executor::run`] to find.
-/// `turns`: whether it may be in another frame.
+/// `turns`: whether it may be in another frame. `quiet`: whether nothing can have been collected, and [`Executor::runs_on`] if it is in another frame.
 #[cfg(tail_calls)]
 macro_rules! go_on {
-    ($turns:block, $flow:ident, $exe:ident, $a:ident, $st:ident, $loaded:ident, $prepared:ident, $budget:ident, $generation:ident, $insns:ident) => {
-        if $a.mc.generation() == $generation && (matches!($flow, Flow::Next) || (const $turns && matches!($flow, Flow::Turn) && $exe.goes_on($a, $st, $budget))) {
-            let (loaded, prepared, insns) = if const $turns && matches!($flow, Flow::Turn) {
+    ($turns:block, $quiet:block, $flow:ident, $core:ident, $st:ident, $prepared:ident, $insns:ident) => {
+        if (const $quiet || $core.a.mc.generation() == $core.generation) && (matches!($flow, Flow::Next) || (const $turns && matches!($flow, Flow::Turn) && (const $quiet || $core.exe.goes_on($core.a, $st, $core.budget)))) {
+            let (f, window) = $st.place();
+            let (prepared, insns) = if const $turns && matches!($flow, Flow::Turn) {
                 // SAFETY: as in `Executor::run`: a frame's code lives until a collection, after which the generation is another.
-                let loaded: &Loaded = unsafe { $st.f().loaded.get() };
-                (loaded, loaded.prepared(), &loaded.bytecode().insns[..])
+                let loaded: &Loaded = unsafe { f.as_ref().loaded.get() };
+                (loaded.prepared(), &loaded.bytecode().insns[..])
             } else {
-                ($loaded, $prepared, $insns)
+                ($prepared, $insns)
             };
-            let f = $st.f_mut();
-            let at = f.pc;
-            if let (Some(&w), Some(h)) = (insns.get(at), prepared.handlers.get(at).map(|h| h.get().handler()))
-                && !($exe.debug.is_some() && prepared.is_armed(at))
-            {
-                f.insn = at;
-                f.pc = at + 1;
-                $budget.tick -= 1;
-                tail!(h($exe, $a, $st, loaded, prepared, w, $budget, $generation, insns));
-            }
+            next_in!($core, $st, prepared, f, window, insns);
         }
     };
 }
@@ -1204,60 +1521,131 @@ pub(crate) const fn turns(op: u16) -> bool {
     false
 }
 
+/// Whether the instruction never makes anything, so that no collection can come of it.
+pub(crate) const fn quiet(op: u16) -> bool {
+    use Op::{ContextOf, ContextUp, Jump, JumpIfFalse, JumpIfNotNull, JumpIfNotNullish, JumpIfNotUndefined, JumpIfNull, JumpIfNullish, JumpIfTrue, JumpIfUndefined, LoadContext, LoadFalse, LoadHole, LoadInt, LoadNull, LoadTrue, LoadUndefined, LogicalNot, Mov, StoreContext, TestNull, TestUndefined, ToBoolean};
+    const QUIET: [Op; 24] =
+        [Mov, LoadInt, LoadUndefined, LoadNull, LoadTrue, LoadFalse, LoadHole, Jump, JumpIfTrue, JumpIfFalse, JumpIfUndefined, JumpIfNotUndefined, JumpIfNull, JumpIfNotNull, JumpIfNullish, JumpIfNotNullish, ToBoolean, LogicalNot, TestNull, TestUndefined, ContextOf, ContextUp, LoadContext, StoreContext];
+    let mut i = 0;
+    while i < QUIET.len() {
+        if QUIET[i].code() == op {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 threaded! {
 /// Runs one instruction; with tail calls (nightly) it then jumps straight to the next instruction's handler while the
 /// frame and the code stay the same, so every handler ends in its own indirect jump. Anything else (another frame,
 /// a collection, a breakpoint, the end of the code) goes back to [`Executor::run`].
 #[cfg_attr(not(tail_calls), expect(unused_variables, reason = "the loop checks the generation"))]
-fn handler['scope, const OP: u16, const RECORD: bool](
-    exe: &Executor<'_>,
-    a: &mut Scope<'scope, '_>,
+#[inline(never)]
+fn handler['c, 'p, 'scope, 'x, 'b, const OP: u16, const RECORD: bool](
+    core: &mut Core<'c, 'p, 'scope, 'x, 'b>,
     st: &mut State<'scope>,
-    loaded: &Loaded,
     prepared: &ExecutionData,
     w: Insn,
-    budget: &mut Budget<'_>,
-    generation: u64,
+    f: core::ptr::NonNull<Frame>,
+    _: Window<'scope>,
     insns: &[Insn],
 ) -> Result<Flow<'scope>, Error> {
-    let flow = exe.step_op::<OP, RECORD>(a, st, loaded, prepared, w, budget)?;
+    // SAFETY: a frame's code lives as long as the frame, or until a collection.
+    let loaded: &Loaded = unsafe { f.as_ref().loaded.get() };
+    let flow = core.exe.step_op::<OP, RECORD>(core.a, st, loaded, prepared, w, core.budget)?;
     #[cfg(tail_calls)]
-    go_on!({ turns(OP) }, flow, exe, a, st, loaded, prepared, budget, generation, insns);
+    go_on!({ turns(OP) }, { quiet(OP) }, flow, core, st, prepared, insns);
     Ok(flow)
 }
+}
+
+/// As [`handler`], with the short way first: what comes after it is a jump there, so that nothing here is saved for it.
+#[cfg(tail_calls)]
+threaded! {
+fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
+    core: &mut Core<'c, 'p, 'scope, 'x, 'b>,
+    st: &mut State<'scope>,
+    prepared: &ExecutionData,
+    w: Insn,
+    mut f: core::ptr::NonNull<Frame>,
+    window: Window<'scope>,
+    insns: &[Insn],
+) -> Result<Flow<'scope>, Error> {
+    if const { turns(OP) } {
+        if core.exe.runs_on(core.budget) {
+            let done = match const { Executor::op_of(OP) } {
+                // SAFETY: it is the running frame, which nobody else looks at before it is done.
+                Op::Call => core.exe.call_short::<false>(core.a, st, prepared, w, unsafe { f.as_ref() }, &window),
+                // SAFETY: as above.
+                Op::CallNamed => core.exe.call_short::<true>(core.a, st, prepared, w, unsafe { f.as_ref() }, &window),
+                _ => st.return_short(window.get(w.a())),
+            };
+            if done {
+                let flow = Flow::Turn;
+                go_on!({ true }, { true }, flow, core, st, prepared, insns);
+                return Ok(flow);
+            }
+        }
+    } else if const { OP == Op::JumpLoop.code() } {
+        // SAFETY: it is the running frame, which nobody else looks at now.
+        if core.exe.runs_on(core.budget) && core.exe.loop_short(prepared, unsafe { f.as_mut() }, w) {
+            next_in!(core, st, prepared, f, window, insns);
+            return Ok(Flow::Next);
+        }
+    // SAFETY: as above.
+    } else if Executor::step_short::<OP>(core.a, unsafe { f.as_mut() }, &window, prepared, w) {
+        next_in!(core, st, prepared, f, window, insns);
+        return Ok(Flow::Next);
+    }
+    tail!(handler::<OP, false>(core, st, prepared, w, f, window, insns))
+}
+}
+
+/// The handler of an operation in code that records no type history.
+#[cfg(tail_calls)]
+const fn unrecorded<const OP: u16>() -> Handler {
+    if Executor::is_short(Executor::op_of(OP)) { short::<OP> } else { handler::<OP, false> }
+}
+
+#[cfg(not(tail_calls))]
+const fn unrecorded<const OP: u16>() -> Handler {
+    handler::<OP, false>
 }
 
 threaded! {
 /// The first instruction of an entry of the function's machine code: runs that instead of the instruction.
 #[cfg_attr(not(tail_calls), expect(unused_variables, reason = "the loop checks the generation"))]
-pub(crate) fn into_machine['scope](exe: &Executor<'_>, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, prepared: &ExecutionData, _: Insn, budget: &mut Budget<'_>, generation: u64, insns: &[Insn]) -> Result<Flow<'scope>, Error> {
-    let flow = exe.run_machine(a, st, loaded, prepared, budget)?;
+pub(crate) fn into_machine['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 'x, 'b>, st: &mut State<'scope>, prepared: &ExecutionData, _: Insn, f: core::ptr::NonNull<Frame>, _: Window<'scope>, insns: &[Insn]) -> Result<Flow<'scope>, Error> {
+    // SAFETY: as in `handler`.
+    let loaded: &Loaded = unsafe { f.as_ref().loaded.get() };
+    let flow = core.exe.run_machine(core.a, st, loaded, prepared, core.budget)?;
     #[cfg(tail_calls)]
-    go_on!({ true }, flow, exe, a, st, loaded, prepared, budget, generation, insns);
+    go_on!({ true }, { false }, flow, core, st, prepared, insns);
     Ok(flow)
 }
 }
 
 threaded! {
 /// An instruction that has not run since the function began to be watched: from now on it has.
-pub(crate) fn first_run['scope](exe: &Executor<'_>, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, prepared: &ExecutionData, w: Insn, budget: &mut Budget<'_>, generation: u64, insns: &[Insn]) -> Result<Flow<'scope>, Error> {
+pub(crate) fn first_run['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 'x, 'b>, st: &mut State<'scope>, prepared: &ExecutionData, w: Insn, f: core::ptr::NonNull<Frame>, window: Window<'scope>, insns: &[Insn]) -> Result<Flow<'scope>, Error> {
     let own = HandlerIndex::of(w, prepared.records.get());
     prepared.handlers[st.f().insn].set(own);
     let handler = own.handler();
     #[cfg(tail_calls)]
-    tail!(handler(exe, a, st, loaded, prepared, w, budget, generation, insns));
+    tail!(handler(core, st, prepared, w, f, window, insns));
     #[cfg(not(tail_calls))]
-    handler(exe, a, st, loaded, prepared, w, budget, generation, insns)
+    handler(core, st, prepared, w, f, window, insns)
 }
 }
 
 threaded! {
 /// An instruction the interpreter does not run: an invalid code, or an operation only compiled code has.
 #[cold]
-fn unsupported['scope](_: &Executor<'_>, a: &mut Scope<'scope, '_>, _: &mut State<'scope>, _: &Loaded, _: &ExecutionData, w: Insn, _: &mut Budget<'_>, _: u64, _: &[Insn]) -> Result<Flow<'scope>, Error> {
+fn unsupported['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 'x, 'b>, _: &mut State<'scope>, _: &ExecutionData, w: Insn, _: core::ptr::NonNull<Frame>, _: Window<'scope>, _: &[Insn]) -> Result<Flow<'scope>, Error> {
     Err(match w.op() {
-        Some(op) => a.throw(ErrorKind::Syntax, &alloc::format!("{} is not supported by the interpreter", op.spec().mnemonic())),
-        None => a.throw(ErrorKind::Syntax, "an invalid instruction"),
+        Some(op) => core.a.throw(ErrorKind::Syntax, &alloc::format!("{} is not supported by the interpreter", op.spec().mnemonic())),
+        None => core.a.throw(ErrorKind::Syntax, "an invalid instruction"),
     })
 }
 }
@@ -1290,7 +1678,7 @@ macro_rules! handling {
     ($($op:ident)*) => {{
         let mut all = [unsupported as Handler; 2 * CODES + 2];
         $(
-            all[Op::$op.code() as usize] = handler::<{ Op::$op.code() }, false>;
+            all[Op::$op.code() as usize] = unrecorded::<{ Op::$op.code() }>();
             all[CODES + Op::$op.code() as usize] = handler::<{ Op::$op.code() }, true>;
         )*
         all[2 * CODES] = into_machine;

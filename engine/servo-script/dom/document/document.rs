@@ -1990,6 +1990,16 @@ impl Document {
         self.add_restyle_reason(RestyleReason::DOMChanged);
     }
 
+    /// Added for Sanderling: use the fonts that have arrived in the next layout, also if the
+    /// messages about them still wait behind scripts. Returns whether there are any.
+    pub(crate) fn use_arrived_fonts(&self) -> bool {
+        let has_new_fonts = self.window().font_context().take_arrived_web_fonts();
+        if has_new_fonts {
+            self.fonts_changed();
+        }
+        has_new_fonts
+    }
+
     /// Dirty all nodes if the fonts changed since the last time this was called.
     pub(crate) fn dirty_all_nodes_if_fonts_changed(&self, no_gc: &NoGC) {
         if self.fonts_changed.take() {
@@ -4138,6 +4148,18 @@ impl Document {
             // Step 3.1-3.5
             intersection_observer.invoke_callback_if_necessary(cx);
         }
+    }
+
+    /// Added for Sanderling: loads the lazy images that have come near the visible part of the page.
+    /// The task for that would wait behind all the scripts of a page that loads, and the first
+    /// picture of the page with it. Scripts cannot tell the difference. Call this after the page was
+    /// drawn, also in the middle of parsing.
+    pub(crate) fn load_lazy_images_in_view(&self, cx: &mut JSContext) {
+        let Some(observer) = self.lazy_load_intersection_observer.get() else {
+            return;
+        };
+        self.update_single_intersection_observer_steps(cx, &observer, CrossProcessInstant::now());
+        observer.load_images_in_view(cx);
     }
 
     /// <https://w3c.github.io/IntersectionObserver/#queue-intersection-observer-task>

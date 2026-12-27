@@ -137,22 +137,28 @@ pub struct Context<'scope> {
     pub fast_builtins: Cow<'scope, crate::Static<FastTable>>,
     /// `Array.prototype[Symbol.iterator]` as it was made.
     pub array_values: Cow<'scope, Option<JsObject<'scope>>>,
+    /// `[Symbol.iterator]` of the prototypes of strings, maps and sets as it was made.
+    pub walkers: Cow<'scope, [Option<JsObject<'scope>>; 3]>,
     /// An array of the functions of scripts that do what a [`crate::Twin`] stands for, once they are of use.
     pub twins: Cow<'scope, Option<JsObject<'scope>>>,
     /// The constructor `Array` and its getter `[Symbol.species]`.
     pub array_makers: Cow<'scope, Option<[JsObject<'scope>; 2]>>,
+    /// `Date.prototype[Symbol.toPrimitive]` as it was made.
+    pub date_primitive: Cow<'scope, Option<JsObject<'scope>>>,
     /// `TypedArray.prototype[Symbol.iterator]` as it was made, and the getter `TypedArray[Symbol.species]`.
     pub typed_makers: Cow<'scope, Option<[JsObject<'scope>; 2]>>,
     /// What `callee` asks for in the arguments of strict functions, from the first of them on.
     pub thrower: Cow<'scope, Option<JsObject<'scope>>>,
     pub known_shapes: KnownShapes,
-    pub builtin_nexts: Cow<'scope, [Option<BuiltinNext<'scope>>; 4]>,
+    pub builtin_nexts: Cow<'scope, [Option<BuiltinNext<'scope>>; 6]>,
     /// The embedder's objects for this realm. No property, prototype or binding leads here from script.
     pub host: Cow<'scope, Option<JsObject<'scope>>>,
     /// What `this` is outside functions, if not the global object itself (a browser's window proxy).
     pub outer_global: Cow<'scope, Option<JsObject<'scope>>>,
     /// The shape of what `next` gives, `{ value, done }`, once there was one.
     pub(crate) result_shape: crate::HandleSlot<'scope, crate::Shape<'scope>>,
+    /// The shape of the functions that [`Self::name_with`] made, once there was one.
+    named_shape: crate::HandleSlot<'scope, crate::Shape<'scope>>,
     pub indexed_cache: AtomicU64,
     pub async_evaluation_order: AtomicU64,
 }
@@ -171,6 +177,8 @@ pub struct KnownShapes {
     names: [[AtomicUsize; 2]; Self::NAMES],
     /// Of the prototype of array iterators, and where that has `next`.
     next: [AtomicUsize; 2],
+    /// Of the prototype of arrays, and where that has `constructor`.
+    constructor: [AtomicUsize; 2],
     /// Of the objects with so many arguments, of sloppy and of strict functions.
     arguments: [[AtomicUsize; Self::ARGUMENTS]; 2],
     /// The bits of numbers and the addresses of their texts.
@@ -181,7 +189,7 @@ pub struct KnownShapes {
 
 impl Default for KnownShapes {
     fn default() -> Self {
-        Self { generation: AtomicU64::new(0), endless: Default::default(), quiet: AtomicUsize::new(0), next: Default::default(), arguments: Default::default(), names: [const { [const { AtomicUsize::new(0) }; 2] }; Self::NAMES], numbers: [const { (AtomicU64::new(0), AtomicUsize::new(0)) }; Self::NUMBERS], texts: [const { AtomicUsize::new(0) }; Self::TEXTS] }
+        Self { generation: AtomicU64::new(0), endless: Default::default(), quiet: AtomicUsize::new(0), next: Default::default(), constructor: Default::default(), arguments: Default::default(), names: [const { [const { AtomicUsize::new(0) }; 2] }; Self::NAMES], numbers: [const { (AtomicU64::new(0), AtomicUsize::new(0)) }; Self::NUMBERS], texts: [const { AtomicUsize::new(0) }; Self::TEXTS] }
     }
 }
 
@@ -199,7 +207,7 @@ impl KnownShapes {
     fn renew(&self, mc: &Mutation<'_>) {
         if self.generation.load(Ordering::Relaxed) != mc.generation() {
             self.generation.store(mc.generation(), Ordering::Relaxed);
-            self.endless.iter().chain(&self.texts).chain([&self.quiet, &self.next[0]]).chain(self.arguments.iter().flatten()).chain(self.names.iter().map(|[shape, _]| shape)).for_each(|shape| shape.store(0, Ordering::Relaxed));
+            self.endless.iter().chain(&self.texts).chain([&self.quiet, &self.next[0], &self.constructor[0]]).chain(self.arguments.iter().flatten()).chain(self.names.iter().map(|[shape, _]| shape)).for_each(|shape| shape.store(0, Ordering::Relaxed));
             self.numbers.iter().for_each(|(_, text)| text.store(0, Ordering::Relaxed));
         }
     }
@@ -222,10 +230,22 @@ impl KnownShapes {
     #[inline]
     pub(crate) fn next<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>) -> Option<Value<'scope>> {
         self.renew(mc);
-        let [known, slot] = &self.next;
+        Self::kept(&self.next, "next", o)
+    }
+
+    /// The `constructor` of `o`, the prototype of arrays, if that is no accessor.
+    #[inline]
+    pub(crate) fn constructor<'scope>(&self, mc: &Mutation<'scope>, o: JsObject<'scope>) -> Option<Value<'scope>> {
+        self.renew(mc);
+        Self::kept(&self.constructor, "constructor", o)
+    }
+
+    /// What `o` has as `name`, where objects of the shape that `kept` has have it.
+    #[inline]
+    fn kept<'scope>([known, slot]: &[AtomicUsize; 2], name: &str, o: JsObject<'scope>) -> Option<Value<'scope>> {
         let shape = o.props().shape_id()?;
         if shape != known.load(Ordering::Relaxed) {
-            slot.store(o.props().position("next")?, Ordering::Relaxed);
+            slot.store(o.props().position(name)?, Ordering::Relaxed);
             known.store(shape, Ordering::Relaxed);
         }
         o.props().read_data(slot.load(Ordering::Relaxed))
@@ -456,7 +476,7 @@ pub struct RegExpCompiled<'scope> {
 }
 
 impl RegExpCompiled<'_> {
-    pub const BUCKETS: usize = 64;
+    pub const BUCKETS: usize = 256;
     const FNV: (u64, u64) = (0xcbf2_9ce4_8422_2325, 0x0100_0000_01b3);
 
     pub fn bucket(source: &str, flags: &str) -> usize {
@@ -566,15 +586,18 @@ impl<'scope> Context<'scope> {
             regexp_literal: Cow::new(mc, crate::Static(None)),
             fast_builtins: Cow::new(mc, crate::Static(FastTable::default())),
             array_values: Cow::new(mc, None),
+            walkers: Cow::new(mc, [None; 3]),
             twins: Cow::new(mc, None),
             array_makers: Cow::new(mc, None),
+            date_primitive: Cow::new(mc, None),
             typed_makers: Cow::new(mc, None),
             thrower: Cow::new(mc, None),
             known_shapes: KnownShapes::default(),
-            builtin_nexts: Cow::new(mc, [None; 4]),
+            builtin_nexts: Cow::new(mc, [None; 6]),
             host: Cow::new(mc, None),
             outer_global: Cow::new(mc, None),
             result_shape: crate::HandleSlot::default(),
+            named_shape: crate::HandleSlot::default(),
             indexed_cache: AtomicU64::new(0),
             async_evaluation_order: AtomicU64::new(0),
             symbol_registry: mc.alloc(Cow::new(mc, alloc::vec::Vec::new())),
@@ -589,7 +612,7 @@ impl<'scope> Context<'scope> {
             array_proto,
             string_proto: derived(object_proto),
             chars: (0u8..128).map(|c| crate::JsStr::alloc_known(mc, alloc::string::String::from(char::from(c)).as_str(), true)).collect(),
-            type_names: crate::Scope::TYPE_NAMES.iter().map(|s| crate::JsStr::alloc_known(mc, s, true)).collect(),
+            type_names: crate::Scope::TYPE_NAMES.iter().chain(&crate::Scope::OBJECT_TEXTS).map(|s| crate::JsStr::alloc_known(mc, s, true)).collect(),
             empty: crate::JsStr::alloc_known(mc, "", true),
             number_proto: derived(object_proto),
             boolean_proto: derived(object_proto),
@@ -619,11 +642,30 @@ impl<'scope> Context<'scope> {
     }
 
     pub fn name_function(&self, mc: &Mutation<'scope>, f: JsObject<'scope>, name: &str, length: Option<u32>) {
-        let prop = |v: Value<'scope>| Property { slot: crate::Slot::Data(v), enumerable: false, writable: false, configurable: true };
-        if let Some(n) = length {
-            f.define(mc, "length", prop(f64::from(n).into()));
+        let name = if name.is_empty() { self.empty } else { crate::JsStr::alloc(mc, name) };
+        match length {
+            Some(n) => self.name_with(mc, f, name.into(), f64::from(n)),
+            None => f.define(mc, "name", Self::told(name.into())),
         }
-        f.define(mc, "name", prop(Value::String(crate::JsStr::alloc(mc, name))));
+    }
+
+    /// A property as functions have them: [`Self::name_function`].
+    fn told(v: Value<'scope>) -> Property<'scope> {
+        Property { slot: crate::Slot::Data(v), enumerable: false, writable: false, configurable: true }
+    }
+
+    /// Gives `f`, a new native function, its `length` and `name`.
+    pub fn name_with(&self, mc: &Mutation<'scope>, f: JsObject<'scope>, name: Value<'scope>, length: f64) {
+        // Those that inherit from the same start from the same shape.
+        let usual = f.props().shape_id().is_none() && f.has_ordinary_properties() && f.props().is_empty() && f.proto().is_some_and(|p| ScopeLocal::ptr_eq(p, self.function_proto));
+        if let Some(shape) = self.named_shape.get().filter(|_| usual) {
+            return f.fill(mc, shape, [crate::Slot::Data(length.into()), crate::Slot::Data(name)]);
+        }
+        f.define(mc, "length", Self::told(length.into()));
+        f.define(mc, "name", Self::told(name));
+        if usual {
+            self.named_shape.set(f.props().shape_handle());
+        }
     }
 
     pub fn named_native(&self, mc: &Mutation<'scope>, f: NativeFn, name: &str, length: u32) -> JsObject<'scope> {

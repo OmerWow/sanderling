@@ -10,10 +10,8 @@ impl Layout {
     pub const ARRAY_ROOT: usize = Object::ELEMENTS_OFFSET + crate::ValueArray::ROOT_OFFSET;
     pub(crate) const NODE_TAIL_META: usize = crate::Store::TAIL_META;
     pub const OBJECT_CALL: usize = Object::CALL_OFFSET;
-    /// How far from a function's object most often is what [`Self::OBJECT_CALL`] refers to. Only a guess, and to be looked for within the object's
-    /// [`Self::BLOCK`] of the heap, all of which can be read.
-    pub const CALL_BESIDE: [i64; 3] = [-152, 136, 184];
-    pub const BLOCK: i64 = paragc::BLOCK.cast_signed() as i64;
+    /// From an object to what was made, or moved, right after it.
+    pub const BESIDE: i64 = (core::mem::size_of::<Object<'static>>() + paragc::HANDLE_TO_DATA).cast_signed() as i64;
     pub const OBJECT_CLASS: usize = Object::CLASS_OFFSET;
     pub const OBJECT_FLAGS: usize = Object::FLAGS_OFFSET;
     /// Some of the flags: the object gets no more properties, or it is to be known if it does.
@@ -29,9 +27,11 @@ impl Layout {
     pub const ARRAY_SPARSE_LEN: usize = Object::SPARSE_OFFSET;
     pub const OBJECT_SHAPE: usize = Object::PROPS_OFFSET + Props::SHAPE_OFFSET;
     /// The shape that the first property of objects with this prototype starts from.
-    pub const OBJECT_ROOT: usize = Object::ROOT_OFFSET;
+    /// The root of what starts from an object as its prototype, in what [`Self::OBJECT_STATE`] refers to.
+    pub const STATE_ROOT: usize = Object::ROOT_OFFSET;
     pub const OBJECT_STORE: usize = Object::PROPS_OFFSET + Props::STORE_OFFSET;
-    pub const OBJECT_DICT: usize = Object::PROPS_OFFSET + Props::DICT_OFFSET;
+    /// What is in the first of [`Self::OBJECT_INLINE`] of an object without a shape whose properties are in a dictionary.
+    pub const DICT: u64 = Props::DICT;
     pub const OBJECT_INLINE: usize = Object::PROPS_OFFSET + Props::INLINE_OFFSET;
     pub const INLINE_PROPS: usize = Props::INLINE;
     /// Whether what the heap refers to is written like any other memory, with nothing to tell the collector.
@@ -72,6 +72,8 @@ impl Layout {
     /// The flags of an array that gets no elements as others do.
     pub const ARRAY_CLOSED: u8 = Object::FLAG_NON_EXTENSIBLE | Object::FLAG_LENGTH_READONLY | Object::FLAG_DIGIT;
     pub const ARRAY_GAPS: u8 = Object::FLAG_GAPS;
+    /// The flag of an array whose elements cannot be changed.
+    pub const ARRAY_FROZEN: u8 = Object::FLAG_FROZEN;
     /// How many properties an object has at most in one piece besides those in itself.
     pub const PROPERTY_CELLS: usize = crate::Store::WIDE;
     pub const LEAF_CELLS: usize = crate::Store::LEAF;
@@ -82,6 +84,7 @@ impl Layout {
     pub const ENV_TAG: usize = Env::SLOTS_OFFSET;
     pub const ENV_INLINE_TAG: u8 = 0;
     pub const ENV_INLINE_CELLS: usize = Env::SLOTS_OFFSET + 16;
+    /// Of another object with the cells, or of memory that is like it: they begin at [`Self::STORE_CELLS`] there.
     pub const ENV_BOXED_PTR: usize = Env::SLOTS_OFFSET + 8;
     pub const FAST_CLOSURE_TAG: u8 = 0;
     pub const FAST_CLOSURE: usize = 8;
@@ -94,6 +97,8 @@ impl Layout {
     pub const FAST_NATIVE_READS: usize = Object::FAST_NATIVE_FN - core::mem::offset_of!(crate::Native, f) + core::mem::offset_of!(crate::Native, reads);
     /// The [`crate::QuickFn`], 0 if there is none.
     pub const FAST_NATIVE_QUICK: usize = Object::FAST_NATIVE_FN - core::mem::offset_of!(crate::Native, f) + core::mem::offset_of!(crate::Native, quick);
+    /// The [`crate::Forward`].
+    pub const FAST_NATIVE_FORWARD: usize = Object::FAST_NATIVE_FN - core::mem::offset_of!(crate::Native, f) + core::mem::offset_of!(crate::Native, forward);
     /// Which of [`crate::Asks`] it is.
     pub const FAST_NATIVE_ASKS: usize = Object::FAST_NATIVE_FN - core::mem::offset_of!(crate::Native, f) + core::mem::offset_of!(crate::Native, asks);
     pub const CLOSURE_FUNC: usize = core::mem::offset_of!(Closure<'static>, func);
@@ -109,8 +114,10 @@ impl Layout {
     /// Where the bytes are, if it is no part.
     pub const STR_BYTES: usize = core::mem::size_of::<crate::JsStr<'static>>();
     /// For how many bytes a string that is no part has room, without the bits that [`Self::STR_ROOM`] leaves out. If not all is ASCII, the units come
-    /// after that, from the next even place on. A part of such a string begins where that does.
+    /// after that, from the next even place on.
     pub const STR_CAPACITY: usize = crate::JsStr::CAPACITY_OFFSET;
+    /// How many units of the whole string are before a part.
+    pub const STR_UNITS_BEFORE: usize = crate::JsStr::UNITS_BEFORE_OFFSET;
     pub const STR_ROOM: u32 = !crate::JsStr::LONE;
 }
 

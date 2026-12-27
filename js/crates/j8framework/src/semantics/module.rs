@@ -245,11 +245,15 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     #[expect(clippy::option_option, reason = "outer: whether it is a string key on a namespace object; inner: whether that export exists")]
+    #[inline]
     pub(crate) fn namespace_export(o: JsObject<'scope>, key: Key<'_, 'scope>) -> Option<Option<ResolvedBinding<'scope>>> {
+        if o.is_plain() { None } else { Self::export_if_namespace(o, key) }
+    }
+
+    #[expect(clippy::option_option, reason = "as `namespace_export`")]
+    #[inline(never)]
+    fn export_if_namespace(o: JsObject<'scope>, key: Key<'_, 'scope>) -> Option<Option<ResolvedBinding<'scope>>> {
         let Key::Str(k) = key else { return None };
-        if o.is_plain() {
-            return None;
-        }
         match &o.borrow().kind {
             ObjectKind::ModuleNamespace(exports) => Some(exports.iter().find(|(n, _)| ***n == *k).map(|&(_, b)| b)),
             _ => None,

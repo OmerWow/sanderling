@@ -1,5 +1,5 @@
 use j8framework::ValueKind;
-use j8framework::{Error, ErrorKind, JsObject, NativeClosure, ObjectData, ObjectKind, Property, ProxyData, Scope, Value};
+use j8framework::{Error, ErrorKind, JsObject, NativeClosure, ObjectData, ObjectKind, Property, ProxyData, Scope, Slot, Value};
 
 use crate::{Args, Installer};
 
@@ -103,6 +103,25 @@ impl Reflects {
         a.object_get(o, key.key(), receiver)
     }
 
+    /// What the first argument has for the key that is the second, if that runs no script, see [`Scope::find_slot`].
+    fn quickly_find<'scope>(a: &mut Scope<'scope, '_>, args: &[Value<'scope>]) -> Option<Option<Slot<'scope>>> {
+        let o = args.at(0).as_object()?;
+        let key = args.at(1);
+        if key.as_object().is_some() {
+            return None;
+        }
+        let key = a.to_property_key(key).ok()?;
+        a.find_slot(o, key.key())
+    }
+
+    fn quickly_get<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
+        match Self::quickly_find(a, args)? {
+            None => Some(Value::Undefined),
+            Some(Slot::Data(v)) => Some(v),
+            Some(Slot::Accessor { .. }) => None,
+        }
+    }
+
     fn get_own_property_descriptor<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::target(a, args.at(0), "getOwnPropertyDescriptor")?;
         let key = a.to_property_key(args.at(1))?;
@@ -183,6 +202,11 @@ impl Installer<'_, '_> {
         for (name, f, n) in methods {
             self.method(reflect, name, f, n);
         }
+        self.quick(reflect, "get", Reflects::quickly_get);
+        self.asking(reflect, "get", j8framework::Asks::Get);
+        self.quick(reflect, "getPrototypeOf", crate::object::Objects::quickly_above);
+        self.quick(reflect, "has", |a, _, args| Reflects::quickly_find(a, args).map(|found| found.is_some().into()));
+        self.quick(reflect, "isExtensible", crate::object::Objects::quickly_open);
         let apply = reflect.own(self.mc, "apply");
         if let Some(j8framework::ValueKind::Object(f)) = apply.map(Value::kind)
             && let j8framework::ObjectKind::Native(n) = &mut f.borrow_mut(self.mc).kind

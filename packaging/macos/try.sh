@@ -90,7 +90,8 @@ program="$app/Contents/MacOS/sanderling"
 windows() { # how many windows the first process with the name has
     osascript -e 'tell application "System Events" to count windows of (every process whose name is "sanderling")' 2>&1 | head -1
 }
-processes() { pgrep -x sanderling | wc -l | tr -d ' '; }
+# Those of the pages do not count: their parent is a browser.
+processes() { ps -axo pid=,ppid=,ucomm= | awk '$3 == "sanderling" { is[$1]; parent[$1] = $2 } END { for (id in is) if (!(parent[id] in is)) n++; print n + 0 }'; }
 is() { # what, wanted, found
     if [ "$2" = "$3" ]; then echo "$1: yes"; else echo "$1: NO, $3 instead of $2"; failed=1; fi
 }

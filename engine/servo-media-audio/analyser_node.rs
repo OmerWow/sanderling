@@ -186,6 +186,9 @@ impl AnalysisEngine {
         self.advance();
         if !block.is_silence() {
             self.curent_block_mut().copy_from_slice(block.data_mut());
+        } else {
+            // Sanderling: otherwise it shows old sound again and again.
+            self.curent_block_mut().fill(0.);
         }
         self.fft_computed = false;
     }

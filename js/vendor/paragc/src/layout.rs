@@ -85,6 +85,9 @@ pub const EVACUATE_LIVE_SHRINKING: usize = BLOCK / 8 * 7;
 pub const EVACUATE_MIN: usize = 4;
 /// Evacuate at most this many blocks at once (to bound this pause)
 pub const EVACUATE_MAX: usize = usize::MAX;
+/// How many live bytes there are if a collection is to put all objects in order: fewer are near the processor anyway, and with more it would stop for too long and
+/// take too much memory for the copies
+pub const ORDER_LIVE: core::ops::RangeInclusive<usize> = 8 * 1024 * 1024..=320 * 1024 * 1024;
 /// collect_if_needed: when blocks take more than FRAG_NUM / FRAG_DEN times "live + what one round may allocate", the heap is fragmented and gets a full collection (with evacuation)
 pub const FRAG_NUM: usize = 3;
 pub const FRAG_DEN: usize = 2;

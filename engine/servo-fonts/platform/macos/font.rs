@@ -35,7 +35,8 @@ use webrender_api::{FontInstanceFlags, FontVariation};
 use crate::font::{FontTableMethods, FractionalPixel, map_platform_values_to_style_values};
 use crate::platform::font_list::font_template_for_local_font_descriptor;
 use crate::{
-    FallbackFontSelectionOptions, Font, FontData, FontMetrics, GlyphId, PlatformFontMethods,
+    FallbackFontSelectionOptions, Font, FontContext, FontData, FontMetrics, GlyphId,
+    PlatformFontMethods,
 };
 
 #[derive(Clone)]
@@ -98,6 +99,15 @@ impl PlatformFont {
         // 12.0. We don't want that! (Issue #10492.)
         let clamped_pt_size = requested_size.unwrap_or_default().to_f64_px().max(0.01);
         let descriptor = match font_identifier {
+            // Sanderling: the system could not open the file from here, see `font_data_and_index`.
+            FontIdentifier::Local(ref font) if fonts_traits::local_fonts::is_from_browser(font) => {
+                let data = font.font_data_and_index().ok_or("The browser has no such font")?;
+                let data = CFData::from_bytes(data.data.as_ref());
+                unsafe {
+                    CTFontManagerCreateFontDescriptorFromData(&data)
+                        .ok_or("Could not create CTFont from the browser's font data")?
+                }
+            },
             FontIdentifier::Local(local_font_identifier) => {
                 // Other platforms can instantiate a platform font by loading the data
                 // from a file and passing an index in the case the file is a TTC bundle.
@@ -510,6 +520,7 @@ impl AsRef<[u8]> for ThreadSafeCFData {
 impl Font {
     pub(crate) fn find_fallback_using_system_font_api(
         &self,
+        _: &FontContext,
         options: &FallbackFontSelectionOptions,
     ) -> Option<FontTemplateRef> {
         // TODO: The CoreText API is taking a UTS #35 string for the language value, and

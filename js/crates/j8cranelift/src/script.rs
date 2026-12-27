@@ -17,7 +17,7 @@ use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use j8bytecode::{Arg, Constant, Context, Fmt, Insn, Op, Runtime};
 use j8executor::{CacheLayout, CallLayout, Called, Direct, Gives, GlobalLayout, Helpers, Hint, Import, InContext, Machine, MachineCtx, MachineJob, Marked, Reaches, Shapes, Site, Source, What};
-use j8framework::{Asks, ElementKind, Image, Layout, Native, Places, Reads, ShapeMarks, Shared, ValueBits, ValueTag, Views, Walk};
+use j8framework::{Asks, ElementKind, Forward, Image, Instance, Layout, Native, Places, Reads, ShapeMarks, Shared, ValueBits, ValueTag, Views, Walk};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::facts::{COUNT_BITS, Fact, Facts, Writes};
@@ -307,9 +307,6 @@ pub fn append(func: &mut ir::Function, frontend: &mut FunctionBuilderContext, co
     need(&mut b, is, other);
     let flags = b.ins().load(I8, trusted, object, offset(Layout::OBJECT_FLAGS));
     let not = b.ins().band_imm_s(flags, i64::from(Layout::ARRAY_CLOSED));
-    let sparse = b.ins().load(I32, trusted, object, offset(Layout::ARRAY_SPARSE_LEN));
-    let not = b.ins().uextend(I32, not);
-    let not = b.ins().bor(not, sparse);
     let is = b.ins().icmp_imm_s(IntCC::Equal, not, 0);
     need(&mut b, is, other);
     // Its prototype is the common one, of which it is known that no elements are there or in what that inherits from.
@@ -325,9 +322,14 @@ pub fn append(func: &mut ir::Function, frontend: &mut FunctionBuilderContext, co
     let is = b.ins().icmp_imm_s(IntCC::Equal, not, 0);
     need(&mut b, is, other);
     let length = b.ins().load(I32, trusted, object, offset(Layout::ARRAY_LEN));
-    let (given, end) = (b.create_block(), b.create_block());
+    let (given, last, end) = (b.create_block(), b.create_block(), b.create_block());
     let anywhere = b.ins().icmp_imm_s(IntCC::Equal, at, MachineCtx::AT_END);
-    b.ins().brif(anywhere, end, &[], given, &[]);
+    b.ins().brif(anywhere, last, &[], given, &[]);
+    // It may be said to be longer than it has elements: then its end is not where they end.
+    b.switch_to_block(last);
+    let sparse = b.ins().load(I32, trusted, object, offset(Layout::ARRAY_SPARSE_LEN));
+    let is = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, sparse, length);
+    b.ins().brif(is, end, &[], other, &[]);
     b.switch_to_block(given);
     let at = register(&mut b, at);
     let at = b.ins().bitcast(F64, MemFlagsData::new(), at);
@@ -479,6 +481,62 @@ fn nowhere(b: &mut FunctionBuilder<'_>, frame: Value) {
     }
 }
 
+/// If `call`, of that `kind`, is what `Function.prototype.call` has and the receiver in `window` is a function with machine code, makes the window that of a
+/// call of the receiver and starts anew with it. Else goes to `other` with the window as it was.
+fn forwarded(b: &mut FunctionBuilder<'_>, params: &[Value], window: Value, (call, kind): (Value, Value), other: Block) {
+    let trusted = MemFlagsData::trusted();
+    let &[ctx, pc, win, argc, ret] = params else { unreachable!("its five parameters") };
+    let is = b.ins().icmp_imm_s(IntCC::Equal, kind, i64::from(Layout::FAST_NATIVE_TAG));
+    need(b, is, other);
+    let forward = b.ins().load(I8, trusted, call, offset(Layout::FAST_NATIVE_FORWARD));
+    let is = b.ins().icmp_imm_s(IntCC::Equal, forward, i64::from(Forward::Call as u8));
+    need(b, is, other);
+    need(b, argc, other);
+    let target = b.ins().load(I64, trusted, window, 8);
+    let object = b.ins().bxor_imm_s(target, (tag(ValueTag::OBJECT) << ValueBits::TAG_SHIFT).cast_signed());
+    let rest = b.ins().ushr_imm_u(object, i64::from(ValueBits::TAG_SHIFT));
+    let is = b.ins().icmp_imm_s(IntCC::Equal, rest, 0);
+    need(b, is, other);
+    let call = b.ins().load(I64, trusted, object, offset(Layout::OBJECT_CALL));
+    // Without what it keeps in the upper bits.
+    let call = b.ins().ishl_imm_u(call, 16);
+    let call = b.ins().ushr_imm_u(call, 16);
+    need(b, call, other);
+    let kind = b.ins().load(I8, trusted, call, 0);
+    let is = b.ins().icmp_imm_s(IntCC::Equal, kind, i64::from(Layout::FAST_CLOSURE_TAG));
+    need(b, is, other);
+    let code = b.ins().load(I64, trusted, call, offset(Layout::FAST_CLOSURE + Layout::CLOSURE_CODE));
+    need(b, code, other);
+    let loaded = b.ins().load(I64, trusted, code, 0);
+    let loaded = b.ins().iadd_imm_s(loaded, i64::from(offset(Layout::HANDLE_TO_DATA)));
+    let direct = b.ins().load(I64, trusted, loaded, offset(CallLayout::DIRECT));
+    need(b, direct, other);
+    // The receiver becomes the callee, the first argument the receiver, and each other argument the one before.
+    let (turn, done) = (b.create_block(), b.create_block());
+    let to = b.append_block_param(turn, I64);
+    let count = b.ins().uextend(I64, argc);
+    let bytes = b.ins().ishl_imm_u(count, 3);
+    let last = b.ins().iadd(window, bytes);
+    b.ins().store(trusted, target, window, 0);
+    let first = b.ins().iadd_imm_s(window, 8);
+    b.ins().jump(turn, &[BlockArg::Value(first)]);
+    b.switch_to_block(turn);
+    let word = b.ins().load(I64, trusted, to, 8);
+    b.ins().store(trusted, word, to, 0);
+    let next = b.ins().iadd_imm_s(to, 8);
+    let more = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, next, last);
+    b.ins().brif(more, turn, &[BlockArg::Value(next)], done, &[]);
+    b.switch_to_block(done);
+    let from = b.ins().uextend(I64, win);
+    let from = b.ins().ishl_imm_u(from, 3);
+    let before = b.ins().isub(window, from);
+    b.ins().set_pinned_reg(before);
+    let argc = b.ins().iadd_imm_s(argc, -1);
+    let to = b.ins().load(I64, trusted, ctx, offset(MachineCtx::CALL));
+    let kind = b.import_signature(caller());
+    b.ins().return_call_indirect(kind, to, &[ctx, pc, win, argc, ret]);
+}
+
 /// Opens the frame of the function in `window`, and goes to its machine code; goes to `other` if it has none, or something else is in the way.
 fn open(b: &mut FunctionBuilder<'_>, params: &[Value], window: Value, other: Block) {
     let trusted = MemFlagsData::trusted();
@@ -488,37 +546,24 @@ fn open(b: &mut FunctionBuilder<'_>, params: &[Value], window: Value, other: Blo
     let callee = b.ins().load(I64, trusted, window, 0);
     b.ins().jump(again, &[BlockArg::Value(callee)]);
     b.switch_to_block(again);
-    // Which function it is: that the last calls went to are in a table.
-    let (low, high) = (b.ins().ushr_imm_u(word, CallLayout::PLACE[0]), b.ins().ushr_imm_u(word, CallLayout::PLACE[1]));
-    let place = b.ins().bxor(low, high);
-    let place = b.ins().band_imm_u(place, i64::from(offset(CallLayout::CALLEES - 1)));
-    let place = b.ins().ishl_imm_u(place, i64::from(CallLayout::CALLEE.trailing_zeros()));
-    let table = b.ins().load(I64, trusted, ctx, offset(MachineCtx::CALLEES));
-    let entry = b.ins().iadd(table, place);
-    let known = b.ins().load(I64, trusted, entry, offset(CallLayout::CALLEE_WORD));
-    let same = b.ins().icmp(IntCC::Equal, known, word);
-    let (ask, found) = (b.create_block(), b.create_block());
-    b.set_cold_block(ask);
-    b.ins().brif(same, found, &[], ask, &[]);
-    b.switch_to_block(ask);
     let object = b.ins().bxor_imm_s(word, (tag(ValueTag::OBJECT) << ValueBits::TAG_SHIFT).cast_signed());
     let rest = b.ins().ushr_imm_u(object, i64::from(ValueBits::TAG_SHIFT));
     let is = b.ins().icmp_imm_s(IntCC::Equal, rest, 0);
     need(b, is, other);
-    // What the function is lies beside the object if both were made one after the other, at one of these places. Nobody may have looked at either for a
-    // while, and the wait for the one would only start after that for the other.
-    let block = b.ins().band_imm_s(object, -Layout::BLOCK);
-    for beside in Layout::CALL_BESIDE {
-        let place = b.ins().iadd_imm_s(object, beside);
-        let place = b.ins().band_imm_s(place, Layout::BLOCK - 1);
-        let place = b.ins().bor(block, place);
-        b.ins().load(I8, MemFlagsData::new(), place, 0);
-    }
     let call = b.ins().load(I64, trusted, object, offset(Layout::OBJECT_CALL));
     // Without what it keeps in the upper bits.
     let call = b.ins().ishl_imm_u(call, 16);
     let call = b.ins().ushr_imm_u(call, 16);
     need(b, call, other);
+    // Most often it is right after the object: what is read from it then need not wait for the object.
+    let beside = b.ins().iadd_imm_s(object, Layout::BESIDE);
+    let (at, elsewhere) = (b.create_block(), b.create_block());
+    let is = b.ins().icmp(IntCC::Equal, call, beside);
+    b.ins().brif(is, at, &[BlockArg::Value(beside)], elsewhere, &[]);
+    b.switch_to_block(elsewhere);
+    b.ins().jump(at, &[BlockArg::Value(call)]);
+    b.switch_to_block(at);
+    let call = b.append_block_param(at, I64);
     let kind = b.ins().load(I8, trusted, call, 0);
     let is = b.ins().icmp_imm_s(IntCC::Equal, kind, i64::from(Layout::FAST_CLOSURE_TAG));
     let (closure, bound) = (b.create_block(), b.create_block());
@@ -526,13 +571,31 @@ fn open(b: &mut FunctionBuilder<'_>, params: &[Value], window: Value, other: Blo
     // The function that a bound one calls takes its place, as it would in the executor.
     b.switch_to_block(bound);
     let is = b.ins().icmp_imm_s(IntCC::Equal, kind, i64::from(Layout::FAST_BOUND_TAG));
-    need(b, is, other);
+    let (takes, native) = (b.create_block(), b.create_block());
+    b.ins().brif(is, takes, &[], native, &[]);
+    b.switch_to_block(native);
+    forwarded(b, params, window, (call, kind), other);
+    b.switch_to_block(takes);
     let [target, this] = Layout::FAST_BOUND.map(|at| b.ins().load(I64, trusted, call, offset(at)));
     b.ins().store(trusted, target, window, 0);
     b.ins().store(trusted, this, window, 8);
     b.ins().jump(again, &[BlockArg::Value(target)]);
+    // Which code it has: that of the last calls is in a table. Functions made in one place all have the same, however many there are.
     b.switch_to_block(closure);
     let code = b.ins().load(I64, trusted, call, offset(Layout::FAST_CLOSURE + Layout::CLOSURE_CODE));
+    let context = b.ins().load(I64, trusted, call, offset(Layout::FAST_CLOSURE + Layout::CLOSURE_ENV));
+    let (low, high) = (b.ins().ushr_imm_u(code, CallLayout::PLACE[0]), b.ins().ushr_imm_u(code, CallLayout::PLACE[1]));
+    let place = b.ins().bxor(low, high);
+    let place = b.ins().band_imm_u(place, i64::from(offset(CallLayout::CALLEES - 1)));
+    let place = b.ins().ishl_imm_u(place, i64::from(CallLayout::CALLEE.trailing_zeros()));
+    let table = b.ins().load(I64, trusted, ctx, offset(MachineCtx::CALLEES));
+    let entry = b.ins().iadd(table, place);
+    let known = b.ins().load(I64, trusted, entry, offset(CallLayout::CALLEE_CODE));
+    let same = b.ins().icmp(IntCC::Equal, known, code);
+    let (ask, found) = (b.create_block(), b.create_block());
+    b.set_cold_block(ask);
+    b.ins().brif(same, found, &[], ask, &[]);
+    b.switch_to_block(ask);
     need(b, code, other);
     let loaded = b.ins().load(I64, trusted, code, 0);
     let loaded = b.ins().iadd_imm_s(loaded, i64::from(offset(Layout::HANDLE_TO_DATA)));
@@ -548,16 +611,7 @@ fn open(b: &mut FunctionBuilder<'_>, params: &[Value], window: Value, other: Blo
         b.ins().store(trusted, it, entry, offset(to));
     }
     let func = b.ins().uload32(trusted, call, offset(Layout::FAST_CLOSURE + Layout::CLOSURE_FUNC));
-    b.ins().store(trusted, func, entry, offset(CallLayout::CALLEE_FUNC));
-    // Without a context no function is known.
-    let context = b.ins().load(I64, trusted, call, offset(Layout::FAST_CLOSURE + Layout::CLOSURE_ENV));
-    let none = b.ins().iconst(I64, -1);
-    let function = b.ins().select(context, word, none);
-    let context = b.ins().bxor_imm_s(context, (tag(ValueTag::CONTEXT) << ValueBits::TAG_SHIFT).cast_signed());
-    for (it, to) in [(function, InContext::FUNCTION), (context, InContext::CONTEXT)] {
-        b.ins().store(trusted, it, entry, offset(CallLayout::CALLEE_KNOWN + to));
-    }
-    for (it, to) in [(word, CallLayout::CALLEE_WORD), (direct, CallLayout::CALLEE_DIRECT), (prepared, CallLayout::CALLEE_DATA), (code, CallLayout::CALLEE_CODE)] {
+    for (it, to) in [(func, CallLayout::CALLEE_FUNC), (direct, CallLayout::CALLEE_DIRECT), (prepared, CallLayout::CALLEE_DATA), (code, CallLayout::CALLEE_CODE)] {
         b.ins().store(trusted, it, entry, offset(to));
     }
     b.ins().jump(found, &[]);
@@ -586,8 +640,13 @@ fn open(b: &mut FunctionBuilder<'_>, params: &[Value], window: Value, other: Blo
         b.ins().store(trusted, it, next, offset(at));
     }
     b.ins().store(trusted, next, ctx, offset(MachineCtx::FRAME));
-    let known = b.ins().load(I64X2, trusted, entry, offset(CallLayout::CALLEE_KNOWN));
-    b.ins().store(trusted, known, ctx, offset(MachineCtx::KNOWN));
+    // Without a context no function is known.
+    let none = b.ins().iconst(I64, -1);
+    let function = b.ins().select(context, word, none);
+    let context = b.ins().bxor_imm_s(context, (tag(ValueTag::CONTEXT) << ValueBits::TAG_SHIFT).cast_signed());
+    for (it, to) in [(function, InContext::FUNCTION), (context, InContext::CONTEXT)] {
+        b.ins().store(trusted, it, ctx, offset(MachineCtx::KNOWN + to));
+    }
     let (direct, prepared) = (b.ins().load(I64, trusted, entry, offset(CallLayout::CALLEE_DIRECT)), b.ins().load(I64, trusted, entry, offset(CallLayout::CALLEE_DATA)));
     let params = b.ins().uload16(I32, trusted, entry, offset(CallLayout::CALLEE_PARAMS));
     let fewer = b.ins().icmp(IntCC::UnsignedLessThan, argc, params);
@@ -729,6 +788,16 @@ impl Known {
     }
 }
 
+/// What an element of an array is looked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Read,
+    /// As [`Self::Read`], but not if the element is between gaps.
+    ReadWhole,
+    /// Not if it is between gaps, or cannot be changed.
+    Write,
+}
+
 /// What is known of an object, by the word for it.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Seen {
@@ -738,12 +807,50 @@ struct Seen {
     shape: Option<usize>,
     /// Of an array: where its first elements are, and how many of them are there. That is so for as long as the shape.
     list: Option<(Value, Value)>,
+    /// Of an array: its elements can be changed. That is so for as long as its first ones are where they are.
+    open: bool,
     /// Where it is, which is only something else than its word.
     address: Option<Value>,
     /// Where its properties are that are not in it, if its shape tells that they are in one piece. That is so for as long as the shape.
     store: Option<Value>,
     /// Where its shape is, and how many properties that has at least. That is so for as long as the shape.
     marks: Option<(Value, usize)>,
+}
+
+/// The object and the name of the property that the last [`Op::ForInNext`] found, and the address of the cell with it. That is 0 as soon as anything came since
+/// that may have changed it, on whichever way, and where the interpreter goes on here.
+#[derive(Clone, Copy)]
+struct Named {
+    object: Variable,
+    name: Variable,
+    place: Variable,
+}
+
+impl Named {
+    /// Whether `op` runs no script and changes no object, but where [`Script::unname`] says so: what it may leave to the interpreter does.
+    fn outlasts(op: Op) -> bool {
+        matches!(
+            op,
+            Op::ForInNext
+                | Op::GetKeyed
+                | Op::Mov
+                | Op::LoadHole
+                | Op::LoadUndefined
+                | Op::LoadInt
+                | Op::LoadTrue
+                | Op::LoadFalse
+                | Op::LoadNull
+                | Op::LoadGlobal
+                | Op::LoadContext
+                | Op::ContextOf
+                | Op::LogicalNot
+                | Op::Jump
+                | Op::JumpIfTrue
+                | Op::JumpIfFalse
+                | Op::JumpIfUndefined
+                | Op::JumpIfNotUndefined
+        )
+    }
 }
 
 /// What is known at one place. All values in it are there wherever control can be then.
@@ -753,6 +860,8 @@ struct State {
     seen: HashMap<Value, Seen>,
     /// Whether what is kept in [`Reaches`] is up to date.
     current: bool,
+    /// Whether [`Named`] may say something on one of the ways to here.
+    named: bool,
 }
 
 impl State {
@@ -768,12 +877,14 @@ impl State {
             seen.plain &= other.plain;
             seen.shape = seen.shape.filter(|_| seen.shape == other.shape);
             seen.list = seen.list.filter(|_| seen.list == other.list);
+            seen.open &= other.open;
             seen.address = seen.address.filter(|_| seen.address == other.address);
             seen.store = seen.store.filter(|_| seen.store == other.store);
             seen.marks = seen.marks.filter(|_| seen.marks == other.marks);
             true
         });
         self.current &= other.current;
+        self.named |= other.named;
     }
 }
 
@@ -880,7 +991,10 @@ impl Shape {
                     jumps.entry(pc).or_default().push(t);
                 }
             }
-            if Self::calls(op) && Script::of_math(source, pc, w).is_none() || matches!(op, Op::GetNamed | Op::SetNamed | Op::SetNamedSloppy) && matches!(source.hint(pc), Hint::Accessor { .. }) {
+            if op == Op::SuspendGenerator && apart {
+                // Whoever resumes the function does the instruction after this one, which takes the registers back.
+                entries.insert(pc + 2);
+            } else if Self::calls(op) && Script::of_math(source, pc, w).is_none() || matches!(op, Op::GetNamed | Op::SetNamed | Op::SetNamedSloppy) && matches!(source.hint(pc), Hint::Accessor { .. }) || Script::of_proxies(source, pc, op) {
                 if apart {
                     entries.insert(pc + 1);
                 } else {
@@ -980,6 +1094,7 @@ impl Inner {
             && source.code.insns.iter().enumerate().filter(|&(pc, _)| !source.is_unrun(pc)).all(|(pc, &w)| {
                 let Some(op) = w.op() else { return false };
                 match op {
+                    _ if Script::of_proxies(source, pc, op) => false,
                     Op::GetNamed => match source.hint(pc) {
                         Hint::Accessor { .. } | Hint::Length | Hint::Reads => false,
                         Hint::Given { above, .. } => above <= ABOVE,
@@ -1075,6 +1190,10 @@ pub struct Script<'a> {
     globals: BTreeMap<usize, Variable>,
     /// How many instructions ran in loops that are not taken off what is granted yet.
     turns: Variable,
+    /// If one of the functions has such a loop.
+    names: Option<Named>,
+    /// See [`State::named`].
+    named: bool,
     ctx: Value,
     /// The function's data, and the addresses of its caches and strings.
     prepared: Value,
@@ -1192,6 +1311,15 @@ impl<'a> Script<'a> {
         let turns = b.declare_var(I64);
         let zero = b.ins().iconst(I64, 0);
         b.def_var(turns, zero);
+        let loops = |code: &Source| code.code.insns.iter().any(|w| w.op() == Some(Op::ForInNext));
+        let names = (loops(source) || merged(job).into_iter().any(|merged| loops(&merged.called.source))).then(|| {
+            let [object, name, place] = [(); 3].map(|()| {
+                let var = b.declare_var(I64);
+                b.def_var(var, zero);
+                var
+            });
+            Named { object, name, place }
+        });
         let facts = Facts::of_none();
         let mut by_call = BTreeMap::<_, Vec<_>>::new();
         for (merged, site) in merged(job).into_iter().zip(job.sites..) {
@@ -1229,6 +1357,8 @@ impl<'a> Script<'a> {
             views,
             globals,
             turns,
+            names,
+            named: false,
             ctx,
             prepared,
             ics,
@@ -1381,7 +1511,7 @@ impl<'a> Script<'a> {
                 let state = self.arrived.remove(&pc).unwrap_or_default();
                 // The interpreter knows nothing of what is in the machine's registers, and a loop's end is not known at its start.
                 let fresh = self.shape.fresh.contains(&pc) && (self.inner.is_none() || pc > 0);
-                self.restore(if fresh { State::default() } else { state });
+                self.restore(if fresh { State { named: state.named, ..State::default() } } else { state });
                 self.copies.0.clear();
                 self.facts = self.shape.facts.get(&pc).cloned().unwrap_or_else(Facts::of_none);
                 let first = self.first();
@@ -1573,7 +1703,7 @@ impl<'a> Script<'a> {
     fn moved(&mut self) {
         // Else whatever runs has its own frame by then, and nobody comes back from there.
         if self.inner.is_none() || self.frames {
-            self.seen.values_mut().for_each(|seen| (seen.shape, seen.list, seen.store, seen.marks) = (None, None, None, None));
+            self.seen.values_mut().for_each(|seen| (seen.shape, seen.list, seen.open, seen.store, seen.marks) = (None, None, false, None, None));
             self.current = false;
         }
     }
@@ -1789,6 +1919,7 @@ impl<'a> Script<'a> {
 
     /// The interpreter runs the instruction, which does not jump.
     fn step(&mut self, op: Op) {
+        self.unname();
         if self.inner.is_some() && self.frames {
             self.open();
             let status = self.call_here(op);
@@ -1862,11 +1993,54 @@ impl<'a> Script<'a> {
     }
 
     fn state(&self) -> State {
-        State { known: self.known.clone(), seen: self.seen.clone(), current: self.current }
+        State { known: self.known.clone(), seen: self.seen.clone(), current: self.current, named: self.named }
     }
 
     fn restore(&mut self, state: State) {
-        (self.known, self.seen, self.current) = (state.known, state.seen, state.current);
+        (self.known, self.seen, self.current, self.named) = (state.known, state.seen, state.current, state.named);
+    }
+
+    /// Where control is now, more may happen than [`Named`] outlasts.
+    fn unname(&mut self) {
+        if let Some(Named { place, .. }) = self.names {
+            let none = self.b.ins().iconst(I64, 0);
+            self.b.def_var(place, none);
+        }
+    }
+
+    /// Nothing that comes next is to go by [`Named`].
+    fn forget_named(&mut self) {
+        self.unname();
+        self.named = false;
+    }
+
+    /// Where the property `key` of `object` is, if the loop over its keys has just found that; goes to `other` if not. None if there is no such loop.
+    fn place_named(&mut self, object: Value, key: Value, other: Block) -> Option<Value> {
+        let [of, name, at] = self.names.filter(|_| self.named).map(|named| [named.object, named.name, named.place].map(|var| self.b.use_var(var)))?;
+        let differs = self.b.ins().bxor(object, of);
+        let another = self.b.ins().bxor(key, name);
+        let differs = self.b.ins().bor(differs, another);
+        let same = self.b.ins().icmp_imm_s(IntCC::Equal, differs, 0);
+        self.need(same, other);
+        self.need(at, other);
+        Some(at)
+    }
+
+    /// Whether [`Named`] outlasts the instruction `w`, but where [`Self::unname`] says no.
+    fn outlasts(&self, w: Insn, op: Op) -> bool {
+        match op {
+            _ if Self::of_proxies(self.source, self.pc, op) => false,
+            Op::Call | Op::CallNamed => self.asks_own(w),
+            // Any other is found without a script, or by the interpreter.
+            Op::GetNamed => !matches!(self.source.hint(self.pc), Hint::Accessor { .. }),
+            _ => Named::outlasts(op),
+        }
+    }
+
+    /// Whether the call `w` asks for an own property, and what it calls is found without a script.
+    fn asks_own(&self, w: Insn) -> bool {
+        matches!(self.only_asks(w), Some(Asks::HasOwn | Asks::HasOwnOf | Asks::HasOwnCalled))
+            && !matches!(self.source.hint(self.pc), Hint::Accessor { .. })
     }
 
     /// Notes that control goes from here to where `to` says, with all that is known now.
@@ -2078,9 +2252,18 @@ impl<'a> Script<'a> {
     fn number_or_step(&mut self, op: Op, d: usize, made: Value, fine: Value) {
         let (done, next) = (self.block(), self.block());
         let out = self.b.append_block_param(done, F64);
-        self.unless(fine, next);
         // Only an addition is likely to give something else than a number.
         let sure = op != Op::Add || self.sticks();
+        let w = self.source.code.insns[self.pc];
+        // Read before the common case parts from the others.
+        let terms = (!sure).then(|| ([w.a(), w.b()].map(|r| self.first() + usize::from(r)).map(|r| self.word(r)), self.block()));
+        self.unless(fine, next);
+        if let Some((terms, add)) = terms {
+            // It came here before, so that this is no rare way.
+            self.b.ins().jump(add, &[]);
+            self.b.switch_to_block(add);
+            self.add_texts(d, terms, done);
+        }
         if self.back_after(op) {
             let other = self.load(F64, self.window, d * 8);
             if sure {
@@ -2097,6 +2280,19 @@ impl<'a> Script<'a> {
         self.b.ins().jump(done, &[BlockArg::Value(made)]);
         self.b.switch_to_block(done);
         self.known.insert(d, Known { float: Some(out), number: sure, ..Known::default() });
+    }
+
+    /// Adds `x` and `y` if one is a text, and goes to `done` then.
+    fn add_texts(&mut self, d: usize, [x, y]: [Value; 2], done: Block) {
+        let other = self.cold();
+        let helper = self.helper(Helpers::ADD);
+        let made = self.native(self.answer, helper, x, Some(y));
+        let is = self.b.ins().icmp_imm_s(IntCC::NotEqual, made, ValueBits::UNINIT.cast_signed());
+        self.need(is, other);
+        self.store(made, self.window, d * 8);
+        let float = self.b.ins().bitcast(F64, MemFlagsData::new(), made);
+        self.b.ins().jump(done, &[BlockArg::Value(float)]);
+        self.b.switch_to_block(other);
     }
 
     /// `float` as an integer of 64 bits, and whether it is one of less than 51.
@@ -2208,7 +2404,21 @@ impl<'a> Script<'a> {
         let most = self.b.ins().f64const(2f64.powi(62));
         let is = self.b.ins().fcmp(FloatCC::LessThan, size, most);
         let int = self.b.ins().ireduce(I32, wide);
-        self.b.ins().brif(is, done, &[BlockArg::Value(int)], ask, &[]);
+        let none = self.cold();
+        self.b.ins().brif(is, done, &[BlockArg::Value(int)], none, &[]);
+        // `true` is 1, and `false`, `null` and `undefined` are 0. The interpreter would take it from there too.
+        self.b.switch_to_block(none);
+        const { assert!(ValueBits::TRUE == ValueBits::FALSE + 1 && ValueBits::FALSE & 1 == 0) };
+        let word = self.load(I64, self.window, r * 8);
+        let truth = self.b.ins().bxor_imm_s(word, ValueBits::FALSE.cast_signed());
+        let is = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, truth, 2);
+        let truth = self.b.ins().ireduce(I32, truth);
+        let none = self.cold();
+        self.b.ins().brif(is, done, &[BlockArg::Value(truth)], none, &[]);
+        self.b.switch_to_block(none);
+        let is = self.nullish(word);
+        let zero = self.int(0);
+        self.b.ins().brif(is, done, &[BlockArg::Value(zero)], ask, &[]);
         self.b.switch_to_block(done);
         (out, true)
     }
@@ -2260,7 +2470,41 @@ impl<'a> Script<'a> {
             return self.put_truth(d, truth);
         }
         let ordered = self.b.ins().fcmp(FloatCC::Ordered, a, b);
-        self.truth_or_step(op, d, ordered, |s| s.b.ins().fcmp(cc, a, b));
+        let (done, next) = (self.block(), self.block());
+        let out = self.b.append_block_param(done, I8);
+        // Read before the common case parts from the others.
+        let words = (!self.sticks()).then(|| [self.word(x), self.word(y)]);
+        self.unless(ordered, next);
+        if let Some(words) = words {
+            let other = self.cold();
+            let truth = self.ordered_words(cc, words, other);
+            let wide = self.b.ins().uextend(I64, truth);
+            let word = self.b.ins().iadd_imm_s(wide, ValueBits::FALSE.cast_signed());
+            self.store(word, self.window, d * 8);
+            self.b.ins().jump(done, &[BlockArg::Value(truth)]);
+            self.b.switch_to_block(other);
+        }
+        self.truth_by_step(op, d, |s| s.b.ins().fcmp(cc, a, b), out, (done, next));
+    }
+
+    /// Whether `x` and `y`, which are not both numbers, compare as `cc` says; goes to `other` if it takes the interpreter to find out.
+    fn ordered_words(&mut self, cc: FloatCC, [x, y]: [Value; 2], other: Block) -> Value {
+        let wanted = match cc {
+            FloatCC::LessThan => Helpers::LESS,
+            FloatCC::LessThanOrEqual => Helpers::LESS | Helpers::EQUAL,
+            FloatCC::GreaterThan => Helpers::GREATER,
+            FloatCC::GreaterThanOrEqual => Helpers::GREATER | Helpers::EQUAL,
+            _ => unreachable!("no order"),
+        };
+        // It came here before, so that this is no rare way.
+        let ask = self.block();
+        self.b.ins().jump(ask, &[]);
+        self.b.switch_to_block(ask);
+        let helper = self.helper(Helpers::ORDER);
+        let order = self.native(self.answer, helper, x, Some(y));
+        self.need(order, other);
+        let is = self.b.ins().band_imm_s(order, wanted);
+        self.b.ins().icmp_imm_s(IntCC::NotEqual, is, 0)
     }
 
     /// Writes the boolean that `make` gives if `common`, else has the interpreter run the instruction, which gives a boolean too.
@@ -2268,6 +2512,11 @@ impl<'a> Script<'a> {
         let (done, next) = (self.block(), self.block());
         let out = self.b.append_block_param(done, I8);
         self.unless(common, next);
+        self.truth_by_step(op, d, make, out, (done, next));
+    }
+
+    /// The end of [`Self::truth_or_step`]: the current block is for what is not common, `next` for what is, and `out` the parameter of `done`.
+    fn truth_by_step(&mut self, op: Op, d: usize, make: impl FnOnce(&mut Self) -> Value, out: Value, (done, next): (Block, Block)) {
         if self.back_after(op) {
             let word = self.load(I64, self.window, d * 8);
             let truth = self.b.ins().ireduce(I8, word);
@@ -2291,10 +2540,23 @@ impl<'a> Script<'a> {
             let cond = self.b.ins().fcmp(cc, a, b);
             let (yes, no) = if want { (target, next) } else { (next, target) };
             let (not, fast) = (self.block(), self.block());
+            let words = (!self.sticks() && !matches!(cc, FloatCC::Equal | FloatCC::NotEqual)).then(|| {
+                let y = match y {
+                    Some(y) => self.word(y),
+                    None => self.b.ins().bitcast(I64, MemFlagsData::new(), b),
+                };
+                [self.word(x), y]
+            });
             self.b.ins().brif(cond, yes, &[], not, &[]);
             self.b.switch_to_block(not);
             let ordered = self.b.ins().fcmp(FloatCC::Ordered, a, b);
             self.unless(ordered, fast);
+            if let Some(words) = words {
+                let other = self.cold();
+                let truth = self.ordered_words(cc, words, other);
+                self.b.ins().brif(truth, yes, &[], no, &[]);
+                self.b.switch_to_block(other);
+            }
             self.step_branch(op, to, next)?;
             self.b.switch_to_block(fast);
             self.b.ins().jump(no, &[]);
@@ -2470,6 +2732,13 @@ impl<'a> Script<'a> {
         let objects = self.both(a, b, ValueTag::OBJECT);
         let no = self.b.ins().iconst(I8, 0);
         self.b.ins().brif(objects, done, &[BlockArg::Value(no)], ask, &[]);
+        let found = self.cold();
+        let word = self.b.append_block_param(found, I64);
+        let ask = self.by_executor(Helpers::LOOSELY, [x, y], ask, found);
+        self.b.switch_to_block(found);
+        let truth = self.b.ins().ireduce(I8, word);
+        let truth = self.b.ins().band_imm_s(truth, 1);
+        self.b.ins().jump(done, &[BlockArg::Value(truth)]);
         self.b.switch_to_block(ask);
         if self.back_after(op) {
             let word = self.load(I64, self.window, d * 8);
@@ -2578,7 +2847,11 @@ impl<'a> Script<'a> {
         self.b.switch_to_block(other);
         let (number, ask) = (self.block(), self.block());
         let is = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, word, ValueBits::BOXED_MIN.cast_signed());
-        self.b.ins().brif(is, number, &[], ask, &[]);
+        let other = self.cold();
+        self.b.ins().brif(is, number, &[], other, &[]);
+        self.b.switch_to_block(other);
+        let is = self.is_tag(word, ValueTag::SYMBOL);
+        self.b.ins().brif(is, yes, &[], ask, &[]);
         self.b.switch_to_block(number);
         let float = self.b.ins().bitcast(F64, MemFlagsData::new(), word);
         let zero = self.b.ins().f64const(0.0);
@@ -2701,13 +2974,46 @@ impl<'a> Script<'a> {
         // The upper bits are only set if there is one.
         let some = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, 0);
         self.need(some, other);
-        self.pointer(word)
+        let there = self.pointer(word);
+        if offset == Layout::OBJECT_CALL { self.likely_beside(base, there) } else { there }
+    }
+
+    /// `there`, which most often is right after the object: what is read from it then need not wait for the object.
+    fn likely_beside(&mut self, object: Value, there: Value) -> Value {
+        let beside = self.b.ins().iadd_imm_s(object, Layout::BESIDE);
+        let (at, elsewhere) = (self.block(), self.cold());
+        let to = self.b.append_block_param(at, I64);
+        let is = self.b.ins().icmp(IntCC::Equal, there, beside);
+        self.b.ins().brif(is, at, &[BlockArg::Value(beside)], elsewhere, &[]);
+        self.b.switch_to_block(elsewhere);
+        self.b.ins().jump(at, &[BlockArg::Value(there)]);
+        self.b.switch_to_block(at);
+        to
+    }
+
+    /// Goes to `other` if `object`, which has no shape, has its properties in a dictionary.
+    fn no_dict(&mut self, object: Value, other: Block) {
+        let first = self.load(I64, object, Layout::OBJECT_INLINE);
+        let none = self.b.ins().icmp_imm_s(IntCC::NotEqual, first, Layout::DICT.cast_signed());
+        self.need(none, other);
     }
 
     /// Whether the object's class has this bit; goes to `other` if not.
     fn class(&mut self, object: Value, bit: u8, other: Block) {
         let class = self.load(I8, object, Layout::OBJECT_CLASS);
         let is = self.b.ins().band_imm_s(class, i64::from(bit));
+        self.need(is, other);
+    }
+
+    /// Goes to `other` if `object` is no array, or is one with elements that cannot be changed and they are to be.
+    fn list(&mut self, object: Value, to: Use, other: Block) {
+        if to != Use::Write {
+            return self.class(object, Layout::OBJECT_ARRAY_BIT, other);
+        }
+        // The flags are next to the class.
+        let both = self.load(I16, object, Layout::OBJECT_CLASS);
+        let both = self.b.ins().band_imm_s(both, i64::from(u16::from_ne_bytes([Layout::OBJECT_ARRAY_BIT, Layout::ARRAY_FROZEN]).cast_signed()));
+        let is = self.b.ins().icmp_imm_s(IntCC::Equal, both, i64::from(u16::from_ne_bytes([Layout::OBJECT_ARRAY_BIT, 0])));
         self.need(is, other);
     }
 
@@ -2958,10 +3264,9 @@ impl<'a> Script<'a> {
         if bare {
             let still = self.b.ins().icmp_imm_s(IntCC::Equal, want, CacheLayout::BARE);
             self.need(still, other);
-            let dict = self.load(I64, object, Layout::OBJECT_DICT);
-            let either = self.b.ins().bor(shape, dict);
-            let none = self.b.ins().icmp_imm_s(IntCC::Equal, either, 0);
+            let none = self.b.ins().icmp_imm_s(IntCC::Equal, shape, 0);
             self.need(none, other);
+            self.no_dict(object, other);
         } else {
             let same = self.b.ins().icmp(IntCC::Equal, shape, want);
             self.need(same, other);
@@ -3010,10 +3315,9 @@ impl<'a> Script<'a> {
             let (empty, right) = (self.cold(), self.block());
             self.b.ins().brif(same, right, &[], empty, &[]);
             self.b.switch_to_block(empty);
-            let dict = self.load(I64, holder, Layout::OBJECT_DICT);
-            let none = self.b.ins().bor(shape, dict);
+            self.no_dict(holder, other);
             let want = self.b.ins().bxor_imm_s(want, CacheLayout::BARE);
-            let off = self.b.ins().bor(none, want);
+            let off = self.b.ins().bor(shape, want);
             let same = self.b.ins().icmp_imm_s(IntCC::Equal, off, 0);
             self.need(same, other);
             self.b.ins().jump(right, &[]);
@@ -3169,7 +3473,7 @@ impl<'a> Script<'a> {
         let given = self.word(d);
         self.word(x);
         if let Some(tag) = self.tag_here().filter(|_| Layout::PLAIN_WRITES) {
-            self.set_known(x, tag, true, given, done, other);
+            self.set_known(x, tag, Layout::OBJECT_PLAIN_BIT, true, given, done, other);
         } else {
             self.b.ins().jump(other, &[]);
         }
@@ -3183,6 +3487,62 @@ impl<'a> Script<'a> {
         let first = self.first();
         self.forget_from(first + usize::from(registers), first + usize::from(ret));
         self.forget_globals();
+    }
+
+    /// Whether instruction `pc`, of operation `op`, reads or writes properties of proxies that a register names.
+    fn of_proxies(source: &Source, pc: usize, op: Op) -> bool {
+        Layout::PLAIN_WRITES && matches!(op, Op::GetKeyed | Op::SetKeyed | Op::SetKeyedSloppy) && source.meets_proxies(pc)
+    }
+
+    /// As [`Self::call_getter`] for the property that register `y` names, if the object may be a proxy.
+    fn get_of_proxy(&mut self, [d, x, y]: [usize; 3], of: u16, registers: u16, ret: u16) -> Option<()> {
+        let (other, unknown, next) = (self.cold(), self.cold(), self.block());
+        let object = self.word(x);
+        self.word(y);
+        let place = self.element(x, y, Use::Read, other)?;
+        let word = self.load(I64, place, Layout::STORE_CELLS);
+        self.store(word, self.window, d * 8);
+        self.b.ins().jump(next, &[]);
+        self.b.switch_to_block(other);
+        let tag = self.tag_of(y, unknown);
+        let place = self.place_of(object, tag, Layout::OBJECT_ORDINARY_BIT, true, unknown);
+        let word = self.load(I64, place, 0);
+        self.data(word, unknown);
+        self.store(word, self.window, d * 8);
+        self.b.ins().jump(next, &[]);
+        self.b.switch_to_block(unknown);
+        self.call_for_proxy(of, registers, ret);
+        self.b.ins().jump(next, &[]);
+        self.b.switch_to_block(next);
+        self.find_window();
+        self.forget_from(self.first() + usize::from(registers), d);
+        Some(())
+    }
+
+    /// As [`Self::call_setter`] for the property that register `y` names, if the object may be a proxy.
+    fn set_of_proxy(&mut self, [d, x, y]: [usize; 3], of: u16, registers: u16, ret: u16) -> Option<()> {
+        let (other, next) = (self.cold(), self.block());
+        let word = self.word(d);
+        self.word(x);
+        self.word(y);
+        let place = self.element(x, y, Use::Write, other)?;
+        self.store(word, place, Layout::STORE_CELLS);
+        self.b.ins().jump(next, &[]);
+        self.b.switch_to_block(other);
+        self.call_for_proxy(of, registers, ret);
+        self.b.ins().jump(next, &[]);
+        self.b.switch_to_block(next);
+        self.find_window();
+        let first = self.first();
+        self.forget_from(first + usize::from(registers), first + usize::from(ret));
+        self.forget_globals();
+        Some(())
+    }
+
+    fn call_for_proxy(&mut self, of: u16, registers: u16, ret: u16) {
+        let which = self.b.ins().iconst(I32, i64::from(of));
+        let window = self.b.ins().iconst(I32, i64::from(registers));
+        self.call_of(MachineCtx::GETTER, which, window, registers, ret);
     }
 
     /// Whether there is room for so many registers from the window's first, and two more for the call of a getter: see [`MachineCtx::MERGED`].
@@ -3564,9 +3924,7 @@ impl<'a> Script<'a> {
         self.b.ins().brif(shape, shaped, &[BlockArg::Value(shape)], bare, &[]);
         // Without properties the prototype stands for the shape, but does not say what kind of object it is.
         self.b.switch_to_block(bare);
-        let dict = self.load(I64, object, Layout::OBJECT_DICT);
-        let none = self.b.ins().icmp_imm_s(IntCC::Equal, dict, 0);
-        self.need(none, other);
+        self.no_dict(object, other);
         self.class(object, Layout::OBJECT_PLAIN_BIT, other);
         let proto = self.load(I64, object, Layout::OBJECT_PROTO);
         let proto = self.pointer(proto);
@@ -3720,9 +4078,7 @@ impl<'a> Script<'a> {
         let kind = self.b.append_block_param(shaped, I64);
         self.b.ins().brif(shape, shaped, &[BlockArg::Value(shape)], bare, &[]);
         self.b.switch_to_block(bare);
-        let dict = self.load(I64, object, Layout::OBJECT_DICT);
-        let none = self.b.ins().icmp_imm_s(IntCC::Equal, dict, 0);
-        self.need(none, other);
+        self.no_dict(object, other);
         let proto = self.reference(object, Layout::OBJECT_PROTO, other);
         self.b.ins().jump(shaped, &[BlockArg::Value(proto)]);
         self.b.switch_to_block(shaped);
@@ -3813,19 +4169,12 @@ impl<'a> Script<'a> {
         at
     }
 
-    /// Writes `v` to the property of the object in register `x` that is known by `tag`, and goes to `done`; goes to `other` if it is not known where that is.
-    fn write_known(&mut self, x: usize, tag: Value, class: u8, v: Value, done: Block, other: Block) {
-        let word = self.word(x);
-        let place = self.place_of(word, tag, class, false, other);
-        self.write(v, place, other);
-        self.b.ins().jump(done, &[]);
-    }
-
     /// Writes `v` to the property of the object in register `x` that the instruction at hand is for, also if the object gets it by that, and goes to
-    /// `done`; goes to `other` if it is not known where that is. A property that is there already is only written to if `assign`.
-    fn set_known(&mut self, x: usize, tag: Value, assign: bool, v: Value, done: Block, other: Block) {
+    /// `done`; goes to `other` if it is not known where that is. A property that is there already is only written to if `assign`. The object's class has
+    /// to have the bit `class`, and to be plain if it gets the property.
+    fn set_known(&mut self, x: usize, tag: Value, class: u8, assign: bool, v: Value, done: Block, other: Block) {
         let word = self.word(x);
-        let (object, place) = self.known_place(word, tag, Layout::OBJECT_PLAIN_BIT, other);
+        let (object, place) = self.known_place(word, tag, class, other);
         let (adds, there) = (self.cold(), self.cold());
         let (at, to) = (self.load(I64, place, Places::CELL), self.load(I64, place, Places::WITH));
         let own = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, at, 0);
@@ -3845,6 +4194,9 @@ impl<'a> Script<'a> {
             self.b.ins().jump(other, &[]);
         }
         self.b.switch_to_block(adds);
+        if class != Layout::OBJECT_PLAIN_BIT {
+            self.class(object, Layout::OBJECT_PLAIN_BIT, other);
+        }
         self.is_open(object, other);
         let want = self.b.ins().ishl_imm_u(at, 16);
         let want = self.b.ins().ushr_imm_u(want, 16);
@@ -3875,6 +4227,15 @@ impl<'a> Script<'a> {
             let never = self.cold();
             self.b.switch_to_block(never);
             return self.bits(ValueBits::UNDEFINED);
+        }
+        if let Ok(pc) = u16::try_from(self.pc) {
+            let helper = self.helper(Helpers::FIND_IN);
+            let data = self.inner.map_or(self.prepared, |inner| inner.data);
+            let at = self.b.ins().iadd_imm_s(data, (u64::from(pc) << Helpers::PC_SHIFT).cast_signed());
+            let word = self.native(self.answer, helper, at, Some(word));
+            let there = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, ValueBits::UNINIT.cast_signed());
+            self.need(there, ask);
+            return word;
         }
         let helper = self.helper(Helpers::FIND);
         let pc = self.b.ins().iconst(I32, i64::try_from(self.pc).unwrap_or(0));
@@ -4015,13 +4376,14 @@ impl<'a> Script<'a> {
         let view = self.view_of(object)?;
         self.view_is(view, object, other);
         let changes = self.changes();
-        let [proto, shape, dict] = [Layout::OBJECT_PROTO, Layout::OBJECT_SHAPE, Layout::OBJECT_DICT].map(|at| self.load(I64, object, at));
+        let [proto, shape] = [Layout::OBJECT_PROTO, Layout::OBJECT_SHAPE].map(|at| self.load(I64, object, at));
         let proto = self.pointer(proto);
         let [had, then] = [Views::PROTO, Views::CHANGES].map(|at| self.load(I64, view, at));
         let (proto, changes) = (self.b.ins().bxor(proto, had), self.b.ins().bxor(changes, then));
-        let either = [changes, shape, dict].into_iter().fold(proto, |all, one| self.b.ins().bor(all, one));
+        let either = [changes, shape].into_iter().fold(proto, |all, one| self.b.ins().bor(all, one));
         let same = self.b.ins().icmp_imm_s(IntCC::Equal, either, 0);
         self.need(same, other);
+        self.no_dict(object, other);
         Some(view)
     }
 
@@ -4094,21 +4456,20 @@ impl<'a> Script<'a> {
         self.known.insert(d, Known { float: Some(out), ..Known::default() });
     }
 
-    /// The address of the element of the array in register `x` that register `y` says, or goes to `other`. It does so if the element is between `gaps` too, unless
-    /// that is said.
-    fn element(&mut self, x: usize, y: usize, gaps: bool, other: Block) -> Option<Value> {
-        self.element_in(x, y, gaps, other).map(|(place, _)| place)
+    /// The address of the element of the array in register `x` that register `y` says, or goes to `other`.
+    fn element(&mut self, x: usize, y: usize, to: Use, other: Block) -> Option<Value> {
+        self.element_in(x, y, to, other).map(|(place, _)| place)
     }
 
     /// As [`Self::element`], with what [`Self::element_at`] says of the others.
-    fn element_in(&mut self, x: usize, y: usize, gaps: bool, other: Block) -> Option<(Value, (Value, Value))> {
+    fn element_in(&mut self, x: usize, y: usize, to: Use, other: Block) -> Option<(Value, (Value, Value))> {
         // Read before the common case parts from the others, so that it is there after both.
         let (i, whole) = self.index(y);
         self.word(x);
         if let Some(whole) = whole {
             self.need(whole, other);
         }
-        self.element_at(x, i, false, gaps, other)
+        self.element_at(x, i, false, to, other)
     }
 
     /// Whether the instruction is taken to meet only elements of arrays: numbers say which, and it is one of a few for the array in register `x`.
@@ -4134,20 +4495,32 @@ impl<'a> Script<'a> {
     }
 
     /// As [`Self::element`] for an instruction that is only ever to meet such elements. The next one that meets the same array looks at less.
-    fn element_again(&mut self, x: usize, y: usize, gaps: bool, other: Block) -> Option<Value> {
+    fn element_again(&mut self, x: usize, y: usize, to: Use, other: Block) -> Option<Value> {
         let (i, whole) = self.index(y);
         let word = self.word(x);
         if let Some(whole) = whole {
             self.need(whole, other);
         }
-        let Some((first, count)) = self.seen(x).list else {
+        let seen = self.seen(x);
+        let Some((first, count)) = seen.list else {
             let sticks = self.sticks();
-            let (place, list) = self.element_at(x, i, sticks, gaps, other)?;
-            if self.sticks() {
-                self.seen.entry(word).or_default().list = Some(list);
+            let (place, list) = self.element_at(x, i, sticks, to, other)?;
+            if sticks {
+                let seen = self.seen.entry(word).or_default();
+                (seen.list, seen.open) = (Some(list), seen.open || to == Use::Write);
             }
             return Some(place);
         };
+        if to == Use::Write && !seen.open {
+            let (object, is) = self.address(x, ValueTag::OBJECT);
+            if let Some(is) = is {
+                self.need(is, other);
+            }
+            self.list(object, to, other);
+            if self.sticks() {
+                self.seen.entry(word).or_default().open = true;
+            }
+        }
         let (near, far, found) = (self.block(), self.cold(), self.block());
         let place = self.b.append_block_param(found, I64);
         let within = self.b.ins().icmp(IntCC::UnsignedLessThan, i, count);
@@ -4157,7 +4530,7 @@ impl<'a> Script<'a> {
         let at = self.b.ins().iadd(first, at);
         self.b.ins().jump(found, &[BlockArg::Value(at)]);
         self.b.switch_to_block(far);
-        let (at, _) = self.element_at(x, i, false, gaps, other)?;
+        let (at, _) = self.element_at(x, i, false, to, other)?;
         self.b.ins().jump(found, &[BlockArg::Value(at)]);
         self.b.switch_to_block(found);
         Some(place)
@@ -4165,14 +4538,14 @@ impl<'a> Script<'a> {
 
     /// The address of element `i` of the array in register `x`, and that of its first one with how many there are after that, which is none if they are in pieces. The
     /// last is only for a `list`.
-    fn element_at(&mut self, x: usize, i: Value, list: bool, gaps: bool, other: Block) -> Option<(Value, (Value, Value))> {
+    fn element_at(&mut self, x: usize, i: Value, list: bool, to: Use, other: Block) -> Option<(Value, (Value, Value))> {
         let (object, is) = self.address(x, ValueTag::OBJECT);
         if let Some(is) = is {
             self.need(is, other);
         }
-        self.class(object, Layout::OBJECT_ARRAY_BIT, other);
+        self.list(object, to, other);
         let (index, reach) = (i, self.cold());
-        let beyond = if gaps { reach } else { other };
+        let beyond = if to == Use::Read { reach } else { other };
         let length = self.load(I32, object, Layout::ARRAY_LEN);
         // No array has as many elements as a number below zero is without its sign.
         let i = match self.b.func.dfg.value_def(i) {
@@ -4296,7 +4669,7 @@ impl<'a> Script<'a> {
         let [yes, no] = [1, 0].map(|is| if sticks { vec![BlockArg::Value(self.b.ins().iconst(I8, is))] } else { Vec::new() });
         let float = self.float(index);
         self.word(x);
-        let place = self.element(x, index, false, other)?;
+        let place = self.element(x, index, Use::ReadWhole, other)?;
         let word = self.load(I64, place, Layout::STORE_CELLS);
         let one = self.b.ins().f64const(1.0);
         let after = self.b.ins().fadd(float, one);
@@ -4629,7 +5002,7 @@ impl<'a> Script<'a> {
         }
         self.b.ins().jump(slow, &[]);
         self.b.switch_to_block(plain);
-        let place = self.element_at(x, i, false, true, slow)?.0;
+        let place = self.element_at(x, i, false, Use::Read, slow)?.0;
         let word = self.load(I64, place, Layout::STORE_CELLS);
         self.store(word, self.window, d * 8);
         self.b.ins().jump(got, &[]);
@@ -4744,7 +5117,7 @@ impl<'a> Script<'a> {
         if Layout::PLAIN_WRITES {
             let before = self.state();
             let word = self.word(d);
-            let place = self.element(x, y, false, ask)?;
+            let place = self.element(x, y, Use::Write, ask)?;
             self.restore(before);
             self.store(word, place, Layout::STORE_CELLS);
             self.b.ins().jump(done, &[]);
@@ -4769,6 +5142,20 @@ impl<'a> Script<'a> {
         let there = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, ValueBits::UNINIT.cast_signed());
         self.need(there, ask);
         word
+    }
+
+    /// Makes the block `from` ask `helper` for what the values in registers `x` and `y` give, and go to `found` with that. Gives the block that control goes to
+    /// if it takes the interpreter to find out.
+    fn by_executor(&mut self, helper: usize, [x, y]: [usize; 2], from: Block, found: Block) -> Block {
+        self.b.switch_to_block(from);
+        // As in `keyed`.
+        let [x, y] = [x, y].map(|r| self.load(I64, self.window, r * 8));
+        let helper = self.helper(helper);
+        let word = self.native(self.answer, helper, x, Some(y));
+        let there = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, ValueBits::UNINIT.cast_signed());
+        let ask = self.cold();
+        self.b.ins().brif(there, found, &[BlockArg::Value(word)], ask, &[]);
+        ask
     }
 
     /// Makes the block `from` store what is in register `d` for the key in `y` in the object in `x` by way of the executor, and go on at `done`. Gives the
@@ -4805,7 +5192,7 @@ impl<'a> Script<'a> {
         let to = self.of_context(I64, MachineCtx::APPEND);
         let call = self.b.ins().call_indirect(self.next, to, &[self.ctx, places, self.window, at]);
         // The next elements are read from where they are then.
-        self.seen.values_mut().for_each(|seen| (seen.list, seen.store) = (None, None));
+        self.seen.values_mut().for_each(|seen| (seen.list, seen.open, seen.store) = (None, false, None));
         self.b.inst_results(call)[0]
     }
 
@@ -5210,6 +5597,7 @@ impl<'a> Script<'a> {
     fn call_or_ask(&mut self, op: Op, w: Insn, ask: Block) -> Option<bool> {
         let next = self.block();
         let win = self.first() + usize::from(w.b());
+        self.unname();
         if self.merge_all(win, usize::from(w.a()), win)? {
             self.b.ins().jump(ask, &[]);
             self.b.switch_to_block(ask);
@@ -5221,6 +5609,7 @@ impl<'a> Script<'a> {
         self.b.ins().jump(next, &[]);
         self.b.switch_to_block(ask);
         self.find_window();
+        self.unname();
         if self.sticks() {
             self.leave(op);
         } else {
@@ -5346,18 +5735,30 @@ impl<'a> Script<'a> {
 
     /// The name of the method that the call `w` at `pc` is likely to be of. If its arguments take more than a few moves, the method was read before them.
     fn method<'s>(source: &'s Source, pc: usize, w: Insn) -> Option<&'s str> {
-        /// How many instructions to look back at.
-        const FAR: usize = 80;
         let name = match w.op()? {
             Op::CallNamed => w.d(),
-            Op::Call => {
-                let win = usize::from(w.b());
-                let writes = |w: &&Insn| w.op().is_none_or(|op| Writes::of(op, **w).to(win));
-                source.code.insns[..pc].iter().rev().take(FAR).find(writes).filter(|w| w.op() == Some(Op::GetNamed))?.b()
-            }
+            Op::Call => Self::callee(source, pc, w).filter(|&(op, _)| op == Op::GetNamed)?.1,
             _ => return None,
         };
-        match source.code.constants.get(usize::from(name)) {
+        Self::text_of(source, name)
+    }
+
+    /// The instruction before that most likely gives what the [`Op::Call`] `w` calls, and the constant with the name that it had there.
+    fn callee(source: &Source, pc: usize, w: Insn) -> Option<(Op, u16)> {
+        /// How many instructions to look back at.
+        const FAR: usize = 80;
+        let win = usize::from(w.b());
+        let writes = |w: &&Insn| w.op().is_none_or(|op| Writes::of(op, **w).to(win));
+        let from = source.code.insns[..pc].iter().rev().take(FAR).find(writes)?;
+        match from.op()? {
+            op @ Op::GetNamed => Some((op, from.b())),
+            op @ Op::LoadGlobal => Some((op, u16::try_from(from.imm32()).ok()?)),
+            _ => None,
+        }
+    }
+
+    fn text_of(source: &Source, constant: u16) -> Option<&str> {
+        match source.code.constants.get(usize::from(constant)) {
             Some(Constant::String(s)) => Some(s),
             _ => None,
         }
@@ -5389,7 +5790,7 @@ impl<'a> Script<'a> {
         let win = self.first() + usize::from(w.b());
         let (ask, other, done) = (self.cold(), self.cold(), self.block());
         // Read before the common case parts from the others, so that it is there after both.
-        let whole = what == Reads::Imul;
+        let whole = matches!(what, Reads::Imul | Reads::Clz32);
         let mut args: Vec<Value> = (0..usize::from(w.a())).map(|i| self.float(win + 2 + i)).collect();
         let sure: Vec<bool> = (0..args.len()).map(|i| self.known(win + 2 + i).int.is_some()).collect();
         let named = w.op() == Some(Op::CallNamed);
@@ -5440,6 +5841,10 @@ impl<'a> Script<'a> {
             }
             Reads::Min => args[1..].iter().fold(x, |least, &next| self.b.ins().fmin(least, next)),
             Reads::Max => args[1..].iter().fold(x, |most, &next| self.b.ins().fmax(most, next)),
+            Reads::Clz32 => {
+                let zeros = ins.clz(x);
+                self.b.ins().fcvt_from_uint(F64, zeros)
+            }
             _ => {
                 let product = ins.imul(x, y);
                 self.b.ins().fcvt_from_sint(F64, product)
@@ -5510,13 +5915,18 @@ impl<'a> Script<'a> {
     /// Whether the call `w` is likely to be one of a native that may need no call, see [`Native::quick`].
     fn takes_quick(&self, w: Insn) -> bool {
         (self.inner.is_none() || self.frames) && !self.merged.contains_key(&(self.which, self.pc)) && {
-            Self::method(self.source, self.pc, w).is_some_and(|name| Native::QUICK.binary_search(&name).is_ok()) || self.source.native(self.pc).is_some_and(|likely| likely.quick)
+            let name = match w.op() {
+                Some(Op::CallGlobal) => Self::text_of(self.source, w.d()),
+                Some(Op::Call) => Self::callee(self.source, self.pc, w).and_then(|(_, name)| Self::text_of(self.source, name)),
+                _ => Self::method(self.source, self.pc, w),
+            };
+            name.is_some_and(|name| Native::QUICK.binary_search(&name).is_ok()) || self.source.native(self.pc).is_some_and(|likely| likely.quick)
         }
     }
 
     /// Which method of a map or set the call `w` was always of, if that only looks something up.
     fn only_asks(&self, w: Insn) -> Option<Asks> {
-        self.source.asks(self.pc).filter(|&asks| w.a() > 0 && (asks != Asks::Push || w.a() == 1 && Layout::PLAIN_WRITES) && !self.is_cold() && self.source.trusts(self.pc) && !self.merged.contains_key(&(self.which, self.pc)))
+        self.source.asks(self.pc).filter(|&asks| w.a() >= asks.least() && (asks != Asks::Push || w.a() == 1 && Layout::PLAIN_WRITES) && !self.is_cold() && self.source.trusts(self.pc) && !self.merged.contains_key(&(self.which, self.pc)))
     }
 
     /// Does what the call `w` is for if `callee` is that method and the answer is there. Else control goes on at `other`. Nothing changes by it.
@@ -5527,18 +5937,81 @@ impl<'a> Script<'a> {
             let same = self.b.ins().icmp(IntCC::Equal, callee, known);
             self.need(same, other);
         } else {
-            let function = self.b.ins().bxor_imm_s(callee, (tag(ValueTag::OBJECT) << ValueBits::TAG_SHIFT).cast_signed());
-            let is = self.is_address(function);
-            self.need(is, other);
-            let call = self.reference(function, Layout::OBJECT_CALL, other);
-            for (offset, want) in [(0, Layout::FAST_NATIVE_TAG), (Layout::FAST_NATIVE_ASKS, asks as u8)] {
-                let byte = self.load(I8, call, offset);
-                let is = self.b.ins().icmp_imm_s(IntCC::Equal, byte, i64::from(want));
+            let asked = (callee, Layout::FAST_NATIVE_ASKS, asks as u8);
+            let forwards = (callee, Layout::FAST_NATIVE_FORWARD, Forward::Call as u8);
+            let wants = if asks == Asks::HasOwnCalled { vec![forwards, (self.word(win + 1), Layout::FAST_NATIVE_ASKS, Asks::HasOwn as u8)] } else { vec![asked] };
+            for (function, offset, want) in wants {
+                let function = self.b.ins().bxor_imm_s(function, (tag(ValueTag::OBJECT) << ValueBits::TAG_SHIFT).cast_signed());
+                let is = self.is_address(function);
                 self.need(is, other);
+                let call = self.reference(function, Layout::OBJECT_CALL, other);
+                for (offset, want) in [(0, Layout::FAST_NATIVE_TAG), (offset, want)] {
+                    let byte = self.load(I8, call, offset);
+                    let is = self.b.ins().icmp_imm_s(IntCC::Equal, byte, i64::from(want));
+                    self.need(is, other);
+                }
             }
         }
-        let (this, key) = (self.word(win + 1), self.word(win + 2));
+        let at = win + usize::from(asks.least());
+        let (this, key) = (self.word(at), self.word(at + 1));
         match asks {
+            Asks::HasOwn | Asks::HasOwnOf | Asks::HasOwnCalled => {
+                if self.named {
+                    let usual = self.cold();
+                    self.place_named(this, key, usual)?;
+                    let word = self.bits(ValueBits::TRUE);
+                    self.store(word, self.window, ret * 8);
+                    self.goto(self.pc + 1)?;
+                    self.b.switch_to_block(usual);
+                }
+                let slowly = self.cold();
+                // Not the key itself: numbers can have the bits of tags that are for something else.
+                let tag = self.tag_of(at + 1, slowly);
+                let (object, place) = self.known_place(this, tag, Layout::OBJECT_ORDINARY_BIT, slowly);
+                // Elsewhere is above it, or nowhere: then the entry is for the prototype that is known with it.
+                let (above, known) = (self.more(), self.more());
+                let owns = self.b.append_block_param(known, I8);
+                let cell = self.load(I64, place, Places::CELL);
+                let is_own = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, cell, 0);
+                self.b.ins().brif(is_own, known, &[BlockArg::Value(is_own)], above, &[]);
+                self.b.switch_to_block(above);
+                let proto = self.load(I64, object, Layout::OBJECT_PROTO);
+                let (proto, want) = (self.pointer(proto), self.load(I64, place, Places::WITH));
+                let same = self.b.ins().icmp(IntCC::Equal, proto, want);
+                self.need(same, slowly);
+                self.b.ins().jump(known, &[BlockArg::Value(is_own)]);
+                self.b.switch_to_block(known);
+                let wide = self.b.ins().uextend(I64, owns);
+                let word = self.b.ins().iadd_imm_s(wide, ValueBits::FALSE.cast_signed());
+                self.store(word, self.window, ret * 8);
+                self.goto(self.pc + 1)?;
+                self.b.switch_to_block(slowly);
+                let helper = self.helper(Helpers::OWNS);
+                let word = self.native(self.answer, helper, this, Some(key));
+                let made = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, ValueBits::UNINIT.cast_signed());
+                self.need(made, other);
+                self.store(word, self.window, ret * 8);
+                return self.goto(self.pc + 1);
+            }
+            // Also with a third argument, for whom a getter would be called: this gives values only, a getter goes to the native. Whoever changes that has to
+            // let only calls with two arguments through.
+            Asks::Get => {
+                let slowly = self.cold();
+                let tag = self.tag_of(at + 1, slowly);
+                let place = self.place_of(this, tag, Layout::OBJECT_ORDINARY_BIT, true, slowly);
+                let word = self.load(I64, place, 0);
+                self.data(word, slowly);
+                self.store(word, self.window, ret * 8);
+                self.goto(self.pc + 1)?;
+                self.b.switch_to_block(slowly);
+                let helper = self.helper(Helpers::KEYED);
+                let word = self.native(self.answer, helper, this, Some(key));
+                self.forget_views();
+                let made = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, ValueBits::UNINIT.cast_signed());
+                self.need(made, other);
+                self.store(word, self.window, ret * 8);
+                return self.goto(self.pc + 1);
+            }
             Asks::WeakGet | Asks::WeakMapHas | Asks::WeakSetHas => {
                 let slowly = self.cold();
                 let value = self.weak_value(this, key, if asks == Asks::WeakSetHas { Layout::KIND_SET } else { Layout::KIND_MAP }, slowly);
@@ -5665,7 +6138,7 @@ impl<'a> Script<'a> {
         self.need(made, other);
         self.store(word, self.window, ret * 8);
         // It may have been one that adds to a list.
-        self.seen.values_mut().for_each(|seen| (seen.list, seen.store) = (None, None));
+        self.seen.values_mut().for_each(|seen| (seen.list, seen.open, seen.store) = (None, false, None));
         self.goto(self.pc + 1)
     }
 
@@ -5697,8 +6170,8 @@ impl<'a> Script<'a> {
         let (holder, start) = (self.b.append_block_param(found, I64), self.b.append_block_param(found, I64));
         let out = self.b.append_block_param(made, I32);
         let simple = self.b.ins().icmp(IntCC::Equal, length, units);
-        self.need(simple, wide);
         let zero = self.b.ins().iconst(I64, 0);
+        self.need(simple, wide);
         let whole = self.load(I64, string, Layout::STR_WHOLE);
         self.b.ins().brif(whole, part, &[], found, &[BlockArg::Value(string), BlockArg::Value(zero)]);
         self.b.switch_to_block(part);
@@ -5714,12 +6187,14 @@ impl<'a> Script<'a> {
         // Not all of it is ASCII: the units are after the bytes.
         self.b.switch_to_block(wide);
         let (part, found) = (self.cold(), self.cold());
-        let holder = self.b.append_block_param(found, I64);
+        let (holder, before) = (self.b.append_block_param(found, I64), self.b.append_block_param(found, I64));
         let whole = self.load(I64, string, Layout::STR_WHOLE);
-        self.b.ins().brif(whole, part, &[], found, &[BlockArg::Value(string)]);
+        self.b.ins().brif(whole, part, &[], found, &[BlockArg::Value(string), BlockArg::Value(zero)]);
         self.b.switch_to_block(part);
         let whole = self.reference(string, Layout::STR_WHOLE, other);
-        self.b.ins().jump(found, &[BlockArg::Value(whole)]);
+        let from = self.load(I32, string, Layout::STR_UNITS_BEFORE);
+        let from = self.b.ins().uextend(I64, from);
+        self.b.ins().jump(found, &[BlockArg::Value(whole), BlockArg::Value(from)]);
         self.b.switch_to_block(found);
         let room = self.load(I32, holder, Layout::STR_CAPACITY);
         let room = self.b.ins().band_imm_u(room, i64::from(Layout::STR_ROOM));
@@ -5727,6 +6202,7 @@ impl<'a> Script<'a> {
         let room = self.b.ins().iadd_imm_s(room, 1);
         let room = self.b.ins().band_imm_s(room, -2);
         let place = self.b.ins().iadd(holder, room);
+        let at = self.b.ins().iadd(at, before);
         let at = self.b.ins().ishl_imm_u(at, 1);
         let place = self.b.ins().iadd(place, at);
         let unit = self.b.ins().uload16(I32, trusted, place, i32::try_from(Layout::STR_BYTES).ok()?);
@@ -5802,7 +6278,7 @@ impl<'a> Script<'a> {
             let before = self.state();
             self.b.ins().jump(first, &[]);
             self.b.switch_to_block(other);
-            self.set_known(x, tag, assign, word, done, ask);
+            self.set_known(x, tag, Layout::OBJECT_PLAIN_BIT, assign, word, done, ask);
             self.b.switch_to_block(first);
             if let Some(marked) = self.source.marks(self.pc).filter(|_| assign) {
                 let rest = if marked.whole { other } else { self.block() };
@@ -5918,10 +6394,9 @@ impl<'a> Script<'a> {
         if bare {
             let still = self.b.ins().icmp_imm_s(IntCC::Equal, want, CacheLayout::BARE);
             self.need(still, ask);
-            let dict = self.load(I64, object, Layout::OBJECT_DICT);
-            let either = self.b.ins().bor(shape, dict);
-            let none = self.b.ins().icmp_imm_s(IntCC::Equal, either, 0);
+            let none = self.b.ins().icmp_imm_s(IntCC::Equal, shape, 0);
             self.need(none, ask);
+            self.no_dict(object, ask);
         } else {
             let same = self.b.ins().icmp(IntCC::Equal, shape, want);
             self.need(same, ask);
@@ -5932,7 +6407,8 @@ impl<'a> Script<'a> {
         if bare {
             // Only then it gets the shape that the other one got.
             let proto = self.reference(object, Layout::OBJECT_PROTO, ask);
-            let (root, want) = (self.load(I64, proto, Layout::OBJECT_ROOT), self.load(I64, far, CacheLayout::FAR_ROOT));
+            let state = self.reference(proto, Layout::OBJECT_STATE, ask);
+            let (root, want) = (self.load(I64, state, Layout::STATE_ROOT), self.load(I64, far, CacheLayout::FAR_ROOT));
             let same = self.b.ins().icmp(IntCC::Equal, root, want);
             self.need(same, ask);
         }
@@ -6231,6 +6707,7 @@ impl<'a> Script<'a> {
     /// The address of slot `i` of a context.
     fn slot(&mut self, context: Value, i: usize) -> Value {
         let boxed = self.load(I64, context, Layout::ENV_BOXED_PTR);
+        let boxed = self.b.ins().iadd_imm_s(boxed, Layout::STORE_CELLS as i64);
         if i >= Layout::ENV_INLINE_SLOTS {
             return self.b.ins().iadd_imm_s(boxed, i64::try_from(i * Layout::CELL).unwrap_or(0));
         }
@@ -6250,6 +6727,9 @@ impl<'a> Script<'a> {
         let [d, x, y] = [w.d(), w.a(), w.b()].map(|r| self.first() + usize::from(r));
         let to = Shape::target(self.pc, w, op);
         let imm = |s: &mut Self| s.b.ins().f64const(f64::from(w.b().cast_signed()));
+        if self.names.is_some() && !self.outlasts(w, op) {
+            self.forget_named();
+        }
         match op {
             // Not likely to be run, see `Inner::takes`.
             _ if self.inner.is_some() && !self.frames && Shape::calls(op) && !(Self::is_char_code(self.source, self.pc, w) || Self::of_math(self.source, self.pc, w).is_some()) => {
@@ -6347,6 +6827,14 @@ impl<'a> Script<'a> {
                 // The parts are not for anything else.
                 s.known.retain(|&r, _| r < y);
             }),
+            Op::CallRuntime if matches!(Runtime::from_u16(w.d()), Some(Runtime::InlineGeneratorGetResumeMode | Runtime::InlineGeneratorYieldResult)) => {
+                let helper = self.helper(Helpers::YIELDS);
+                let yields = self.b.ins().iconst(I32, i64::from(Runtime::from_u16(w.d()) == Some(Runtime::InlineGeneratorYieldResult)));
+                let parts = self.b.ins().iadd_imm_s(self.window, i64::try_from(y * 8).unwrap_or(0));
+                let word = self.native(self.find, helper, yields, Some(parts));
+                self.store(word, self.window, y * 8);
+                self.known.retain(|&r, _| r < y);
+            }
             Op::CallRuntime if Runtime::from_u16(w.d()) == Some(Runtime::StepEntry) => self.common_or_step(op, |s, other| {
                 let helper = s.helper(Helpers::ENTRY);
                 let none = s.b.ins().iconst(I32, 0);
@@ -6523,15 +7011,29 @@ impl<'a> Script<'a> {
             Op::GetNamed => self.get_named(d, x, usize::from(w.b())),
             Op::CallNamed => return self.call_named(w),
             Op::GetKeyed | Op::SetKeyed | Op::SetKeyedSloppy if let Some(kind) = self.source.kind(self.pc).filter(|&k| Self::numbers(k)) => {
+                // Whatever else comes here may run a script.
+                self.forget_named();
                 if op == Op::GetKeyed {
                     self.get_number(op, d, x, y, kind)?
                 } else {
                     self.set_number(op, d, x, y, kind)?
                 };
             }
+            Op::GetKeyed if Self::of_proxies(self.source, self.pc, op) => {
+                self.forget_named();
+                let code = &self.source.code;
+                let registers = code.registers.max(code.params.checked_add(2)?);
+                self.get_of_proxy([d, x, y], w.a(), registers, w.d())?;
+            }
+            Op::SetKeyed | Op::SetKeyedSloppy if Self::of_proxies(self.source, self.pc, op) => {
+                let code = &self.source.code;
+                let (registers, unread) = (code.registers.max(code.params.checked_add(2)?), code.unread());
+                self.set_of_proxy([d, x, y], w.a(), registers, unread)?;
+            }
             Op::GetKeyed if self.takes_list(x, y) => {
+                self.forget_named();
                 let ask = self.cold();
-                let place = self.element_again(x, y, true, ask)?;
+                let place = self.element_again(x, y, Use::Read, ask)?;
                 let word = self.load(I64, place, Layout::STORE_CELLS);
                 self.word_or_ask(op, Some((d, word, None)), None, ask);
             }
@@ -6539,8 +7041,18 @@ impl<'a> Script<'a> {
                 let (ask, other, unknown, found) = (self.cold(), self.cold(), self.cold(), self.block());
                 let out = self.b.append_block_param(found, I64);
                 let object = self.word(x);
-                self.word(y);
-                let (place, list) = self.element_in(x, y, true, other)?;
+                let key = self.word(y);
+                let named = self.named;
+                let state = self.state();
+                if named {
+                    let usual = self.cold();
+                    let at = self.place_named(object, key, usual)?;
+                    let word = self.load(I64, at, 0);
+                    self.data(word, usual);
+                    self.b.ins().jump(found, &[BlockArg::Value(word)]);
+                    self.b.switch_to_block(usual);
+                }
+                let (place, list) = self.element_in(x, y, Use::Read, other)?;
                 let word = self.load(I64, place, Layout::STORE_CELLS);
                 self.ahead_of(y, place, list);
                 self.b.ins().jump(found, &[BlockArg::Value(word)]);
@@ -6551,6 +7063,7 @@ impl<'a> Script<'a> {
                 self.data(word, unknown);
                 self.b.ins().jump(found, &[BlockArg::Value(word)]);
                 self.b.switch_to_block(unknown);
+                self.unname();
                 let far = self.cold();
                 let word = self.character(x, y, far)?;
                 self.b.ins().jump(found, &[BlockArg::Value(word)]);
@@ -6558,12 +7071,15 @@ impl<'a> Script<'a> {
                 let word = self.keyed(x, y, ask);
                 self.b.ins().jump(found, &[BlockArg::Value(word)]);
                 self.b.switch_to_block(found);
+                if named {
+                    self.restore(state);
+                }
                 self.word_or_ask(op, Some((d, out, None)), None, ask);
             }
             Op::SetKeyed | Op::SetKeyedSloppy if Layout::PLAIN_WRITES && self.takes_list(x, y) => {
                 let ask = self.cold();
                 let word = self.word(d);
-                let place = self.element_again(x, y, false, ask)?;
+                let place = self.element_again(x, y, Use::Write, ask)?;
                 self.store(word, place, Layout::STORE_CELLS);
                 self.word_or_ask(op, None, None, ask);
             }
@@ -6572,7 +7088,7 @@ impl<'a> Script<'a> {
                 let word = self.word(d);
                 self.word(x);
                 self.word(y);
-                let place = self.element(x, y, false, other)?;
+                let place = self.element(x, y, Use::Write, other)?;
                 self.store(word, place, Layout::STORE_CELLS);
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(other);
@@ -6581,10 +7097,12 @@ impl<'a> Script<'a> {
                 } else {
                     let tag = self.tag_of(y, ask);
                     let tag = self.b.ins().bxor_imm_s(tag, Places::WRITTEN_KEY.cast_signed());
-                    self.write_known(x, tag, Layout::OBJECT_ORDINARY_BIT, word, done, ask);
+                    self.set_known(x, tag, Layout::OBJECT_ORDINARY_BIT, true, word, done, ask);
                 }
                 let ask = self.set_keyed([d, x, y], op == Op::SetInArrayLiteral, ask, done);
                 self.b.switch_to_block(done);
+                // It may have got the property, and others may be the same object.
+                self.seen.values_mut().for_each(|seen| (seen.shape, seen.store, seen.marks) = (None, None, None));
                 self.forget_globals();
                 self.word_or_ask(op, None, None, ask);
             }
@@ -6644,7 +7162,7 @@ impl<'a> Script<'a> {
                 let word = self.import(ask)?;
                 self.word_or_ask(op, Some((d, word, None)), None, ask);
             }
-            Op::LoadGlobal => {
+            Op::LoadGlobal | Op::LoadGlobalTypeof => {
                 let ask = self.cold();
                 let word = self.global(ask);
                 self.word_or_ask(op, Some((d, word, None)), None, ask);
@@ -6654,6 +7172,14 @@ impl<'a> Script<'a> {
                 let word = self.global(ask);
                 self.put(y, word, Known { word: Some(word), ..Known::default() });
                 self.put_constant(y + 1, ValueBits::UNDEFINED);
+                if self.takes_quick(w) {
+                    let other = self.cold();
+                    let before = self.state();
+                    self.quick(w, word, y, other)?;
+                    self.b.switch_to_block(other);
+                    self.find_window();
+                    self.restore(before);
+                }
                 return self.call_or_ask(op, w, ask);
             }
             Op::LooseEq => self.loosely_equal(op, d, x, y),
@@ -6681,6 +7207,7 @@ impl<'a> Script<'a> {
                     self.b.switch_to_block(other);
                     self.find_window();
                     self.restore(before);
+                    self.unname();
                 } else if self.takes_quick(w) {
                     let word = self.word(y);
                     let other = self.cold();
@@ -6843,7 +7370,7 @@ impl<'a> Script<'a> {
                     s.b.ins().select(is, made, a)
                 });
             }
-            Op::LoadGlobalTypeof | Op::LoadModule | Op::TestTypeOf | Op::NewFunctionContext | Op::NewBlockContext | Op::NewCatchContext | Op::NewWithContext => {
+            Op::LoadModule | Op::TestTypeOf | Op::NewFunctionContext | Op::NewBlockContext | Op::NewCatchContext | Op::NewWithContext => {
                 self.hand_over_for(op, d);
             }
             Op::StoreGlobal | Op::StoreGlobalSloppy if Layout::PLAIN_WRITES => {
@@ -6888,8 +7415,25 @@ impl<'a> Script<'a> {
                 self.b.switch_to_block(object);
                 let before = self.state();
                 let place = self.place_of(word, tag, Layout::OBJECT_PLAIN_BIT | Layout::OBJECT_ARRAY_BIT, true, ask);
-                let word = self.load(I64, place, 0);
+                let [word, at, want] = [Instance::IS, Instance::AT, Instance::WANT].map(|of| self.load(I64, place, of));
+                // The function may have got another prototype.
+                let now = self.load(I64, at, 0);
+                let same = self.b.ins().icmp(IntCC::Equal, now, want);
+                self.need(same, ask);
                 self.b.ins().jump(found, &[BlockArg::Value(word)]);
+                let ask = self.by_executor(Helpers::INSTANCE, [x, y], ask, found);
+                self.b.switch_to_block(found);
+                self.restore(before);
+                self.word_or_ask(op, Some((d, out, Some(ValueTag::BOOL))), None, ask);
+            }
+            Op::In => {
+                let (first, found) = (self.block(), self.block());
+                let out = self.b.append_block_param(found, I64);
+                self.word(x);
+                self.word(y);
+                let before = self.state();
+                self.b.ins().jump(first, &[]);
+                let ask = self.by_executor(Helpers::HAS, [x, y], first, found);
                 self.b.switch_to_block(found);
                 self.restore(before);
                 self.word_or_ask(op, Some((d, out, Some(ValueTag::BOOL))), None, ask);
@@ -6901,6 +7445,15 @@ impl<'a> Script<'a> {
                     self.need(is, ask);
                 }
                 self.word_or_ask(op, Some((d, word, Some(ValueTag::OBJECT))), None, ask);
+            }
+            Op::ForInEnumerate => {
+                let ask = self.cold();
+                let of = self.word(x);
+                let helper = self.helper(Helpers::NAMES);
+                let names = self.native(self.answer, helper, of, Some(of));
+                let there = self.b.ins().icmp_imm_s(IntCC::NotEqual, names, ValueBits::UNINIT.cast_signed());
+                self.need(there, ask);
+                self.word_or_ask(op, Some((d, names, None)), None, ask);
             }
             // The names are in an array that no script has seen.
             Op::ForInPrepare => {
@@ -6924,10 +7477,16 @@ impl<'a> Script<'a> {
             Op::ForInNext => {
                 let ask = self.cold();
                 let object = self.word(x);
-                let place = self.element(y + 1, y + 3, false, ask)?;
+                let place = self.element(y + 1, y + 3, Use::ReadWhole, ask)?;
                 let name = self.load(I64, place, Layout::STORE_CELLS);
-                self.place_of(object, name, Layout::OBJECT_ORDINARY_BIT, false, ask);
+                let cell = self.place_of(object, name, Layout::OBJECT_ORDINARY_BIT, false, ask);
+                let Named { object: of, name: found, place } = self.names?;
+                self.b.def_var(of, object);
+                self.b.def_var(place, cell);
                 self.word_or_ask(op, Some((d, name, None)), None, ask);
+                let name = self.word(d);
+                self.b.def_var(found, name);
+                self.named = true;
             }
             Op::GetNamedSuper => {
                 let ask = self.cold();

@@ -88,10 +88,6 @@ impl Dfa {
         (re.captures_len() == t.groups + 1).then(|| Self { places: Mutex::new(re.capture_locations()), re, groups: t.groups, failed: AtomicBool::new(false) })
     }
 
-    pub(crate) fn is_match(&self, s: &str) -> bool {
-        self.re.is_match(s.as_bytes())
-    }
-
     pub(crate) fn find_at(&self, s: &str, start: usize) -> Option<Range<usize>> {
         self.re.find_at(s.as_bytes(), start).map(|m| m.range())
     }

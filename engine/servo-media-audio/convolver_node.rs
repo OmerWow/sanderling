@@ -32,7 +32,15 @@ pub(crate) struct ConvolverNode {
     buffer: Option<Arc<AudioBuffer>>,
     normalize: bool,
     convolvers: Option<Vec<FFTConvolver<f32>>>,
+    /// Sanderling: how many samples of silence came since the last sound. The echo of that sound
+    /// goes on for as long as the impulse response.
+    quiet_for: usize,
+    /// Sanderling: how many channels that sound had, and so has its echo.
+    sound_channels: u8,
 }
+
+/// The FFT works on parts of this size.
+const PART: usize = FRAMES_PER_BLOCK_USIZE * 8;
 
 // <https://webaudio.github.io/web-audio-api/#dom-convolvernode-normalize>
 fn calculate_normalization_scale(buffer: &AudioBuffer) -> f64 {
@@ -71,7 +79,7 @@ fn initialize_convolvers(buffer: Arc<AudioBuffer>) -> Option<Vec<FFTConvolver<f3
     let initialize_convolver = |impulse_response: &Vec<f32>| {
         let mut convolver = FFTConvolver::<f32>::default();
         convolver
-            .init(FRAMES_PER_BLOCK_USIZE * 8, impulse_response.as_slice())
+            .init(PART, impulse_response.as_slice())
             .inspect_err(|error| error!("Failed to initialize convolver {}", error))
             .ok()?;
         Some(convolver)
@@ -147,6 +155,8 @@ impl ConvolverNode {
             buffer,
             normalize: options.normalize,
             convolvers,
+            quiet_for: usize::MAX,
+            sound_channels: 1,
         }
     }
 
@@ -165,6 +175,7 @@ impl ConvolverNode {
                     buffer = Some(Arc::new(normalized_buffer));
                 }
                 self.buffer = buffer;
+                self.quiet_for = usize::MAX;
                 // Precompute buffer FFTs.
                 self.convolvers = self
                     .buffer
@@ -183,7 +194,7 @@ impl AudioNodeEngine for ConvolverNode {
         AudioNodeType::ConvolverNode
     }
 
-    fn process(&mut self, inputs: Chunk, _info: &BlockInfo) -> Chunk {
+    fn process(&mut self, mut inputs: Chunk, _info: &BlockInfo) -> Chunk {
         debug_assert!(inputs.len() == 1);
 
         let Some(buffer) = self.buffer.as_ref() else {
@@ -194,6 +205,17 @@ impl AudioNodeEngine for ConvolverNode {
             return inputs;
         };
 
+        let input_block = &mut inputs.blocks[0];
+        if !input_block.is_silence() {
+            self.quiet_for = 0;
+            self.sound_channels = input_block.chan_count();
+        } else if self.quiet_for < buffer.len() + 2 * PART {
+            self.quiet_for += FRAMES_PER_BLOCK_USIZE;
+            input_block.mix(self.sound_channels, self.channel_info.interpretation);
+        } else {
+            // The echo is over.
+            return inputs;
+        }
         let input_block = &inputs.blocks[0];
 
         // <https://webaudio.github.io/web-audio-api/#Convolution-channel-configurations>
@@ -289,4 +311,73 @@ impl AudioNodeEngine for ConvolverNode {
     make_message_handler!(
         ConvolverNode: handle_convolver_message
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::Tick;
+
+    fn node(response: Vec<Vec<f32>>) -> ConvolverNode {
+        let options = ConvolverNodeOptions {
+            buffer: Some(AudioBuffer::from_buffers(response, 48000.)),
+            normalize: false,
+        };
+        ConvolverNode::new(options, ChannelInfo::default())
+    }
+
+    fn process(node: &mut ConvolverNode, block: Block) -> Block {
+        let info = BlockInfo {
+            sample_rate: 48000.,
+            frame: Tick(0),
+            time: 0.,
+        };
+        node.process(Chunk::new(block), &info).blocks.pop().unwrap()
+    }
+
+    /// A click in the last channel, and nothing after it.
+    fn click(channels: usize) -> Block {
+        let mut samples = vec![0.; FRAMES_PER_BLOCK_USIZE * channels];
+        samples[FRAMES_PER_BLOCK_USIZE * (channels - 1)] = 1.;
+        Block::for_vec(samples)
+    }
+
+    #[test]
+    fn silence_goes_through() {
+        for channels in [1, 2, 4] {
+            let mut node = node(vec![vec![1.; 300]; channels]);
+            for _ in 0..3 {
+                assert!(process(&mut node, Block::default()).is_silence());
+            }
+        }
+    }
+
+    #[test]
+    fn the_echo_goes_on_in_silence_and_ends() {
+        for (input, response, output) in [(1, 1, 1), (2, 1, 2), (1, 2, 2), (2, 2, 2), (2, 4, 2), (1, 4, 2)] {
+            let length = 5000;
+            let echo: Vec<f32> = (0..length).map(|at| 1. - at as f32 / length as f32).collect();
+            let mut node = node(vec![echo.clone(); response]);
+            // Twice, because it rests in between.
+            for _ in 0..2 {
+                let mut heard = Vec::new();
+                let mut block = process(&mut node, click(input));
+                while !block.is_silence() {
+                    assert_eq!(block.chan_count(), output, "{input} to {response}");
+                    heard.extend_from_slice(block.data_chan(output - 1));
+                    assert!(heard.len() < 3 * length, "{input} to {response} never ends");
+                    block = process(&mut node, Block::default());
+                }
+                assert!(heard.len() >= length);
+                let loud = if (input, response) == (1, 4) { 2. } else { 1. };
+                for (at, sample) in heard.iter().enumerate() {
+                    let expected = loud * echo.get(at).unwrap_or(&0.);
+                    assert!(
+                        (sample - expected).abs() < 0.001,
+                        "{input} to {response}: {sample} instead of {expected} at {at}"
+                    );
+                }
+            }
+        }
+    }
 }

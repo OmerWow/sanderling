@@ -403,6 +403,21 @@ impl From<CompiledRegex> for Regex {
 }
 
 impl Regex {
+    #[cfg(feature = "utf16")]
+    pub(crate) fn compiled(&self) -> &CompiledRegex {
+        &self.cr
+    }
+
+    /// Whether every match has a character past ASCII: a text without any needs no search.
+    pub fn asks_past_ascii(&self) -> bool {
+        self.cr.past_ascii
+    }
+
+    /// A match of this pattern found in another way, with the names of its groups.
+    pub fn matched(&self, range: Range, captures: Vec<Option<Range>>) -> Match {
+        Match { range, captures, group_names: self.cr.group_names.clone() }
+    }
+
     /// Construct a regex by parsing `pattern` using the default flags.
     /// An Error may be returned if the syntax is invalid.
     /// Note that this is rather expensive; prefer to cache a Regex which is

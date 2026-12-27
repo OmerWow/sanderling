@@ -139,6 +139,25 @@ impl Node {
         }
     }
 
+    /// Whether whatever this matches has a character past ASCII, or it matches nothing. May say no where it is so.
+    pub fn asks_past_ascii(&self) -> bool {
+        const ASCII: u32 = 0x7F;
+        match self {
+            Node::Char { c } => *c > ASCII,
+            Node::CharSet(chars) => chars.iter().all(|&c| c > ASCII),
+            Node::ByteSequence(bytes) => !bytes.is_ascii(),
+            Node::ByteSet(bytes) => bytes.iter().all(|b| !b.is_ascii()),
+            Node::Bracket(BracketContents { invert: false, cps }) => cps.intervals().iter().all(|r| r.first > ASCII),
+            Node::Bracket(BracketContents { invert: true, cps }) => cps.intervals().first().is_some_and(|r| r.first == 0 && r.last >= ASCII),
+            Node::StringSet { alternatives, icase: false } => alternatives.iter().all(|text| text.iter().any(|&c| c > ASCII)),
+            Node::Cat(nodes) => nodes.iter().any(Self::asks_past_ascii),
+            Node::Alt(a, b) => a.asks_past_ascii() && b.asks_past_ascii(),
+            Node::CaptureGroup { contents, .. } | Node::LookaroundAssertion { negate: false, contents, .. } => contents.asks_past_ascii(),
+            Node::Loop { loopee, quant, .. } | Node::Loop1CharBody { loopee, quant } => quant.min > 0 && loopee.asks_past_ascii(),
+            _ => false,
+        }
+    }
+
     /// \return whether this is an Empty node.
     pub fn is_empty(&self) -> bool {
         matches!(self, Node::Empty)
