@@ -1,6 +1,6 @@
 # Security
 
-Sanderling is an early preview. Nobody outside the project has reviewed its security. On Windows and Linux, pages run in a sandbox, which is new and does not cover drawing and video. The Mac download is still 0.1.0-preview.4, which has no sandbox and lacks the newest security fix. Only the copy from the Windows setup program updates itself. Do not use it for banking, passwords or anything private.
+Sanderling is an early preview. Nobody outside the project has reviewed its security. Pages run in a sandbox on Windows, macOS and Linux. It is new, and does not cover drawing and video. Only the copy from the Windows setup program updates itself. Do not use it for banking, passwords or anything private.
 
 ## Reporting a problem
 
