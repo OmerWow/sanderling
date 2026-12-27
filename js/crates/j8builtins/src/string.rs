@@ -59,7 +59,7 @@ impl Strings {
         a.to_string(this)
     }
 
-    fn cut<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, r: core::ops::Range<usize>) -> JsString<'scope> {
+    pub(crate) fn cut<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, r: core::ops::Range<usize>) -> JsString<'scope> {
         match s.units() {
             Units::Ascii(b) => {
                 let end = r.end.min(b.len());

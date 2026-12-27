@@ -52,12 +52,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::Sender;
+use embedder_traits::remote_page_filter::WebViews;
+use embedder_traits::user_contents::InheritedAddresses;
 use embedder_traits::{EmbedderMsg, EventLoopWaker, FilePickerRequest, ScriptToEmbedderChan};
 use fonts_traits::{SystemFontServiceMessage, SystemFontServiceProxySender};
 use http::Method;
@@ -97,6 +98,11 @@ const MAX_FRAME_LOADS: usize = 64;
 pub(crate) struct Rights {
     kind: Kind,
     known: Arc<RwLock<Known>>,
+    /// The webviews (tabs) this process has, or has had, a page in. Shared with every clone of
+    /// these rights and with the process's event loop (which fills it through `note_webview` as
+    /// pages are added). A page process may only act for a webview it owns — it must not name
+    /// another tab, for example to read its clipboard or raise a dialog on it.
+    webviews: WebViews,
 }
 
 /// What a process is for. This stays the same.
@@ -191,11 +197,24 @@ impl Rights {
         Self {
             kind,
             known: Default::default(),
+            webviews: WebViews::default(),
         }
     }
 
     pub(crate) fn is_same_kind(&self, other: &Self) -> bool {
         self.kind == other.kind
+    }
+
+    /// Record that this process has a page in `webview`. The event loop calls this as it adds a
+    /// page, before the process is told to spawn the pipeline, so by the time the process can
+    /// send any message naming a webview, its own webviews are already here.
+    pub(crate) fn note_webview(&self, webview: WebViewId) {
+        self.webviews.add(webview);
+    }
+
+    /// Whether this process has, or has had, a page in `webview`.
+    fn has_webview(&self, webview: WebViewId) -> bool {
+        self.webviews.contains(webview)
     }
 
     /// The browser puts a page into the process. The constellation has chosen the process so that
@@ -262,6 +281,18 @@ impl Rights {
         let origin = url.origin();
         self.can_have(&origin) ||
             site(&origin).is_some_and(|site| self.known.read().sandboxed_sites.contains(&site))
+    }
+
+    /// Whether a page of this process, with an address such as `about:blank` or `data:`, can have
+    /// been made by a page at this address.
+    fn can_come_from(&self, url: &ServoUrl) -> bool {
+        self.can_be_at(url) ||
+            self.is_right_kind_for(url) && {
+                let origin = url.origin();
+                let known = self.known.read();
+                let mut starters = known.starters.values();
+                starters.any(|starter| starter.origin.as_ref() == Some(&origin))
+            }
     }
 
     /// Whether the address is not that of a file or an extension from outside this process.
@@ -498,12 +529,13 @@ impl Rights {
 
     fn check_client_storage(&self, message: &ClientStorageThreadMessage) -> bool {
         match message {
-            ClientStorageThreadMessage::ObtainBottleMap { origin, .. } |
             ClientStorageThreadMessage::Persisted { origin, .. } |
             ClientStorageThreadMessage::Persist { origin, .. } |
             ClientStorageThreadMessage::Estimate { origin, .. } => self.can_have(origin),
+            // Only the browser's own managers of databases and caches use these.
+            ClientStorageThreadMessage::ObtainBottleMap { .. } |
             ClientStorageThreadMessage::CreateDatabase { .. } |
-            ClientStorageThreadMessage::DeleteDatabase { .. } => true,
+            ClientStorageThreadMessage::DeleteDatabase { .. } |
             ClientStorageThreadMessage::Exit(_) => false,
         }
     }
@@ -519,17 +551,59 @@ impl Rights {
     }
 
     fn check_embedder_message(&self, message: &EmbedderMsg) -> bool {
+        use EmbedderMsg::*;
         match message {
             // Scripts of extensions run in web pages too, but only an extension's own pages are at
-            // its address.
-            EmbedderMsg::WorldMessage(_, message, _) => {
-                self.can_be_at(&ServoUrl::from_url(message.url.clone()))
+            // its address. The message must also be for one of this process's own tabs.
+            WorldMessage(webview, message, _) => {
+                self.has_webview(*webview) &&
+                    self.can_be_at(&ServoUrl::from_url(message.url.clone())) &&
+                    (message.site == message.url ||
+                        InheritedAddresses::are_for(&message.url) &&
+                            self.can_come_from(&ServoUrl::from_url(message.site.clone())))
             },
-            EmbedderMsg::Passkey(_, origin, ..) => self.can_have(origin),
-            EmbedderMsg::GetClipboardText(..) => {
-                matches!(self.kind, Kind::Extension(_)) || was_there_input()
+            Passkey(webview, origin, ..) => self.has_webview(*webview) && self.can_have(origin),
+            // A page process may read the clipboard only just after input in the very webview it
+            // names, and only one of its own. An extension may read it at any time.
+            GetClipboardText(webview, ..) => {
+                matches!(self.kind, Kind::Extension(_)) ||
+                    (self.has_webview(*webview) && was_there_input(*webview))
             },
-            EmbedderMsg::OnDevtoolsStarted(..) | EmbedderMsg::RequestDevtoolsConnection(_) => false,
+            // All of these name a webview and either act on that tab (clipboard, dialogs, window
+            // geometry, print, cursor, favicon, title, fullscreen), ask the user something as that
+            // tab (permission, geolocation, bluetooth, passkey), or report for it. A page process
+            // may only send them for a tab it owns, never another tab's — the event loop records a
+            // process's webview before the process is told about the pipeline, so its own always
+            // pass here.
+            WorldDocumentClosed(webview, ..) |
+            Status(webview, ..) |
+            ChangePageTitle(webview, ..) |
+            MoveTo(webview, ..) |
+            ResizeTo(webview, ..) |
+            ShowSimpleDialog(webview, ..) |
+            AllowProtocolHandlerRequest(webview, ..) |
+            AllowUnload(webview, ..) |
+            ClearClipboard(webview) |
+            SetClipboardText(webview, ..) |
+            CancelPasskey(webview) |
+            HasOwnPasskeyDevice(webview, ..) |
+            Print(webview) |
+            SetCursor(webview, ..) |
+            SetFavicon(webview, ..) |
+            GetWindowRect(webview, ..) |
+            GetScreenMetrics(webview, ..) |
+            NotifyFullscreenStateChanged(webview, ..) |
+            NotifyLoadStatusChanged(webview, ..) |
+            GetSelectedBluetoothDevice(webview, ..) |
+            PromptPermission(webview, ..) |
+            RequestPermission(webview, ..) |
+            RequestGeolocationPosition(webview, ..) |
+            InputEventsHandled(webview, ..) |
+            AccessibilityTreeUpdate(webview, ..) => self.has_webview(*webview),
+            // The webview is optional here; bind it to one of the process's own when present.
+            ShowNotification(Some(webview), ..) |
+            ShowConsoleApiMessage(Some(webview), ..) => self.has_webview(*webview),
+            OnDevtoolsStarted(..) | RequestDevtoolsConnection(_) => false,
             _ => true,
         }
     }
@@ -728,16 +802,31 @@ pub(crate) fn painter(to: &PaintProxy, rights: &Rights) -> CrossProcessPaintApi 
 }
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-/// In milliseconds since `START`.
-static LAST_INPUT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// When the user last pressed a key or mouse button on each webview, in milliseconds since
+/// `START`. Keyed by webview so that input in one tab cannot authorize a clipboard read for
+/// another: a page process may read the clipboard only just after input in the very webview the
+/// request names, never by borrowing an unrelated page's interaction.
+static LAST_INPUT: LazyLock<RwLock<HashMap<WebViewId, u64>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
-/// Call this when the user presses a key or a button of the mouse on a page.
-pub(crate) fn note_input() {
-    LAST_INPUT.store(START.elapsed().as_millis() as u64, Ordering::Relaxed);
+/// Call this when the user presses a key or a button of the mouse on a page of `webview`.
+pub(crate) fn note_input(webview: WebViewId) {
+    LAST_INPUT
+        .write()
+        .insert(webview, START.elapsed().as_millis() as u64);
 }
 
-fn was_there_input() -> bool {
-    let input = Duration::from_millis(LAST_INPUT.load(Ordering::Relaxed));
+/// Call this when `webview` is gone, so its last-input time does not linger (webview ids are not
+/// reused, but there is no reason to keep the entry).
+pub(crate) fn forget_input(webview: WebViewId) {
+    LAST_INPUT.write().remove(&webview);
+}
+
+fn was_there_input(webview: WebViewId) -> bool {
+    let Some(input) = LAST_INPUT.read().get(&webview).copied() else {
+        return false;
+    };
+    let input = Duration::from_millis(input);
     START
         .elapsed()
         .checked_sub(input)
@@ -901,7 +990,9 @@ mod tests {
         let is_over = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                while !is_over.load(Ordering::Relaxed) {
+                // Another one, not to remove the page that is asked about.
+                PipelineNamespace::install(servo_base::id::PipelineNamespaceId(99));
+                while !is_over.load(std::sync::atomic::Ordering::Relaxed) {
                     rights.remove_page(PipelineId::new());
                 }
             });
@@ -909,7 +1000,7 @@ mod tests {
                 let mut request = page_request("https://a.com/", "https://a.com/b");
                 assert!(rights.check_request(&mut request));
             }
-            is_over.store(true, Ordering::Relaxed);
+            is_over.store(true, std::sync::atomic::Ordering::Relaxed);
         });
     }
 
@@ -1046,5 +1137,90 @@ mod tests {
         assert!(matches!(source, CookieSource::NonHTTP));
         // It has said that it is in a tab of another site as if it were part of that.
         assert!(place.is_foreign);
+    }
+
+    #[test]
+    fn pages_cannot_reach_the_storage_service_past_the_gateway() {
+        use storage_traits::client_storage::{StorageIdentifier, StorageType};
+
+        let rights = process_at("https://a.com/");
+        let obtain = |origin: &str| {
+            let (sender, _receiver) = generic_channel::channel().unwrap();
+            ClientStorageThreadMessage::ObtainBottleMap {
+                storage_type: StorageType::Local,
+                webview: None,
+                storage_identifier: StorageIdentifier::IndexedDB,
+                origin: url(origin).origin(),
+                sender,
+            }
+        };
+        // Pages have no need for these. The browser's own managers do that.
+        assert!(!rights.check_client_storage(&obtain("https://a.com/")));
+        assert!(!rights.check_client_storage(&obtain("https://b.com/")));
+
+        let (sender, _receiver) = generic_channel::channel().unwrap();
+        assert!(!rights.check_client_storage(&ClientStorageThreadMessage::CreateDatabase {
+            bottle_id: 1,
+            name: "victim".into(),
+            sender,
+        }));
+        let (sender, _receiver) = generic_channel::channel().unwrap();
+        assert!(!rights.check_client_storage(&ClientStorageThreadMessage::DeleteDatabase {
+            bottle_id: 1,
+            name: "victim".into(),
+            sender,
+        }));
+        let (sender, _receiver) = generic_channel::channel().unwrap();
+        assert!(!rights.check_client_storage(&ClientStorageThreadMessage::Exit(sender)));
+
+        // The StorageManager API (navigator.storage.persisted()) is still allowed for the
+        // page's own origin and refused for another's: the reply carries a bool, not a handle.
+        let persisted = |origin: &str| {
+            let (sender, _receiver) = GenericCallback::new_blocking().unwrap();
+            ClientStorageThreadMessage::Persisted {
+                origin: url(origin).origin(),
+                sender,
+            }
+        };
+        assert!(rights.check_client_storage(&persisted("https://a.com/")));
+        assert!(!rights.check_client_storage(&persisted("https://b.com/")));
+    }
+
+    #[test]
+    fn clipboard_activation_is_per_webview() {
+        use servo_base::id::TEST_WEBVIEW_ID;
+
+        PipelineNamespace::install(TEST_NAMESPACE);
+        let typed_in = TEST_WEBVIEW_ID;
+        let other = WebViewId::mock_for_testing(BrowsingContextId::new());
+
+        // No input anywhere yet.
+        assert!(!was_there_input(typed_in));
+        assert!(!was_there_input(other));
+
+        // The user typed in one webview. Only that webview's recent input counts.
+        note_input(typed_in);
+        assert!(was_there_input(typed_in));
+        assert!(!was_there_input(other));
+
+        // Through the embedder check: a web process may read the clipboard only for a tab it owns
+        // a page in, and only just after input in that tab.
+        let rights = process_at("https://a.com/");
+        rights.note_webview(other);
+        let clipboard = |webview| {
+            let (callback, _receiver) =
+                GenericCallback::<Result<String, String>>::new_blocking().unwrap();
+            EmbedderMsg::GetClipboardText(webview, callback)
+        };
+        // Owns `other`, but there was no input there.
+        assert!(!rights.check_embedder_message(&clipboard(other)));
+        // There was input in `typed_in`, but this process has no page in it.
+        assert!(!rights.check_embedder_message(&clipboard(typed_in)));
+        // Owns the tab and there was input in it: allowed.
+        note_input(other);
+        assert!(rights.check_embedder_message(&clipboard(other)));
+        // After the tab closes its input no longer authorizes a read.
+        forget_input(other);
+        assert!(!rights.check_embedder_message(&clipboard(other)));
     }
 }

@@ -582,6 +582,11 @@ fn open(b: &mut FunctionBuilder<'_>, params: &[Value], window: Value, other: Blo
     b.ins().jump(again, &[BlockArg::Value(target)]);
     // Which code it has: that of the last calls is in a table. Functions made in one place all have the same, however many there are.
     b.switch_to_block(closure);
+    // One of another realm runs in an execution of its own.
+    let owner = b.ins().load(I16, trusted, object, offset(Layout::OBJECT_OWNER));
+    let here = b.ins().load(I16, trusted, ctx, offset(MachineCtx::OWNER));
+    let same = b.ins().icmp(IntCC::Equal, owner, here);
+    need(b, same, other);
     let code = b.ins().load(I64, trusted, call, offset(Layout::FAST_CLOSURE + Layout::CLOSURE_CODE));
     let context = b.ins().load(I64, trusted, call, offset(Layout::FAST_CLOSURE + Layout::CLOSURE_ENV));
     let (low, high) = (b.ins().ushr_imm_u(code, CallLayout::PLACE[0]), b.ins().ushr_imm_u(code, CallLayout::PLACE[1]));

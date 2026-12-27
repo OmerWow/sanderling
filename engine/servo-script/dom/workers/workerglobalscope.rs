@@ -550,6 +550,12 @@ impl WorkerGlobalScope {
         self.upcast::<GlobalScope>()
             .remove_web_messaging_and_dedicated_workers_infra();
 
+        // Sanderling: as in `Window::clear_js_runtime`. A worker that ended in the middle of a transaction kept others
+        // from using the database until the browser ended.
+        if let Some(factory) = self.upcast::<GlobalScope>().indexeddb_factory() {
+            factory.abort_pending_upgrades_and_close_databases();
+        }
+
         // Drop the runtime.
         let runtime = self.runtime.borrow_mut().take();
         drop(runtime);

@@ -639,6 +639,66 @@ mod tests {
         );
     }
 
+    /// Sites lock out visitors whose browser does not run these checks.
+    #[test]
+    fn robot_checks_run() {
+        let lists = [
+            include_str!("../../lists/easylist.txt"),
+            include_str!("../../lists/easyprivacy.txt"),
+        ];
+        let filters = Filters::read(&lists);
+        let check = |url: &str, page: &str, kind: &str| {
+            let (url, page) = (Url::parse(url).unwrap(), Url::parse(page).unwrap());
+            filters.check(&Facts::of_type(&url, &page, kind))
+        };
+        let times = "https://www.nytimes.com/";
+        let journal = "https://www.wsj.com/";
+        for (url, page, kind) in [
+            ("https://dd.nytimes.com/tags.js", times, "script"),
+            ("https://dd.nytimes.com/js/", times, "xmlhttprequest"),
+            (
+                "https://dd.reuters.com/tags.js",
+                "https://www.reuters.com/",
+                "script",
+            ),
+            ("https://js.datadome.co/tags.js", journal, "script"),
+            ("https://api-js.datadome.co/js/", journal, "xmlhttprequest"),
+            (
+                "https://geo.captcha-delivery.com/captcha/",
+                journal,
+                "sub_frame",
+            ),
+            (
+                "https://client.perimeterx.net/PXabc/main.min.js",
+                journal,
+                "script",
+            ),
+            (
+                "https://collector-pxabc.px-cdn.net/api/v2/collector",
+                journal,
+                "xmlhttprequest",
+            ),
+            (
+                "https://challenges.cloudflare.com/turnstile/v0/api.js",
+                journal,
+                "script",
+            ),
+        ] {
+            assert_eq!(check(url, page, kind), Answer::Pass, "{url}");
+        }
+        for (url, kind) in [
+            ("https://a.et.nytimes.com/track", "xmlhttprequest"),
+            ("https://b.px-cloud.net/b/s", "ping"),
+            ("https://www.datadome.co/pixel.gif", "image"),
+            (
+                "https://securepubads.g.doubleclick.net/tag/js/gpt.js",
+                "script",
+            ),
+        ] {
+            assert_ne!(check(url, journal, kind), Answer::Pass, "{url}");
+        }
+    }
+
     #[test]
     fn windows() {
         let blocks = |list: &str| {

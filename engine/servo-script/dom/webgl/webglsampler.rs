@@ -202,7 +202,7 @@ impl WebGLSampler {
                     pname,
                     sender,
                 ));
-                Ok(WebGLSamplerValue::GLenum(receiver.recv().unwrap() as u32))
+                Ok(WebGLSamplerValue::GLenum(receiver.recv().unwrap_or_default() as u32))
             },
             constants::TEXTURE_MIN_LOD | constants::TEXTURE_MAX_LOD => {
                 let (sender, receiver) = webgl_channel().unwrap();
@@ -211,7 +211,7 @@ impl WebGLSampler {
                     pname,
                     sender,
                 ));
-                Ok(WebGLSamplerValue::Float(receiver.recv().unwrap()))
+                Ok(WebGLSamplerValue::Float(receiver.recv().unwrap_or_default()))
             },
             _ => Err(InvalidEnum),
         }

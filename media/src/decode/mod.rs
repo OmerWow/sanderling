@@ -274,14 +274,25 @@ pub fn avc_units(data: &[u8], length: usize, out: &mut Vec<u8>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::sync::{Mutex, MutexGuard};
+
     use super::*;
     use crate::demux::{Piece, StreamParser};
     use crate::format::Kind;
 
+    /// Keeps other tests that decode pictures waiting until the result is dropped. On virtual
+    /// Macs, ending a decoder for VP9 stops all others in the chip for two seconds. What they
+    /// decode then is sometimes called bad data, and there may be no decoder for VP9 afterwards.
+    pub fn alone() -> MutexGuard<'static, ()> {
+        static ALONE: Mutex<()> = Mutex::new(());
+        ALONE.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
     /// Every codec there is a file for, without the player around the decoders.
     #[test]
     fn small_files() {
+        let _alone = alone();
         let mp4 = || StreamParser::Mp4(Default::default());
         let files: [(StreamParser, &[u8]); 3] = [
             (mp4(), include_bytes!("../../tests/files/video.frag.mp4")),
@@ -324,6 +335,7 @@ mod tests {
 
     #[test]
     fn see_through() {
+        let _alone = alone();
         let mut parser = StreamParser::WebM(Default::default());
         let mut pieces = Vec::new();
         let data = include_bytes!("../../tests/files/alpha.webm");

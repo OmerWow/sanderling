@@ -41,13 +41,15 @@ struct Known {
     /// Null once the realm is gone, which some of its objects may outlive.
     realm: *const RealmData,
     walls: bool,
+    /// There was another realm with the number before.
+    again: bool,
 }
 
 impl Realms {
     /// A number for a new realm. One is only used again when there are no new ones, and then the
     /// one unused for longest, so that no object is left from its last use.
     fn claim(&mut self, walls: bool) -> u16 {
-        let known = Known { realm: ptr::null(), walls };
+        let known = Known { realm: ptr::null(), walls, again: false };
         let n = self.known.len();
         if u16::try_from(n).is_ok() {
             self.known.push(known);
@@ -56,7 +58,7 @@ impl Realms {
             let free = |i: &usize| self.known[*i].realm.is_null();
             let next = (self.last + 1..n).chain(0..self.last).find(free);
             self.last = next.expect("fewer than 65,536 realms");
-            self.known[self.last] = known;
+            self.known[self.last] = Known { again: true, ..known };
         }
         self.last as u16
     }
@@ -259,6 +261,16 @@ pub(crate) unsafe fn object_realm(obj: *mut root::JSObject) -> Rc<RealmData> {
 pub(crate) unsafe fn owner_realm(owner: u16) -> Option<Rc<RealmData>> {
     let realm = REALMS.with(|r| r.borrow().known[usize::from(owner)].realm);
     (!realm.is_null()).then(|| RealmData::held(realm))
+}
+
+/// Whether a function of the realm with the number `owner` that the current one calls runs there. Not across a wall, which functions only pass in
+/// wrappers, and not if the number was that of another realm before, whose objects are not to get into this one.
+pub(crate) fn can_enter(owner: u16) -> bool {
+    let is_there = REALMS.with(|r| {
+        let known = &r.borrow().known[usize::from(owner)];
+        !known.realm.is_null() && !known.again
+    });
+    is_there && compartment(owner) == current().compartment()
 }
 
 pub(crate) unsafe fn JS_NewRealmOptions() -> *mut root::JS::RealmOptions {

@@ -822,7 +822,7 @@ native! {
             let ctx = &*ctx;
             ctx.settle();
             let callee = *ctx.regs.add((*ctx.frame).base + win as usize).cast::<j8framework::Value<'_>>();
-            (*core::ptr::with_exposed_provenance::<Direct>(call as usize)).look(&*ctx.exe.cast::<Executor<'_>>(), callee);
+            (*core::ptr::with_exposed_provenance::<Direct>(call as usize)).look(&*ctx.exe.cast::<Executor<'_>>(), ctx.owner, callee);
         }
         0
     }
@@ -1238,9 +1238,10 @@ impl Direct {
     }
 
     /// The function in the call's window is the one to go to from now on, if nothing but its frame has to be made for it.
-    fn look(&self, exe: &Executor<'_>, callee: j8framework::Value<'_>) {
+    /// It is not if it is of another realm than the caller, which marks its objects `here`.
+    fn look(&self, exe: &Executor<'_>, here: u16, callee: j8framework::Value<'_>) {
         self.others.set(self.others.get() + 1);
-        let Some(closure) = callee.as_object().and_then(|o| o.closure()) else { return };
+        let Some(closure) = callee.as_object().filter(|o| o.get().owner() == here).and_then(|o| o.closure()) else { return };
         let loaded = exe.code(&closure);
         let Some(prepared) = loaded.prepared.get() else { return };
         let enter = if self.construct {
@@ -2291,7 +2292,8 @@ impl Executor<'_> {
     unsafe fn open_known<'scope, const NEW: bool>(ctx: &mut MachineCtx, pc: usize, base: usize, [callee, this]: [j8framework::Value<'scope>; 2], argc: usize, ret: usize) -> Option<Enter> {
         // SAFETY: the caller's.
         let (exe, a, st, budget) = unsafe { (&*ctx.exe.cast::<Executor<'_>>(), &mut *ctx.a.cast::<Scope<'scope, '_>>(), ctx.state(), &mut *ctx.budget.cast::<Budget<'_>>()) };
-        let closure = callee.as_object()?.closure()?;
+        // One of another realm runs in an execution of its own.
+        let closure = callee.as_object().filter(|o| o.get().owner() == ctx.owner)?.closure()?;
         let loaded = exe.code(&closure);
         let prepared: &ExecutionData = loaded.prepared.get()?;
         // First, as it may give the function better machine code.
@@ -2399,18 +2401,18 @@ impl Executor<'_> {
             // The interpreter opens the twin's frame, until that has machine code.
             Some(native) if native.twin.is_some_and(|twin| exe.interprets_twin(a, twin, &st.regs[args.clone()])) => return None,
             // As in `machine_quick`: it runs no script, or says so.
-            Some(native) if let Some(v) = native.quick.and_then(|quick| quick(a, this, &st.regs[args.clone()])) => Ok(v),
+            Some(native) if let Some(v) = native.quick.filter(|_| !a.is_elsewhere(o)).and_then(|quick| quick(a, this, &st.regs[args.clone()])) => Ok(v),
             Some(native) if native.forward == j8framework::Forward::No => exe.native_at(a, level, j8framework::Value::Undefined, |a| {
                 if native.twin.is_some() {
                     exe.want_twins(a, &st.regs[args.clone()]);
                 }
-                (native.f)(a, this, &st.regs[args])
+                a.at_home_of(o, |a| (native.f)(a, this, &st.regs[args]))
             }),
             Some(_) => return None,
             None if o.closure().is_some() => return None,
             None => {
                 let (f, _) = o.native_closure()?;
-                exe.native_at(a, level, j8framework::Value::Undefined, |a| f(a, o, this, &st.regs[args]))
+                exe.native_at(a, level, j8framework::Value::Undefined, |a| a.at_home_of(o, |a| f(a, o, this, &st.regs[args])))
             }
         };
         // SAFETY: the caller's.
@@ -2430,11 +2432,12 @@ impl Executor<'_> {
         let (base, ret) = (f.base + win, f.base + ret);
         (f.insn, f.pc) = (pc, pc + 1);
         let (callee, new_target) = (st.regs[base], st.regs[base + 1]);
-        let native = callee.as_object()?.native().filter(|native| native.constructor && native.forward == j8framework::Forward::No)?;
+        let o = callee.as_object()?;
+        let native = o.native().filter(|native| native.constructor && native.forward == j8framework::Forward::No)?;
         if level >= crate::STACK_LIMIT {
             return None;
         }
-        let made = exe.native_at(a, level, new_target, |a| (native.f)(a, j8framework::Value::Undefined, &st.regs[base + 2..base + 2 + argc]));
+        let made = exe.native_at(a, level, new_target, |a| a.at_home_of(o, |a| (native.f)(a, j8framework::Value::Undefined, &st.regs[base + 2..base + 2 + argc])));
         // SAFETY: the caller's.
         Some(unsafe { Self::native_done(ctx, pc, made, ret) })
     }
@@ -2563,7 +2566,7 @@ impl Executor<'_> {
         // SAFETY: the caller's, whose window has the callee, the receiver and that many arguments.
         unsafe {
             let (base, [callee, this]) = Self::callee(ctx, win);
-            let twin = callee.as_object()?.native()?.twin?;
+            let twin = callee.as_object().filter(|o| o.get().owner() == ctx.owner)?.native()?.twin?;
             let (exe, a, st) = (&*ctx.exe.cast::<Executor<'_>>(), &mut *ctx.a.cast::<Scope<'_, '_>>(), ctx.state());
             let first = base + win + 2;
             if st.regs.capacity() < first + j8framework::Twin::ARGUMENTS {
@@ -2797,7 +2800,7 @@ impl Executor<'_> {
                     if level < crate::STACK_LIMIT {
                         let frame = st.f_mut();
                         (frame.insn, frame.pc) = (pc as usize, pc as usize + 1);
-                        let made = exe.native_at(a, level, j8framework::Value::Undefined, |a| f(a, getter, of, &[]));
+                        let made = exe.native_at(a, level, j8framework::Value::Undefined, |a| a.at_home_of(getter, |a| f(a, getter, of, &[])));
                         return Self::native_done(&mut *ctx, pc as usize, made, base + ret as usize);
                     }
                 }
@@ -2905,7 +2908,8 @@ impl Executor<'_> {
             // the registers stay where they are.
             let window = unsafe { core::slice::from_raw_parts(core::ptr::with_exposed_provenance::<j8framework::Value<'_>>(usize::try_from(window).unwrap_or(0)), 2 + argc as usize) };
             let [callee, this, args @ ..] = window else { return ValueBits::UNINIT };
-            let Some(native) = callee.as_object().and_then(|o| o.native()) else { return ValueBits::UNINIT };
+            let Some(o) = callee.as_object() else { return ValueBits::UNINIT };
+            let Some(native) = o.native() else { return ValueBits::UNINIT };
             if native.asks != j8framework::Asks::Nothing
                 && let [key, ..] = args
                 && let Some(answer) = native.asks.answer(*this, *key)
@@ -2914,7 +2918,7 @@ impl Executor<'_> {
             }
             // SAFETY: as above.
             let a = unsafe { &mut *(*ctx).a.cast::<Scope<'_, '_>>() };
-            native.quick.and_then(|quick| quick(a, *this, args)).map_or(ValueBits::UNINIT, j8framework::Value::bits)
+            native.quick.filter(|_| !a.is_elsewhere(o)).and_then(|quick| quick(a, *this, args)).map_or(ValueBits::UNINIT, j8framework::Value::bits)
         }
     }
 
@@ -3159,7 +3163,8 @@ impl Executor<'_> {
                 let op = if site.up == 0 { op(outer.bytecode()) } else { (*sites.add((number - site.up) as usize)).merged.get().and_then(|code| op(code)) };
                 let exe = &*ctx.exe.cast::<Executor<'_>>();
                 let (_, [callee, _]) = Self::callee(ctx, win as usize);
-                let closure = callee.as_object().and_then(|o| o.closure());
+                // One of another realm is not merged: it does not run in this one.
+                let closure = callee.as_object().filter(|o| o.get().owner() == ctx.owner).and_then(|o| o.closure());
                 let loaded = closure.map(|c| exe.code(&c));
                 let merged = loaded.and_then(|l| Some((l, l.prepared.get().filter(|p| Self::merges(l, p, op == Some(Op::Construct)))?))).filter(|(l, _)| site.is_for(l.body().code.get().expect("it is prepared")));
                 site.code.set(None);

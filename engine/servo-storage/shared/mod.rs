@@ -34,11 +34,20 @@ pub const DB_IN_MEMORY_PRAGMAS: [&str; 2] = [
 /// without a configuration folder. Like a file, all connections with the same name share it. It is
 /// gone with the last of them.
 pub(crate) fn name_in_memory() -> PathBuf {
-    format!("file:/{}?vfs=memdb", uuid::Uuid::new_v4()).into()
+    format!("file:/{}?{MEMDB_MARKER}", uuid::Uuid::new_v4()).into()
 }
 
+/// The query marker that selects SQLite's in-memory `memdb` VFS. A path is
+/// treated as in-memory only when it carries this marker — see `is_in_memory`.
+const MEMDB_MARKER: &str = "vfs=memdb";
+
+/// Sanderling: whether `path` is one of our in-memory databases.
+///
+/// Only a path produced by `name_in_memory` (which carries the `vfs=memdb`
+/// marker) is in-memory. A persistent database is a real directory under the
+/// profile, so it never carries the marker.
 pub(crate) fn is_in_memory(path: &Path) -> bool {
-    path.to_str().is_some_and(|path| path.starts_with("file:/"))
+    path.to_str().is_some_and(|path| path.contains(MEMDB_MARKER))
 }
 
 pub(crate) fn is_sqlite_disk_full_error(error: &RusqliteError) -> bool {
@@ -84,5 +93,28 @@ pub(crate) fn is_sqlite_disk_full_error(error: &RusqliteError) -> bool {
             false
         },
         _ => saw_enospc,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{is_in_memory, name_in_memory};
+
+    #[test]
+    fn only_the_memdb_marker_counts_as_in_memory() {
+        // The in-memory form (name_in_memory) carries the vfs=memdb marker.
+        assert!(is_in_memory(&name_in_memory()));
+
+        // A persistent database path is a real directory under the profile; it is not
+        // in-memory, so the engine appends the fixed indexeddb.sqlite filename to it.
+        assert!(!is_in_memory(&PathBuf::from(
+            "/home/someone/.local/share/sanderling/bottles/a/abc123"
+        )));
+
+        // Other addresses of files are not in memory.
+        assert!(!is_in_memory(&PathBuf::from("file:/etc/passwd")));
+        assert!(!is_in_memory(&PathBuf::from("file:/home/someone/other.db")));
     }
 }

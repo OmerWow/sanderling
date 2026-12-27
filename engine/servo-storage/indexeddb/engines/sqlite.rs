@@ -46,7 +46,7 @@ pub struct SqliteEngine {
     failure: Arc<Mutex<Option<BackendError>>>,
     readers: Arc<Mutex<Vec<Connection>>>,
     /// The transaction that has changes which are not committed yet.
-    open_transaction: Cell<Option<u64>>,
+    open_transaction: Arc<Mutex<Option<u64>>>,
     /// Whether that transaction can change which object stores and indexes there are.
     is_upgrade: Cell<bool>,
     read_pool: Arc<ThreadPool>,
@@ -815,23 +815,24 @@ impl KvsEngine for SqliteEngine {
     type Error = Error;
 
     fn begin(&self, transaction: u64, mode: &IndexedDBTxnMode) -> Result<(), Self::Error> {
-        if self.open_transaction.get() == Some(transaction) {
+        if *lock(&self.open_transaction) == Some(transaction) {
             return Ok(());
         }
         let connection = lock(&self.writer);
-        if let Some(other) = self.open_transaction.take() {
+        let other = lock(&self.open_transaction).take();
+        if let Some(other) = other {
             debug_assert!(false, "Transaction {other} should have ended.");
             connection.execute_batch("ROLLBACK")?;
         }
         connection.execute_batch("BEGIN IMMEDIATE")?;
-        self.open_transaction.set(Some(transaction));
+        *lock(&self.open_transaction) = Some(transaction);
         self.is_upgrade
             .set(*mode == IndexedDBTxnMode::Versionchange);
         Ok(())
     }
 
     fn commit(&self, transaction: u64) -> BackendResult<()> {
-        if self.open_transaction.get() != Some(transaction) {
+        if *lock(&self.open_transaction) != Some(transaction) {
             return Ok(());
         }
         let failure = lock(&self.failure).take();
@@ -844,14 +845,14 @@ impl KvsEngine for SqliteEngine {
         if result.is_err() {
             self.roll_back(transaction);
         } else {
-            self.open_transaction.set(None);
+            *lock(&self.open_transaction) = None;
             self.is_upgrade.set(false);
         }
         result
     }
 
     fn roll_back(&self, transaction: u64) {
-        if self.open_transaction.get() != Some(transaction) {
+        if *lock(&self.open_transaction) != Some(transaction) {
             return;
         }
         let connection = lock(&self.writer);
@@ -861,7 +862,7 @@ impl KvsEngine for SqliteEngine {
         {
             warn!("Could not undo a transaction: {error}");
         }
-        self.open_transaction.set(None);
+        *lock(&self.open_transaction) = None;
         self.is_upgrade.set(false);
         lock(&self.failure).take();
     }
@@ -909,10 +910,23 @@ impl KvsEngine for SqliteEngine {
         if transaction.mode != IndexedDBTxnMode::Readonly || is_in_memory(&self.db_path) {
             let writer = self.writer.clone();
             let failure = self.failure.clone();
+            let open_transaction = self.open_transaction.clone();
+            // Reading does not need one.
+            let expected = (transaction.mode != IndexedDBTxnMode::Readonly)
+                .then(|| *lock(&self.open_transaction));
             self.write_pool.spawn(move || {
                 let connection = lock(&writer);
+                // Sanderling: the transaction can have been undone before this thread came to it,
+                // if its page or worker went away. The requests must not run on their own then,
+                // which would keep what they write, nor in the next transaction.
+                let is_undone =
+                    expected.is_some_and(|expected| *lock(&open_transaction) != expected);
                 for request in transaction.requests {
-                    Self::run_request(&connection, request, &failure);
+                    if is_undone {
+                        request.operation.notify_error(BackendError::Abort);
+                    } else {
+                        Self::run_request(&connection, request, &failure);
+                    }
                 }
                 drop(connection);
                 // Sanderling: once this is complete, the files may be deleted, which Windows

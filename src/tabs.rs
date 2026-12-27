@@ -10,7 +10,7 @@ use euclid::Scale;
 use sanderling::ad_block::{AdBlocker, site};
 use sanderling::extensions::{self, Extensions, SCHEME};
 use net_traits::pub_domains::reg_suffix;
-use sanderling::memory;
+use sanderling::{crashes, memory};
 use sanderling::pop_ups::Gate;
 use servo::{
     AuthenticationRequest, CreateNewWebViewRequest, Cursor, DevicePoint, EmbedderControl,
@@ -1511,7 +1511,12 @@ impl WebViewDelegate for Tabs {
         let no_sandbox = no_sandbox::reason();
         match &no_sandbox {
             Some(reason) => eprintln!("sanderling: no sandbox, so no page: {reason}"),
-            None => eprintln!("sanderling: a page crashed: {reason}"),
+            None => {
+                eprintln!("sanderling: a page crashed: {reason}");
+                if crate::browser::has_sandbox() {
+                    crashes::note_page(&reason);
+                }
+            }
         }
         self.update(&webview, |tab| {
             tab.title = match no_sandbox {

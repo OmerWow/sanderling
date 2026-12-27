@@ -2871,7 +2871,7 @@ fn start_engine(
     text_size: Rc<TextSize>,
 ) -> Result<Rc<Shared>, Box<dyn Error>> {
     if let Some(data) = &data {
-        crashes::note_in(data.join(crashes::FILE));
+        crashes::note_in(data.join(crashes::FILE), &updates::name_of_this_version());
     }
     let list_folders = Folders::new(files.as_deref());
     address::set_search(settings.search.clone());

@@ -208,9 +208,8 @@ impl Texts {
 
     fn substr<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let s = Self::this_string(a, this)?;
-        let units = s.units().to_wide();
         #[expect(clippy::cast_precision_loss, reason = "string length is far below 2^53")]
-        let size = units.len() as f64;
+        let size = s.utf16_len() as f64;
         let start = a.to_integer_or_infinity(args.at(0))?;
         let start = if start == f64::NEG_INFINITY {
             0.0
@@ -226,7 +225,7 @@ impl Texts {
         let end = (start + len).clamp(start, size);
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to [0, size]")]
         let (s0, e0) = (start as usize, end as usize);
-        Ok(a.string_units(&units[s0..e0]).into())
+        Ok(crate::string::Strings::cut(a, s, s0..e0).into())
     }
 
     fn html<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], tag: &str, attr: Option<&str>) -> Result<Value<'scope>, Error> {

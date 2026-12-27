@@ -166,6 +166,9 @@ impl<'a> Decls<'a> {
             self.1.word(d.name);
         }
         match self.0.get_mut(d.name) {
+            // The name of a function expression is in a scope around the function: any declaration of that name hides it. It has no
+            // register of its own that could be written.
+            Some(e) if matches!(e.kind, DeclKind::SelfName) => *e = d,
             Some(e) => {
                 if is_rest(e.key) {
                     e.key &= POSITION_MASK;
@@ -576,7 +579,7 @@ impl<'a> Decls<'a> {
                 pattern => d.pattern(pattern, DeclKind::Var, None),
             }
         }
-        let given = d.0.get(ARGUMENTS).is_some();
+        let given = d.0.get(ARGUMENTS).is_some_and(|e| !matches!(e.kind, DeclKind::SelfName));
         d.1.adding = Adding::Body;
         d.vars(stmts);
         d.lexical(stmts);
@@ -588,7 +591,7 @@ impl<'a> Decls<'a> {
             let own = Decl { name: ARGUMENTS, key: ARGUMENTS_KEY | (key & POSITION_MASK), kind: DeclKind::Arguments, ready: None };
             match d.0.get_mut(ARGUMENTS) {
                 // A `var` of that name begins with what it has anyway.
-                Some(e) if !given && matches!(e.kind, DeclKind::Var) => *e = own,
+                Some(e) if !given && matches!(e.kind, DeclKind::Var | DeclKind::SelfName) => *e = own,
                 Some(_) => {}
                 None => d.0.push(own),
             }

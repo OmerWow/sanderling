@@ -3,12 +3,15 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use servo_base::generic_channel;
-use storage::CacheStorageThreadFactory;
+use storage::{CacheStorageThreadFactory, ClientStorageThreadFactory};
 use storage_traits::cache_storage::{CacheStorageThreadHandle, CacheStorageThreadMessage};
+use storage_traits::client_storage::ClientStorageThreadHandle;
 
 #[test]
 fn test_exit() {
-    let handle: CacheStorageThreadHandle = CacheStorageThreadFactory::new(None, false);
+    let client_storage: ClientStorageThreadHandle = ClientStorageThreadFactory::new(None, true);
+    let handle: CacheStorageThreadHandle =
+        CacheStorageThreadFactory::new(None, false, client_storage);
 
     let (sender, receiver) = generic_channel::channel().unwrap();
     handle

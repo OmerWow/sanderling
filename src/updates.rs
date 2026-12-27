@@ -72,6 +72,16 @@ pub fn launcher() -> Option<PathBuf> {
     Some(installation.launcher())
 }
 
+/// The version as people know it. Only an installed copy knows which preview it is.
+pub fn name_of_this_version() -> String {
+    let program = std::env::current_exe().ok();
+    let installed = program.as_deref().and_then(Installation::of);
+    installed.map_or_else(
+        || env!("CARGO_PKG_VERSION").to_owned(),
+        |(_, version)| version.to_string(),
+    )
+}
+
 /// Tells the launcher that this start is no sign that the version is broken, although it ends
 /// early or never says that it works.
 pub fn was_no_try() {

@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<title>started</title>
+<body>
+<script>
+const source = `<!DOCTYPE html><script>
+let lexical = 'frame';
+var plain = 'frame';
+function read() { return lexical + plain }
+function handler() { return typeof window.onhashchange }
+function made() { return document.createElement('p').ownerDocument === document && [] instanceof Array }
+function Made() { this.by = lexical }
+function call(f) { return f() + plain }
+onhashchange = () => {};
+<\/script><script type="module">
+import { x } from "data:text/javascript,export const x = 42";
+let more = 1;
+window.useImport = () => x + more;
+window.load = () => import("data:text/javascript,export const y = 43");
+parent.ready();
+<\/script>`;
+var plain = 'page';
+let lexical = 'page';
+const wrong = [];
+function check(what, is) {
+    try {
+        if (!is()) wrong.push(what);
+    } catch (e) {
+        wrong.push(`${what}: ${e}`);
+    }
+}
+async function ready() {
+    const frame = document.querySelector('iframe');
+    const w = frame.contentWindow;
+    const checks = () => {
+        check('variables', () => w.read() === 'frameframe');
+        check('handler', () => w.handler() === 'function');
+        check('document', () => w.made());
+        check('constructor', () => new w.Made().by === 'frame');
+        check('callback', () => w.call(() => plain) === 'pageframe');
+        check('from an event', () => {
+            let got;
+            const listen = w.read;
+            addEventListener('test', () => got = listen(), { once: true });
+            dispatchEvent(new Event('test'));
+            return got === 'frameframe';
+        });
+        check('import', () => w.useImport() === 43);
+        check('page', () => plain + lexical === 'pagepage');
+    };
+    // Often enough for machine code.
+    for (let i = 0; i < 3000 && !wrong.length; i++) checks();
+    const loaded = await w.load().catch(String);
+    check('dynamic import', () => loaded.y === 43);
+    const { read, useImport } = w;
+    frame.remove();
+    // So much that the memory of the frame would go.
+    for (let i = 0; i < 20; i++) {
+        let much = Array.from({ length: 100000 }, (_, i) => ({ i, list: [i] }));
+        await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    check('gone frame', () => read() === 'frameframe' && useImport() === 43);
+    document.title = wrong.length ? 'wrong: ' + wrong.join('; ') : 'frame functions ready';
+}
+const frame = document.createElement('iframe');
+frame.srcdoc = source;
+document.body.append(frame);
+</script>

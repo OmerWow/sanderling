@@ -58,7 +58,7 @@ fn main() {
     }
 
     if let Some(token) = token {
-        return run_content_process(token);
+        return run_content_process(token, || None);
     }
 
     // See nextest custom test harness requirements:

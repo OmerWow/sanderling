@@ -313,7 +313,8 @@ impl Executor<'_> {
             (callee, this) = (b.target, b.this);
         }
         let mut cb = Callback::from((callee, this));
-        let Some(o) = callee.as_object() else { return cb };
+        // One of another realm takes the long way there.
+        let Some(o) = callee.as_object().filter(|&o| !a.is_elsewhere(o)) else { return cb };
         if o.native().is_some_and(|n| n.forward == Forward::No) {
             cb.run = Some(Ready::enter_native);
             cb.arity = usize::MAX;

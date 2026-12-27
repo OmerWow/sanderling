@@ -143,10 +143,10 @@ impl IDBTransaction {
         mode: IDBTransactionMode,
         durability: IDBTransactionDurability,
         scope: &DOMStringList,
-    ) -> DomRoot<IDBTransaction> {
+    ) -> Fallible<DomRoot<IDBTransaction>> {
         let serial_number =
-            IDBTransaction::create_transaction(global, connection.get_name(), mode, scope);
-        IDBTransaction::new_with_serial(
+            IDBTransaction::create_transaction(global, connection.get_name(), mode, scope)?;
+        Ok(IDBTransaction::new_with_serial(
             cx,
             global,
             connection,
@@ -154,7 +154,7 @@ impl IDBTransaction {
             durability,
             scope,
             serial_number,
-        )
+        ))
     }
 
     pub(crate) fn new_with_serial(
@@ -184,7 +184,7 @@ impl IDBTransaction {
         db_name: DOMString,
         mode: IDBTransactionMode,
         scope: &DOMStringList,
-    ) -> u64 {
+    ) -> Fallible<u64> {
         let backend_mode = match mode {
             IDBTransactionMode::Readonly => IndexedDBTxnMode::Readonly,
             IDBTransactionMode::Readwrite => IndexedDBTxnMode::Readwrite,
@@ -207,7 +207,11 @@ impl IDBTransaction {
             }))
             .expect("Failed to send IndexedDBThreadMsg::Sync");
 
-        receiver.recv().unwrap().expect("CreateTransaction failed")
+        // Sanderling: another page can have deleted the database, which does not wait for this one.
+        let Ok(Ok(serial_number)) = receiver.recv() else {
+            return Err(Error::InvalidState(None));
+        };
+        Ok(serial_number)
     }
 
     /// <https://w3c.github.io/IndexedDB/#transaction-lifecycle>

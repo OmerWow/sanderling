@@ -10,6 +10,7 @@
 
 pub mod blocking_wheel;
 pub mod opacities;
+pub mod page_errors;
 pub mod page_filter;
 pub mod painter_notes;
 pub mod remote_page_filter;

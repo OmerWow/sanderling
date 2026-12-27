@@ -753,6 +753,13 @@ impl Facts {
         )
     }
 
+    /// What a page loads. `kind` is one of `RESOURCE_TYPES`.
+    #[cfg(test)]
+    pub(crate) fn of_type(url: &Url, page: &Url, kind: &str) -> Self {
+        let kind = bits(&RESOURCE_TYPES, &[kind]);
+        Self::of(url, page.host_str(), kind, 1 << 2, NO_TAB)
+    }
+
     pub(crate) fn new(request: &Request, url: &Url, tab: i64) -> Self {
         let initiator = match &request.origin {
             Origin::Origin(origin) => origin.host().map(ToString::to_string),

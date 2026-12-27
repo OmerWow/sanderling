@@ -277,3 +277,26 @@ jobs:
           wait
           grep -hvE '^warning|^ *(\||=|-->|[0-9]+ \|)' report/video-*.txt
           ! grep -q FAILED report/video-*.txt
+
+  media:
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[mac media]')
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: 0
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - *code
+      - run: cargo test --release --locked -p sanderling-media --no-run
+      - name: The small tests 5 times, whole films 3 times
+        run: |
+          code=0
+          repeat() {
+            for i in $(seq "$1"); do
+              cargo test --release --locked -p sanderling-media "${@:2}" > out.txt 2>&1 || code=1
+              grep -A2 -E '^test .*FAILED|^test result|panicked at|^error' out.txt || true
+            done
+          }
+          repeat 5 --lib
+          repeat 3 --no-fail-fast --test play --test host
+          exit $code

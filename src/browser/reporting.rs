@@ -9,6 +9,7 @@ use sanderling::{NAME, crashes, downloads};
 use super::Browser;
 use super::bookmark_bar::Choice;
 use crate::menu::Row;
+use crate::updates::name_of_this_version;
 
 const ADDRESS: &str = "problems@sanderlingbrowser.com";
 /// Mail programs take only so much from another program.
@@ -36,7 +37,9 @@ fn details(version: &str, crashes: &str) -> Vec<String> {
     }
     let latest = errors.len().saturating_sub(MOST_ERRORS);
     for error in &errors[latest..] {
-        let error: String = error.chars().take(LONGEST_ERROR).collect();
+        let error: String = (crashes::readable(error).chars())
+            .take(LONGEST_ERROR)
+            .collect();
         lines.push(format!("Error: {error}"));
     }
     lines
@@ -61,12 +64,7 @@ impl Browser {
     fn report_details(&self) -> Vec<String> {
         let read = |data: &Path| std::fs::read_to_string(data.join(crashes::FILE)).ok();
         let crashes = self.data.as_deref().and_then(read);
-        // An installed copy knows which preview it is.
-        let version = (self.shared.updates.as_ref()).map_or_else(
-            || env!("CARGO_PKG_VERSION").to_owned(),
-            |updates| updates.version().to_string(),
-        );
-        details(&version, &crashes.unwrap_or_default())
+        details(&name_of_this_version(), &crashes.unwrap_or_default())
     }
 
     pub(super) fn report_rows(&self) -> Vec<Row<Choice>> {

@@ -1615,14 +1615,15 @@ impl CallIc {
         same
     }
 
+    /// Records a call of `callee` from the realm that marks its objects `here`. One of another realm is never merged, as it does not run in this one.
     #[inline]
-    pub fn record(&self, callee: Value<'_>, this: Value<'_>) {
+    pub fn record(&self, here: u16, callee: Value<'_>, this: Value<'_>) {
         self.1.set(self.1.get().saturating_add(1));
         let now = match callee.kind() {
-            ValueKind::Object(o) => match (o.closure(), o.native()) {
+            ValueKind::Object(o) if o.get().owner() == here => match (o.closure(), o.native()) {
                 (Some(c), _) => CallSeen::Function(c.func),
                 (None, Some(n)) => CallSeen::Native(n.f as usize),
-                _ => o.get().bound_to().and_then(|(target, _)| target.as_object()?.closure()).map_or(CallSeen::Many, |c| CallSeen::Bound(c.func)),
+                _ => o.get().bound_to().and_then(|(target, _)| target.as_object().filter(|target| target.get().owner() == here)?.closure()).map_or(CallSeen::Many, |c| CallSeen::Bound(c.func)),
             },
             _ => CallSeen::Many,
         };

@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericCallback, GenericSender};
 use servo_url::ImmutableOrigin;
 
-use crate::client_storage::StorageProxyMap;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub enum CacheStorageError<T> {
@@ -59,14 +58,12 @@ pub enum CacheStorageThreadMessage {
     HasCache {
         cache_name: String,
         callback: GenericCallback<CacheStorageThreadResponse>,
-        proxy: StorageProxyMap,
         origin: ImmutableOrigin,
     },
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-open>
     OpenCache {
         cache_name: String,
         callback: GenericCallback<CacheStorageThreadResponse>,
-        proxy: StorageProxyMap,
         origin: ImmutableOrigin,
     },
     /// <https://w3c.github.io/ServiceWorker/#cache-keys>
@@ -78,7 +75,6 @@ pub enum CacheStorageThreadMessage {
     DeleteCache {
         cache_name: String,
         callback: GenericCallback<CacheStorageThreadResponse>,
-        proxy: StorageProxyMap,
         origin: ImmutableOrigin,
     },
     Exit(GenericSender<()>),

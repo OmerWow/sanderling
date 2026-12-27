@@ -226,6 +226,37 @@
     }
   }
 
+  // A worker that ends at work gives the database back, and nothing it wrote is kept. It ends while
+  // the first request waits for a thread, or is at work, or is done.
+  async function workerThatGoesAway() {
+    const work = `indexedDB.open("of a worker").onupgradeneeded = (event) => event.target.result.createObjectStore("things");
+      indexedDB.open("of a worker").onsuccess = (event) => {
+        const store = event.target.result.transaction("things", "readwrite").objectStore("things");
+        store.put("unfinished", 1);
+        (function again() { store.get(1).onsuccess = again; })();
+        postMessage("at work");
+      };`;
+    let database;
+    for (let round = 0; round < 20; round++) {
+      database?.close();
+      const worker = new Worker(URL.createObjectURL(new Blob([work])));
+      await new Promise((resolve) => { worker.onmessage = resolve; });
+      worker.terminate();
+      database = await result(indexedDB.open("of a worker"));
+      const store = database.transaction("things", "readwrite").objectStore("things");
+      const later = new Promise((_, reject) => setTimeout(reject, 10000, new Error("still waits for a worker that is gone")));
+      const kept = await Promise.race([result(store.get(1)), later]);
+      same(`record of worker ${round} that is gone`, kept ?? "none", "none");
+      if (kept) break;
+    }
+    // Deleting does not wait for connections yet. They must notice.
+    await result(indexedDB.deleteDatabase("of a worker"));
+    let error = "none";
+    try { database.transaction("things"); } catch ({ name }) { error = name; }
+    same("using a deleted database", error, "InvalidStateError");
+    database.close();
+  }
+
   // Says where the page is, and how long each of many databases took, for whoever waits for the end.
   const times = {};
   const say = (what) => {
@@ -286,6 +317,7 @@
       await pageThatGoesAway(database);
       database.close();
       await pagesThatHoldOthersUp();
+      await workerThatGoesAway();
       await manyDatabases();
     } catch (error) {
       problems.push(String(error));

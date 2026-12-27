@@ -481,6 +481,36 @@ impl<'scope> Scope<'scope, '_> {
         invoke.callback(self, callee, this)
     }
 
+    /// Whether the function `f` is of another realm than the current one, in which it is to run: see [`Scope::at_home_of`].
+    #[inline]
+    pub fn is_elsewhere(&self, f: JsObject<'scope>) -> bool {
+        f.get().owner() != self.mc.owner() && self.can_go_to(f)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn can_go_to(&self, f: JsObject<'scope>) -> bool {
+        self.platform.has_realm(f.get().owner())
+    }
+
+    /// Does `run`, which calls the function `f`, in the realm of that: a function finds its global variables there, and what it makes and throws belongs
+    /// there, wherever it is called from.
+    #[inline]
+    pub fn at_home_of<R>(&mut self, f: JsObject<'scope>, run: impl FnOnce(&mut Self) -> Result<R, Error>) -> Result<R, Error> {
+        if self.is_elsewhere(f) { self.in_realm(f.get().owner(), run) } else { run(self) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn in_realm<R>(&mut self, owner: u16, run: impl FnOnce(&mut Self) -> Result<R, Error>) -> Result<R, Error> {
+        let platform = self.platform;
+        platform.enter_realm(self, owner);
+        // An exception that is not made yet belongs there too.
+        let r = run(self).map_err(|e| self.raise(e));
+        platform.leave_realm(self);
+        r
+    }
+
     pub fn is_constructor(&self, mut v: Value<'scope>) -> bool {
         // Bound functions may be bound again any number of times.
         loop {

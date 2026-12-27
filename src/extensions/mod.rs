@@ -643,6 +643,9 @@ impl Extensions {
         let Some(installed) = self.by_id.get(id) else {
             return request.failure("This extension is not loaded.".into());
         };
+        if !(installed.extension).may_be_in(webview.id(), &message.url, &message.site) {
+            return request.failure("This extension may not act in this document.".into());
+        }
         match serde_json::from_str(&message.body) {
             Ok(operation) => installed.handle(self, webview, message, operation, request),
             Err(error) => request.failure(format!("Invalid arguments: {error}")),

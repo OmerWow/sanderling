@@ -17,6 +17,8 @@ test-updates = ["sanderling-updater/test-updates"]
 arboard = { version = "3", default-features = false }
 base64 = "0.22"
 bytes = "1"
+# For dates. The version that Servo uses.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Servo's own version, for what it calls when it saves a file.
 content-security-policy = "0.9"
 # Servo's own version, for cookies from another browser.

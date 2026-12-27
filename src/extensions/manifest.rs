@@ -1,6 +1,6 @@
 //! Reads an unpacked extension from a folder.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use super::permissions::are_covered;
+use super::protocol::SCHEME;
 
 /// Manifest keys that do something Sanderling cannot do yet.
 const UNSUPPORTED_KEYS: [&str; 4] = [
@@ -62,6 +63,8 @@ pub struct Extension {
     /// The tab that the user has last used the extension on, and its site. With the permission
     /// `activeTab` the extension may use that site there.
     active_tab: RwLock<Option<(WebViewId, String)>>,
+    /// All tabs and sites that `active_tab` has had. Scripts may still be there.
+    used_in: RwLock<HashSet<(WebViewId, String)>>,
     /// The page that takes the place of a new tab.
     pub new_tab: Option<String>,
     /// The parts of the extension that will not work, for the person who loads it.
@@ -393,6 +396,30 @@ impl Extension {
         is_among(&self.host_patterns) || is_among(&self.granted().patterns)
     }
 
+    /// Whether scripts of this extension can be in a document. `url` is its address, and `site` the
+    /// one that decides what may be done there. The process of the page says which extension a
+    /// script belongs to, and may have been taken over.
+    ///
+    /// Only the site counts, because scripts stay when a page changes its path. For the same reason
+    /// they may go on where the user has clicked the extension earlier.
+    pub fn may_be_in(&self, tab: WebViewId, url: &Url, site: &Url) -> bool {
+        if url.scheme() == SCHEME {
+            return url.host_str() == Some(&self.id);
+        }
+        self.has_scripts_for(site) || self.has_access_to(site) || {
+            let used = self.used_in.read().unwrap_or_else(PoisonError::into_inner);
+            used.contains(&(tab, site.origin().ascii_serialization()))
+        }
+    }
+
+    /// Whether the manifest has scripts for pages of this site.
+    fn has_scripts_for(&self, site: &Url) -> bool {
+        site.scheme() != "file"
+            && (self.content_scripts.iter())
+                .flat_map(|script| &script.filter.matches)
+                .any(|pattern| pattern.matches_site(site))
+    }
+
     /// Whether it may use a document with this address in this tab.
     pub fn may_use(&self, tab: WebViewId, url: &Url) -> bool {
         self.has_access_to(url) || {
@@ -415,7 +442,9 @@ impl Extension {
                 .active_tab
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            *active = Some((tab.id(), site));
+            *active = Some((tab.id(), site.clone()));
+            let mut used = (self.used_in.write()).unwrap_or_else(PoisonError::into_inner);
+            used.insert((tab.id(), site));
         }
     }
 
@@ -536,6 +565,7 @@ impl Extension {
             optional,
             granted: RwLock::default(),
             active_tab: RwLock::default(),
+            used_in: RwLock::default(),
             new_tab: manifest
                 .chrome_url_overrides
                 .newtab
@@ -966,5 +996,29 @@ mod tests {
             fill_in_messages("a __MSG_Name__ b __MSG_other__", &messages),
             "a Tweaks b __MSG_other__"
         );
+    }
+
+    #[test]
+    fn scripts_belong_to_sites() {
+        let extension = Extension::load(Path::new("tests/extension"), "en").unwrap();
+        let can = |url: &str| {
+            let url = Url::parse(url).unwrap();
+            extension.has_scripts_for(&url) || extension.has_access_to(&url)
+        };
+        for own in [
+            "http://127.0.0.1/a",
+            "http://127.0.0.1:81/b?c",
+            "http://plain.example/",
+        ] {
+            assert!(can(own), "{own}");
+        }
+        for other in [
+            "http://evil.example/",
+            "http://evil.example/127.0.0.1/",
+            "file:///a",
+            "about:blank",
+        ] {
+            assert!(!can(other), "{other}");
+        }
     }
 }

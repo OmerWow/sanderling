@@ -7,7 +7,7 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 use std::thread;
 
-use log::error;
+use log::{error, warn};
 use net_traits::request::Request;
 use net_traits::response::Response;
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
@@ -16,7 +16,9 @@ use storage_traits::cache_storage::{
     CacheStorageError, CacheStorageThreadHandle, CacheStorageThreadMessage,
     CacheStorageThreadResponse,
 };
-use storage_traits::client_storage::StorageProxyMap;
+use storage_traits::client_storage::{
+    ClientStorageThreadHandle, StorageIdentifier, StorageProxyMap, StorageType,
+};
 
 trait CacheStorageEngine {
     type Error: Debug;
@@ -200,12 +202,20 @@ impl CacheStorageEngine for MemCacheStorageEngine {
 }
 
 pub trait CacheStorageThreadFactory {
-    fn new(config_dir: Option<PathBuf>, temporary_storage: bool) -> Self;
+    fn new(
+        config_dir: Option<PathBuf>,
+        temporary_storage: bool,
+        client_storage: ClientStorageThreadHandle,
+    ) -> Self;
 }
 
 impl CacheStorageThreadFactory for CacheStorageThreadHandle {
     // Current memory-only implementation needs no tempdir or config dir.
-    fn new(_config_dir: Option<PathBuf>, _temporary_storage: bool) -> CacheStorageThreadHandle {
+    fn new(
+        _config_dir: Option<PathBuf>,
+        _temporary_storage: bool,
+        client_storage: ClientStorageThreadHandle,
+    ) -> CacheStorageThreadHandle {
         let (generic_sender, generic_receiver) = generic_channel::channel().unwrap();
         let sender_clone = generic_sender.clone();
         thread::Builder::new()
@@ -215,7 +225,7 @@ impl CacheStorageThreadFactory for CacheStorageThreadHandle {
                     name_to_cache_map: Default::default(),
                 };
                 let mut cache_storage_thread =
-                    CacheStorageThread::new(sender_clone, generic_receiver, engine);
+                    CacheStorageThread::new(sender_clone, generic_receiver, engine, client_storage);
                 cache_storage_thread.start();
             })
             .expect("Thread spawning failed");
@@ -229,6 +239,11 @@ struct CacheStorageThread<E: CacheStorageEngine> {
     // Note: a sender to self might be required later for the storage engine.
     _sender: GenericSender<CacheStorageThreadMessage>,
     engine: E,
+    /// Sanderling: a trusted, browser-side handle to the client-storage
+    /// service. The cache's storage bottle (and on-disk path) is resolved here
+    /// from the request's gateway-authenticated origin, never from a bottle id
+    /// or service handle supplied by the page process. See trusted_bottle_map.
+    client_storage: ClientStorageThreadHandle,
 }
 
 impl<E> CacheStorageThread<E>
@@ -239,11 +254,40 @@ where
         _sender: GenericSender<CacheStorageThreadMessage>,
         receiver: GenericReceiver<CacheStorageThreadMessage>,
         engine: E,
+        client_storage: ClientStorageThreadHandle,
     ) -> CacheStorageThread<E> {
         CacheStorageThread {
             _sender,
             receiver,
             engine,
+            client_storage,
+        }
+    }
+
+    /// Resolve the Caches storage bottle for `origin` through the trusted
+    /// client-storage handle. The origin was already checked by the
+    /// per-renderer gateway; the bottle — and the cache's on-disk path — is
+    /// derived here from browser-owned state, not from anything the page sent.
+    fn trusted_bottle_map(&self, origin: &ImmutableOrigin) -> Option<StorageProxyMap> {
+        match self
+            .client_storage
+            .obtain_a_storage_bottle_map(
+                StorageType::Local,
+                None,
+                StorageIdentifier::Caches,
+                origin.clone(),
+            )
+            .recv()
+        {
+            Ok(Ok(proxy_map)) => Some(proxy_map),
+            Ok(Err(error)) => {
+                warn!("Could not obtain Caches storage bottle map: {error}");
+                None
+            },
+            Err(error) => {
+                warn!("Could not obtain Caches storage bottle map: {error:?}");
+                None
+            },
         }
     }
 
@@ -253,7 +297,6 @@ where
                 CacheStorageThreadMessage::HasCache {
                     cache_name,
                     callback,
-                    proxy: _,
                     origin,
                 } => {
                     let result = self.engine.has_cache(origin.clone(), &cache_name);
@@ -269,17 +312,17 @@ where
                 CacheStorageThreadMessage::OpenCache {
                     cache_name,
                     callback,
-                    proxy,
                     origin,
                 } => {
-                    let result = self
-                        .engine
-                        .open_cache(origin.clone(), cache_name.clone(), &proxy);
+                    let result = match self.trusted_bottle_map(&origin) {
+                        Some(proxy) => self
+                            .engine
+                            .open_cache(origin.clone(), cache_name.clone(), &proxy)
+                            .map_err(|e| format!("{:?}", e)),
+                        None => Err("Could not obtain a storage bottle map.".to_string()),
+                    };
                     if callback
-                        .send(CacheStorageThreadResponse::OpenCacheResult {
-                            result: result.map_err(|e| format!("{:?}", e)),
-                            cache_name,
-                        })
+                        .send(CacheStorageThreadResponse::OpenCacheResult { result, cache_name })
                         .is_err()
                     {
                         error!("Failed to send response to script for OpenCache message.");
@@ -303,16 +346,17 @@ where
                 CacheStorageThreadMessage::DeleteCache {
                     cache_name,
                     callback,
-                    proxy,
                     origin,
                 } => {
-                    let result = self
-                        .engine
-                        .delete_cache(origin.clone(), &cache_name, &proxy);
+                    let result = match self.trusted_bottle_map(&origin) {
+                        Some(proxy) => self
+                            .engine
+                            .delete_cache(origin.clone(), &cache_name, &proxy)
+                            .map_err(|e| format!("{:?}", e)),
+                        None => Err("Could not obtain a storage bottle map.".to_string()),
+                    };
                     if callback
-                        .send(CacheStorageThreadResponse::DeleteCacheResult(
-                            result.map_err(|e| format!("{:?}", e)),
-                        ))
+                        .send(CacheStorageThreadResponse::DeleteCacheResult(result))
                         .is_err()
                     {
                         error!("Failed to send response to script for DeleteCache message.");

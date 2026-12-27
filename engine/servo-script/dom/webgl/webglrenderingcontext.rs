@@ -111,11 +111,11 @@ fn has_invalid_blend_constants(arg1: u32, arg2: u32) -> bool {
 pub(crate) fn uniform_get<T, F>(triple: (&WebGLRenderingContext, WebGLProgramId, i32), f: F) -> T
 where
     F: FnOnce(WebGLProgramId, i32, generic_channel::GenericSender<T>) -> WebGLCommand,
-    T: for<'de> Deserialize<'de> + Serialize,
+    T: for<'de> Deserialize<'de> + Serialize + Default,
 {
     let (sender, receiver) = webgl_channel().unwrap();
     triple.0.send_command(f(triple.1, triple.2, sender));
-    receiver.recv().unwrap()
+    receiver.recv().unwrap_or_default()
 }
 
 pub(crate) fn uniform_typed<T>(
@@ -524,8 +524,9 @@ impl WebGLRenderingContext {
             .droppable
             .webgl_sender
             .send(command, capture_webgl_backtrace());
-        if matches!(fallibility, Operation::Infallible) {
-            result.expect("Operation failed");
+        if result.is_err() && matches!(fallibility, Operation::Infallible) {
+            // Sanderling: the WebGL thread has ended. The page goes on without its drawings.
+            error!("WebGL: a command found nobody");
         }
     }
 
@@ -1186,7 +1187,7 @@ impl WebGLRenderingContext {
     fn get_gl_extensions(&self) -> String {
         let (sender, receiver) = webgl_channel().unwrap();
         self.send_command(WebGLCommand::GetExtensions(sender));
-        receiver.recv().unwrap()
+        receiver.recv().unwrap_or_default()
     }
 
     // https://www.khronos.org/registry/webgl/extensions/ANGLE_instanced_arrays/
@@ -2237,9 +2238,10 @@ impl CanvasContext for WebGLRenderingContext {
         self.reflector_
             .update_memory_size(self, size.cast::<usize>().area() * 4);
 
-        match receiver.recv().unwrap() {
-            Ok(size) => self.drawing_buffer_size.set(size),
-            Err(msg) => error!("Error resizing WebGLContext: {}", msg),
+        match receiver.recv() {
+            Ok(Ok(size)) => self.drawing_buffer_size.set(size),
+            Ok(Err(msg)) => error!("Error resizing WebGLContext: {}", msg),
+            Err(_) => error!("Error resizing WebGLContext: no answer"),
         }
         // Sanderling: what the page has set and bound stays, so there is nothing to restore.
     }
@@ -2285,7 +2287,7 @@ impl CanvasContext for WebGLRenderingContext {
         if let Some(framebuffer) = bound {
             read_from(WebGLFramebufferBindingRequest::Explicit(framebuffer.id()));
         }
-        let (data, alpha_mode) = receiver.recv().unwrap();
+        let (data, alpha_mode) = receiver.recv().ok()?;
         let mut pixels = Vec::with_capacity(data.len());
         for row in data.rchunks_exact((size.width as usize * 4).max(1)) {
             pixels.extend_from_slice(row);
@@ -2351,7 +2353,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     fn Finish(&self) {
         let (sender, receiver) = webgl_channel().unwrap();
         self.send_command(WebGLCommand::Finish(sender));
-        receiver.recv().unwrap()
+        receiver.recv().unwrap_or_default()
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.1>
@@ -2491,7 +2493,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
                 };
                 let (sender, receiver) = webgl_channel().unwrap();
                 self.send_command(WebGLCommand::GetParameterString(param, sender));
-                receiver.recv().unwrap().to_jsval(cx, retval);
+                receiver.recv().unwrap_or_default().to_jsval(cx, retval);
                 return;
             },
             constants::SHADING_LANGUAGE_VERSION => {
@@ -2575,28 +2577,28 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             Parameter::Bool(param) => {
                 let (sender, receiver) = webgl_channel().unwrap();
                 self.send_command(WebGLCommand::GetParameterBool(param, sender));
-                retval.set(BooleanValue(receiver.recv().unwrap()))
+                retval.set(BooleanValue(receiver.recv().unwrap_or_default()))
             },
             Parameter::Bool4(param) => {
                 let (sender, receiver) = webgl_channel().unwrap();
                 self.send_command(WebGLCommand::GetParameterBool4(param, sender));
-                receiver.recv().unwrap().to_jsval(cx, retval);
+                receiver.recv().unwrap_or_default().to_jsval(cx, retval);
             },
             Parameter::Int(param) => {
                 let (sender, receiver) = webgl_channel().unwrap();
                 self.send_command(WebGLCommand::GetParameterInt(param, sender));
-                retval.set(Int32Value(receiver.recv().unwrap()))
+                retval.set(Int32Value(receiver.recv().unwrap_or_default()))
             },
             Parameter::UInt(param) => {
                 let (sender, receiver) = webgl_channel().unwrap();
                 self.send_command(WebGLCommand::GetParameterUInt(param, sender));
-                retval.set(UInt32Value(receiver.recv().unwrap()))
+                retval.set(UInt32Value(receiver.recv().unwrap_or_default()))
             },
             Parameter::Int2(param) => {
                 let (sender, receiver) = webgl_channel().unwrap();
                 self.send_command(WebGLCommand::GetParameterInt2(param, sender));
                 rooted!(&in(cx) let mut rval = ptr::null_mut::<JSObject>());
-                create_buffer_source::<Int32>(cx, &receiver.recv().unwrap(), rval.handle_mut())
+                create_buffer_source::<Int32>(cx, &receiver.recv().unwrap_or_default(), rval.handle_mut())
                     .unwrap();
                 retval.set(ObjectValue(rval.get()))
             },
@@ -2604,20 +2606,20 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
                 let (sender, receiver) = webgl_channel().unwrap();
                 self.send_command(WebGLCommand::GetParameterInt4(param, sender));
                 rooted!(&in(cx) let mut rval = ptr::null_mut::<JSObject>());
-                create_buffer_source::<Int32>(cx, &receiver.recv().unwrap(), rval.handle_mut())
+                create_buffer_source::<Int32>(cx, &receiver.recv().unwrap_or_default(), rval.handle_mut())
                     .unwrap();
                 retval.set(ObjectValue(rval.get()))
             },
             Parameter::Float(param) => {
                 let (sender, receiver) = webgl_channel().unwrap();
                 self.send_command(WebGLCommand::GetParameterFloat(param, sender));
-                retval.set(DoubleValue(receiver.recv().unwrap() as f64))
+                retval.set(DoubleValue(receiver.recv().unwrap_or_default() as f64))
             },
             Parameter::Float2(param) => {
                 let (sender, receiver) = webgl_channel().unwrap();
                 self.send_command(WebGLCommand::GetParameterFloat2(param, sender));
                 rooted!(&in(cx) let mut rval = ptr::null_mut::<JSObject>());
-                create_buffer_source::<Float32>(cx, &receiver.recv().unwrap(), rval.handle_mut())
+                create_buffer_source::<Float32>(cx, &receiver.recv().unwrap_or_default(), rval.handle_mut())
                     .unwrap();
                 retval.set(ObjectValue(rval.get()))
             },
@@ -2625,7 +2627,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
                 let (sender, receiver) = webgl_channel().unwrap();
                 self.send_command(WebGLCommand::GetParameterFloat4(param, sender));
                 rooted!(&in(cx) let mut rval = ptr::null_mut::<JSObject>());
-                create_buffer_source::<Float32>(cx, &receiver.recv().unwrap(), rval.handle_mut())
+                create_buffer_source::<Float32>(cx, &receiver.recv().unwrap_or_default(), rval.handle_mut())
                     .unwrap();
                 retval.set(ObjectValue(rval.get()))
             },
@@ -2694,17 +2696,17 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             TexParameter::Float(param) => {
                 let (sender, receiver) = webgl_channel().unwrap();
                 self.send_command(WebGLCommand::GetTexParameterFloat(target, param, sender));
-                retval.set(DoubleValue(receiver.recv().unwrap() as f64))
+                retval.set(DoubleValue(receiver.recv().unwrap_or_default() as f64))
             },
             TexParameter::Int(param) => {
                 let (sender, receiver) = webgl_channel().unwrap();
                 self.send_command(WebGLCommand::GetTexParameterInt(target, param, sender));
-                retval.set(Int32Value(receiver.recv().unwrap()))
+                retval.set(Int32Value(receiver.recv().unwrap_or_default()))
             },
             TexParameter::Bool(param) => {
                 let (sender, receiver) = webgl_channel().unwrap();
                 self.send_command(WebGLCommand::GetTexParameterBool(target, param, sender));
-                retval.set(BooleanValue(receiver.recv().unwrap()))
+                retval.set(BooleanValue(receiver.recv().unwrap_or_default()))
             },
         }
     }
@@ -2738,7 +2740,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
                 .webgl_sender
                 .send(WebGLCommand::GetContextAttributes(sender), backtrace)
                 .ok()?;
-            let attributes = receiver.recv().unwrap();
+            let attributes = receiver.recv().ok()?;
             self.attributes.set(Some(attributes));
             Some(attributes)
         })?;
@@ -3733,7 +3735,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             target, attachment, pname, sender,
         ));
 
-        retval.set(Int32Value(receiver.recv().unwrap()))
+        retval.set(Int32Value(receiver.recv().unwrap_or_default()))
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.7>
@@ -3779,7 +3781,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             self.send_command(WebGLCommand::GetRenderbufferParameter(
                 target, pname, sender,
             ));
-            receiver.recv().unwrap()
+            receiver.recv().unwrap_or_default()
         };
 
         retval.set(Int32Value(result))
@@ -3824,7 +3826,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
                 // but I'm not sure when the value should be reset.
                 let (sender, receiver) = webgl_channel().unwrap();
                 self.send_command(WebGLCommand::GetProgramValidateStatus(program.id(), sender));
-                BooleanValue(receiver.recv().unwrap())
+                BooleanValue(receiver.recv().unwrap_or_default())
             },
             constants::ATTACHED_SHADERS => {
                 // FIXME(nox): This allocates a vector and roots a couple of shaders for nothing.
@@ -3922,7 +3924,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             sender,
         ));
 
-        let (range_min, range_max, precision) = receiver.recv().unwrap();
+        let (range_min, range_max, precision) = receiver.recv().unwrap_or_default();
         Some(WebGLShaderPrecisionFormat::new(
             cx,
             self.global().as_window(),
@@ -4286,7 +4288,9 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         self.send_command(WebGLCommand::ReadPixels(
             src_rect, format, pixel_type, sender,
         ));
-        let (src, _) = receiver.recv().unwrap();
+        let Ok((src, _)) = receiver.recv() else {
+            return;
+        };
 
         let src_row_len = src_rect.size.width as usize * bytes_per_pixel as usize;
         for i in 0..src_rect.size.height {

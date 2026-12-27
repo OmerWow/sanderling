@@ -246,6 +246,11 @@ impl EventLoop {
     /// Sanderling: call this before the event loop hears of a page in this webview.
     pub(crate) fn add_webview(&self, webview: WebViewId) {
         self.webviews.add(webview);
+        // The gateway keeps its own copy so it can refuse a message that names a webview this
+        // process has no page in.
+        if let Some(rights) = &self.rights {
+            rights.note_webview(webview);
+        }
     }
 
     /// Sanderling: whether a process that has no pages yet can be for this address.

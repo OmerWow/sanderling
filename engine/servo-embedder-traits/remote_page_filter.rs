@@ -84,7 +84,7 @@ impl WebViews {
         lock(&self.0).insert(webview);
     }
 
-    fn contains(&self, webview: WebViewId) -> bool {
+    pub fn contains(&self, webview: WebViewId) -> bool {
         lock(&self.0).contains(&webview)
     }
 }

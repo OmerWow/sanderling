@@ -23,7 +23,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender, ReceiveError};
 use servo_base::threadpool::ThreadPool;
 use servo_url::origin::ImmutableOrigin;
-use storage_traits::client_storage::StorageProxyMap;
+use storage_traits::client_storage::{
+    ClientStorageThreadHandle, StorageIdentifier, StorageProxyMap, StorageType,
+};
 use storage_traits::indexeddb::{
     AsyncOperation, BackendError, BackendResult, ConnectionMsg, CreateObjectResult, DatabaseInfo,
     DbResult, IndexedDBIndex, IndexedDBObjectStore, IndexedDBThreadMsg, IndexedDBTxnMode, KeyPath,
@@ -38,13 +40,18 @@ use crate::shared::is_sqlite_disk_full_error;
 const UNUSED_DATABASES_TO_KEEP: usize = 8;
 
 pub trait IndexedDBThreadFactory {
-    fn new(mem_profiler_chan: MemProfilerChan, reporter_name: String) -> Self;
+    fn new(
+        mem_profiler_chan: MemProfilerChan,
+        reporter_name: String,
+        client_storage: ClientStorageThreadHandle,
+    ) -> Self;
 }
 
 impl IndexedDBThreadFactory for GenericSender<IndexedDBThreadMsg> {
     fn new(
         mem_profiler_chan: MemProfilerChan,
         reporter_name: String,
+        client_storage: ClientStorageThreadHandle,
     ) -> GenericSender<IndexedDBThreadMsg> {
         let (chan, port) = generic_channel::channel().unwrap();
         let chan2 = chan.clone();
@@ -55,7 +62,7 @@ impl IndexedDBThreadFactory for GenericSender<IndexedDBThreadMsg> {
             .name("IndexedDBManager".to_owned())
             .spawn(move || {
                 mem_profiler_chan.run_with_memory_reporting(
-                    || IndexedDBManager::new(port, manager_sender).start(),
+                    || IndexedDBManager::new(port, manager_sender, client_storage).start(),
                     reporter_name,
                     chan2,
                     IndexedDBThreadMsg::CollectMemoryReport,
@@ -1042,12 +1049,21 @@ struct IndexedDBManager {
 
     /// Sanderling: the versions of databases that were closed because nobody used them.
     closed: HashMap<IndexedDBDescription, u64>,
+
+    /// Sanderling: a trusted, browser-side handle to the client-storage service.
+    /// The manager resolves a request's storage bottle (and thus its on-disk
+    /// path) from the request's gateway-authenticated origin through this
+    /// handle. The page process never supplies or receives a service handle or
+    /// a bottle id, so it cannot point the manager at another origin's data or
+    /// at a page-chosen path.
+    client_storage: ClientStorageThreadHandle,
 }
 
 impl IndexedDBManager {
     fn new(
         port: GenericReceiver<IndexedDBThreadMsg>,
         manager_sender: GenericSender<IndexedDBThreadMsg>,
+        client_storage: ClientStorageThreadHandle,
     ) -> IndexedDBManager {
         debug!("New indexedDBManager");
 
@@ -1061,6 +1077,36 @@ impl IndexedDBManager {
             connections: Default::default(),
             unused: Default::default(),
             closed: Default::default(),
+            client_storage,
+        }
+    }
+
+    /// Resolve the IndexedDB storage bottle for `origin` through the trusted
+    /// client-storage handle. The origin has already been checked by the
+    /// per-renderer gateway (`can_have`), and the bottle — and therefore the
+    /// database's on-disk path — is derived here from browser-owned state, not
+    /// from anything the page process sent. Returns `None` only on a genuine
+    /// service error.
+    fn trusted_bottle_map(&self, origin: &ImmutableOrigin) -> Option<StorageProxyMap> {
+        match self
+            .client_storage
+            .obtain_a_storage_bottle_map(
+                StorageType::Local,
+                None,
+                StorageIdentifier::IndexedDB,
+                origin.clone(),
+            )
+            .recv()
+        {
+            Ok(Ok(proxy_map)) => Some(proxy_map),
+            Ok(Err(error)) => {
+                warn!("Could not obtain IndexedDB storage bottle map: {error}");
+                None
+            },
+            Err(error) => {
+                warn!("Could not obtain IndexedDB storage bottle map: {error:?}");
+                None
+            },
         }
     }
 }
@@ -2353,23 +2399,40 @@ impl IndexedDBManager {
                 self.close_database(origin, id, db_name);
                 self.close_unused_databases();
             },
-            SyncOperation::OpenDatabase(sender, origin, db_name, version, id, proxy_map) => {
-                self.open_a_database_connection(sender, origin, db_name, version, id, proxy_map);
+            SyncOperation::OpenDatabase(sender, origin, db_name, version, id) => {
+                match self.trusted_bottle_map(&origin) {
+                    Some(proxy_map) => {
+                        self.open_a_database_connection(
+                            sender, origin, db_name, version, id, proxy_map,
+                        );
+                    },
+                    None => {
+                        let _ = sender.send(ConnectionMsg::AbortError { name: db_name, id });
+                    },
+                }
             },
             SyncOperation::AbortPendingUpgrades {
                 pending_upgrades,
                 origin,
-                proxy_map,
             } => {
-                self.abort_pending_upgrades(pending_upgrades, origin, proxy_map);
-                self.close_unused_databases();
+                if let Some(proxy_map) = self.trusted_bottle_map(&origin) {
+                    self.abort_pending_upgrades(pending_upgrades, origin, proxy_map);
+                    self.close_unused_databases();
+                }
             },
-            SyncOperation::DeleteDatabase(callback, origin, db_name, proxy_map, id) => {
-                let idb_description = IndexedDBDescription {
-                    origin,
-                    name: db_name,
-                };
-                self.start_delete_database(idb_description, id, proxy_map, callback);
+            SyncOperation::DeleteDatabase(callback, origin, db_name, id) => {
+                match self.trusted_bottle_map(&origin) {
+                    Some(proxy_map) => {
+                        let idb_description = IndexedDBDescription {
+                            origin,
+                            name: db_name,
+                        };
+                        self.start_delete_database(idb_description, id, proxy_map, callback);
+                    },
+                    None => {
+                        let _ = callback.send(Err(BackendError::Abort));
+                    },
+                }
             },
             SyncOperation::GetObjectStore(sender, origin, db_name, store_name) => {
                 // FIXME:(arihant2math) Should we error out more aggressively here?

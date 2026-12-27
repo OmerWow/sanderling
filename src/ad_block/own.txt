@@ -12,3 +12,19 @@ yahoo.com##.cls-ad-rail
 yahoo.com##.ad-container
 ! CNN keeps the place of the ad above its header free, also when the ad is hidden.
 cnn.com##.header__wrapper-outer:style(min-height: 0 !important)
+! Sites have these services check that a visitor is not a robot. EasyPrivacy blocks them, as they
+! examine the browser, and then the site takes the visitor for a robot and locks them out:
+! nytimes.com, reuters.com, wsj.com (all DataDome). What only measures, such as px-cloud.net/b/,
+! stays blocked.
+@@://dd.*/tags.js$script
+@@://dd.*/js/$xmlhttprequest,ping
+@@/dd/tags.js$script
+@@||datadome.co^$script,xmlhttprequest,ping
+@@||datadome00.id.me/tags.js$script
+@@||datadome.maisonsdumonde.com^$script,xmlhttprequest,ping
+@@||static-assets.vinted.com/datadome/$script
+@@||client.perimeterx.net^$script
+@@||js.px-cloud.net^$script
+@@/perimeterx/px.$script
+@@||perimeterx.net/api/v1/collector/$xmlhttprequest,ping
+@@||px-cdn.net^*/collector$xmlhttprequest,ping

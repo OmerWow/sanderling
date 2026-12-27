@@ -367,6 +367,9 @@ struct VideoThread {
     again: (Option<u64>, u32),
     /// The end of the last group that was given up. Decoding does not go back before it.
     given_up: Micros,
+    /// Whether a decoder failed after a long wait. The chip does not answer then, and may not
+    /// for a while, so the processor does it until something else is wanted.
+    stuck: bool,
 }
 
 impl VideoThread {
@@ -386,6 +389,7 @@ impl VideoThread {
             failures: 0,
             again: (None, 0),
             given_up: 0,
+            stuck: false,
         }
     }
 
@@ -420,6 +424,7 @@ impl VideoThread {
                 // Another try for everything.
                 self.again = (None, 0);
                 self.given_up = 0;
+                self.stuck = false;
                 self.go_to(clock.position);
             }
             if self.parked {
@@ -432,6 +437,12 @@ impl VideoThread {
             }
             let now = clock.now();
             // The next picture would come more than a second late: goes on where playback is.
+            #[cfg(test)]
+            let now = if self.shared.faults.patient.load(Ordering::Relaxed) {
+                now.min(self.cursor.end())
+            } else {
+                now
+            };
             if clock.running
                 && self.shown
                 && now - self.cursor.end() > SECOND
@@ -448,6 +459,8 @@ impl VideoThread {
             }
             if !self.shown {
                 if let Some(picture) = self.pictures.pop_front() {
+                    #[cfg(test)]
+                    self.shared.faults.took(&picture);
                     self.show(picture);
                 } else if !self.at_end && missing {
                     self.shared.source.wait(version, Duration::from_secs(60));
@@ -459,19 +472,20 @@ impl VideoThread {
                 self.shared.primed(Kind::Video, self.generation);
                 continue;
             }
-            if clock.running {
-                let mut due = None;
-                while self.pictures.front().is_some_and(|picture| picture.pts <= now) {
-                    self.shared.frames.fetch_add(1, Ordering::Relaxed);
-                    if due.replace(self.pictures.pop_front().unwrap()).is_some() {
-                        self.shared.late.fetch_add(1, Ordering::Relaxed);
-                    }
+            // Also when time stands still: at the end, the last pictures may not have been shown.
+            let mut due = None;
+            while self.pictures.front().is_some_and(|picture| picture.pts <= now) {
+                self.shared.frames.fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                self.shared.faults.took(&self.pictures[0]);
+                if due.replace(self.pictures.pop_front().unwrap()).is_some() {
+                    self.shared.late.fetch_add(1, Ordering::Relaxed);
                 }
-                if let Some(picture) = due {
-                    self.show(picture);
-                    // Decodes the next one before waiting.
-                    continue;
-                }
+            }
+            if let Some(picture) = due {
+                self.show(picture);
+                // Decodes the next one before waiting.
+                continue;
             }
             if clock.running && !self.pictures.is_empty() {
                 precise.get_or_insert_with(Precise::new);
@@ -522,7 +536,7 @@ impl VideoThread {
         };
         let mut decoded = Vec::new();
         while self.pictures.len() < wanted && !self.at_end {
-            let begin = Instant::now();
+            let mut begin = Instant::now();
             let result = match self.shared.source.next(Kind::Video, &mut self.cursor) {
                 Next::Missing => return Ok(true),
                 Next::End => {
@@ -537,10 +551,13 @@ impl VideoThread {
                     let opened = if same { Ok(()) } else { self.open(track, &mut decoded) };
                     match opened {
                         Ok(()) => {
+                            // Opening may take long without anything being wrong.
+                            begin = Instant::now();
                             let (_, decoder) = self.decoder.as_mut().unwrap();
                             #[cfg(test)]
                             let decoder: &mut dyn VideoDecoder =
                                 if self.shared.faults.hit(sample.pts) {
+                                    thread::sleep(*self.shared.faults.wait.lock().unwrap());
                                     &mut tests::Broken
                                 } else {
                                     &mut **decoder
@@ -560,6 +577,7 @@ impl VideoThread {
             self.pictures.extend(decoded.drain(..).filter(|picture| picture.pts >= start - 1_000));
             if let Err(error) = result {
                 log::warn!("Could not decode a picture: {}", error.0);
+                self.stuck |= begin.elapsed() > Duration::from_secs(1);
                 // The graphics card may have been reset, or have too much to do for a moment.
                 self.decoder = None;
                 let group = self.cursor.group();
@@ -608,7 +626,10 @@ impl VideoThread {
             return Err(decode::Failed("not opened on purpose".into()));
         }
         // The graphics card may not be able to, although it said it was.
-        let decoder = decode::video(&track, self.failures > 1 || self.again.1 > 1)?;
+        let by_processor = self.failures > 1 || self.again.1 > 1 || self.stuck;
+        #[cfg(test)]
+        self.shared.faults.opened.lock().unwrap().push(by_processor);
+        let decoder = decode::video(&track, by_processor)?;
         self.decoder = Some((track, decoder));
         Ok(())
     }
@@ -1189,9 +1210,22 @@ mod tests {
         from: std::sync::atomic::AtomicI64,
         /// The times of samples that never can.
         damaged: Mutex<Vec<Range<Micros>>>,
+        /// Whether to go through all pictures however late they are, instead of leaving some
+        /// out. Then a test does not need a fast computer.
+        pub patient: std::sync::atomic::AtomicBool,
+        /// How long it takes until a sample turns out not to be decoded.
+        pub wait: Mutex<Duration>,
+        /// For each decoder, whether it was asked to use the processor.
+        pub opened: Mutex<Vec<bool>>,
+        /// The time and the width of each picture that was due, shown or too late.
+        taken: Mutex<Vec<(Micros, u32)>>,
     }
 
     impl Faults {
+        pub fn took(&self, picture: &Picture) {
+            self.taken.lock().unwrap().push((picture.pts, picture.width));
+        }
+
         pub fn hit(&self, time: Micros) -> bool {
             self.damaged.lock().unwrap().iter().any(|range| range.contains(&time))
                 || (time >= self.from.load(Ordering::Relaxed) && less(&self.samples))
@@ -1221,9 +1255,7 @@ mod tests {
         fn flush(&mut self) {}
     }
 
-    /// Notes how wide the pictures are.
-    #[derive(Clone, Default)]
-    struct Nowhere(Arc<Mutex<Vec<i32>>>);
+    struct Nowhere;
 
     impl MallocSizeOf for Nowhere {
         fn size_of(&self, _: &mut MallocSizeOfOps) -> usize {
@@ -1232,16 +1264,13 @@ mod tests {
     }
 
     impl VideoFrameRenderer for Nowhere {
-        fn render(&mut self, frame: VideoFrame) {
-            self.0.lock().unwrap().push(frame.get_width());
-        }
+        fn render(&mut self, _: VideoFrame) {}
     }
 
     struct Film {
         player: MediaPlayer,
         source: Arc<MediaSource>,
         events: std::sync::mpsc::Receiver<PlayerEvent>,
-        widths: Nowhere,
         buffer: u64,
     }
 
@@ -1253,14 +1282,13 @@ mod tests {
         })
         .unwrap();
         let source = Arc::new(MediaSource::default());
-        let widths = Nowhere::default();
-        let renderer: Renderer = Arc::new(Mutex::new(widths.clone()));
+        let renderer: Renderer = Arc::new(Mutex::new(Nowhere));
         let player = MediaPlayer::new(Some(source.clone()), events_to, Some(renderer));
         prepare(&player.shared);
         let buffer = source.add_buffer(crate::source::parser("video/mp4").unwrap());
         let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/files/video.frag.mp4");
         source.append(buffer, std::fs::read(file).unwrap().into()).unwrap();
-        Film { player, source, events, widths, buffer }
+        Film { player, source, events, buffer }
     }
 
     impl Film {
@@ -1282,6 +1310,7 @@ mod tests {
 
     #[test]
     fn starts_after_failures() {
+        let _alone = decode::tests::alone();
         // After three, it goes on with the second group.
         for failures in 0..=4 {
             let film = film(|shared| shared.faults.samples.store(failures, Ordering::Relaxed));
@@ -1290,7 +1319,22 @@ mod tests {
     }
 
     #[test]
+    fn leaves_a_stuck_chip() {
+        let _alone = decode::tests::alone();
+        for (wait, by_processor) in [(0, false), (1_100, true)] {
+            let film = film(|shared| {
+                shared.faults.samples.store(1, Ordering::Relaxed);
+                *shared.faults.wait.lock().unwrap() = Duration::from_millis(wait);
+            });
+            film.until("being ready", |event| matches!(event, PlayerEvent::StateChanged(_)));
+            let opened = film.player.shared.faults.opened.lock().unwrap();
+            assert_eq!(opened[..2], [false, by_processor], "after {wait} ms");
+        }
+    }
+
+    #[test]
     fn opens_later() {
+        let _alone = decode::tests::alone();
         let film = |times| film(|shared| shared.faults.opening.store(times, Ordering::Relaxed));
         film(2).until("being ready", |event| matches!(event, PlayerEvent::StateChanged(_)));
         // The page hears of it if there really is none.
@@ -1307,6 +1351,7 @@ mod tests {
     /// Shows all pictures that are not in damaged groups.
     #[test]
     fn plays_past_damage() {
+        let _alone = decode::tests::alone();
         const S: Micros = SECOND;
         // Whole groups or the ends of some, one alone or next to each other.
         for (damaged, least) in [
@@ -1329,34 +1374,76 @@ mod tests {
         }
     }
 
+    /// One of the last pictures takes so long that time gets to the end before.
+    #[test]
+    fn shows_the_last_picture() {
+        let _alone = decode::tests::alone();
+        let film = film(|shared| {
+            shared.faults.from.store(5_800_000, Ordering::Relaxed);
+            shared.faults.samples.store(1, Ordering::Relaxed);
+            *shared.faults.wait.lock().unwrap() = Duration::from_millis(300);
+        });
+        film.source.set_ended(true);
+        film.player.set_playback_rate(4.0).unwrap();
+        film.player.play().unwrap();
+        film.until("the end", |event| matches!(event, PlayerEvent::EndOfStream));
+        let last = film.source.last_before(Kind::Video, Micros::MAX / 2);
+        let taken = || film.player.shared.faults.taken.lock().unwrap().last().unwrap().0;
+        let end = Instant::now() + Duration::from_secs(10);
+        while taken() < last {
+            assert!(Instant::now() < end, "{} is the last picture instead of {last}", taken());
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// A failure just when the quality changes, before or after the first picture of the new one.
+    /// This looks at which pictures come, not at when.
     #[test]
     fn changes_size_after_failures() {
-        let change = |failures, from| {
-            let film = film(|_| {});
+        let _alone = decode::tests::alone();
+        const CHANGE: Micros = 2_080_000;
+        const LAST: Micros = 4_480_000;
+        let change = |failures, from, complete_from: Micros| {
+            let film = film(|shared| shared.faults.patient.store(true, Ordering::Relaxed));
             film.source.remove(film.buffer, 2.08..f64::INFINITY);
             let end = film.source.buffered(film.buffer)[0].end;
             film.source.set_window(film.buffer, end, f64::INFINITY);
             film.player.play().unwrap();
-            let reaches = |time| move |event: &PlayerEvent| {
-                matches!(event, PlayerEvent::PositionChanged(now) if *now > time)
-            };
-            film.until("0.4 s", reaches(0.4));
-            film.player.shared.faults.from.store(from, Ordering::Relaxed);
-            film.player.shared.faults.samples.store(failures, Ordering::Relaxed);
+            film.until("0.4 s", |event| {
+                matches!(event, PlayerEvent::PositionChanged(now) if *now > 0.4)
+            });
+            let faults = &film.player.shared.faults;
+            faults.from.store(from, Ordering::Relaxed);
+            faults.samples.store(failures, Ordering::Relaxed);
             let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/files/large.frag.mp4");
             film.source.append(film.buffer, std::fs::read(file).unwrap().into()).unwrap();
             film.player.set_playback_rate(2.0).unwrap();
-            film.until("4.5 s", reaches(4.5));
-            let widths = film.widths.0.lock().unwrap();
-            let large = widths.iter().filter(|width| **width == 640).count();
-            assert!(large > 20, "{large} large pictures after {failures} failures from {from}");
+            let end = Instant::now() + Duration::from_secs(60);
+            while faults.taken.lock().unwrap().last().is_none_or(|(time, _)| *time < LAST) {
+                assert!(Instant::now() < end, "still at {:?}", faults.taken.lock().unwrap().last());
+                if let Ok(PlayerEvent::Error(reason)) =
+                    film.events.recv_timeout(Duration::from_millis(20))
+                {
+                    panic!("{reason}");
+                }
+            }
+            let what = format!("{failures} failures from {from}");
+            assert_eq!(faults.samples.load(Ordering::Relaxed), 0, "{what}");
+            let taken = faults.taken.lock().unwrap();
+            assert!(taken.is_sorted_by(|one, next| one.0 < next.0), "{what}: {taken:?}");
+            assert!(taken.iter().all(|(time, width)| (*width == 640) == (*time >= CHANGE)));
+            let missing: Vec<Micros> = (complete_from..=LAST)
+                .step_by(40_000)
+                .filter(|time| !taken.iter().any(|(taken, _)| taken == time))
+                .collect();
+            assert!(missing.is_empty(), "{what}: without {missing:?}");
         };
         std::thread::scope(|scope| {
-            for failures in [1, 3] {
-                for from in [1_900_000, 2_080_000, 2_200_000] {
-                    scope.spawn(move || change(failures, from));
-                }
+            for from in [1_900_000, CHANGE, 2_200_000] {
+                // Once, nothing is lost. After three times, the rest of that second is.
+                scope.spawn(move || change(1, from, CHANGE));
+                let next = if from < CHANGE { CHANGE } else { CHANGE + SECOND };
+                scope.spawn(move || change(3, from, next));
             }
         });
     }

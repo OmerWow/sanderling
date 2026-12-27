@@ -10,9 +10,7 @@ use js::context::JSContext;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::root::DomRoot;
 use servo_base::generic_channel::{GenericCallback, GenericSend};
-use servo_url::ImmutableOrigin;
 use storage_traits::cache_storage::{CacheStorageThreadMessage, CacheStorageThreadResponse};
-use storage_traits::client_storage::{StorageIdentifier, StorageProxyMap, StorageType};
 
 use crate::dom::bindings::codegen::Bindings::CacheStorageBinding::CacheStorageMethods;
 use crate::dom::bindings::error::Error;
@@ -192,36 +190,6 @@ impl CacheStorage {
     }
 }
 
-/// <https://w3c.github.io/ServiceWorker/#relevant-name-to-cache-map>
-fn relevant_name_to_cache_map(
-    global: &GlobalScope,
-    origin: ImmutableOrigin,
-) -> Result<StorageProxyMap, Error> {
-    // The relevant name to cache map for a CacheStorage object
-    // is the name to cache map associated with the result of
-    // running obtain a local storage bottle map with
-    // the object’s relevant settings object and "caches".
-    let handle = global.storage_threads().client_storage_handle();
-    let message = handle
-        .obtain_a_storage_bottle_map(
-            StorageType::Local,
-            global.webview_id(),
-            StorageIdentifier::Caches,
-            origin,
-        )
-        .recv();
-    let Ok(response) = message else {
-        return Err(Error::Operation(Some(
-            "Could not obtain a local storage bottle map.".to_string(),
-        )));
-    };
-    let Ok(proxy_map) = response else {
-        return Err(Error::Operation(Some(
-            "Could not obtain a local storage bottle map.".to_string(),
-        )));
-    };
-    Ok(proxy_map)
-}
 
 impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
@@ -234,19 +202,11 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
         // Step 2: Run the following substeps in parallel:
         let callback = self.get_or_setup_callback();
         let origin = global.origin().immutable().clone();
-        let proxy_map = match relevant_name_to_cache_map(&global, origin.clone()) {
-            Ok(proxy_map) => proxy_map,
-            Err(err) => {
-                promise.reject_error(cx, err);
-                return promise;
-            },
-        };
         if global
             .storage_threads()
             .send(CacheStorageThreadMessage::HasCache {
                 cache_name: cache_name.to_string(),
                 callback,
-                proxy: proxy_map,
                 origin,
             })
             .is_err()
@@ -274,19 +234,11 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
         // Step 2: Run the following substeps in parallel:
         let callback = self.get_or_setup_callback();
         let origin = global.origin().immutable().clone();
-        let proxy_map = match relevant_name_to_cache_map(&global, origin.clone()) {
-            Ok(proxy_map) => proxy_map,
-            Err(err) => {
-                promise.reject_error(cx, err);
-                return promise;
-            },
-        };
         if global
             .storage_threads()
             .send(CacheStorageThreadMessage::OpenCache {
                 cache_name: cache_name.to_string(),
                 callback,
-                proxy: proxy_map,
                 origin,
             })
             .is_err()
@@ -322,19 +274,11 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
         // Step 3: Run the following substeps in parallel:
         let callback = self.get_or_setup_callback();
         let origin = global.origin().immutable().clone();
-        let proxy_map = match relevant_name_to_cache_map(&global, origin.clone()) {
-            Ok(proxy_map) => proxy_map,
-            Err(err) => {
-                promise.reject_error(cx, err);
-                return promise;
-            },
-        };
         if global
             .storage_threads()
             .send(CacheStorageThreadMessage::DeleteCache {
                 cache_name: cache_name.to_string(),
                 callback,
-                proxy: proxy_map,
                 origin,
             })
             .is_err()

@@ -15,7 +15,6 @@ use servo_base::generic_channel::GenericSender;
 use servo_url::origin::ImmutableOrigin;
 use uuid::Uuid;
 
-use crate::client_storage::StorageProxyMap;
 
 // TODO Box<dyn Error> is not serializable, fix needs to be found
 pub type DbError = String;
@@ -670,8 +669,9 @@ pub enum SyncOperation {
         Option<u64>,
         // The id of the request.
         Uuid,
-        // The Storage proxy map.
-        StorageProxyMap,
+        // Note: the storage bottle (and thus the on-disk path) is resolved
+        // browser-side from the authenticated origin above, never supplied by
+        // the page process. See IndexedDBManager::trusted_bottle_map.
     ),
 
     /// Deletes the database
@@ -680,8 +680,6 @@ pub enum SyncOperation {
         ImmutableOrigin,
         // Database name.
         String,
-        // The Storage proxy map.
-        StorageProxyMap,
         Uuid,
     ),
 
@@ -696,7 +694,6 @@ pub enum SyncOperation {
     AbortPendingUpgrades {
         pending_upgrades: HashMap<String, HashSet<Uuid>>,
         origin: ImmutableOrigin,
-        proxy_map: StorageProxyMap,
     },
 
     NotifyEndOfVersionChange {

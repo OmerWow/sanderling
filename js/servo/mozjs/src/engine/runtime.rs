@@ -45,6 +45,19 @@ impl f::Platform for HostPlatform {
         self.0.print(line);
     }
 
+    fn has_realm(&self, owner: u16) -> bool {
+        can_enter(owner)
+    }
+
+    fn enter_realm(&self, _: &mut f::Scope<'_, '_>, owner: u16) {
+        let cx = current();
+        cx.enter(unsafe { owner_realm(owner) }.unwrap_or_else(|| cx.realm()));
+    }
+
+    fn leave_realm(&self, _: &mut f::Scope<'_, '_>) {
+        current().leave();
+    }
+
     fn take_job<'scope>(
         &self,
         _: &f::Scope<'scope, '_>,

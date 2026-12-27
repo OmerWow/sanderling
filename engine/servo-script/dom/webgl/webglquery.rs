@@ -156,7 +156,7 @@ impl WebGLQuery {
             self.droppable.gl_id,
             constants::QUERY_RESULT_AVAILABLE,
         ));
-        let is_available = receiver.recv().unwrap();
+        let is_available = receiver.recv().unwrap_or_default();
         if is_available == 0 {
             self.query_result_available.set(None);
             return;
@@ -169,7 +169,7 @@ impl WebGLQuery {
             constants::QUERY_RESULT,
         ));
 
-        self.query_result.set(receiver.recv().unwrap());
+        self.query_result.set(receiver.recv().unwrap_or_default());
         self.query_result_available.set(Some(is_available));
     }
 

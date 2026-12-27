@@ -76,7 +76,8 @@ fn main() -> ExitCode {
         // Pages have timers.
         #[cfg(windows)]
         sanderling_sandbox::wait_exactly();
-        servo::run_content_process(token);
+        sanderling::crashes::remember();
+        servo::run_content_process(token, sanderling::crashes::last);
         return ExitCode::SUCCESS;
     }
     #[cfg(windows)]

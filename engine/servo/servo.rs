@@ -1547,10 +1547,14 @@ fn lock_in() -> std::io::Result<()> {
 
 /// Content process entry point.
 #[cfg(feature = "multiprocess")]
-pub fn run_content_process(token: String) {
+///
+/// Sanderling: `last_error` says what is known about the last panic of the thread that calls it. The
+/// browser gets that with the news that a page has crashed.
+pub fn run_content_process(token: String, last_error: fn() -> Option<String>) {
     // SAFETY: nothing has run in this process yet.
     #[cfg(target_os = "linux")]
     unsafe { sanderling_sandbox::close_inherited() }.expect("Could not close files");
+    embedder_traits::page_errors::describe_with(last_error);
     #[cfg(target_os = "windows")]
     let unprivileged_content_receiver: ipc::IpcReceiver<UnprivilegedContent> = {
         let content_end: usize = token.parse().expect("The browser passes a number");

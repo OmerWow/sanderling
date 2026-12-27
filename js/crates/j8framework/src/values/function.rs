@@ -51,6 +51,8 @@ impl FunctionInfo {
 pub struct ScriptInfo<'scope> {
     /// `Object.prototype` where the script's functions are made: what their own `prototype` objects inherit from.
     pub object_proto: crate::GcSlot<'scope, crate::Object<'scope>>,
+    /// The global object of their realm, which lasts as long as one of its functions: others may still call that.
+    pub global: crate::GcSlot<'scope, crate::Object<'scope>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

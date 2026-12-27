@@ -264,7 +264,7 @@ impl Executor<'_> {
                                 self.lookups.keep_written(ob, slot, prepared.property_name(self, f.insn, name));
                             }
                         } else if let Some(Accessor { set: Some(s), .. }) = ic.accessor(ob) {
-                            if let Some(closure) = s.closure() {
+                            if let Some(closure) = s.closure().filter(|_| !a.is_elsewhere(s)) {
                                 ic.note_called(closure.func);
                             }
                             a.call(s.into(), obj, &[v])?;
@@ -551,7 +551,7 @@ impl Executor<'_> {
             Op::Call => {
                 let (argc, win) = (usize::from(w.a()), y);
                 let (callee, this) = (st.regs[win], st.regs[win + 1]);
-                Self::record_call(prepared, f.insn, callee, this);
+                Self::record_call(a.mc.owner(), prepared, f.insn, callee, this);
                 if let Some(v) = Self::quickly(a, st, callee, this, win + 2, argc) {
                     st.regs[d] = v;
                     return Self::served(budget, Ok(Flow::Next));
@@ -566,7 +566,7 @@ impl Executor<'_> {
                 let receiver = st.regs[win + 1];
                 let callee = self.get_named(a, loaded, prepared, f.insn, receiver, usize::from(w.d()))?;
                 st.regs[win] = callee;
-                Self::record_call(prepared, f.insn, callee, receiver);
+                Self::record_call(a.mc.owner(), prepared, f.insn, callee, receiver);
                 if let Some(v) = Self::quickly(a, st, callee, receiver, win + 2, argc) {
                     st.regs[win] = v;
                     return Self::served(budget, Ok(Flow::Next));
@@ -582,7 +582,7 @@ impl Executor<'_> {
                 let callee = self.global_load(a, prepared.global_ic(f.insn), name, false)?;
                 st.regs[win] = callee;
                 st.regs[win + 1] = Value::Undefined;
-                Self::record_call(prepared, f.insn, callee, Value::Undefined);
+                Self::record_call(a.mc.owner(), prepared, f.insn, callee, Value::Undefined);
                 return Self::served(budget, self.call_from(a, st, callee, Value::Undefined, Args::Regs { first: win + 2, count: argc }, win, win));
             }
             Op::CallSpread => {
@@ -626,7 +626,7 @@ impl Executor<'_> {
                 let callee = self.maker(class);
                 st.regs[win] = callee;
                 if op == Op::Construct {
-                    Self::record_call(prepared, f.insn, callee, new_target);
+                    Self::record_call(a.mc.owner(), prepared, f.insn, callee, new_target);
                 }
                 let spread;
                 let placed = if op == Op::ConstructSpread { Self::spread_in_place(a, &mut st.regs, win + 2, argc, usize::MAX) } else { None };
@@ -865,9 +865,9 @@ impl Executor<'_> {
 
     /// Call feedback (Discussion #153, 6d).
     #[inline]
-    fn record_call(prepared: &ExecutionData, pc: usize, callee: Value<'_>, this: Value<'_>) {
+    fn record_call(here: u16, prepared: &ExecutionData, pc: usize, callee: Value<'_>, this: Value<'_>) {
         if let Some(ic) = prepared.call_ic(pc) {
-            ic.record(callee, this);
+            ic.record(here, callee, this);
         }
     }
 
@@ -1288,7 +1288,7 @@ impl Executor<'_> {
     /// What `getter` gives for `o`, noted in the cache that led to it, if one did.
     fn get_by<'scope>(&self, a: &mut Scope<'scope, '_>, ic: Option<&ic::Ic>, getter: JsObject<'scope>, o: JsObject<'scope>) -> Result<Value<'scope>, Error> {
         if let Some(n) = getter.native().filter(|n| n.forward == j8framework::Forward::No) {
-            return self.native_at(a, self.deeper(a)?, Value::Undefined, |a| (n.f)(a, o.into(), &[]));
+            return self.native_at(a, self.deeper(a)?, Value::Undefined, |a| a.at_home_of(getter, |a| (n.f)(a, o.into(), &[])));
         }
         if let Some(v) = self.given(a, getter, o) {
             if let Some(ic) = ic {
@@ -1299,7 +1299,7 @@ impl Executor<'_> {
         if let Some(native) = getter.native_closure() {
             return self.closure_at_getter(a, native, getter, o);
         }
-        if let (Some(ic), Some(closure)) = (ic, getter.closure()) {
+        if let (Some(ic), Some(closure)) = (ic, getter.closure().filter(|_| !a.is_elsewhere(getter))) {
             ic.note_called(closure.func);
         }
         a.call(getter.into(), o.into(), &[])
@@ -1788,12 +1788,12 @@ fn quick_call['c, 'p, 'scope, 'x, 'b, const OP: u16](
     insns: &[Insn],
 ) -> Result<Flow<'scope>, Error> {
     let (callee, this) = (window.get(w.b()), window.get(w.b() + 1));
-    if let Some(native) = callee.as_object().and_then(|o| o.get().fast_native())
+    if let Some(native) = callee.as_object().filter(|&o| !core.a.is_elsewhere(o)).and_then(|o| o.get().fast_native())
         && let Some(quick) = native.quick
         && let Some(answer) = quick(core.a, this, window.list(w.b() + 2, w.a()))
     {
         // SAFETY: it is the running frame, which nobody else looks at now. The function ran no script and collected nothing.
-        Executor::record_call(prepared, unsafe { f.as_ref() }.insn, callee, this);
+        Executor::record_call(core.a.mc.owner(), prepared, unsafe { f.as_ref() }.insn, callee, this);
         window.set(if const { OP == Op::Call.code() } { w.d() } else { w.b() }, answer);
         // As `Executor::served`.
         if core.budget.poll_soon() {

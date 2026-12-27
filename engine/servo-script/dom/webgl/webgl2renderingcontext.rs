@@ -583,7 +583,9 @@ impl WebGL2RenderingContext {
         self.base.send_command(WebGLCommand::ReadPixels(
             src_rect, format, pixel_type, sender,
         ));
-        let (src, _) = receiver.recv().unwrap();
+        let Ok((src, _)) = receiver.recv() else {
+            return;
+        };
 
         for i in 0..src_rect.size.height as usize {
             let src_start = i * src_row_bytes as usize;
@@ -767,7 +769,7 @@ impl WebGL2RenderingContext {
                 target, attachment, pname, sender,
             ));
 
-        let retval = receiver.recv().unwrap();
+        let retval = receiver.recv().unwrap_or_default();
         rval.set(Int32Value(retval));
         Ok(())
     }
@@ -2154,7 +2156,9 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
             copy_bytes,
             sender,
         ));
-        let data = receiver.recv().unwrap();
+        let Ok(data) = receiver.recv() else {
+            return;
+        };
         let dst_end = dst_byte_offset + copy_bytes;
         let dst_buffer = dst_buffer.as_mut_slice_safe(cx.no_gc()).unwrap_or(&mut []);
         dst_buffer[dst_byte_offset..dst_end].copy_from_slice(&data);
@@ -5288,7 +5292,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
                 let (sender, receiver) = webgl_channel().unwrap();
                 self.base
                     .send_command(WebGLCommand::IsSync(sync.id(), sender));
-                receiver.recv().unwrap()
+                receiver.recv().unwrap_or_default()
             },
             None => false,
         }
@@ -5362,7 +5366,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
                 let (sender, receiver) = webgl_channel().unwrap();
                 self.base
                     .send_command(WebGLCommand::GetSyncParameter(sync.id(), pname, sender));
-                retval.set(UInt32Value(receiver.recv().unwrap()))
+                retval.set(UInt32Value(receiver.recv().unwrap_or_default()))
             },
             constants::SYNC_STATUS => match sync.get_sync_status(pname, &self.base) {
                 Some(status) => retval.set(UInt32Value(status)),
@@ -5504,7 +5508,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
                 let (sender, receiver) = webgl_channel().unwrap();
                 self.base
                     .send_command(WebGLCommand::IsTransformFeedback(tf.id(), sender));
-                receiver.recv().unwrap()
+                receiver.recv().unwrap_or_default()
             },
             // Returns false if `transformFeedback` is null.
             None => false,
@@ -5690,7 +5694,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
                 index,
                 sender,
             ));
-        let (size, ty, name) = receiver.recv().unwrap();
+        let (size, ty, name) = receiver.recv().ok()?;
         Some(WebGLActiveInfo::new(
             cx,
             self.base.global().as_window(),
@@ -6182,7 +6186,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
                     ));
 
                 rooted!(&in(cx) let mut rval = ptr::null_mut::<JSObject>());
-                create_buffer_source::<Int32>(cx, &receiver.recv().unwrap(), rval.handle_mut())
+                create_buffer_source::<Int32>(cx, &receiver.recv().unwrap_or_default(), rval.handle_mut())
                     .unwrap();
                 retval.set(ObjectValue(rval.get()))
             },

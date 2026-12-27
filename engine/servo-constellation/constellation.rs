@@ -3636,7 +3636,7 @@ where
             event.event,
             InputEvent::MouseButton(_) | InputEvent::Keyboard(_) | InputEvent::EditingAction(_)
         ) {
-            gateway::note_input();
+            gateway::note_input(webview_id);
         }
 
         if let InputEvent::MouseButton(event) = &event.event {
@@ -3747,6 +3747,9 @@ where
     /// <https://html.spec.whatwg.org/multipage/#destroy-a-top-level-traversable>
     fn handle_close_top_level_browsing_context(&mut self, webview_id: WebViewId) {
         debug!("{webview_id}: Closing");
+
+        // The tab is gone: drop its last-input time so it cannot authorize a clipboard read.
+        gateway::forget_input(webview_id);
 
         self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStop);
         self.webdriver_load_status_senders.remove(&webview_id);

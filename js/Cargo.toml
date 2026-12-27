@@ -200,6 +200,11 @@ name = "wasm_dropped_module"
 path = "tests/wasm_dropped_module.rs"
 
 [[test]]
+name = "held_texts"
+path = "tests/held_texts.rs"
+required-features = ["held"]
+
+[[test]]
 name = "jit_background"
 path = "tests/jit_background.rs"
 required-features = ["jit"]

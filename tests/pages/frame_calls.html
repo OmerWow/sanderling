@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<title>frame calls</title>
+<body>
+<p id="target">text</p>
+<!-- It comes late, so that the page is only done loading once everything below has run. -->
+<img src="late.gif" alt="">
+<script>
+// A function runs in the page it was made in, whichever page calls it.
+let word = "page";
+var name_here = "page";
+const failures = [];
+const check = (what, is) => { if (!is) failures.push(what); };
+
+function here() {
+    if (word !== "page" || window.name_here !== "page") return false;
+    if (!([] instanceof Array) || Object.getPrototypeOf({}) !== Object.prototype) return false;
+    if (!(document.createElement("b") instanceof HTMLElement) || !document.getElementById("target")) return false;
+    try { null.x } catch (error) { return error instanceof TypeError; }
+}
+
+let calls = 0;
+function count(i) { if (word === "page" && [] instanceof Array) calls++; }
+async function waits() { await null; return here(); }
+const thing = { get got() { return here(); }, set got(value) { this.set = here(); } };
+class Made { constructor() { this.right = here() && [] instanceof Array; } }
+
+const frame = document.createElement("iframe");
+document.body.append(frame);
+const inner = frame.contentWindow;
+const run = text => {
+    const script = frame.contentDocument.createElement("script");
+    script.textContent = text;
+    frame.contentDocument.documentElement.append(script);
+};
+const seen = {};
+
+run(`
+    let word = "frame";
+    var name_here = "frame";
+    const seen = parent.eval("seen"), eval_ = parent.eval;
+    seen.call = parent.here();
+    seen.again = (0, eval_)("here")();
+    seen.many = (() => { for (let i = 0; i < 30000; i++) parent.count(i); return true; })();
+    seen.map = [1, 2].map(parent.here).every(Boolean);
+    seen.own = word === "frame" && [] instanceof Array;
+    const thing = eval_("thing");
+    seen.getter = thing.got;
+    thing.got = 1;
+    seen.setter = thing.set;
+    seen.made = new (eval_("Made"))().right;
+    seen.array = new parent.Array(2) instanceof parent.Array && !(new parent.Array(2) instanceof Array);
+    seen.element = parent.document.createElement("b") instanceof parent.HTMLElement;
+    function mine() { return word === "frame" && [] instanceof Array && document === window.document && document !== parent.document; }
+    parent.document.getElementById("target").addEventListener("click", () => { seen.listener = mine(); });
+    parent.addEventListener("message", event => { seen.message = mine() && event.data === "x"; });
+    parent.setTimeout(() => { seen.timer = mine(); }, 0);
+    parent.setTimeout(parent.here && (() => { seen.timer_of_page = parent.here(); }), 0);
+    parent.Promise.resolve().then(mine).then(is => { seen.job = is; });
+    Promise.resolve().then(parent.here).then(is => { seen.job_of_page = is; });
+    parent.waits().then(is => { seen.waits = is && mine(); });
+    new parent.MutationObserver(() => { seen.observer = mine(); }).observe(parent.document.body, { attributes: true });
+    parent.queueMicrotask(() => { seen.microtask = mine(); });
+    parent.last = mine;
+`);
+check("count", calls === 30000);
+check("still here", here());
+check("function of the frame", last());
+check("function of the frame, called often", (() => { for (let i = 0; i < 30000; i++) if (!last()) return false; return true; })());
+document.getElementById("target").click();
+postMessage("x", "*");
+document.body.setAttribute("a", "b");
+
+setTimeout(() => {
+    const all = ["call", "again", "many", "map", "own", "getter", "setter", "made", "array", "element", "listener", "message", "timer", "timer_of_page",
+        "job", "job_of_page", "waits", "observer", "microtask"];
+    for (const what of all) check(what, seen[what] === true);
+    // The functions of a frame that is gone are still its own.
+    const kept = last, object = inner.Object;
+    frame.remove();
+    check("function of a frame that is gone", (() => { try { kept(); return true; } catch (error) { return error instanceof object; } })());
+    check("still here at the end", here());
+    document.title = failures.length ? "failed: " + failures.join(", ") : "frame calls ready";
+}, 500);
+</script>

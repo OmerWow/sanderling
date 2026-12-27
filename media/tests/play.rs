@@ -246,7 +246,8 @@ fn long_file() {
         assert!(position < 1.0 || end > (position + 8.0).min(24.9), "only up to {end} at {position}");
     }
     assert!((element.position - 25.0).abs() < 0.1, "{}", element.position);
-    // The first picture is not counted.
+    // The first picture is not counted. The last ones may come a little after the end is known.
+    element.until("the last picture", |element| element.player.frame_counts().0 >= 623);
     let (frames, late) = element.player.frame_counts();
     assert!((623..=625).contains(&frames), "{frames} pictures, {late} late");
 }
@@ -290,6 +291,7 @@ fn after_waiting() {
     element.player.set_playback_rate(3.0).unwrap();
     element.player.play().unwrap();
     element.until("the end", |element| element.ended);
+    element.until("the last picture", |element| element.player.frame_counts().0 >= 148);
     let (frames, late) = element.player.frame_counts();
     assert!((148..=150).contains(&frames), "{frames} pictures, {late} late");
     assert!(late < 40 || waits_end_late(), "{late} late");
@@ -310,7 +312,7 @@ fn after_waiting() {
     wait(&mut element, 1300);
     element.player.play().unwrap();
     element.until("the end", |element| element.ended);
-    assert!(element.frames() > before, "the last pictures");
+    element.until("the last pictures", |element| element.frames() > before);
 }
 
 #[test]
@@ -470,6 +472,8 @@ fn webm_media_source() {
 
 #[test]
 fn kinds() {
+    // To ask for VP9 takes a decoder, and on virtual Macs its end holds up all others.
+    let _alone = alone();
     prepare();
     let probably = |kind| Type::parse(kind).support() == servo_media::SupportsMediaType::Probably;
     assert!(probably("video/mp4; codecs=\"avc1.4d401f, mp4a.40.2\""));

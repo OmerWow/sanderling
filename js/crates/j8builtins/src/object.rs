@@ -454,7 +454,7 @@ impl Objects {
     /// `f.call(this, …)` for a native `f` that has a quick way, and is not this one: that would take more of the stack for each argument, and nobody asks
     /// how much is left.
     fn quickly_called<'scope>(a: &mut Scope<'scope, '_>, f: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
-        let quick = f.as_object()?.native().filter(|native| native.forward == j8framework::Forward::No)?.quick?;
+        let quick = f.as_object().filter(|&f| !a.is_elsewhere(f))?.native().filter(|native| native.forward == j8framework::Forward::No)?.quick?;
         let (&this, args) = args.split_first()?;
         quick(a, this, args)
     }
@@ -463,7 +463,7 @@ impl Objects {
     fn quickly_applied<'scope>(a: &mut Scope<'scope, '_>, f: Value<'scope>, args: &[Value<'scope>]) -> Option<Value<'scope>> {
         /// The most elements: they are copied to the stack, as `f` may change the array.
         const MOST: usize = 16;
-        let quick = f.as_object()?.native().filter(|native| native.forward == j8framework::Forward::No)?.quick?;
+        let quick = f.as_object().filter(|&f| !a.is_elsewhere(f))?.native().filter(|native| native.forward == j8framework::Forward::No)?.quick?;
         let &[this, list, ..] = args else { return None };
         let list = list.as_object().filter(|list| list.is_array() && list.sparse_length() == 0)?;
         let elements = list.elements();

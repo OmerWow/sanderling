@@ -97,7 +97,7 @@ fn error_costs_one_tab() {
     let folder = std::env::temp_dir().join(format!("sanderling-crash-{}", std::process::id()));
     fs::create_dir_all(&folder).unwrap();
     let file = folder.join(crashes::FILE);
-    crashes::note_in(file.clone());
+    crashes::note_in(file.clone(), "0.0.0-test.1");
 
     let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(400, 400)).unwrap());
     context.make_current().unwrap();
@@ -148,7 +148,7 @@ fn error_costs_one_tab() {
     fs::remove_dir_all(&folder).unwrap();
     assert_eq!(noted.lines().count(), 1, "{noted}");
     assert!(noted.contains("crash.rs:"), "{noted}");
-    assert!(noted.contains(env!("CARGO_PKG_VERSION")), "{noted}");
+    assert!(noted.contains(" 0.0.0-test.1 on "), "{noted}");
     for secret in ["secret", "data:", "html"] {
         assert!(!noted.contains(secret), "{noted}");
     }

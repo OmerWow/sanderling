@@ -742,11 +742,13 @@ struct Unit<'scope> {
 unsafe impl j8framework::Trace for Unit<'_> {
     fn trace(&self, t: &mut j8framework::Tracer<'_>) {
         self.info.object_proto.trace(t);
+        self.info.global.trace(t);
         self.codes.iter().for_each(|c| c.trace(t));
     }
 
     fn relocate(&mut self, t: &mut j8framework::Tracer<'_>) {
         self.info.object_proto.relocate(t);
+        self.info.global.relocate(t);
         self.codes.iter_mut().for_each(|c| c.relocate(t));
     }
 }
@@ -1383,7 +1385,7 @@ impl Executor<'_> {
             codes.push(Code::new(h));
             self.code.push((mc.weak::<LoadedBrand>(h.get()), Code::new(h)));
         }
-        let unit = Code::new(m.alloc_handle(Unit { info: ScriptInfo { object_proto: GcSlot::default() }, codes: codes.clone().into_boxed_slice(), script }));
+        let unit = Code::new(m.alloc_handle(Unit { info: ScriptInfo { object_proto: GcSlot::default(), global: GcSlot::default() }, codes: codes.clone().into_boxed_slice(), script }));
         for c in &codes {
             unsafe { c.get::<Loaded>() }.info.set_script(unit);
         }
@@ -1497,6 +1499,7 @@ impl Executor<'_> {
         base: usize,
         ret: usize,
     ) -> Frame {
+        debug_assert!(!callee.as_object().is_some_and(|o| a.is_elsewhere(o)), "a function runs in its own realm");
         a.profiler.enter(closure.func);
         if loaded.body.get().is_none() {
             self.compile_deferred(a.mc, loaded);
@@ -1613,7 +1616,7 @@ impl Executor<'_> {
         let insn = caller.insn;
         let (argc, base) = (usize::from(w.a()), caller.base + usize::from(w.b()));
         let this = window.get(w.b() + 1);
-        let Some(closure) = callee.as_object().and_then(|o| o.closure()) else { return false };
+        let Some(closure) = callee.as_object().filter(|o| o.get().owner() == a.mc.owner()).and_then(|o| o.closure()) else { return false };
         let Some(code) = closure.code else { return false };
         // SAFETY: the code of a function that is alive is, and nothing here collects.
         let loaded: &Loaded = unsafe { code.get() };
@@ -1685,7 +1688,7 @@ impl Executor<'_> {
     #[expect(clippy::too_many_arguments, reason = "the parts of a call")]
     #[inline(never)]
     fn call_in_place<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, callee: Value<'scope>, this: Value<'scope>, argc: usize, base: usize, ret: usize) -> bool {
-        let Some(closure) = callee.as_object().and_then(|o| o.closure()) else { return false };
+        let Some(closure) = callee.as_object().filter(|&o| !a.is_elsewhere(o)).and_then(|o| o.closure()) else { return false };
         st.level() + 1 < STACK_LIMIT && self.open_in_place(a, st, self.code(&closure), closure.func, callee, this, argc, Opening::Call, base, ret)
     }
 
@@ -1739,6 +1742,7 @@ impl Executor<'_> {
                 continue;
             }
             let r = match step {
+                CallStep::Closure(_) if a.is_elsewhere(o) => self.native_at(a, level, Value::Undefined, |a| a.call(callee, this, args.slice(regs))),
                 CallStep::Closure(c) => {
                     let loaded = self.code(&c);
                     if loaded.class_constructor {
@@ -1746,10 +1750,10 @@ impl Executor<'_> {
                     }
                     return Ok(Callee::Closure { closure: c, callee, this, args });
                 }
-                CallStep::Resolver => self.deep(level, || a.run_resolver(o, args.slice(regs).first().copied().unwrap_or_default())),
+                CallStep::Resolver => self.deep(level, || a.at_home_of(o, |a| a.run_resolver(o, args.slice(regs).first().copied().unwrap_or_default()))),
                 CallStep::Proxy => self.deep(level, || a.proxy_call(o, this, args.slice(regs))),
-                CallStep::NativeClosure(f) => self.native_at(a, level, Value::Undefined, |a| f(a, o, this, args.slice(regs))),
-                CallStep::Native(n) | CallStep::Forward(n) => self.native_at(a, level, Value::Undefined, |a| (n.f)(a, this, args.slice(regs))),
+                CallStep::NativeClosure(f) => self.native_at(a, level, Value::Undefined, |a| a.at_home_of(o, |a| f(a, o, this, args.slice(regs)))),
+                CallStep::Native(n) | CallStep::Forward(n) => self.native_at(a, level, Value::Undefined, |a| a.at_home_of(o, |a| (n.f)(a, this, args.slice(regs)))),
                 CallStep::Bound(target, bound_this, mut bound_args) => {
                     let more = args.slice(regs);
                     if bound_args.len() + more.len() > MOST_BOUND {
@@ -1800,6 +1804,7 @@ impl Executor<'_> {
                 _ => break,
             };
             return match step {
+                CallStep::Closure(_) if a.is_elsewhere(o) => self.native_at(a, level, Value::Undefined, |a| a.construct(callee, &args, new_target)).map(Prepared::Done),
                 CallStep::Closure(closure) => {
                     let loaded = self.code(&closure);
                     if !(loaded.constructs || loaded.class_constructor) {
@@ -1809,11 +1814,11 @@ impl Executor<'_> {
                     Ok(Prepared::Frame(self.open(a, st, loaded, closure, callee, this, Args::Values(&args), Opening::Construct(new_target), base, ret)))
                 }
                 CallStep::Native(n) => {
-                    let r = self.native_in(a, level, new_target, dispatched, |a| (n.f)(a, Value::Undefined, &args));
+                    let r = self.native_in(a, level, new_target, dispatched, |a| a.at_home_of(o, |a| (n.f)(a, Value::Undefined, &args)));
                     let Some(obj) = (r?).as_object() else { unreachable!("built-in constructors return objects") };
                     Ok(Prepared::Done(obj.into()))
                 }
-                CallStep::NativeClosure(f) => self.deep(level, || Self::construct_closure(a, o, f, &args, new_target)).map(Prepared::Done),
+                CallStep::NativeClosure(f) => self.deep(level, || a.at_home_of(o, |a| Self::construct_closure(a, o, f, &args, new_target))).map(Prepared::Done),
                 CallStep::Proxy => self.deep(level, || a.proxy_construct(o, &args, new_target)).map(Prepared::Done),
                 CallStep::Bound(target, _, mut bound_args) => {
                     if matches!(new_target.kind(), ValueKind::Object(t) if ScopeLocal::ptr_eq(t, o)) {
@@ -1935,6 +1940,7 @@ impl Executor<'_> {
         match loaded.function_shape.get() {
             Some(shape) => fo.fill(a.mc, unsafe { shape.handle() }, [Slot::Data(length), Slot::Data(name)].into_iter().chain(prototype.map(|(p, _)| Slot::Data(p)))),
             None => {
+                Self::keep_global(a, loaded);
                 let prop = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: false, configurable: true };
                 fo.define(a.mc, "length", prop(length));
                 fo.define(a.mc, "name", prop(name));
@@ -2032,6 +2038,16 @@ impl Executor<'_> {
         }
     }
 
+    /// Has the functions of the script of `loaded`, one of which is made for the first time, keep their realm.
+    fn keep_global(a: &Scope<'_, '_>, loaded: &Loaded) {
+        let Some(unit) = loaded.unit() else { return };
+        // SAFETY: a function's unit is there for as long as the function.
+        let known = &unsafe { unit.get::<Unit<'_>>() }.info.global;
+        if known.get().is_none() {
+            known.set(a.mc.gc_scope(), Some(a.context.global));
+        }
+    }
+
     fn remember_shape(cache: &Cell<Option<ShapeKey>>, o: JsObject<'_>, n: usize) {
         if cache.get().is_some() {
             return;
@@ -2057,7 +2073,7 @@ impl Executor<'_> {
         if constant && let Some(v) = self.lookups.constant(before, o, g) {
             return Ok(v);
         }
-        let v = self.native_at(a, self.deeper(a)?, Value::Undefined, |a| f(a, g, o.into(), &[]))?;
+        let v = self.native_at(a, self.deeper(a)?, Value::Undefined, |a| a.at_home_of(g, |a| f(a, g, o.into(), &[])))?;
         if constant && a.mc.generation() == before {
             self.lookups.keep_constant(a.mc, o, g, v);
         }
@@ -2908,7 +2924,7 @@ impl Executor<'_> {
     /// What a function of the engine gives that has a quick way for these arguments, which are in the registers from `first` on.
     #[inline]
     fn quickly<'scope>(a: &mut Scope<'scope, '_>, st: &State<'scope>, callee: Value<'scope>, this: Value<'scope>, first: usize, count: usize) -> Option<Value<'scope>> {
-        let quick = callee.as_object()?.native()?.quick?;
+        let quick = callee.as_object().filter(|&o| !a.is_elsewhere(o))?.native()?.quick?;
         quick(a, this, &st.regs[first..first + count])
     }
 
@@ -2923,8 +2939,10 @@ impl Executor<'_> {
         base: usize,
         ret: usize,
     ) -> Result<Flow<'scope>, Error> {
+        let elsewhere = callee.as_object().is_some_and(|o| a.is_elsewhere(o));
         let native = callee.as_object().and_then(|o| o.native());
-        if let Args::Regs { first, count } = args
+        if !elsewhere
+            && let Args::Regs { first, count } = args
             && let Some(quick) = native.and_then(|n| n.quick)
             && let Some(v) = quick(a, this, &st.regs[first..first + count])
         {
@@ -2944,7 +2962,8 @@ impl Executor<'_> {
                 (callee, this, args) = (st.regs[base], st.regs[base + 1], Args::Regs { first, count });
             }
         }
-        if let Some(closure) = callee.as_object().and_then(|o| o.closure()) {
+        // It may be another function than before.
+        if let Some(closure) = callee.as_object().filter(|&o| !a.is_elsewhere(o)).and_then(|o| o.closure()) {
             let loaded = self.code(&closure);
             if let Args::Regs { first, count } = args
                 && first == base + 2
@@ -2958,11 +2977,12 @@ impl Executor<'_> {
                 return Ok(Flow::Turn);
             }
         }
-        if let Some(n) = callee.as_object().and_then(|o| o.native())
+        if let Some(o) = callee.as_object()
+            && let Some(n) = o.native()
             && n.forward == j8framework::Forward::No
             && let Args::Regs { first, count } = args
         {
-            if let Some(twin) = n.twin {
+            if let Some(twin) = n.twin.filter(|_| !a.is_elsewhere(o)) {
                 if first == base + 2
                     && let Some((function, given)) = self.twin_for(a, twin, this, &st.regs[first..first + count])
                     && let Some(closure) = function.as_object().and_then(|o| o.closure())
@@ -2979,14 +2999,14 @@ impl Executor<'_> {
                 }
                 self.native_at(a, level, Value::Undefined, |a| self.want_twins(a, &st.regs[first..first + count]));
             }
-            st.regs[ret] = self.native_at(a, level, Value::Undefined, |a| (n.f)(a, this, &st.regs[first..first + count]))?;
+            st.regs[ret] = self.native_at(a, level, Value::Undefined, |a| a.at_home_of(o, |a| (n.f)(a, this, &st.regs[first..first + count])))?;
             return Ok(Flow::Next);
         }
         if let Some(o) = callee.as_object()
             && let Some((f, _)) = o.native_closure()
             && let Args::Regs { first, count } = args
         {
-            st.regs[ret] = self.native_at(a, level, Value::Undefined, |a| f(a, o, this, &st.regs[first..first + count]))?;
+            st.regs[ret] = self.native_at(a, level, Value::Undefined, |a| a.at_home_of(o, |a| f(a, o, this, &st.regs[first..first + count])))?;
             return Ok(Flow::Next);
         }
         if !a.is_callable(named)
@@ -3049,7 +3069,7 @@ impl Executor<'_> {
         let level = Self::within(a, st.level() + 1)?;
         if let Args::Regs { first, count } = args
             && first == base + 2
-            && let Some(closure) = callee.as_object().and_then(|o| o.closure())
+            && let Some(closure) = callee.as_object().filter(|&o| !a.is_elsewhere(o)).and_then(|o| o.closure())
         {
             let loaded = self.code(&closure);
             if (loaded.constructs || loaded.class_constructor) && loaded.prepared.get().is_some() {
@@ -3744,6 +3764,9 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     }
 
     fn call(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        if let Some(o) = callee.as_object().filter(|&o| a.is_elsewhere(o)) {
+            return a.at_home_of(o, |a| self.call(a, callee, this, args));
+        }
         let safe = a.gc_safe.replace(false);
         let level = self.deeper(a)?;
         a.check_stack()?;
@@ -3858,6 +3881,10 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     }
 
     fn resume(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error> {
+        let function = Self::coroutine(co, |c| c.frame.closure).as_object();
+        if let Some(function) = function.filter(|&f| a.is_elsewhere(f)) {
+            return a.at_home_of(function, |a| a.resume(co, mode, value));
+        }
         if a.gc_safe.replace(false) {
             return self.resume_held(a, co, mode, value);
         }
@@ -3871,6 +3898,9 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     }
 
     fn construct(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
+        if let Some(o) = callee.as_object().filter(|&o| a.is_elsewhere(o)) {
+            return a.at_home_of(o, |a| self.construct(a, callee, args, new_target));
+        }
         let level = self.deeper(a)?;
         a.check_stack()?;
         let mut st = self.state(a);

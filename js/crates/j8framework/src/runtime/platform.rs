@@ -138,6 +138,23 @@ pub trait Platform: Sync + Pool {
 
     fn print(&self, line: &str);
 
+    /// Whether there is still a realm that marks its objects `owner` (see [`crate::Mutation::set_owner`]), for [`Self::enter_realm`]. Only asked about
+    /// others than the current one.
+    fn has_realm(&self, owner: u16) -> bool {
+        let _ = owner;
+        false
+    }
+
+    /// Makes that realm, which there is, the current one for a function of it, until [`Self::leave_realm`]: `scope` gets its context and its owner.
+    fn enter_realm(&self, scope: &mut crate::Scope<'_, '_>, owner: u16) {
+        let _ = (scope, owner);
+    }
+
+    /// Makes the realm the current one that was it before the last [`Self::enter_realm`].
+    fn leave_realm(&self, scope: &mut crate::Scope<'_, '_>) {
+        let _ = scope;
+    }
+
     /// Takes a microtask into a queue of the embedder's own, or gives it back for the engine's.
     fn take_job<'scope>(&self, scope: &crate::Scope<'scope, '_>, job: crate::Job<'scope>) -> Option<crate::Job<'scope>> {
         let _ = scope;

@@ -617,7 +617,10 @@ impl Drop for ReportPanic {
     fn drop(&mut self) {
         if thread::panicking() {
             // The constellation's logger takes an error during a panic for a crash.
-            log::error!("an error in the engine ended the thread of the page");
+            let place = embedder_traits::page_errors::last()
+                .map(|place| format!(", {place}"))
+                .unwrap_or_default();
+            log::error!("an error in the engine ended the thread of the page{place}");
         }
     }
 }

@@ -112,7 +112,8 @@ impl WebGLSync {
                         timeout,
                         sender,
                     ));
-                    this.client_wait_status.set(Some(receiver.recv().unwrap()));
+                    this.client_wait_status
+                        .set(Some(receiver.recv().unwrap_or(constants::WAIT_FAILED)));
                 });
                 self.global()
                     .task_manager()
@@ -142,7 +143,7 @@ impl WebGLSync {
                     let context = context.root();
                     let (sender, receiver) = webgl_channel().unwrap();
                     context.send_command(WebGLCommand::GetSyncParameter(this.id(), pname, sender));
-                    this.sync_status.set(Some(receiver.recv().unwrap()));
+                    this.sync_status.set(Some(receiver.recv().unwrap_or_default()));
                 });
                 self.global()
                     .task_manager()

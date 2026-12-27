@@ -317,7 +317,8 @@ pub struct Stats {
 pub struct Places {
     /// The addresses of its blocks, in order
     blocks: Vec<usize>,
-    /// The addresses and sizes of its large objects, in order
+    /// The addresses and sizes of its large objects, in the order of the addresses. Each address has all its bits turned round, for the reason in [`Words`]: who
+    /// looks for words while these places are on the stack comes by here too, and would keep every large object
     large: Vec<(usize, usize)>,
     /// The addresses and sizes of its tables, in order. They hold addresses of objects, also those of objects that nothing but a weak handle refers to
     tables: Vec<(usize, usize)>,
@@ -333,7 +334,7 @@ impl Places {
 
     fn new(blocks: Vec<usize>, large: Vec<(usize, usize)>, tables: Vec<(usize, usize)>, handles: Vec<(usize, usize)>) -> Self {
         let mut near = Box::new([0; Self::NEAR / 64]);
-        let ends = blocks.iter().map(|&at| (at, BLOCK)).chain(large.iter().copied()).chain(tables.iter().copied());
+        let ends = blocks.iter().map(|&at| (at, BLOCK)).chain(large.iter().map(|&(start, bytes)| (!start, bytes))).chain(tables.iter().copied());
         for (start, bytes) in ends {
             let first = start / BLOCK;
             for stretch in first..=((start + bytes.max(1) - 1) / BLOCK).min(first + Self::NEAR) {
@@ -352,7 +353,8 @@ impl Places {
     }
 
     fn large(&self, address: usize) -> Option<usize> {
-        Self::one_of(&self.large, address)
+        let &(start, bytes) = &self.large[self.large.partition_point(|&(start, _)| !start <= address).checked_sub(1)?];
+        (address - !start < bytes).then_some(!start)
     }
 
     /// Where the one of `places` begins that `address` is in.
@@ -1105,7 +1107,7 @@ impl<'heap> Heap<'heap> {
     /// The large object at `p` is written: hand it to sweeping and count it. Not before: sweeping frees a large object with the size its header holds,
     /// so it must never see one whose header was not written.
     fn publish_large(&self, p: NonNull<Header>, bytes: usize) {
-        self.large.push(Large(p));
+        self.large.push(Large::new(p));
         self.allocated.fetch_add(bytes, Ordering::Relaxed);
         self.large_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.check_limit();
@@ -1489,9 +1491,8 @@ impl<'heap> Heap<'heap> {
     fn places(&self) -> Places {
         let mut blocks: Vec<usize> = self.blocks.iter().map(|b| b.line(0).addr()).collect();
         blocks.sort_unstable();
-        // SAFETY: what is in `large` is alive or not swept yet
-        let mut large: Vec<(usize, usize)> = self.large.iter().map(|l| (l.0.as_ptr().addr(), unsafe { l.0.as_ref() }.bytes())).collect();
-        large.sort_unstable();
+        let mut large: Vec<(usize, usize)> = self.large.iter().map(|l| (!l.object().addr(), l.header().bytes())).collect();
+        large.sort_unstable_by_key(|&(start, _)| !start);
         let mut tables: Vec<(usize, usize)> = [&*self.roots, &*self.weaks, &self.handles].into_iter().flat_map(RootTable::places).collect();
         tables.sort_unstable();
         let mut handles: Vec<(usize, usize)> = self.handles.places().collect();

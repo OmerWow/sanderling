@@ -32,16 +32,21 @@ use crate::layout::{Block, Core, Finalize, GRANULE, Header, State};
 use crate::mark::{Tracer, TracerInternal};
 use crate::sync::Pool;
 
-/// A separately allocated large object (header pointer).
+/// A separately allocated large object: the address of its header with all its bits turned round. Whoever looks for words that may be addresses
+/// ([`crate::Words`]) can get to the lists of these from the native stack, and would keep every large object for being in them.
 #[derive(Clone, Copy)]
-pub struct Large(pub NonNull<Header>);
-
-// SAFETY: separate heap memory; the object's contents across threads are covered by Trace: Send + Sync
-unsafe impl Send for Large {}
-// SAFETY: as above
-unsafe impl Sync for Large {}
+pub struct Large(usize);
 
 impl Large {
+    pub fn new(object: NonNull<Header>) -> Self {
+        Self(!object.as_ptr().expose_provenance())
+    }
+
+    /// Where its header is.
+    pub fn object(self) -> *mut Header {
+        core::ptr::with_exposed_provenance_mut(!self.0)
+    }
+
     pub fn layout(bytes: usize) -> Layout {
         Layout::from_size_align(bytes, GRANULE).expect("object too large")
     }
@@ -59,9 +64,9 @@ impl Large {
         NonNull::new(unsafe { alloc(Self::layout(bytes)) })
     }
 
-    fn header(&self) -> &Header {
+    pub fn header(&self) -> &Header {
         // SAFETY: the header stays valid while the large object lives
-        unsafe { self.0.as_ref() }
+        unsafe { &*self.object() }
     }
 
     /// Finalize and free. SAFETY (caller): it is dead and nobody touches it again.
@@ -70,16 +75,16 @@ impl Large {
         // Objects promoted into a cross-heap (moved away) have no destructor; the destructor word holds the new address
         if !self.header().is_forwarded() {
             // SAFETY: not marked ⇒ unreachable
-            unsafe { Header::finalize(self.0.as_ptr()) };
+            unsafe { Header::finalize(self.object()) };
         }
         #[cfg(all(target_os = "linux", not(miri)))]
         if bytes >= LARGE_MMAP {
             // SAFETY: mapped by Large::alloc with the same byte count
-            unsafe { libc::munmap(self.0.as_ptr().cast(), bytes) };
+            unsafe { libc::munmap(self.object().cast(), bytes) };
             return;
         }
         // SAFETY: the memory comes from Large::alloc with the same layout
-        unsafe { dealloc(self.0.as_ptr().cast(), Self::layout(bytes)) };
+        unsafe { dealloc(self.object().cast(), Self::layout(bytes)) };
     }
 }
 

@@ -23,7 +23,7 @@ body:
     id: crashes
     attributes:
       label: Last lines of crashes.txt
-      description: It is in %LOCALAPPDATA%\Sanderling on Windows, ~/Library/Application Support/Sanderling on a Mac and ~/.local/share/sanderling on Linux. It holds places in our code and the version, not addresses or contents of pages.
+      description: It is in %LOCALAPPDATA%\Sanderling on Windows, ~/Library/Application Support/Sanderling on a Mac and ~/.local/share/sanderling on Linux. It holds times, places in our code and the version, not addresses or contents of pages.
       render: text
   - type: input
     id: version
