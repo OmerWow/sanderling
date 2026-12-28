@@ -312,7 +312,12 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
     #[inline]
     fn word(&mut self, text: &str) -> JsString<'scope> {
         let bytes = text.as_bytes();
-        if self.words.is_empty() || bytes.len() > WORD_LENGTH {
+        // A small JSON document has no local word table. Use the realm's
+        // short ASCII text cache for repeated values across documents.
+        if self.words.is_empty() {
+            return self.a.name_text(text);
+        }
+        if bytes.len() > WORD_LENGTH {
             return self.a.string(text);
         }
         let (mut low, mut high) = ([0; 8], [0; 8]);

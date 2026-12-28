@@ -72,6 +72,16 @@
   if ("a" in revived || JSON.parse(sample).a !== 1) return "reviver";
   try { JSON.parse(sample + "!"); return "trailing input"; }
   catch (e) { if (!(e instanceof SyntaxError)) throw e; }
+  // Reuse repeated short values as keys. Different strings can share a cache slot.
+  const labels = ["", "0", "__proto__", "\u00e9", "\ud83c\udf42", "\ud800", "\0", "r".repeat(64), "r".repeat(65)];
+  const labelsSeen = Object.create(null);
+  for (let i = 0; i < 2400; ++i) {
+    const value = i % 2 ? "k" + i : labels[(i / 2) % labels.length];
+    const record = JSON.stringify({ value });
+    const first = JSON.parse(record).value;
+    labelsSeen[first] = i;
+    if (first !== value || labelsSeen[JSON.parse(record).value] !== i) return "string round trip";
+  }
   // A direct call can acquire a different target after the wrapper is hot.
   function offset(k) { return x => x + k; }
   let apply = offset(3);
