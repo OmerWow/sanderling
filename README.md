@@ -118,9 +118,10 @@ Get it from [Releases](../../releases) and compare its SHA-256 with the one in `
 | macOS 12 or later, Apple silicon | `.dmg` | Drag Sanderling to Applications |
 | Ubuntu 22.04, Debian 12, Mint and later | `.deb` | `sudo apt install ./FILE.deb` |
 | Fedora 36 and later | `.rpm` | `sudo dnf install ./FILE.rpm` |
-| Other Linux, glibc 2.35 or later | `.tar.xz` | Unpack it and run `./install.sh` |
+| Other Linux, glibc 2.35 or later | `.AppImage` | One file that runs without installing: `chmod +x FILE.AppImage`, then open it |
+| | `.tar.xz` | Unpack it and run `./install.sh`, which adds it to the menu |
 
-The Windows program is not signed, so Windows may say that it does not recognise it. Linux needs a 64-bit Intel or AMD processor, and uses your system's FFmpeg for most videos.
+The Windows program is not signed, so Windows may say that it does not recognise it. Linux needs a 64-bit Intel or AMD processor, and uses your system's FFmpeg for most videos. The AppImage needs FUSE, which most desktops have. Without it, take the `.tar.xz`.
 
 ## What does not work yet
 
