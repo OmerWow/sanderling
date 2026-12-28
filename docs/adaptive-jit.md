@@ -4,6 +4,10 @@ The interpreter counts calls and loop back edges. During startup it usually defe
 
 At an existing decision point, a function of up to 256 bytecode instructions can skip the remaining deferrals after two rounds if one of its first eight loops has taken at least 800 back edges. The engine still collects call feedback, uses the same background compiler and checks types in generated code. The interpreter fallback, debugger, persistent script policy and WebAssembly compiler stay in place. The limits bound the work per decision and are tuning choices.
 
+A function without loops only gets hot through calls. If it has at most 32 instructions, one startup deferral is enough. When the call feedback shows one or two call sites, each with a single JavaScript function as its target, the first compilation can include their bodies. The existing inliner checks eligibility and guards each target. The initial compilation stops after one level. Disabling adaptive promotion also disables this shortcut.
+
+Repeated JSON objects can share an immutable property layout. Each realm keeps one such layout for records of at most 16 fields with at most 64 bytes per name. A match requires every decoded property name in the same order. Each parse creates a fresh object with the values it just read. Duplicate names go through normal property definition.
+
 ## Compare two builds
 
 Build both revisions with the same toolchain and options. From a clean preview 11 checkout, run the following commands and save the executable before switching revisions. On Windows the executable has an .exe suffix.

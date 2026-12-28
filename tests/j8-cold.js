@@ -72,5 +72,19 @@
   if ("a" in revived || JSON.parse(sample).a !== 1) return "reviver";
   try { JSON.parse(sample + "!"); return "trailing input"; }
   catch (e) { if (!(e instanceof SyntaxError)) throw e; }
+  // A direct call can acquire a different target after the wrapper is hot.
+  function offset(k) { return x => x + k; }
+  let apply = offset(3);
+  function adjust(x) { return apply(x) * 2; }
+  for (let i = 0; i < 12000; ++i) {
+    if (i === 5000) apply = offset(-7);
+    if (i === 8000) apply = x => x - 5;
+    if (adjust(i) !== (i + (i < 5000 ? 3 : i < 8000 ? -7 : -5)) * 2) return "changed target";
+  }
+  let effects = 0;
+  apply = x => { effects++; if (x === 44) throw x; return "6"; };
+  try { adjust(44); return "missing exception"; }
+  catch (e) { if (e !== 44) throw e; }
+  if (adjust(1) !== 12 || effects !== 2) return "callback effects";
   return total;
 })()

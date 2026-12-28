@@ -2101,7 +2101,16 @@ impl Executor<'_> {
         // Each level is a frame that may have to be opened.
         let more = if trusts { MachineCtx::SPARE - 2 } else { 0 };
         let first = heat.all.borrow().is_empty();
-        let alone = first && self.begins_simple(loaded);
+        // Small wrappers may spend most of their time entering their callees.
+        // Reuse the existing inliner with one level and at most two call sites.
+        let simple = first && self.begins_simple(loaded);
+        let combine = simple && self.debug.is_none()
+            && self.jit_policy.combine(self.machine_threshold.0, prepared.handlers.len(), &prepared.loops)
+            && prepared.calls.get().is_some_and(|calls| {
+                (1..=2).contains(&calls.len()) && calls.iter().all(|(_, ic)| matches!(ic.seen(), ic::CallSeen::Function(_)))
+            });
+        let alone = simple && !combine;
+        let more = if combine { 0 } else { more };
         heat.simple.set(alone || first && shelf.is_some_and(|shelf| !shelf.lasts()));
         heat.samples.set(0);
         if !alone {
