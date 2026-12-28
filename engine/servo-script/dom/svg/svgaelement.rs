@@ -13,13 +13,12 @@ use net_traits::blob_url_store::UrlWithBlobClaim;
 use script_bindings::cell::DomRefCell;
 use style::attr::AttrValue;
 use stylo_atoms::Atom;
-use stylo_dom::ElementState;
 
 use crate::dom::bindings::codegen::Bindings::SVGAElementBinding::SVGAElementMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
-use crate::dom::document::Document;
+use crate::dom::document::{Document, visited};
 use crate::dom::domtokenlist::DOMTokenList;
 use crate::dom::element::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element, reflect_referrer_policy_attribute};
@@ -251,11 +250,9 @@ impl VirtualMethods for SVGAElement {
         // > links must be created for the keywords of the rel attribute
         // > as defined for those keywords in the link types section.
         match *attr.local_name() {
-            local_name!("href") => self.upcast::<Element>().set_state(
-                cx.no_gc(),
-                ElementState::UNVISITED,
-                !mutation.is_removal(),
-            ),
+            local_name!("href") => {
+                visited::address_changed(cx.no_gc(), self.upcast(), !mutation.is_removal());
+            },
             local_name!("rel") | local_name!("rev") => {
                 self.relations
                     .set(LinkRelations::for_element(self.upcast()));

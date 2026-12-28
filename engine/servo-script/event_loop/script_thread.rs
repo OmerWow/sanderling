@@ -18,7 +18,7 @@
 //! loop.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::default::Default;
 use std::ops::ControlFlow;
 use std::option::Option;
@@ -115,7 +115,6 @@ use servo_constellation_traits::{
     WindowSizeType,
 };
 use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot, ServoUrl};
-use smallvec::SmallVec;
 use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::WebStorageType;
 use style::context::QuirksMode;
@@ -148,7 +147,9 @@ use crate::dom::customelementregistry::{
     CallbackReaction, CustomElementDefinition, CustomElementReactionStack,
 };
 use crate::dom::document::focus::FocusableArea;
-use crate::dom::document::{AbortReason, Document, HasBrowsingContext, IsHTMLDocument};
+use crate::dom::document::{
+    AbortReason, Document, HasBrowsingContext, IsHTMLDocument, visited,
+};
 use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmliframeelement::{HTMLIFrameElement, IframeContext, ProcessingMode};
@@ -680,6 +681,22 @@ impl ScriptThreadFactory for ScriptThread {
     }
 }
 
+/// Added for Sanderling: like other browsers, let pages hear of buttons and keys before their timers
+/// and other tasks. What the constellation sent before an event still comes before it.
+fn put_urgent_input_first(messages: &mut VecDeque<MixedMessage>) {
+    let is_task = |message: &MixedMessage| !matches!(message, MixedMessage::FromConstellation(_));
+    let is_urgent = |message: &MixedMessage| {
+        matches!(
+            message,
+            MixedMessage::FromConstellation(ScriptThreadMessage::SendInputEvent(_, _, event))
+                if event.event.event.is_urgent()
+        )
+    };
+    if let Some(last) = messages.iter().rposition(is_urgent) {
+        messages.make_contiguous()[..=last].sort_by_key(is_task);
+    }
+}
+
 #[servo_tracing::instrument_all(skip_all)]
 impl ScriptThread {
     /// Convert the provided [`WebViewState`] into a version shared with all
@@ -872,6 +889,14 @@ impl ScriptThread {
 
     pub(crate) fn find_document(id: PipelineId) -> Option<DomRoot<Document>> {
         with_script_thread(|script_thread| script_thread.documents.borrow().find_document(id))
+    }
+
+    /// Sanderling: every document of this thread, in no particular order.
+    pub(crate) fn all_documents() -> Vec<DomRoot<Document>> {
+        with_script_thread(|script_thread| {
+            let documents = script_thread.documents.borrow();
+            documents.iter().map(|(_, document)| document).collect()
+        })
     }
 
     /// Creates a guard that sets user_is_interacting to true and returns the
@@ -1950,7 +1975,7 @@ impl ScriptThread {
     /// Handle incoming messages from other tasks and the task queue.
     fn handle_messages(&self, cx: &mut JSContext) -> ControlFlow<()> {
         // Prioritize rendering tasks and others, and gather all other events as `sequential`.
-        let mut sequential: SmallVec<[MixedMessage; 10]> = SmallVec::new();
+        let mut sequential = VecDeque::new();
 
         // Notify the background-hang-monitor we are waiting for an event.
         self.background_hang_monitor.notify_wait();
@@ -1999,7 +2024,7 @@ impl ScriptThread {
                     // Continue without adding it to "sequential".
                 },
                 _ => {
-                    sequential.push(event);
+                    sequential.push_back(event);
                 },
             }
 
@@ -2013,7 +2038,8 @@ impl ScriptThread {
         }
 
         debug!("Processing {} messages", sequential.len());
-        for message in sequential.drain(..) {
+        put_urgent_input_first(&mut sequential);
+        while let Some(message) = sequential.pop_front() {
             let result = match message
                 .pipeline_id()
                 .and_then(|id| self.documents.borrow().find_global(id))
@@ -2031,6 +2057,7 @@ impl ScriptThread {
             }
             self.render_between_messages(cx);
             self.wait_for_first_pictures(cx, false);
+            self.take_messages_from_constellation(cx, &mut sequential);
         }
         debug!("Done processing messages");
 
@@ -2063,6 +2090,32 @@ impl ScriptThread {
         );
 
         ControlFlow::Continue(())
+    }
+
+    /// Added for Sanderling: a click may come while a round with many tasks is going on. It should
+    /// not wait for all of them.
+    fn take_messages_from_constellation(
+        &self,
+        cx: &mut JSContext,
+        sequential: &mut VecDeque<MixedMessage>,
+    ) {
+        // Without other tasks, the next round comes at once.
+        if sequential.is_empty() {
+            return;
+        }
+        let mut has_news = false;
+        while let Ok(Ok(message)) = self.receivers.constellation_receiver.try_recv() {
+            match message {
+                ScriptThreadMessage::SpawnPipeline(info) => self.spawn_pipeline(cx, info),
+                message => {
+                    sequential.push_back(MixedMessage::FromConstellation(message));
+                    has_news = true;
+                },
+            }
+        }
+        if has_news {
+            put_urgent_input_first(sequential);
+        }
     }
 
     fn handle_message(&self, cx: &mut JSContext, message: MixedMessage) -> ControlFlow<()> {
@@ -2527,7 +2580,7 @@ impl ScriptThread {
                 self.handle_media_session_action(cx, pipeline_id, action)
             },
             ScriptThreadMessage::SendInputEvent(webview_id, id, event) => {
-                self.handle_input_event(webview_id, id, event)
+                self.handle_input_event(cx, webview_id, id, event)
             },
             #[cfg(feature = "webgpu")]
             ScriptThreadMessage::SetWebGPUPort(port) => {
@@ -3615,6 +3668,31 @@ impl ScriptThread {
         let iframe_element = browsing_context_id
             .and_then(|browsing_context_id| document.iframes().element(browsing_context_id));
 
+        // Sanderling: the focus stays where it is if the frame that takes it is not rendered. Such a
+        // frame does not know this itself, as it can be in another process.
+        if let (Some(refused), Some(iframe_element)) = (browsing_context_id, &iframe_element) &&
+            !iframe_element
+                .upcast::<Element>()
+                .frame_can_have_focus(cx)
+        {
+            let keeps_focus = match &*focus_handler.focused_area() {
+                FocusableArea::IFrameViewport { iframe_element, .. }
+                    if focus_handler.has_focus() =>
+                {
+                    iframe_element.browsing_context_id()
+                },
+                _ => None,
+            }
+            .filter(|keeps_focus| *keeps_focus != refused);
+            document
+                .window()
+                .send_to_constellation(ScriptToConstellationMessage::RefuseFocusOfFrame(
+                    refused,
+                    keeps_focus,
+                ));
+            return;
+        }
+
         rooted!(&in(cx) let focusable_area = iframe_element
             .map(|iframe_element| FocusableArea::IFrameViewport {
                 iframe_element: iframe_element.as_traced(),
@@ -4621,6 +4699,8 @@ impl ScriptThread {
             }
         }
 
+        visited::note(cx.no_gc(), &document, &final_url);
+
         let refresh_header = metadata.headers.as_deref().and_then(|h| h.get(REFRESH));
         // Step 17. If navigationParams's response has a `Refresh` header:
         if let Some(refresh_val) = refresh_header {
@@ -4732,9 +4812,11 @@ impl ScriptThread {
         }
     }
 
-    /// Queue input events for later dispatching as part of a `update_the_rendering` task.
+    /// Queue input events for later dispatching as part of a `update_the_rendering` task, or
+    /// dispatch them now if they are urgent.
     fn handle_input_event(
         &self,
+        cx: &mut JSContext,
         webview_id: WebViewId,
         pipeline_id: PipelineId,
         event: ConstellationInputEvent,
@@ -4753,7 +4835,13 @@ impl ScriptThread {
                 ));
             return;
         };
+        // Changed for Sanderling: buttons and keys do not wait for the next frame. A timer may be due
+        // before it, and then the page takes a short click for a long press.
+        let is_urgent = event.event.event.is_urgent();
         document.event_handler().note_pending_input_event(event);
+        if is_urgent && document.is_fully_active() && !document.is_render_blocked() {
+            self.process_pending_input_events(cx, pipeline_id);
+        }
     }
 
     /// See the docs for [`ScriptThreadMessage::SetAccessibilityActive`].

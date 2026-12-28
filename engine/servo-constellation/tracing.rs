@@ -63,6 +63,7 @@ mod from_embedder {
                 Self::CloseWebView(..) => target!("CloseWebView"),
                 Self::SetWebViewHasSystemFocus(..) => target!("SetWebViewHasSystemFocus"),
                 Self::ForwardInputEvent(_webview_id, event, ..) => event.log_target(),
+                Self::SetHeldModifiers(..) => target!("SetHeldModifiers"),
                 Self::RefreshCursor(..) => target!("RefreshCursor"),
                 Self::ExitFullScreen(_) => target!("ExitFullScreen"),
                 Self::MediaSessionAction(_) => target!("MediaSessionAction"),
@@ -158,6 +159,7 @@ mod from_script {
                     target!("ChangeWorkerAnimationFrameProviderState")
                 },
                 Self::CreateCanvasPaintThread(..) => target!("CreateCanvasPaintThread"),
+                Self::RefuseFocusOfFrame(..) => target!("RefuseFocusOfFrame"),
                 Self::FocusAncestorBrowsingContextsForFocusingSteps(..) => {
                     target!("FocusAncestorBrowsingContextsForFocusingSteps")
                 },

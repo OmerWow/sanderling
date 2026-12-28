@@ -231,6 +231,9 @@ impl Parse for BorderSideWidth {
     }
 }
 
+/// Sanderling: from how many device pixels on a border is thick.
+const UNSNAPPED_BORDER_WIDTH: i32 = 10;
+
 // https://drafts.csswg.org/css-values-4/#snap-a-length-as-a-border-width
 fn snap_as_border_width(len: Au, context: &Context) -> Au {
     debug_assert!(len >= Au(0));
@@ -242,6 +245,12 @@ fn snap_as_border_width(len: Au, context: &Context) -> Au {
     }
 
     let au_per_dev_px = context.device().app_units_per_device_pixel();
+    // Changed for Sanderling: a thick border keeps its width on an enlarged display, where whole
+    // pixels are up to a tenth less. Pages put such borders on top of other boxes, whose edges
+    // would look out from under them, as in Acid2. Layout finds the pixels when it paints them.
+    if len.0 >= UNSNAPPED_BORDER_WIDTH * au_per_dev_px {
+        return len;
+    }
     std::cmp::max(Au(au_per_dev_px), Au(len.0 / au_per_dev_px * au_per_dev_px))
 }
 

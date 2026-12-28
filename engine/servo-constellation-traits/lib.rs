@@ -24,6 +24,7 @@ use embedder_traits::{
     ViewportDetails, WebDriverCommandMsg,
 };
 pub use from_script_message::*;
+use keyboard_types::Modifiers;
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::PinchZoomInfos;
 use paint_api::display_list::PaintTimingInfo;
@@ -82,6 +83,9 @@ pub enum EmbedderToConstellationMessage {
     SetWebViewHasSystemFocus(WebViewId, bool),
     /// Forward an input event to an appropriate ScriptTask.
     ForwardInputEvent(WebViewId, InputEventAndId, Option<PaintHitTestResult>),
+    /// Added for Sanderling: which of Alt, Ctrl, Shift and the Windows key are down. Key events do not
+    /// tell when one comes up in another window.
+    SetHeldModifiers(Modifiers),
     /// Request that the given pipeline refresh the cursor by doing a hit test at the most
     /// recently hovered cursor position and resetting the cursor. This happens after a
     /// display list update is rendered.

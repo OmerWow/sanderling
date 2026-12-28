@@ -1418,16 +1418,37 @@ impl Fragment {
         // For glyphs, we use `-webkit-text-fill-color` resolved against `color`, rather than `color` directly.
         // See <https://compat.spec.whatwg.org/#the-webkit-text-fill-color>.
         let glyph_fill_color =
-            parent_style.resolve_color(parent_style.get__webkit_text_fill_color());
+            parent_style.painted_color(|style| style.get__webkit_text_fill_color());
 
-        builder.webrender_display_list_builder.push_text(
-            &common,
-            glyph_bounds,
-            &builder.glyph_buffer,
-            fragment.font_key,
-            rgba(glyph_fill_color),
-            None,
-        );
+        if let Some(square) = fragment.font_metrics.square_glyph {
+            let size = LayoutSize::new(
+                fragment.font_metrics.em_size.to_f32_px(),
+                (square.bottom - square.top).to_f32_px(),
+            );
+            builder.glyph_buffer.retain(|glyph| {
+                if glyph.index != square.glyph {
+                    return true;
+                }
+                let corner = glyph.point + LayoutVector2D::new(0.0, square.top.to_f32_px());
+                builder.webrender_display_list_builder.push_rect(
+                    &common,
+                    LayoutRect::from_origin_and_size(corner, size),
+                    rgba(glyph_fill_color),
+                );
+                false
+            });
+        }
+
+        if !builder.glyph_buffer.is_empty() {
+            builder.webrender_display_list_builder.push_text(
+                &common,
+                glyph_bounds,
+                &builder.glyph_buffer,
+                fragment.font_key,
+                rgba(glyph_fill_color),
+                None,
+            );
+        }
 
         if builder
             .paint_timing_handler
@@ -1984,7 +2005,9 @@ impl<'a> BuilderForBoxFragment<'a> {
         painter: &BackgroundPainter,
     ) {
         let b = painter.style.get_background();
-        let background_color = painter.style.resolve_color(&b.background_color);
+        let background_color = painter
+            .style
+            .painted_color(|style| &style.get_background().background_color);
         if background_color.alpha > 0.0 {
             // https://drafts.csswg.org/css-backgrounds/#background-color
             // “The background color is clipped according to the background-clip
@@ -2202,10 +2225,16 @@ impl<'a> BuilderForBoxFragment<'a> {
                     let dppx = 1.0;
                     let intrinsic =
                         NaturalSizes::of_image(&image, size.width / dppx, size.height / dppx);
-                    let layer =
+                    let mut layer =
                         background::layout_layer(self, painter, builder, state, index, intrinsic);
 
                     let scale = builder.device_pixel_ratio.get();
+                    let mut image_rendering = style.get_image_rendering().to_webrender();
+                    if let Some(layer) = &mut layer &&
+                        background::snap_pattern(self, painter, builder, index, size, layer)
+                    {
+                        image_rendering = wr::ImageRendering::Pixelated;
+                    }
                     let default_size: DeviceIntSize =
                         Size2D::new(size.width * scale, size.height * scale).to_i32();
                     let preferred_size = layer.as_ref().map(|layer| {
@@ -2236,7 +2265,7 @@ impl<'a> BuilderForBoxFragment<'a> {
                                 layer.bounds,
                                 layer.tile_size,
                                 layer.tile_spacing,
-                                style.get_image_rendering().to_webrender(),
+                                image_rendering,
                                 wr::AlphaType::PremultipliedAlpha,
                                 image_key,
                                 wr::ColorF::WHITE,
@@ -2245,7 +2274,7 @@ impl<'a> BuilderForBoxFragment<'a> {
                             builder.wr().push_image(
                                 &layer.common,
                                 layer.bounds,
-                                style.get_image_rendering().to_webrender(),
+                                image_rendering,
                                 wr::AlphaType::PremultipliedAlpha,
                                 image_key,
                                 wr::ColorF::WHITE,
@@ -2425,6 +2454,11 @@ impl<'a> BuilderForBoxFragment<'a> {
             do_aa: true,
         });
         let common = builder.common_properties(state, self.border_rect, style);
+        let border_widths = snap_wide_borders(
+            self.border_rect,
+            border_widths,
+            builder.device_pixel_ratio.get(),
+        );
         builder
             .wr()
             .push_border(&common, self.border_rect, border_widths, details)
@@ -2580,7 +2614,7 @@ impl<'a> BuilderForBoxFragment<'a> {
         };
         let side = self.build_border_side(BorderStyleColor {
             style: border_style,
-            color: style.resolve_color(&outline.outline_color),
+            color: style.painted_color(|style| &style.get_outline().outline_color),
         });
         let details = wr::BorderDetails::Normal(wr::NormalBorder {
             top: side,
@@ -2762,6 +2796,31 @@ fn offset_radii(mut radii: BorderRadius, offsets: LayoutSideOffsets) -> BorderRa
         expand(&mut radii.bottom_left.height, offsets.bottom);
     }
     radii
+}
+
+/// Sanderling: the widths of a border in whole device pixels. Thick ones do not have to be that in
+/// layout, see `snap_as_border_width` in Stylo. They end where WebRender puts the edge of a box
+/// that lies against them, so that there is no gap.
+fn snap_wide_borders(
+    rect: LayoutRect,
+    widths: SideOffsets2D<f32, LayoutPixel>,
+    scale: f32,
+) -> SideOffsets2D<f32, LayoutPixel> {
+    let snap = |edge: f32, width: f32, direction: f32| {
+        let pixels = width * scale;
+        if (pixels - pixels.round()).abs() < 0.02 {
+            return width;
+        }
+        let outer = (edge * scale).round();
+        let inner = ((edge + direction * width) * scale).round();
+        (inner - outer).abs() / scale
+    };
+    SideOffsets2D::new(
+        snap(rect.min.y, widths.top, 1.0),
+        snap(rect.max.x, widths.right, -1.0),
+        snap(rect.max.y, widths.bottom, -1.0),
+        snap(rect.min.x, widths.left, 1.0),
+    )
 }
 
 /// Resolve the WebRender border-image outset area from the style values.

@@ -14,7 +14,7 @@ pub use asm::{Asm, AsmError};
 pub use code::{Code, Deferred, Function, Kind, KindMap, Unit};
 pub use function::{
     ArrayBoilerplate, CatchPrediction, ClassBoilerplate, ClassMember, Constant, Context, ContextVariable, ContinuationToken, DebugTable, EvalDeclaration, GlobalDeclaration, HandlerEntry,
-    LiteralValue, LocalVariable, MemberKind, ObjectBoilerplate, ScopeInfo, SourcePosition, TemplateObject, VariableRole, WasmMemArg,
+    LiteralValue, LocalVariable, MemberKind, ObjectBoilerplate, ScopeInfo, SourcePosition, TemplateObject, VariableRole, WasmMemArg, atomic_shape,
 };
 pub use insn::{Arg, Ext, FeedbackKind, Fmt, Insn, InsnError, OpSpec};
 pub use isa::Op;

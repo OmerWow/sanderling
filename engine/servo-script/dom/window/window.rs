@@ -1641,9 +1641,14 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // TODO: Implement this.
 
         // Step 4. Run the focusing steps with current.
-        document
-            .focus_handler()
-            .focus(cx, &FocusableArea::Viewport, FocusTrigger::Script);
+        //
+        // Sanderling: as in other browsers, what has the focus in this window keeps it.
+        let focus_handler = document.focus_handler();
+        rooted!(&in(cx) let target = match &*focus_handler.focused_area() {
+            area @ FocusableArea::Node { .. } if focus_handler.has_focus() => area.clone(),
+            _ => FocusableArea::Viewport,
+        });
+        focus_handler.focus(cx, &target, FocusTrigger::Script);
 
         // Step 5. If current is a top-level traversable, user agents are encouraged to trigger some
         // sort of notification to indicate to the user that the page is attempting to gain focus.
@@ -3025,6 +3030,7 @@ impl Window {
             selection.update_overlaps_document_selection_flags(cx.no_gc());
         }
 
+        document.make_late_shadow_trees(cx);
         self.hide_what_is_new(cx.no_gc());
         let restyle_reason = document.restyle_reason(cx.no_gc());
         document.clear_restyle_reasons();

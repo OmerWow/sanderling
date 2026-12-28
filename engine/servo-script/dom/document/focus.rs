@@ -784,12 +784,16 @@ impl DocumentFocusHandler {
     ///
     /// TODO: Handle the "focus changed during ongoing navigation" flag.
     pub(crate) fn perform_focus_fixup_rule(&self, cx: &mut JSContext) {
-        if self
-            .focused_area
-            .borrow()
-            .element()
-            .is_none_or(|focused| focused.is_focusable_area(cx))
-        {
+        let focused = self.focused_area.borrow().element().map(DomRoot::from_ref);
+        if focused.is_none_or(|focused| {
+            // Sanderling: scripts can put the focus into frames that nobody could click or reach
+            // with the keyboard.
+            if focused.is::<HTMLIFrameElement>() {
+                focused.frame_can_have_focus(cx)
+            } else {
+                focused.is_focusable_area(cx)
+            }
+        }) {
             return;
         }
         self.focus(cx, &FocusableArea::Viewport, FocusTrigger::Script);

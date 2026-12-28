@@ -8,7 +8,7 @@
 use alloc::vec::Vec;
 use std::collections::HashMap;
 
-use j8bytecode::{Code, Constant, Insn, Op, WasmHandler};
+use j8bytecode::{Code, Constant, Insn, Op, WasmHandler, WasmStorageType, WasmValType};
 
 use super::WasmError;
 
@@ -21,7 +21,7 @@ pub(super) struct Label {
 pub(super) struct Emitter {
     insns: Vec<Insn>,
     constants: Vec<Constant>,
-    /// Where each `Bits` (tag 0) and `V128` (tag 1) constant is in the pool: dedup without scanning it.
+    /// Where each constant that may come again is in the pool: dedup without scanning it.
     shared: HashMap<(u8, u128), usize, rustc_hash::FxBuildHasher>,
     pub(super) handlers: Vec<WasmHandler>,
     /// One past the highest register used.
@@ -124,6 +124,21 @@ impl Emitter {
         let key = match c {
             Constant::Bits(b) => Some((0, u128::from(b))),
             Constant::V128(v) => Some((1, u128::from_le_bytes(v))),
+            Constant::Type(t) => Some((2, u128::from(t))),
+            // References are all the same here: see `Body::field`.
+            Constant::Field { word, storage } => Some((
+                match storage {
+                    WasmStorageType::I8 => 3,
+                    WasmStorageType::I16 => 4,
+                    WasmStorageType::Val(WasmValType::I32) => 5,
+                    WasmStorageType::Val(WasmValType::I64) => 6,
+                    WasmStorageType::Val(WasmValType::F32) => 7,
+                    WasmStorageType::Val(WasmValType::F64) => 8,
+                    WasmStorageType::Val(WasmValType::V128) => 9,
+                    WasmStorageType::Val(WasmValType::Ref(_)) => 10,
+                },
+                u128::from(word),
+            )),
             _ => None,
         };
         let i = match key {

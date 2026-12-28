@@ -15,7 +15,7 @@ pub use entity::{
     WasmTypes,
 };
 use entity::{Code, Ptr};
-use gc::{Objects, WasmObject, Word};
+use gc::{Objects, Word};
 use j8bytecode::{
     Constant, Insn, Op, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemArg, WasmMemoryType, WasmRefType, WasmSegmentMode, WasmStorageType,
     WasmTableType, WasmValType,
@@ -23,9 +23,12 @@ use j8bytecode::{
 use j8framework::{ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, Static, Termination, WordSlot};
 use j8lockfree::AtomicRefCell;
 use jit::WasmJit;
+pub use entity::{Make as WasmMake, WasmTableLayout, WasmTypeOf};
+pub use gc::WasmObject;
 pub use jit::{WasmCtx, WasmJitFunction, WasmMachine, WasmMemoryOwner};
 pub use js::WebAssembly;
-use types::{Hierarchy, Layout, Types};
+pub use types::{Field as WasmField, Types as WasmSupertypes};
+use types::{Field, Hierarchy, Layout, Types};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WasmTrap {
@@ -50,6 +53,9 @@ pub enum WasmTrap {
     Unsupported,
     /// The agent is being terminated: no handler catches it.
     Terminated,
+    UnalignedAtomic,
+    CannotWait,
+    NotShared,
 }
 
 impl WasmTrap {
@@ -75,6 +81,9 @@ impl WasmTrap {
             Self::Exception => "uncaught exception",
             Self::Unsupported => "unsupported",
             Self::Terminated => "terminated",
+            Self::UnalignedAtomic => "unaligned atomic",
+            Self::CannotWait => "Atomics.wait cannot be called in this context",
+            Self::NotShared => "expected shared memory",
         }
     }
 }
@@ -325,8 +334,9 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         self.registry().get(f.canon).sub.func().cloned().unwrap_or_default()
     }
 
-    pub fn host_func(&self, ty: &WasmFuncType, host: u64) -> ScopeLocal<'scope, WasmFunc<'scope>> {
-        let canon = self.func_type_id(ty);
+    /// A function of the host, of the type `canon`. A type of a larger group is another than the same type alone, so the
+    /// signature is not enough.
+    pub fn host_func(&self, canon: u32, host: u64) -> ScopeLocal<'scope, WasmFunc<'scope>> {
         self.mc.alloc(WasmFunc { canon, index: 0, instance: GcSlot::default(), host: WordSlot::new(host), js: WordSlot::new(0) })
     }
 
@@ -390,7 +400,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
 
     fn composite(&self, w: u64) -> Option<bool> {
         let o = WasmObject::get(w).filter(|o| !o.is_box())?;
-        Some(matches!(self.registry().get(o.head()).sub.composite, WasmCompositeType::Array(_)))
+        Some(o.is_array())
     }
 
     pub fn hierarchy(&self, h: j8bytecode::WasmHeapType) -> Hierarchy {
@@ -471,6 +481,9 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         let inst = mc.alloc(WasmInstance {
             module: Static(compiled.clone()),
             types: Static(ids.clone().into()),
+            makes: Static(ids.iter().map(|&id| WasmMake::new(id, &self.registry().get(id).layout)).collect()),
+            cells: Static(globals.iter().map(|_| IsoCell::new(0)).collect()),
+            cells_of: IsoCell::new(u64::MAX),
             funcs: funcs.into(),
             tables: tables.into(),
             memories: memories.into(),
@@ -746,10 +759,10 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         };
         if let Some(obj) = WasmObject::get(w) {
             let mut at = base;
-            for &f in &layout.fields {
+            for &f in Self::payload(&layout) {
                 let ty = if f.is_vector() { WasmValType::V128 } else { WasmValType::I64 };
                 let (v, n) = self.take(at, ty);
-                obj.write(self.mc, f, 0, &layout, v);
+                obj.write(self.mc, f, 0, v);
                 at += n;
             }
         }
@@ -762,37 +775,43 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         // Not larger than a tag may be, which is far from the limit.
         let w = WasmObject::exception(self.mc, tag, &layout).unwrap_or_default();
         if let Some(obj) = WasmObject::get(w) {
-            for (&f, &v) in layout.fields.iter().zip(payload) {
-                obj.write(self.mc, f, 0, &layout, v);
+            for (&f, &v) in Self::payload(&layout).iter().zip(payload) {
+                obj.write(self.mc, f, 0, v);
             }
         }
         w
     }
 
     pub fn exception_tag(w: u64) -> Option<ScopeLocal<'scope, WasmTag<'scope>>> {
-        WasmObject::get(w).and_then(|o| Ptr::local(o.aux()))
+        WasmObject::get(w).and_then(|o| Ptr::local(o.tag()))
     }
 
     pub fn exception_payload(&self, w: u64) -> Vec<(u64, u128)> {
         let Some(o) = WasmObject::get(w) else { return Vec::new() };
-        let Some(tag) = Ptr::get::<WasmTag<'_>>(o.aux()) else { return Vec::new() };
+        let Some(tag) = Ptr::get::<WasmTag<'_>>(o.tag()) else { return Vec::new() };
         let layout = self.tag_layout(tag);
-        layout.fields.iter().map(|&f| o.read(f, 0, &layout)).collect()
+        Self::payload(&layout).iter().map(|&f| o.read(f, 0)).collect()
     }
 
+    /// Where an exception with this tag has its values, and after them the tag itself.
     fn tag_layout(&self, tag: &WasmTag<'_>) -> Layout {
-        match &self.registry().get(tag.canon).sub.composite {
-            WasmCompositeType::Func(f) => {
-                let storages: Vec<WasmStorageType> = f.params.iter().map(|&p| WasmStorageType::Val(p)).collect();
-                storages.iter().collect()
-            }
-            _ => Layout::default(),
-        }
+        let own = WasmStorageType::Val(WasmValType::Ref(j8bytecode::WasmRefType { nullable: false, heap: j8bytecode::WasmHeapType::Any }));
+        let mut storages: Vec<WasmStorageType> = match &self.registry().get(tag.canon).sub.composite {
+            WasmCompositeType::Func(f) => f.params.iter().map(|&p| WasmStorageType::Val(p)).collect(),
+            _ => Vec::new(),
+        };
+        storages.push(own);
+        Layout::new(&storages, false)
+    }
+
+    /// The fields of the values.
+    fn payload(layout: &Layout) -> &[Field] {
+        layout.fields.split_last().map_or(&[], |(_, values)| values)
     }
 
     fn catch(&mut self, frames: &mut Vec<Activation<'scope>>) -> bool {
         let Some(exn) = WasmObject::get(self.thrown) else { return false };
-        let tag = exn.aux();
+        let tag = exn.tag();
         while let Some(f) = frames.last_mut() {
             let at = u32::try_from(f.pc.saturating_sub(1)).unwrap_or(u32::MAX);
             let inst = f.instance;
@@ -805,10 +824,10 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 f.pc = c.target as usize;
                 let mut land = f.fp + c.land as usize;
                 if matches!(c.kind, WasmCatchKind::Catch | WasmCatchKind::CatchRef)
-                    && let Some(t) = Ptr::get::<WasmTag<'_>>(exn.aux())
+                    && let Some(t) = Ptr::get::<WasmTag<'_>>(exn.tag())
                 {
                     let layout = self.tag_layout(t);
-                    for (&field, v) in layout.fields.iter().zip(self.exception_payload(self.thrown)) {
+                    for (&field, v) in Self::payload(&layout).iter().zip(self.exception_payload(self.thrown)) {
                         let ty = if field.is_vector() { WasmValType::V128 } else { WasmValType::I64 };
                         land += self.put(land, ty, v);
                     }
@@ -848,17 +867,20 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     }
 
     /// Whether `w` is a `r`, its concrete type index taken in `instance`.
-    pub fn test(&self, instance: &WasmInstance<'_>, w: u64, r: WasmRefType) -> bool {
+    fn is_a(types: &Types, instance: &WasmInstance<'_>, w: u64, r: WasmRefType) -> bool {
         let heap = match r.heap {
             j8bytecode::WasmHeapType::Concrete(i) => j8bytecode::WasmHeapType::Concrete(instance.ty(i as usize)),
             h => h,
         };
-        self.matches(w, heap, r.nullable)
+        Self::matches_in(types, w, heap, r.nullable)
     }
 
     pub fn matches(&self, w: u64, heap: j8bytecode::WasmHeapType, nullable: bool) -> bool {
+        Self::matches_in(&self.registry(), w, heap, nullable)
+    }
+
+    fn matches_in(types: &Types, w: u64, heap: j8bytecode::WasmHeapType, nullable: bool) -> bool {
         use j8bytecode::WasmHeapType as H;
-        let types = self.registry();
         let h = types.hierarchy(heap);
         let actual = match Word::decode(w, h) {
             Word::Null => return nullable,
@@ -916,6 +938,63 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             Op::I64Load32S => i64::from(raw as u32 as i32).cast_unsigned(),
             _ => raw,
         };
+        Ok(())
+    }
+
+    /// An atomic access, whose operands are in the registers from `base` on. A memory belongs to one thread here, also one that was asked for as shared, so
+    /// nothing can come between the parts of an access, nobody waits, and whoever waited would do so for ever.
+    fn atomic(&mut self, instance: &'scope WasmInstance<'scope>, access: WasmMemArg, base: usize) -> Result<(), WasmTrap> {
+        /// How many bytes the operators of each kind take, in their order: those of i32, i64, i32 with 8 and 16 bits, and i64 with 8, 16 and 32.
+        const SIZES: [usize; 7] = [4, 8, 1, 2, 1, 2, 4];
+        let m = instance.memory(access.memory as usize);
+        let code = usize::from(access.lane);
+        let of_kind = code.checked_sub(0x10).map(|at| (at / 7, at % 7));
+        let size = match (code, of_kind) {
+            (0 | 1, _) => 4,
+            (2, _) => 8,
+            (_, Some((_, which))) => SIZES[which],
+            _ => return Err(WasmTrap::Unsupported),
+        };
+        if (u128::from(m.index(self.stack[base])) + u128::from(access.offset)) % size as u128 != 0 {
+            return Err(WasmTrap::UnalignedAtomic);
+        }
+        let at = m.address(self.stack[base], access.offset, size)?;
+        let bytes = &mut m.data()[at..at + size];
+        let mut old = [0u8; 8];
+        old[..size].copy_from_slice(bytes);
+        let old = u64::from_le_bytes(old);
+        // The registers of an i32 may have anything in their upper half.
+        let is_i32 = matches!(of_kind, Some((_, 0 | 2 | 3))) || code == 1;
+        let operand = |i: usize| if is_i32 { self.stack[base + i] & u64::from(u32::MAX) } else { self.stack[base + i] };
+        let (new, result) = match (code, of_kind) {
+            (0, _) => (None, Some(0)),
+            (1 | 2, _) if !m.ty.shared => return Err(WasmTrap::NotShared),
+            // Nobody else could end the wait.
+            (1 | 2, _) if old == operand(1) => return Err(WasmTrap::CannotWait),
+            (1 | 2, _) => (None, Some(1)),
+            (_, Some((kind, _))) => match kind {
+                0 => (None, Some(old)),
+                1 => (Some(operand(1)), None),
+                2 => (Some(old.wrapping_add(operand(1))), Some(old)),
+                3 => (Some(old.wrapping_sub(operand(1))), Some(old)),
+                4 => (Some(old & operand(1)), Some(old)),
+                5 => (Some(old | operand(1)), Some(old)),
+                6 => (Some(old ^ operand(1)), Some(old)),
+                7 => (Some(operand(1)), Some(old)),
+                8 => {
+                    let expected = operand(1) & (u64::MAX >> (64 - 8 * size));
+                    ((old == expected).then(|| operand(2)), Some(old))
+                }
+                _ => return Err(WasmTrap::Unsupported),
+            },
+            _ => return Err(WasmTrap::Unsupported),
+        };
+        if let Some(new) = new {
+            bytes.copy_from_slice(&new.to_le_bytes()[..size]);
+        }
+        if let Some(result) = result {
+            self.stack[base] = result;
+        }
         Ok(())
     }
 
@@ -1027,7 +1106,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 }
                 Op::BrOnCast | Op::BrOnCastFail => {
                     let Some(Constant::Cast { to, .. }) = f.code.code.constants.get(usize::from(w.b())) else { return Err(WasmTrap::Unsupported) };
-                    let ok = self.test(f.instance, self.stack[a], *to);
+                    let ok = Self::is_a(&self.registry(), f.instance, self.stack[a], *to);
                     if ok == (op == Op::BrOnCast) {
                         f.pc = target(i64::from(w.off()));
                     }
@@ -1204,6 +1283,11 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     self.ctx.work(n / WasmCtx::BYTES);
                     mem[dd..dd + n].fill(v);
                 }
+                Op::MemoryAtomic => {
+                    let m = Self::memarg(&f.code, w.a())?;
+                    let inst = f.instance;
+                    self.atomic(inst, m, b)?;
+                }
                 Op::MemorySize => self.stack[d] = f.instance.memory(w.imm32() as usize).pages(),
                 Op::MemoryGrow => {
                     let m = f.instance.memory(usize::from(w.b()));
@@ -1219,7 +1303,6 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     self.stack[d] = v;
                 }
                 Op::RefNull => self.stack[d] = 0,
-                Op::RefFunc => self.stack[d] = f.instance.funcs[w.imm32() as usize].get().map_or(0, Ptr::of),
                 Op::I32Load
                 | Op::I64Load
                 | Op::F32Load
@@ -1260,7 +1343,8 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                     let inst = f.instance;
                     self.vector(inst, &f.code, fp, op, w)?;
                 }
-                Op::StructNew
+                Op::RefFunc
+                | Op::StructNew
                 | Op::StructNewDefault
                 | Op::StructGet
                 | Op::StructGetS
@@ -1271,6 +1355,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 | Op::ArrayNewFixed
                 | Op::ArrayNewData
                 | Op::ArrayNewElem
+                | Op::ArrayOf
                 | Op::ArrayGet
                 | Op::ArrayGetS
                 | Op::ArrayGetU
@@ -1289,7 +1374,12 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
                 | Op::RefI31
                 | Op::I31GetS
                 | Op::I31GetU => {
-                    Objects { store: self, fp, instance: f.instance, code: &f.code.code }.run(op, w)?;
+                    let frame = &mut self.stack[fp..];
+                    let mut objects = Objects { mc, types: self.types, registers: frame.as_mut_ptr(), count: frame.len(), instance: f.instance, code: &f.code.code, work: 0 };
+                    let r = objects.run(op, at, w);
+                    let n = objects.work;
+                    self.ctx.work(n);
+                    r?;
                 }
                 op => match WasmScalar::eval(op, self.stack[a], self.stack[b])? {
                     Some(v) => self.stack[d] = v,

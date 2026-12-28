@@ -270,19 +270,19 @@ impl BorderStyleColor {
         PhysicalSides::<Self>::new(
             Self::new(
                 border.border_top_style,
-                style.resolve_color(&border.border_top_color),
+                style.painted_color(|style| &style.get_border().border_top_color),
             ),
             Self::new(
                 border.border_right_style,
-                style.resolve_color(&border.border_right_color),
+                style.painted_color(|style| &style.get_border().border_right_color),
             ),
             Self::new(
                 border.border_bottom_style,
-                style.resolve_color(&border.border_bottom_color),
+                style.painted_color(|style| &style.get_border().border_bottom_color),
             ),
             Self::new(
                 border.border_left_style,
-                style.resolve_color(&border.border_left_color),
+                style.painted_color(|style| &style.get_border().border_left_color),
             ),
         )
     }

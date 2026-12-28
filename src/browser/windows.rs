@@ -17,6 +17,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use super::{Browser, pop_ups};
 use super::updating::{OpenTabs, Restart};
 use crate::address;
+use crate::appearance::SystemTheme;
 use crate::history::{History, News};
 use crate::private;
 use crate::session::Saved;
@@ -50,6 +51,7 @@ pub struct Shared {
     /// Once this is there, all windows close.
     pub restart: RefCell<Option<Restart>>,
     pub text_size: Rc<TextSize>,
+    pub system_theme: SystemTheme,
     pub windows: Rc<Windows>,
     /// What the windows have asked for since the last turn.
     pub wishes: RefCell<Vec<Wish>>,
@@ -299,6 +301,7 @@ impl Browser {
         address::set_search(self.settings.search.clone());
         self.tabs.zoom.set(self.settings.zoom.unwrap_or(1.0));
         pop_ups::choose(&self.tabs, &self.settings);
+        self.apply_appearance();
         self.arrange_tabs();
         self.redraw_strip();
     }

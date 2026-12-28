@@ -51,6 +51,11 @@ impl<T: ?Sized> AtomicRefCell<T> {
         self.try_borrow_mut().expect("AtomicRefCell already borrowed")
     }
 
+    /// Where the value is, for who knows that nobody writes to it.
+    pub fn as_ptr(&self) -> *mut T {
+        self.value.get()
+    }
+
     pub fn get_mut(&mut self) -> &mut T {
         self.value.get_mut()
     }

@@ -150,13 +150,19 @@ impl ValidityState {
     }
 
     pub(crate) fn update_pseudo_classes(&self, cx: &mut JSContext) {
-        if self.element.is_instance_validatable(cx.no_gc()) {
-            let invalid_flags = self.invalid_flags();
+        Self::update_pseudo_classes_of(cx, &self.element, self.invalid_flags());
+    }
+
+    /// Sanderling: also for an element without a [`ValidityState`], which stands for no flags.
+    pub(crate) fn update_pseudo_classes_of(
+        cx: &mut JSContext,
+        element: &Element,
+        invalid_flags: ValidationFlags,
+    ) {
+        if element.is_instance_validatable(cx.no_gc()) {
             let is_valid = invalid_flags.is_empty();
-            self.element
-                .set_state(cx.no_gc(), ElementState::VALID, is_valid);
-            self.element
-                .set_state(cx.no_gc(), ElementState::INVALID, !is_valid);
+            element.set_state(cx.no_gc(), ElementState::VALID, is_valid);
+            element.set_state(cx.no_gc(), ElementState::INVALID, !is_valid);
 
             // https://html.spec.whatwg.org/multipage/#selector-in-range
             // > The :in-range pseudo-class must match all elements that are candidates for constraint
@@ -164,13 +170,12 @@ impl ValidityState {
             // > nor suffering from an overflow.
             //
             // We check if element is a candidate for constraint validation above.
-            let has_range = self
-                .element
+            let has_range = element
                 .as_maybe_validatable()
                 .is_some_and(|validatable| validatable.has_range_limitations());
             let out_of_range = invalid_flags
                 .intersects(ValidationFlags::RANGE_UNDERFLOW | ValidationFlags::RANGE_OVERFLOW);
-            self.element.set_state(
+            element.set_state(
                 cx.no_gc(),
                 ElementState::INRANGE,
                 has_range && !out_of_range,
@@ -182,30 +187,25 @@ impl ValidityState {
             // > or suffering from an overflow.
             //
             // We check if element is a candidate for constraint validation above.
-            self.element.set_state(
+            element.set_state(
                 cx.no_gc(),
                 ElementState::OUTOFRANGE,
                 has_range && out_of_range,
             );
         } else {
-            self.element
-                .set_state(cx.no_gc(), ElementState::VALID, false);
-            self.element
-                .set_state(cx.no_gc(), ElementState::INVALID, false);
-            self.element
-                .set_state(cx.no_gc(), ElementState::INRANGE, false);
-            self.element
-                .set_state(cx.no_gc(), ElementState::OUTOFRANGE, false);
+            element.set_state(cx.no_gc(), ElementState::VALID, false);
+            element.set_state(cx.no_gc(), ElementState::INVALID, false);
+            element.set_state(cx.no_gc(), ElementState::INRANGE, false);
+            element.set_state(cx.no_gc(), ElementState::OUTOFRANGE, false);
         }
 
-        if let Some(form_control) = self.element.as_maybe_form_control() &&
+        if let Some(form_control) = element.as_maybe_form_control() &&
             let Some(form_owner) = form_control.form_owner()
         {
             form_owner.update_validity(cx);
         }
 
-        if let Some(fieldset) = self
-            .element
+        if let Some(fieldset) = element
             .upcast::<Node>()
             .ancestors_unrooted(cx.no_gc())
             .find_map(UnrootedDom::downcast::<HTMLFieldSetElement>)

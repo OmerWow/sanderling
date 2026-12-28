@@ -831,7 +831,12 @@ fn obtain_response_setup_router_callback(
         body_port,
         Box::new(move |message| {
             info!("Received message");
-            let bytes = match message.unwrap() {
+            // Sanderling: a page's process can send anything, which must not end the browser.
+            let message = message.unwrap_or_else(|error| {
+                warn!("Could not read a part of a request: {error}");
+                BodyChunkResponse::Error
+            });
+            let bytes = match message {
                 BodyChunkResponse::Chunk(bytes) => bytes,
                 BodyChunkResponse::Done => {
                     // Step 2.2.2. If fetchParams’s process request end-of-body is non-null,

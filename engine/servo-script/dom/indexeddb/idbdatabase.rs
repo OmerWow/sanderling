@@ -50,6 +50,8 @@ pub struct IDBDatabase {
     // Flags
     /// <https://w3c.github.io/IndexedDB/#connection-close-pending-flag>
     close_pending: Cell<bool>,
+    /// Sanderling: whether another page has asked for this connection to close.
+    is_in_the_way: Cell<bool>,
     /// Sanderling: how many transactions of this connection have not finished.
     unfinished_transactions: Cell<usize>,
 }
@@ -71,6 +73,7 @@ impl IDBDatabase {
             ),
             upgrade_transaction: Default::default(),
             close_pending: Cell::new(false),
+            is_in_the_way: Cell::new(false),
             unfinished_transactions: Cell::new(0),
         }
     }
@@ -186,6 +189,10 @@ impl IDBDatabase {
         old_version: u64,
         new_version: Option<u64>,
     ) {
+        // Sanderling: it is closing, so the page has nothing left to do.
+        if self.close_pending.get() {
+            return;
+        }
         let global = self.global();
         let _ = IDBVersionChangeEvent::fire_version_change_event(
             cx,
@@ -207,6 +214,19 @@ impl IDBDatabase {
         if forced || (!was_pending && self.unfinished_transactions.get() == 0) {
             self.close_in_backend();
         }
+    }
+
+    pub(crate) fn id(&self) -> Uuid {
+        self.id
+    }
+
+    pub(crate) fn note_in_the_way(&self) {
+        self.is_in_the_way.set(true);
+    }
+
+    /// Whether another page waits for this connection to close, and the page has not closed it.
+    pub(crate) fn is_in_the_way(&self) -> bool {
+        self.is_in_the_way.get() && !self.close_pending.get()
     }
 
     pub(crate) fn transaction_started(&self) {

@@ -332,6 +332,7 @@ impl PlatformFontMethods for PlatformFont {
             zero_horizontal_advance,
             ic_horizontal_advance,
             space_advance: Au::from_f64_px(space_advance),
+            square_glyph: None,
         }
     }
 

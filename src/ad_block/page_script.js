@@ -246,6 +246,29 @@
             else localStorage.setItem(name, value);
         },
 
+        // Until it has found some, or for as long as the page is open with `stay`.
+        "remove-class"(names, selector, when = "") {
+            const classes = names.split("|");
+            const any = classes.map((name) => "." + CSS.escape(name)).join();
+            const clear = () => {
+                let hasFound = false;
+                for (const element of document.querySelectorAll(selector || any)) {
+                    if (!element.matches(any)) continue;
+                    element.classList.remove(...classes);
+                    hasFound = true;
+                }
+                if (hasFound && !when.includes("stay")) observer.disconnect();
+            };
+            const observer = new MutationObserver(clear);
+            observer.observe(document, {
+                attributes: true,
+                attributeFilter: ["class"],
+                childList: true,
+                subtree: true,
+            });
+            clear();
+        },
+
         // Goes on doing so, as the filters ask for with `stay`.
         "remove-attr"(names, selector) {
             const clear = () => {
@@ -281,6 +304,7 @@
         "set-cookie-reload": "set-cookie",
         "remove-cookie": "cookie-remover",
         ra: "remove-attr",
+        rc: "remove-class",
     };
 
     for (const [name, ...args] of filters) {

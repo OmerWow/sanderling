@@ -23,6 +23,8 @@
 <iframe id="frame" src="drawing.svg"></iframe>
 <!-- Nothing here plays these. The page must be done loading all the same. -->
 <video src="film.mp4" autoplay></video><audio><source src="sound.mp3"></audio>
+<!-- The page counts as loading until its checks are done, however slow the machine is. -->
+<img id="last" src="last.gif" alt="">
 <script>
   const problems = [];
   const same = (what, value, expected) => {
@@ -198,6 +200,31 @@
     host.remove();
   }
 
+  // Acid3 asks for rules that have changed since.
+  function oldRules() {
+    const error = (action) => {
+      try {
+        action();
+        return "none";
+      } catch (error) {
+        return error.name;
+      }
+    };
+    same("name with <", error(() => document.createElement("a<b")), "InvalidCharacterError");
+    same("name with :", error(() => document.createElement("a:b")), "none");
+    same("name without prefix", error(() => document.createElementNS(null, ":div")), "NamespaceError");
+    const doctype = (name) => error(() => document.implementation.createDocumentType(name, "", ""));
+    same("doctype ending in :", doctype("a:"), "NamespaceError");
+    same("doctype", doctype("a:b"), "none");
+    same("root as a child", document.querySelectorAll("html:first-child, html:only-of-type").length, 0);
+    same("child of the root", document.head.matches(":first-child"), true);
+    same("first in a fragment", (() => {
+      const fragment = document.createDocumentFragment();
+      fragment.append(document.createElement("p"));
+      return fragment.firstChild.matches(":first-child");
+    })(), true);
+  }
+
   async function changedObject() {
     const object = document.getElementById("missing");
     const loaded = new Promise((resolve) => object.addEventListener("load", resolve, { once: true }));
@@ -211,8 +238,18 @@
     same("new fallback", object.lastChild.offsetHeight > 0, true);
   }
 
-  addEventListener("load", async () => {
+  const frameLoaded = new Promise((resolve) => {
+    document.getElementById("frame").addEventListener("load", resolve, { once: true });
+  });
+
+  async function objectsLoaded() {
+    await frameLoaded;
+    while (new Set(events).size < 7) await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+
+  addEventListener("DOMContentLoaded", async () => {
     try {
+      await objectsLoaded();
       styles();
       shadowStyles();
       iterators();
@@ -220,6 +257,7 @@
       svg();
       media();
       objects();
+      oldRules();
       await changedObject();
       same("good XML", (await request("good.xml"))?.documentElement.textContent, "é");
       same("XML with wrong bytes", await request("latin.xml"), null);
@@ -228,6 +266,7 @@
     }
     document.title = problems.length ? `standards: ${problems.slice(0, 5).join("; ")}` : "standards ready";
     if (problems.length) console.log(problems.join("\n"));
+    fetch("done");
   });
 </script>
 </html>

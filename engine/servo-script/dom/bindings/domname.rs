@@ -60,7 +60,10 @@ pub(crate) fn is_valid_element_local_name(name: &str) -> bool {
         for c in iter {
             // Step 2.1 If name contains ASCII whitespace,
             // U+0000 NULL, U+002F (/), or U+003E (>), then return false.
-            if c.is_ascii_whitespace() || matches!(c, '\u{0000}' | '\u{002F}' | '\u{003E}') {
+            // Changed for Sanderling: nor U+003C (<), as before 2025. Acid3 asks for this.
+            if c.is_ascii_whitespace() ||
+                matches!(c, '\u{0000}' | '\u{002F}' | '\u{003C}' | '\u{003E}')
+            {
                 return false;
             }
         }
@@ -151,6 +154,13 @@ pub(crate) fn validate_and_extract(
     if let Some((pre, name)) = qualified_name.split_once(':') {
         // Step 4.1 Set prefix to the part of qualifiedName before the first U+003A (:).
         prefix = Some(pre);
+        // Changed for Sanderling: the older kind of error for a name without a prefix before the
+        // colon. Acid3 asks for this.
+        if pre.is_empty() {
+            return Err(Error::Namespace(Some(
+                "There is no prefix before the colon".into(),
+            )));
+        }
         // Step 4.2 Set localName to the part of qualifiedName after the first U+003A (:).
         local_name = name;
         // Step 4.3 If prefix is not a valid namespace prefix, then throw an "InvalidCharacterError" DOMException.

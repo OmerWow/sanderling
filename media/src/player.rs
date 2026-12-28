@@ -1274,6 +1274,33 @@ mod tests {
         buffer: u64,
     }
 
+    /// Some decoders give the first picture only when they hear that there are no more samples, and
+    /// a page plays nothing before it has that.
+    #[test]
+    fn short_file_is_read_to_its_end_before_it_plays() {
+        let file = File::new();
+        let film = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/files/second.webm");
+        file.push(std::fs::read(film).unwrap().into());
+        file.end();
+        let feeder = file.clone();
+        let feeding = thread::spawn(move || feeder.feed(Arc::new(|_| true)));
+        let end = Instant::now() + Duration::from_secs(8);
+        let mut cursor = file.source.seek(0);
+        let mut samples = 0;
+        loop {
+            assert!(Instant::now() < end, "no end after {samples} samples");
+            let version = file.source.version();
+            match file.source.next(Kind::Video, &mut cursor) {
+                Next::Sample(..) => samples += 1,
+                Next::Missing => file.source.wait(version, Duration::from_millis(100)),
+                Next::End => break,
+            }
+        }
+        assert_eq!(samples, 5);
+        file.close();
+        feeding.join().unwrap();
+    }
+
     /// Six groups of a second each, the first from 0.08 on.
     fn film(prepare: impl FnOnce(&Shared)) -> Film {
         let (sender, events) = channel();

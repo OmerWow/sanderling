@@ -661,6 +661,44 @@ impl f::Exotic for RustProxy {
         t.target().map_or(Ok(false), |target| t.cx.scope().prevent_extensions(target))
     }
 
+    /// The handlers of the DOM that have `get` look into the object with what scripts added first, then at the
+    /// prototype, and only then for something with that name. Those that may be of another origin have `getPrototype`.
+    fn front<'scope>(
+        &self,
+        o: f::JsObject<'scope>,
+    ) -> Option<(f::JsObject<'scope>, Option<f::JsObject<'scope>>)> {
+        let part = unsafe { proxy(from_object(object(o))) };
+        let handler = unsafe { &*part.handler };
+        let as_the_dom = handler.kind == Kind::Base
+            && handler.traps.get.is_some()
+            && handler.traps.getPrototype.is_none()
+            && handler.traps.getPrototypeIfOrdinary.is_some();
+        let private = part.private.get();
+        // It lives as long as the proxy.
+        let added = private.is_object().then(|| unsafe {
+            f::gc_from_raw::<f::Object<'scope>>(to_object(private.to_object()).as_ptr().cast())
+        });
+        let known = as_the_dom && (added.is_some() || private.is_undefined());
+        known.then(|| o.get().proto())?.map(|proto| (proto, added))
+    }
+
+    fn get_index<'scope>(
+        &self,
+        _: &mut f::Scope<'scope, '_>,
+        o: f::JsObject<'scope>,
+        i: u32,
+    ) -> Option<Result<f::Value<'scope>, f::Error>> {
+        let (i, t) = (i32::try_from(i).ok()?, Trap::new(object(o)));
+        let trap = t.handler.traps.get?;
+        let (id, receiver) = (crate::sys::jsid::IntId(i), from_value(value(o.into())));
+        let mut v = UndefinedValue();
+        let ok = unsafe {
+            trap(t.raw, handle(&t.proxy), handle(&receiver), handle(&id), handle_mut(&mut v))
+        };
+        let v = unsafe { std::mem::transmute::<Value, f::Value<'scope>>(to_value(v)) };
+        Some(t.done(ok, v))
+    }
+
     fn get_own_property<'scope>(
         &self,
         _: &mut f::Scope<'scope, '_>,

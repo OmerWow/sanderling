@@ -3,9 +3,17 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use sanderling::bench;
+
+/// Whether the page is done with its checks.
+static DONE: AtomicBool = AtomicBool::new(false);
+
+/// The page's last picture comes when its checks are done, or when they take too long.
+const PATIENCE: Duration = Duration::from_secs(20);
 
 /// Answers with the status, type and body that the path stands for.
 fn answer(path: &str) -> (&'static str, &'static str, &'static [u8]) {
@@ -47,6 +55,16 @@ fn follows_the_standards() {
                 let length = stream.read(&mut request).unwrap_or(0);
                 let request = String::from_utf8_lossy(&request[..length]);
                 let path = request.split(' ').nth(1).unwrap_or_default();
+                if path == "/done" {
+                    DONE.store(true, Ordering::Relaxed);
+                }
+                let asked = Instant::now();
+                while path == "/last.gif"
+                    && !DONE.load(Ordering::Relaxed)
+                    && asked.elapsed() < PATIENCE
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
                 let (status, kind, body) = answer(path);
                 let _ = write!(
                     stream,

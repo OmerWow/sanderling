@@ -28,8 +28,8 @@ pub struct PageNote {
     heading: &'static str,
     lines: [String; 4],
     canvas: Canvas,
-    /// What it was drawn for: the width and the scale.
-    drawn: Option<(f64, f64)>,
+    /// What it was drawn for: the width, the scale and the colours.
+    drawn: Option<(f64, f64, Theme)>,
 }
 
 impl PageNote {
@@ -49,8 +49,8 @@ impl PageNote {
     pub fn draw(&mut self, fonts: &mut Fonts, theme: Theme, room: Room) {
         let scale = room.scale;
         let width = room.width - room.left;
-        if self.drawn != Some((width, scale)) {
-            self.drawn = Some((width, scale));
+        if self.drawn != Some((width, scale, theme)) {
+            self.drawn = Some((width, scale, theme));
             let colors = strip::colors(theme);
             let canvas = &mut self.canvas;
             let height = (HEIGHT * scale).round();

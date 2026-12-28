@@ -9,7 +9,7 @@
 use alloc::format;
 use alloc::vec::Vec;
 
-use j8bytecode::{Arg, Constant, Fmt, Op, WasmCatch, WasmCatchKind, WasmFunction, WasmHandler, WasmMemArg, WasmRefType};
+use j8bytecode::{Arg, Constant, Fmt, Op, WasmCatch, WasmCatchKind, WasmFunction, WasmHandler, WasmMemArg, WasmHeapType, WasmRefType, WasmStorageType, WasmValType};
 use wasmparser::{BlockType, Catch, CompositeInnerType, FuncValidator, FunctionBody, Operator, RefType, ValType, ValidatorResources, WasmModuleResources};
 
 use super::emit::{Emitter, Label};
@@ -34,11 +34,42 @@ struct Control {
     exit: Label,
     otherwise: Option<Label>,
     catches: Option<Vec<WasmCatch>>,
+    /// Of a `try`: the register where what it caught is kept for `rethrow`.
+    keeps: Option<u32>,
+    /// Of a `try`, once its first `catch` came: the end of what it covers.
+    until: Option<u32>,
+    /// Which instructions in it are not covered: those of a `try` inside that leaves exceptions to one outside, by `delegate`.
+    /// In order, and with others between them.
+    holes: Vec<(u32, u32)>,
 }
 
 impl Control {
     fn arity(&self) -> u32 {
         if self.frame == Frame::Loop { self.params } else { self.results }
+    }
+
+    /// The instructions of a `try` or `try_table` whose exceptions are for it, when the next instruction is `here`: from each first up to each second.
+    fn covered(&self, here: u32) -> Vec<(u32, u32)> {
+        let end = self.until.unwrap_or(here);
+        let (mut start, mut covered) = (self.start, Vec::new());
+        for &(from, to) in self.holes.iter().filter(|&&(from, _)| from < end).chain([&(end, end)]) {
+            if start < from {
+                covered.push((start, from));
+            }
+            start = to;
+        }
+        covered
+    }
+
+    /// Adds a hole. Ones that touch become one, or many of them in each other would take time and memory by the square of their number.
+    fn leave_out(&mut self, (mut from, mut to): (u32, u32)) {
+        let first = self.holes.partition_point(|&(_, end)| end < from);
+        let mut after = first;
+        while let Some(&(start, end)) = self.holes.get(after).filter(|&&(start, _)| start <= to) {
+            (from, to) = (from.min(start), to.max(end));
+            after += 1;
+        }
+        self.holes.splice(first..after, [(from, to)]);
     }
 }
 
@@ -68,11 +99,55 @@ pub(super) struct Body<'a, 'm> {
     alias: Vec<Option<u32>>,
     controls: Vec<Control>,
     results: u32,
+    form: Form,
+    /// The first of the registers for exceptions that a `try` caught, for `rethrow`: by how many of these are around it.
+    kept: u32,
+    /// What the holes of all [`Control`]s took so far.
+    left_out: usize,
+}
+
+/// What has to be known of a function before it is compiled, and is mostly not so: it is found out by trying.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Form {
+    /// Branches need long mode.
+    long: bool,
+    /// How many `try` there are in each other at most.
+    tries: u32,
+}
+
+impl Form {
+    /// The form to try next when compiling `func` in this one failed with `e`, if that is why.
+    pub(super) fn after(self, e: &WasmError, func: &FunctionBody<'_>) -> Result<Option<Self>, WasmError> {
+        if e.kind != WasmErrorKind::Unsupported {
+            return Ok(None);
+        }
+        Ok(match &*e.message {
+            LONG if !self.long => Some(Self { long: true, ..self }),
+            TRIES if self.tries == 0 => {
+                // The open blocks, and which of them are a `try`.
+                let (mut open, mut now, mut most) = (Vec::new(), 0, 0);
+                for op in func.get_operators_reader()? {
+                    match op? {
+                        Operator::Try { .. } => {
+                            open.push(1);
+                            now += 1;
+                            most = most.max(now);
+                        }
+                        Operator::Block { .. } | Operator::Loop { .. } | Operator::If { .. } | Operator::TryTable { .. } => open.push(0),
+                        Operator::End | Operator::Delegate { .. } => now -= open.pop().unwrap_or(0),
+                        _ => {}
+                    }
+                }
+                Some(Self { tries: most, ..self })
+            }
+            _ => None,
+        })
+    }
 }
 
 impl<'a, 'm> Body<'a, 'm> {
-    pub(super) fn new(module: &'m [u8], v: FuncValidator<ValidatorResources>, func: FunctionBody<'a>) -> Self {
-        Self { module, v, func, e: Emitter::new(0, false), locals: Vec::new(), at: Vec::new(), post: Vec::new(), alias: Vec::new(), controls: Vec::new(), results: 0 }
+    pub(super) fn new(module: &'m [u8], v: FuncValidator<ValidatorResources>, func: FunctionBody<'a>, form: Form) -> Self {
+        Self { module, v, func, e: Emitter::new(0, false), locals: Vec::new(), at: Vec::new(), post: Vec::new(), alias: Vec::new(), controls: Vec::new(), results: 0, form, kept: 0, left_out: 0 }
     }
 
     fn width(t: Option<ValType>) -> u32 {
@@ -83,22 +158,18 @@ impl<'a, 'm> Body<'a, 'm> {
         types.into_iter().map(|&t| Self::width(Some(t))).sum()
     }
 
-    /// The function, or `Err(e)` with `Body::too_long(&e)` when its branches need long mode.
-    pub(super) fn compile(mut self, ty: u32, params: u32, results: u32, long: bool) -> Result<WasmFunction, WasmError> {
+    /// The function, or an error for which it is to be compiled in another form, see [`Form::after`].
+    pub(super) fn compile(mut self, ty: u32, params: u32, results: u32) -> Result<WasmFunction, WasmError> {
         let mut reader = self.func.get_locals_reader()?;
         for _ in 0..reader.get_count() {
             let at = reader.original_position();
             let (n, t) = reader.read()?;
             self.v.define_locals(at, n, t)?;
         }
-        self.compile_body(ty, params, results, long)
+        self.compile_body(ty, params, results)
     }
 
-    pub(super) fn too_long(e: &WasmError) -> bool {
-        e.kind == WasmErrorKind::Unsupported && &*e.message == LONG
-    }
-
-    fn compile_body(&mut self, ty: u32, params: u32, results: u32, long: bool) -> Result<WasmFunction, WasmError> {
+    fn compile_body(&mut self, ty: u32, params: u32, results: u32) -> Result<WasmFunction, WasmError> {
         let total = self.v.len_locals();
         self.locals.clear();
         let mut next = 0u32;
@@ -107,7 +178,9 @@ impl<'a, 'm> Body<'a, 'm> {
             next += Self::width(self.v.get_local_type(i));
         }
         let param_words = self.locals.get(params as usize).copied().unwrap_or(next);
-        self.e = Emitter::new(next, long);
+        self.kept = next;
+        next += self.form.tries;
+        self.e = Emitter::new(next, self.form.long);
         self.at.clear();
         self.at.push(next);
         self.alias.clear();
@@ -115,7 +188,7 @@ impl<'a, 'm> Body<'a, 'm> {
         self.results = results;
         let result_words = self.v.resources().sub_type_at(ty).map_or(results, |t| Self::words(t.unwrap_func().results()));
         self.e.touch(next + result_words.max(1));
-        self.controls.push(Control { frame: Frame::Block, base: 0, params: 0, results, start: 0, exit: Label::default(), otherwise: None, catches: None });
+        self.controls.push(Control { frame: Frame::Block, base: 0, params: 0, results, start: 0, exit: Label::default(), otherwise: None, catches: None, keeps: None, until: None, holes: Vec::new() });
         let mut ops = self.func.get_operators_reader()?;
         while !ops.eof() {
             let (op, pos) = ops.read_with_offset()?;
@@ -332,12 +405,27 @@ impl<'a, 'm> Body<'a, 'm> {
         })
     }
 
+    /// The constant for field `index` of a struct, or for the elements of an array.
+    fn field(&mut self, type_index: u32, index: u32) -> u32 {
+        let (word, storage) = self.v.resources().sub_type_at(type_index).map_or((0, WasmStorageType::I8), |t| match &t.composite_type.inner {
+            CompositeInnerType::Struct(st) => {
+                let at = index as usize;
+                (st.fields[..at].iter().map(|f| f.convert().storage.words()).sum(), st.fields[at].convert().storage)
+            }
+            CompositeInnerType::Array(a) => (0, a.0.convert().storage),
+            _ => (0, WasmStorageType::I8),
+        });
+        // What it refers to does not matter for where it is.
+        let storage = if matches!(storage, WasmStorageType::Val(WasmValType::Ref(_))) { WasmStorageType::Val(WasmValType::Ref(WasmRefType { nullable: true, heap: WasmHeapType::Any })) } else { storage };
+        self.e.constant(Constant::Field { word, storage })
+    }
+
     fn tag_words(&self, tag: u32) -> (u32, u32) {
         self.v.resources().tag_at(tag).map_or((0, 0), |t| (u32::try_from(t.params().len()).unwrap_or(0), Self::words(t.params())))
     }
 
     fn ref_type(nullable: bool, hty: wasmparser::HeapType) -> WasmRefType {
-        RefType::new(nullable, hty).map_or(WasmRefType { nullable, heap: j8bytecode::WasmHeapType::None }, Convert::convert)
+        RefType::new(nullable, hty).map_or(WasmRefType { nullable, heap: WasmHeapType::None }, Convert::convert)
     }
 
     fn index(at: usize, v: u32, what: &str) -> Result<u32, WasmError> {
@@ -388,6 +476,10 @@ impl<'a, 'm> Body<'a, 'm> {
                 | Operator::StructNew { .. }
                 | Operator::Throw { .. }
                 | Operator::ThrowRef
+                | Operator::Try { .. }
+                | Operator::Catch { .. }
+                | Operator::CatchAll
+                | Operator::Delegate { .. }
         )
     }
 
@@ -395,7 +487,7 @@ impl<'a, 'm> Body<'a, 'm> {
     fn operator(&mut self, op: &Operator<'_>, at: usize, h: u32, live: bool, result_words: u32) -> Result<(), WasmError> {
         if !live {
             self.forget();
-        } else if Self::shaped(op) {
+        } else if Self::shaped(op) || self.module[at] == ATOMIC {
             self.materialize(h);
         }
         match *op {
@@ -418,7 +510,7 @@ impl<'a, 'm> Body<'a, 'm> {
                 };
                 self.e.join();
                 let start = self.e.pc();
-                self.controls.push(Control { frame, base: top.saturating_sub(p), params: p, results: r, start, exit: Label::default(), otherwise, catches: None });
+                self.controls.push(Control { frame, base: top.saturating_sub(p), params: p, results: r, start, exit: Label::default(), otherwise, catches: None, keeps: None, until: None, holes: Vec::new() });
             }
             Operator::TryTable { ref try_table } => {
                 let (p, r) = self.arity(try_table.ty);
@@ -450,7 +542,47 @@ impl<'a, 'm> Body<'a, 'm> {
                     self.e.bind(&mut over);
                 }
                 let start = self.e.pc();
-                self.controls.push(Control { frame: Frame::Block, base: land, params: p, results: r, start, exit: Label::default(), otherwise: None, catches: live.then_some(catches) });
+                self.controls.push(Control { frame: Frame::Block, base: land, params: p, results: r, start, exit: Label::default(), otherwise: None, catches: live.then_some(catches), keeps: None, until: None, holes: Vec::new() });
+            }
+            Operator::Try { blockty } => {
+                if self.form.tries == 0 {
+                    return Err(WasmError::unsupported(at, TRIES));
+                }
+                let (p, r) = self.arity(blockty);
+                self.e.join();
+                let start = self.e.pc();
+                let keeps = self.controls.iter().filter_map(|c| c.keeps).count();
+                self.controls.push(Control {
+                    frame: Frame::Block,
+                    base: h.saturating_sub(p),
+                    params: p,
+                    results: r,
+                    start,
+                    exit: Label::default(),
+                    otherwise: None,
+                    catches: live.then(Vec::new),
+                    keeps: Some(self.kept + u32::try_from(keeps).unwrap_or(u32::MAX)),
+                    until: None,
+                    holes: Vec::new(),
+                });
+            }
+            Operator::Catch { .. } | Operator::CatchAll => {
+                let (kind, tag, words) = match *op {
+                    Operator::Catch { tag_index } => (WasmCatchKind::CatchRef, tag_index, self.tag_words(tag_index).1),
+                    _ => (WasmCatchKind::CatchAllRef, 0, 0),
+                };
+                let c = self.controls.last_mut().ok_or_else(|| WasmError::unsupported(at, "catch"))?;
+                c.until.get_or_insert(self.e.pc());
+                if live {
+                    self.e.jump(&mut c.exit);
+                }
+                self.e.join();
+                if let (Some(catches), Some(keeps)) = (&mut c.catches, c.keeps) {
+                    let land = self.post[c.base as usize];
+                    self.e.touch(land + words);
+                    let target = self.e.op(Op::Mov, keeps, land + words, 0);
+                    catches.push(WasmCatch { kind, tag, target, land });
+                }
             }
             Operator::Else => {
                 let i = self.controls.len() - 1;
@@ -463,11 +595,25 @@ impl<'a, 'm> Body<'a, 'm> {
                 self.e.join();
                 self.controls[i].frame = Frame::Else;
             }
-            Operator::End => {
+            Operator::End | Operator::Delegate { .. } => {
                 let mut c = self.controls.pop().ok_or_else(|| WasmError::unsupported(at, "end"))?;
                 let here = self.e.pc();
-                if let Some(catches) = c.catches.take() {
-                    self.e.handlers.push(WasmHandler { start: c.start, end: here, catches: catches.into() });
+                if let Operator::Delegate { relative_depth } = *op {
+                    // The ones between do not get to see its exceptions.
+                    let to = self.control(relative_depth);
+                    let covered = c.covered(here);
+                    let between = &mut self.controls[to + 1..];
+                    let before: usize = between.iter().map(|c| c.holes.len()).sum();
+                    between.iter_mut().for_each(|c| covered.iter().for_each(|&hole| c.leave_out(hole)));
+                    // The holes take memory, and looking for their places a little time.
+                    self.left_out += between.iter().map(|c| c.holes.len()).sum::<usize>().saturating_sub(before) + between.len() * covered.len() / 16;
+                    if self.left_out > MOST_LEFT_OUT {
+                        return Err(WasmError::unsupported(at, "too many delegates in each other"));
+                    }
+                } else if let Some(catches) = c.catches.take().filter(|catches| !catches.is_empty()) {
+                    let catches = alloc::boxed::Box::<[_]>::from(catches);
+                    let handlers = c.covered(here).into_iter().map(|(start, end)| WasmHandler { start, end, catches: catches.clone() });
+                    self.e.handlers.extend(handlers);
                 }
                 self.e.bind(&mut c.exit);
                 if let Some(mut o) = c.otherwise.take() {
@@ -696,7 +842,7 @@ impl<'a, 'm> Body<'a, 'm> {
                 let k = self.e.constant(Constant::Type(struct_type_index));
                 self.e.define_wide(Op::StructNewDefault, d, k);
             }
-            Operator::StructGet { field_index, .. } | Operator::StructGetS { field_index, .. } | Operator::StructGetU { field_index, .. } => {
+            Operator::StructGet { struct_type_index, field_index } | Operator::StructGetS { struct_type_index, field_index } | Operator::StructGetU { struct_type_index, field_index } => {
                 let o = match op {
                     Operator::StructGet { .. } => Op::StructGet,
                     Operator::StructGetS { .. } => Op::StructGetS,
@@ -704,11 +850,13 @@ impl<'a, 'm> Body<'a, 'm> {
                 };
                 let a = self.src(h - 1);
                 let d = self.dst(h - 1);
-                self.e.define(o, d, a, Self::index(at, field_index, "field")?);
+                let k = self.field(struct_type_index, field_index);
+                self.e.define(o, d, a, k);
             }
-            Operator::StructSet { field_index, .. } => {
+            Operator::StructSet { struct_type_index, field_index } => {
                 let (r, v) = (self.src(h - 2), self.src(h - 1));
-                self.e.op(Op::StructSet, v, r, Self::index(at, field_index, "field")?);
+                let k = self.field(struct_type_index, field_index);
+                self.e.op(Op::StructSet, v, r, k);
             }
             Operator::ArrayNew { array_type_index } => {
                 let base = self.at[(h - 2) as usize];
@@ -751,6 +899,12 @@ impl<'a, 'm> Body<'a, 'm> {
                 let (base, top) = (self.at[(h - n) as usize], self.at[h as usize]);
                 self.e.op(Op::ThrowTag, Self::index(at, tag_index, "tag")?, top - base, base);
             }
+            Operator::Rethrow { relative_depth } => {
+                let i = self.control(relative_depth);
+                if let Some(keeps) = self.controls[i].keeps {
+                    self.e.op(Op::ThrowRef, 0, keeps, 0);
+                }
+            }
             Operator::ThrowRef => {
                 let r = self.at[(h - 1) as usize];
                 self.e.op(Op::ThrowRef, 0, r, 0);
@@ -763,9 +917,46 @@ impl<'a, 'm> Body<'a, 'm> {
                 let d = self.dst(h - 2);
                 self.e.mov(d, y, 2);
             }
-            _ => self.generic(op, at, h)?,
+            Operator::AtomicFence { .. } => {}
+            _ if self.module[at] == ATOMIC => self.atomic(at, h)?,
+            _ => {
+                if let Operator::ArrayGet { array_type_index } | Operator::ArrayGetS { array_type_index } | Operator::ArrayGetU { array_type_index } | Operator::ArraySet { array_type_index } = *op {
+                    let k = self.field(array_type_index, 0);
+                    self.e.wide(Op::ArrayOf, 0, k);
+                }
+                self.generic(op, at, h)?;
+            }
         }
         Ok(())
+    }
+
+    /// An atomic access. Its operands are in registers one after another, see `Self::shaped`.
+    fn atomic(&mut self, at: usize, h: u32) -> Result<(), WasmError> {
+        let (code, imm) = self.raw(at);
+        let (operands, results) = j8bytecode::atomic_shape(code as u8);
+        let (memory, offset, _) = self.memory_argument(imm);
+        let k = self.e.constant(Constant::MemArg(WasmMemArg { op: Op::MemoryAtomic, memory, offset, lane: code as u8 }));
+        let bottom = h - operands as u32;
+        let base = self.at[bottom as usize];
+        self.e.op(Op::MemoryAtomic, 0, Self::index(at, k, "constant")?, base);
+        if results > 0 {
+            let w = self.width_post(bottom);
+            let d = self.dst(bottom);
+            self.e.mov(d, base, w);
+        }
+        Ok(())
+    }
+
+    /// The memory argument at `at`: which memory, the offset, and where the next immediate starts.
+    fn memory_argument(&self, mut at: usize) -> (u32, u64, usize) {
+        let mut next = || {
+            let (v, n) = Leb::u64(&self.module[at..]);
+            at += n;
+            v
+        };
+        let memory = if next() & 0x40 != 0 { u32::try_from(next()).unwrap_or(u32::MAX) } else { 0 };
+        let offset = next();
+        (memory, offset, at)
     }
 
     /// An operator that is one instruction of the shape its `#[op]` declares.
@@ -778,17 +969,8 @@ impl<'a, 'm> Body<'a, 'm> {
         // The `b` / `imm` field: a memory argument or a lane.
         let mut third = 0u32;
         if let Some(lane) = Self::memory_access(o) {
-            let (align, k) = Leb::u64(&self.module[imm..]);
-            imm += k;
-            let memory = if align & 0x40 != 0 {
-                let (v, k) = Leb::u64(&self.module[imm..]);
-                imm += k;
-                u32::try_from(v).unwrap_or(u32::MAX)
-            } else {
-                0
-            };
-            let (offset, k) = Leb::u64(&self.module[imm..]);
-            imm += k;
+            let (memory, offset, next) = self.memory_argument(imm);
+            imm = next;
             if lane || memory != 0 || offset > u64::from(u16::MAX) {
                 let lane = if lane { self.module[imm] } else { 0 };
                 third = self.e.constant(Constant::MemArg(WasmMemArg { op: o, memory, offset, lane }));
@@ -981,5 +1163,13 @@ fn lane_access(op: Op) -> bool {
     matches!(op, O::S128Load8Lane | O::S128Load16Lane | O::S128Load32Lane | O::S128Load64Lane | O::S128Store8Lane | O::S128Store16Lane | O::S128Store32Lane | O::S128Store64Lane)
 }
 
+/// The first byte of the operators for threads.
+const ATOMIC: u8 = 0xfe;
+
+/// More than for any program, and still quick.
+const MOST_LEFT_OUT: usize = 1 << 24;
+
+/// The message of the error that asks for registers for what each `try` caught.
+const TRIES: &str = "a try";
 /// The message of the error that asks for a compilation in long mode.
 const LONG: &str = "branches out of 16-bit range";

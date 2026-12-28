@@ -890,10 +890,9 @@ impl Js {
             if m.options.builtin(imp) {
                 let b = Builtin::named(&imp.name).unwrap_or(Builtin::Test);
                 let WasmImportKind::Func(t) = imp.kind else { continue };
-                let ty = module.func_type(t).map(&canon);
                 let mut host = None;
                 let store = Self::store(a, realm, &mut host);
-                out.push(WasmExtern::Func(store.host_func(&ty, u64::from(Word::Host(b.id())))));
+                out.push(WasmExtern::Func(store.host_func(canon(t), u64::from(Word::Host(b.id())))));
                 continue;
             }
             if m.options.constant(imp) {
@@ -916,10 +915,9 @@ impl Js {
                     match Self::exported_func(v) {
                         Some(f) => WasmExtern::Func(f),
                         None => {
-                            let ty = module.func_type(*t).map(&canon);
                             let mut host = None;
                             let store = Self::store(a, realm, &mut host);
-                            WasmExtern::Func(store.host_func(&ty, v.bits()))
+                            WasmExtern::Func(store.host_func(canon(*t), v.bits()))
                         }
                     }
                 }
@@ -1043,7 +1041,8 @@ impl Js {
         let js = |a: &mut Scope<'scope, '_>, i: usize| Self::any_to_js(a, realm, word(i));
         let out = |v: u64| Ok(alloc::vec![(v, 0)]);
         let make = |a: &mut Scope<'scope, '_>, units: &[u16]| a.try_string_units(units).map(|s| Value::from(s).bits()).map_err(Fault::Js);
-        let layout = |o: &WasmObject<'_>| realm.types.get().0.borrow().get(o.head()).layout.clone();
+        // The elements of the arrays that these take.
+        let unit = super::types::Field::new(0, j8bytecode::WasmStorageType::I16);
         match b {
             Builtin::Test => out(u64::from(js(a, 0).as_string().is_some())),
             Builtin::Cast => {
@@ -1114,8 +1113,7 @@ impl Js {
                 let arr = Self::char_array(word(0))?;
                 let (start, count) = (int(1), int(2));
                 let end = start.checked_add(count).filter(|&e| e <= arr.length()).ok_or(Fault::Trap)?;
-                let l = layout(arr);
-                let units: Vec<u16> = (start..end).map(|i| u16::try_from(arr.read(l.fields[0], i, &l).0 & u64::from(UNIT_MASK)).unwrap_or(0)).collect();
+                let units: Vec<u16> = (start..end).map(|i| u16::try_from(arr.read(unit, i).0 & u64::from(UNIT_MASK)).unwrap_or(0)).collect();
                 out(make(a, &units)?)
             }
             Builtin::IntoCharCodeArray => {
@@ -1124,9 +1122,8 @@ impl Js {
                 let start = int(2);
                 let n = u32::try_from(u.len()).unwrap_or(u32::MAX);
                 start.checked_add(n).filter(|&e| e <= arr.length()).ok_or(Fault::Trap)?;
-                let l = layout(arr);
                 for (i, &c) in (start..).zip(&u) {
-                    arr.write(a.mc, l.fields[0], i, &l, (u64::from(c), 0));
+                    arr.write(a.mc, unit, i, (u64::from(c), 0));
                 }
                 out(u64::from(n))
             }
@@ -1423,7 +1420,7 @@ impl Js {
         if shared && limits.max.is_none() {
             return Err(a.throw(ErrorKind::Type, "shared memory needs a maximum"));
         }
-        let ty = WasmMemoryType { limits, memory64: wide, shared: false, page_size_log2: u8::try_from(PAGE_LOG2).unwrap_or(0) };
+        let ty = WasmMemoryType { limits, memory64: wide, shared, page_size_log2: u8::try_from(PAGE_LOG2).unwrap_or(0) };
         let no_room = || a.throw(ErrorKind::Range, "WebAssembly.Memory(): could not allocate memory");
         let bytes = WasmMemory::initial_bytes(ty).ok_or_else(no_room)?;
         let charge = a.try_charge_external(bytes).ok_or_else(no_room)?;

@@ -8,13 +8,24 @@ use std::thread;
 use std::time::Duration;
 
 use sanderling::bench;
-use url::Url;
 
 /// How long the page takes to load at least: longer than its script takes.
 const LATE: Duration = Duration::from_secs(3);
 
 #[test]
 fn a_function_runs_in_its_own_page() {
+    let title = title_at_the_end(include_bytes!("pages/frame_calls.html"));
+    assert_eq!(title.as_deref(), Some("frame calls ready"));
+}
+
+#[test]
+fn a_function_keeps_its_frame() {
+    let title = title_at_the_end(include_bytes!("pages/frame_functions.html"));
+    assert_eq!(title.as_deref(), Some("frame functions ready"));
+}
+
+/// The page asks for something else, which comes late.
+fn title_at_the_end(page: &'static [u8]) -> Option<String> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     thread::spawn(move || {
@@ -25,7 +36,7 @@ fn a_function_runs_in_its_own_page() {
                 let length = stream.read(&mut request).unwrap_or(0);
                 let is_page = request[..length].starts_with(b"GET / ");
                 let (status, body): (_, &[u8]) = if is_page {
-                    ("200 OK", include_bytes!("pages/frame_calls.html"))
+                    ("200 OK", page)
                 } else {
                     thread::sleep(LATE);
                     ("404 Not Found", b"")
@@ -41,15 +52,5 @@ fn a_function_runs_in_its_own_page() {
     });
 
     let browser = Path::new(env!("CARGO_BIN_EXE_sanderling"));
-    let result = bench::measure(browser, &url).unwrap();
-    assert_eq!(result.title.as_deref(), Some("frame calls ready"));
-}
-
-#[test]
-fn a_function_keeps_its_frame() {
-    let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pages/frame_functions.html");
-    let url = Url::from_file_path(page).unwrap();
-    let browser = Path::new(env!("CARGO_BIN_EXE_sanderling"));
-    let result = bench::measure(browser, url.as_str()).unwrap();
-    assert_eq!(result.title.as_deref(), Some("frame functions ready"));
+    bench::measure(browser, &url).unwrap().title
 }

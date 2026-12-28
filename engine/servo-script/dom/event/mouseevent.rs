@@ -282,6 +282,7 @@ impl MouseEvent {
         let event = mouse_event.upcast::<Event>();
         event.set_composed(composed);
         event.set_trusted(true);
+        event.set_time_stamp(input_event.event.time);
 
         mouse_event
     }
@@ -372,7 +373,8 @@ impl MouseEvent {
             EventBubbles::from(self.upcast::<Event>().Bubbles()),
             EventCancelable::from(self.upcast::<Event>().Cancelable()),
             self.uievent.GetView().as_deref(),
-            self.uievent.Detail(),
+            // Only `click` and its kind count.
+            0,
             self.screen_point.get(),
             self.client_point.get(),
             self.page_point.get(),
@@ -397,7 +399,9 @@ impl MouseEvent {
             &[],  // predicted_events
         );
 
-        pointer_event.upcast::<Event>().set_composed(composed);
+        let event = pointer_event.upcast::<Event>();
+        event.set_composed(composed);
+        event.set_time_stamp(self.upcast::<Event>().time_stamp());
         if is_pointer_move {
             pointer_event
                 .upcast::<MouseEvent>()
@@ -465,7 +469,9 @@ impl MouseEvent {
         // For pointerenter and pointerleave events, the composed [DOM] attribute SHOULD be false;
         // for all other pointer events in the table above, the attribute SHOULD be true.
         let composed = !matches!(event_type, "pointerenter" | "pointerleave");
-        pointer_event.upcast::<Event>().set_composed(composed);
+        let event = pointer_event.upcast::<Event>();
+        event.set_composed(composed);
+        event.set_time_stamp(self.upcast::<Event>().time_stamp());
 
         // Set trusted to match the source mouse event
         pointer_event

@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::LazyCell;
+use std::cell::{Cell, LazyCell};
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Namespace, ns};
@@ -27,6 +27,11 @@ use crate::dom::mutationrecord::MutationRecord;
 use crate::dom::node::Node;
 use crate::dom::window::Window;
 use crate::event_loop::script_thread::ScriptThread;
+
+thread_local! {
+    /// Sanderling: whether a page of this thread has ever made an observer.
+    static ANY_OBSERVER: Cell<bool> = const { Cell::new(false) };
+}
 
 #[dom_struct]
 pub(crate) struct MutationObserver {
@@ -114,7 +119,8 @@ impl MutationObserver {
             document.edit_history().borrow_mut().note(target, &attr_type);
         }
 
-        if !target.global().as_window().get_exists_mut_observer() {
+        // Sanderling: this runs for each change, and many pages have no observers at all.
+        if !ANY_OBSERVER.get() || !target.global().as_window().get_exists_mut_observer() {
             return;
         }
         // Step 1 Let interestedObservers be an empty map.
@@ -258,6 +264,7 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
         callback: RootedCallback<MutationCallback>,
     ) -> Fallible<DomRoot<MutationObserver>> {
         global.set_exists_mut_observer();
+        ANY_OBSERVER.set(true);
         // Changed for Sanderling: it is not pending before it has records. Until the next mutation in
         // any page of this thread, that list would keep this page alive.
         Ok(MutationObserver::new_with_proto(

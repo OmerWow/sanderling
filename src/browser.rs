@@ -61,12 +61,14 @@ use winit::window::{CursorIcon, Theme, WindowId};
 
 use self::address_clicks::AddressClick;
 use self::bookmark_bar::{Choice, Drag};
+use self::main_menu::show_appearance;
 use self::passkeys::Passkeys;
 use self::print_page::Printing;
 use self::tab_menu::TabDrag;
 use self::updating::OpenTabs;
 use self::windows::{Changes, Shared, Start, Wish as WindowWish};
 use crate::address;
+use crate::appearance::SystemTheme;
 use crate::bookmarks::{Bookmarks, Place};
 use crate::download_list::{DownloadList, Wish};
 use crate::editor::Editor;
@@ -435,6 +437,22 @@ impl Browser {
             None => Rc::new(load_extensions(&options.extensions, !options.is_hidden())?),
         };
 
+        // Where the browser's files are. A measurement starts out empty, and leaves nothing behind.
+        let files = (!options.is_hidden()).then(data_folder).transpose()?;
+        // A private window reads the settings, the bookmarks and the history, but keeps nothing.
+        let data = files.clone().filter(|_| !is_private);
+        let saved_settings = match &start.from {
+            Some(from) => Some(from.settings.clone()),
+            None => files.as_deref().and_then(Settings::load),
+        };
+        let is_first_start = data.is_some() && saved_settings.is_none();
+        let settings = saved_settings.unwrap_or_default();
+        // Before the window, so that the answer is there when it is needed.
+        let system_theme = (is_first).then(|| {
+            let follows = settings.appearance.is_none() && !options.is_hidden();
+            SystemTheme::new(waker.clone_box(), follows)
+        });
+
         let mut attributes = winit::window::Window::default_attributes()
             .with_title(NAME)
             .with_inner_size(LogicalSize::new(1280.0, 800.0))
@@ -468,6 +486,10 @@ impl Browser {
             }
         }
         let window = event_loop.create_window(attributes)?;
+        // The frame should not change its colour once the engine is there.
+        if let Some(appearance) = settings.appearance {
+            window.set_theme(Some(appearance.theme()));
+        }
         let text_size = match &shared {
             Some(shared) => shared.text_size.clone(),
             None => Rc::new(TextSize::new(waker.clone_box())),
@@ -490,16 +512,6 @@ impl Browser {
             .make_current()
             .map_err(|error| format!("could not draw to the window: {error:?}"))?;
 
-        // Where the browser's files are. A measurement starts out empty, and leaves nothing behind.
-        let files = (!options.is_hidden()).then(data_folder).transpose()?;
-        // A private window reads the settings, the bookmarks and the history, but keeps nothing.
-        let data = files.clone().filter(|_| !is_private);
-        let saved_settings = match &start.from {
-            Some(from) => Some(from.settings.clone()),
-            None => files.as_deref().and_then(Settings::load),
-        };
-        let is_first_start = data.is_some() && saved_settings.is_none();
-        let settings = saved_settings.unwrap_or_default();
         // While the engine starts, because there can be many.
         let bookmarks = files.as_ref().map(|files| {
             let path = files.join("bookmarks.json");
@@ -532,16 +544,16 @@ impl Browser {
                     waker,
                     options,
                     &files,
-                    &data,
                     &settings,
                     extensions.clone(),
                     text_size,
+                    system_theme.expect("only the first window starts the engine"),
                 )?
             }
         };
         let servo = shared.servo.clone();
         let content = shared.content.clone();
-        let theme = window.theme().unwrap_or(Theme::Light);
+        let theme = show_appearance(&settings, &shared.system_theme, &window);
         let area = Rc::new(PageArea::new(context.clone(), window.clone()));
         let tabs = Tabs::new(
             servo.clone(),
@@ -733,6 +745,12 @@ impl Browser {
     fn update(&mut self, changes: &Changes) {
         if self.window.set_text_size(self.shared.text_size.get()) {
             self.scale_changed();
+        }
+        if self.settings.appearance.is_none() {
+            let theme = self.shared.system_theme.get(&self.window);
+            if theme != self.theme {
+                self.apply_appearance();
+            }
         }
         self.tabs.clean_up();
         self.update_controls();
@@ -1201,6 +1219,42 @@ impl Browser {
         self.resized();
     }
 
+    fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+        self.tabs.set_theme(servo_theme(theme));
+        if let Some(popup) = &self.popup {
+            popup.set_theme(servo_theme(theme));
+        }
+        // What is open now was drawn in the old colours.
+        self.overlays.iter_mut().for_each(Overlay::theme_changed);
+        self.password_windows
+            .iter_mut()
+            .for_each(SignIn::theme_changed);
+        self.menus.iter_mut().for_each(Menu::theme_changed);
+        if let Some(bar) = &mut self.find_bar {
+            bar.theme_changed();
+        }
+        if let Some(notice) = &mut self.notice {
+            notice.theme_changed();
+        }
+        if let Some(suggestions) = &mut self.suggestions {
+            suggestions.theme_changed();
+        }
+        if let Some(list) = &mut self.download_list {
+            list.theme_changed();
+        }
+        if let Some(editor) = &mut self.editor {
+            editor.theme_changed();
+        }
+        if let Some(dialog) = &mut self.import {
+            dialog.theme_changed();
+        }
+        if let Some(printing) = &mut self.printing {
+            printing.window.theme_changed();
+        }
+        self.window.request_redraw();
+    }
+
     /// Call this when the window has another size.
     fn resized(&mut self) {
         self.close_popup();
@@ -1307,6 +1361,9 @@ impl Browser {
             url,
             corner,
         ));
+        if let Some(popup) = &self.popup {
+            popup.set_theme(servo_theme(self.theme));
+        }
         self.tabs.is_popup_open.set(true);
     }
 
@@ -1577,7 +1634,7 @@ impl Browser {
     }
 
     fn mouse_left(&mut self) {
-        if self.pressed.is_none() {
+        if self.pressed.is_none() && !on_screen::is_mouse_above(&self.window) {
             self.left_from.get_or_insert(self.cursor);
             // Outside of everything.
             self.cursor = DevicePoint::new(-1.0, -1.0);
@@ -2747,13 +2804,14 @@ impl ApplicationHandler<Wake> for App {
                 browser.window.set_screen_scale(scale_factor);
                 browser.scale_changed();
             }
-            WindowEvent::ThemeChanged(theme) => {
-                browser.theme = theme;
-                browser.tabs.set_theme(servo_theme(theme));
-            }
+            WindowEvent::ThemeChanged(_) => browser.apply_appearance(),
             WindowEvent::Focused(true) => {
                 browser.refresh_bookmarks();
                 browser.shared.text_size.refresh(&browser.window);
+                browser.shared.system_theme.refresh();
+                // Windows gives the frame the system's theme again whenever a setting changes.
+                #[cfg(windows)]
+                browser.apply_appearance();
                 if let Some(history) = &browser.history {
                     history.borrow_mut().refresh();
                 }
@@ -2764,6 +2822,8 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 browser.modifiers = modifiers.state();
+                let held = keys::modifiers(browser.modifiers);
+                browser.servo.set_held_modifiers(held);
                 if !browser.modifiers.control_key() {
                     browser.tabs.stop_cycling();
                 }
@@ -2859,17 +2919,18 @@ fn view<'a>(
     }
 }
 
-/// Starts what all windows share. `files` is the folder of the browser, and `data` is the same if
-/// it may write there.
+/// Starts what all windows share. `files` is the folder of the browser.
 fn start_engine(
     waker: &Waker,
     options: &Options,
     files: &Option<PathBuf>,
-    data: &Option<PathBuf>,
     settings: &Settings,
     extensions: Rc<Extensions>,
     text_size: Rc<TextSize>,
+    system_theme: SystemTheme,
 ) -> Result<Rc<Shared>, Box<dyn Error>> {
+    // The same, if the browser may write there.
+    let data = files.clone().filter(|_| !private::is_private());
     if let Some(data) = &data {
         crashes::note_in(data.join(crashes::FILE), &updates::name_of_this_version());
     }
@@ -2981,6 +3042,7 @@ fn start_engine(
             false => None,
         },
         text_size,
+        system_theme,
         updates,
         restart: RefCell::default(),
         windows: Rc::default(),

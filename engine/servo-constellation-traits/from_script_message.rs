@@ -781,6 +781,10 @@ pub enum ScriptToConstellationMessage {
     /// The second field is a sequence number that the constellation should use
     /// when sending a focus-related message to the sender pipeline next time.
     FocusAncestorBrowsingContextsForFocusingSteps(Option<BrowsingContextId>, FocusSequenceNumber),
+    /// Sanderling: a frame of the sender, or one inside it, took the focus, but the frame is not
+    /// rendered, so the focus stays where it was. The first field is that frame, the second the
+    /// frame of the sender that keeps the focus, if it was in one.
+    RefuseFocusOfFrame(BrowsingContextId, Option<BrowsingContextId>),
     /// Focus a remote `BrowsingContext` and run the focusing steps. This is used in two situations:
     /// - When calling the DOM `focus()` API on a remote `Window` as well as from
     ///   WebDriver. The difference between this and `FocusDocumentAsPartOfFocusingSteps` is that this

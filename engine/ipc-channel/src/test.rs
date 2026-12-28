@@ -943,3 +943,17 @@ fn long_message_that_nobody_reads() {
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("should have stopped sending");
 }
+
+/// Sanderling: as published, this was a panic.
+#[test]
+fn wrong_channel_numbers() {
+    let (sender, receiver) = ipc::channel::<usize>().unwrap();
+    sender.send(5).unwrap();
+    let receiver: IpcReceiver<IpcSender<u32>> = receiver.to_opaque().to();
+    assert!(receiver.recv().is_err());
+
+    let (sender, receiver) = ipc::channel::<usize>().unwrap();
+    sender.send(5).unwrap();
+    let receiver: IpcReceiver<IpcReceiver<u32>> = receiver.to_opaque().to();
+    assert!(receiver.recv().is_err());
+}

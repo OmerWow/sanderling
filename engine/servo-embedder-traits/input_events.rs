@@ -8,6 +8,7 @@ use bitflags::bitflags;
 use keyboard_types::{Code, CompositionEvent, Key, KeyState, Location, Modifiers};
 use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
+use servo_base::cross_process_instant::CrossProcessInstant;
 
 use crate::WebViewPoint;
 
@@ -67,6 +68,20 @@ pub enum InputEvent {
 pub struct InputEventAndId {
     pub event: InputEvent,
     pub id: InputEventId,
+    /// Added for Sanderling: when the browser got the event, which a busy page can be late to hear.
+    pub time: CrossProcessInstant,
+}
+
+impl InputEvent {
+    /// Added for Sanderling: whether a page should hear of this before it does anything else, as in
+    /// other browsers. Moves and the wheel come in numbers, so they wait for the next frame.
+    pub fn is_urgent(&self) -> bool {
+        match self {
+            Self::Keyboard(..) | Self::MouseButton(..) => true,
+            Self::Touch(event) => !matches!(event.event_type, TouchEventType::Move),
+            _ => false,
+        }
+    }
 }
 
 impl From<InputEvent> for InputEventAndId {
@@ -74,6 +89,7 @@ impl From<InputEvent> for InputEventAndId {
         Self {
             event,
             id: InputEventId::new(),
+            time: CrossProcessInstant::now(),
         }
     }
 }

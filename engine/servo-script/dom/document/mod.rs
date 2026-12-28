@@ -23,6 +23,7 @@ mod interactive_element_command;
 pub(crate) mod rich_text;
 mod tree_ordered_index_map;
 pub(crate) mod visibilitystateentry;
+pub(crate) mod visited;
 pub(crate) mod websocket;
 
 pub(crate) use self::document::*;

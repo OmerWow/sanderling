@@ -9,7 +9,20 @@ pub type JsString<'scope> = ScopeLocal<'scope, crate::JsStr<'scope>>;
 #[collect(require_static)]
 pub struct SymbolData {
     pub description: Option<Box<str>>,
+    /// It is the name of a private field, method or accessor: the description is [`Self::label`] with something behind it then that no other text has, so that
+    /// the field can be among the properties of an object. No script gets to see that.
     pub private: bool,
+}
+
+impl SymbolData {
+    /// What stands between the name in the source and what makes it like no other.
+    pub(crate) const APART: char = '\0';
+
+    /// The description for scripts.
+    pub fn label(&self) -> Option<&str> {
+        let text = self.description.as_deref()?;
+        if self.private { text.split(Self::APART).next() } else { Some(text) }
+    }
 }
 
 pub type JsSymbol<'scope> = ScopeLocal<'scope, SymbolData>;

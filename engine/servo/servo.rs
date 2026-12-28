@@ -1073,6 +1073,8 @@ impl Servo {
         let preferences = builder.preferences.map(|opts| *opts);
         servo_config::prefs::set(preferences.unwrap_or_default());
 
+        raise_file_handle_limit();
+
         use std::sync::atomic::Ordering;
 
         style::context::DEFAULT_DISABLE_STYLE_SHARING_CACHE.store(
@@ -1272,6 +1274,14 @@ impl Servo {
     /// moment after a page has gone, but not while the visible page moves.
     pub fn release_memory(&self) {
         self.paint().release_memory();
+    }
+
+    /// Added for Sanderling: says which of Alt, Ctrl, Shift and the Windows key are down, for the
+    /// mouse events of all pages. Pages hear only of the keys that go up or down in this window.
+    pub fn set_held_modifiers(&self, modifiers: crate::Modifiers) {
+        self.0
+            .constellation_proxy
+            .send(EmbedderToConstellationMessage::SetHeldModifiers(modifiers));
     }
 
     pub fn create_memory_report(&self, snd: GenericCallback<MemoryReportResult>) {
@@ -1532,6 +1542,40 @@ fn end_with_browser(browser: GenericReceiver<()>) {
         .expect("Could not start a thread");
 }
 
+/// Bump up our number of file descriptors to save us from impending doom caused by an onslaught of
+/// iframes.
+///
+/// Sanderling: this was in the script crate, which the browser does not start when pages have
+/// processes of their own, and which those start too late: in the sandbox. Every request, picture
+/// and channel of a page needs some, and most systems allow only 1024.
+#[cfg(unix)]
+fn raise_file_handle_limit() {
+    // All tabs share those of the browser. macOS refuses more than about 10,000.
+    const MAX_FILE_LIMIT: libc::rlim_t = if cfg!(target_os = "linux") { 65_536 } else { 8192 };
+
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the pointer is to a structure of the right type.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        warn!("Failed to get file count limit");
+        return;
+    }
+    let wanted = limit.rlim_max.min(MAX_FILE_LIMIT);
+    if limit.rlim_cur >= wanted {
+        return;
+    }
+    limit.rlim_cur = wanted;
+    // SAFETY: as above.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+        warn!("Failed to set file count limit");
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_file_handle_limit() {}
+
 /// Sanderling: from here on, this process has nothing but its channels to the browser. It has not
 /// been told anything about a page yet.
 #[cfg(all(feature = "multiprocess", any(target_os = "linux", target_os = "macos")))]
@@ -1567,6 +1611,8 @@ pub fn run_content_process(token: String, last_error: fn() -> Option<String>) {
     #[cfg(not(target_os = "windows"))]
     let connection_bootstrap: IpcSender<Result<IpcSender<UnprivilegedContent>, String>> =
         IpcSender::connect(token).unwrap();
+    // The sandbox refuses this.
+    raise_file_handle_limit();
     // The browser gives nothing to a process that is not locked in, and says why no page opens.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Err(error) = lock_in() {

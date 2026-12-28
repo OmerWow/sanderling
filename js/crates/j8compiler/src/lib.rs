@@ -11,6 +11,7 @@ mod js;
 mod layout;
 mod names;
 mod nesting;
+mod redeclared;
 mod scope;
 mod share;
 mod wasm;

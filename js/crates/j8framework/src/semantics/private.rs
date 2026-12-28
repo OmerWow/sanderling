@@ -1,24 +1,34 @@
 use crate::ValueKind;
-use alloc::boxed::Box;
+use core::hash::BuildHasher;
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::hash::RandomState;
 
 use crate::ScopeLocal;
 
 use crate::{Error, ErrorKind, JsObject, JsSymbol, Property, Scope, Slot, SymbolData, Value};
 
 impl<'scope> Scope<'scope, '_> {
-    pub(crate) fn private_key(key: Value<'scope>) -> Option<JsSymbol<'scope>> {
+    /// The private name that `key` is, if it is one.
+    #[inline]
+    pub fn private_key(key: Value<'scope>) -> Option<JsSymbol<'scope>> {
         match key.kind() {
             ValueKind::Symbol(s) if s.private => Some(s),
             _ => None,
         }
     }
 
-    pub fn private_name(&self, description: &str) -> JsSymbol<'scope> {
-        self.mc.alloc(SymbolData { description: Some(Box::from(description)), private: true })
+    /// A new private name that reads as `label`.
+    pub fn private_name(&self, label: &str) -> JsSymbol<'scope> {
+        // The numbers of the first are never twice the same, and nobody can know those of the second.
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let number = LAST.fetch_add(1, Ordering::Relaxed);
+        let secret = RandomState::new().hash_one(number);
+        let description = alloc::format!("{label}{}{number:x}.{secret:x}", SymbolData::APART);
+        self.mc.alloc(SymbolData { description: Some(description.into()), private: true })
     }
 
     fn private_label(key: JsSymbol<'scope>) -> &'scope str {
-        ScopeLocal::get(key).description.as_deref().unwrap_or("#")
+        ScopeLocal::get(key).label().unwrap_or("#")
     }
 
     fn private_holder(&self, obj: Value<'scope>, key: JsSymbol<'scope>, verb: &str) -> Result<JsObject<'scope>, Error> {
@@ -29,19 +39,24 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     fn private_lookup(o: JsObject<'scope>, key: JsSymbol<'scope>) -> Option<Property<'scope>> {
+        if let Some(slot) = o.private_slot(key) {
+            return Some(Property { slot: o.props().slot(slot), enumerable: false, writable: true, configurable: true });
+        }
         o.borrow().privates.iter().find_map(|&(k, p)| ScopeLocal::ptr_eq(k, key).then_some(p))
     }
 
-    /// `o[key]`, if `key` is the name of a private field that `o` has.
-    #[inline]
-    pub fn private_field(o: Value<'scope>, key: Value<'scope>) -> Option<Value<'scope>> {
-        o.as_object()?.private_field(Self::private_key(key)?)
+    /// Which of the properties of `o` the private field `key` is, if it is one of them, and they are where its shape says.
+    pub fn private_slot(o: JsObject<'scope>, key: JsSymbol<'scope>) -> Option<usize> {
+        if o.props().is_dict() { None } else { o.private_slot(key) }
     }
 
-    /// Does `o[key] = v`, if `key` is the name of a private field that `o` has.
-    #[inline]
-    pub fn set_private_field(&self, o: Value<'scope>, key: Value<'scope>, v: Value<'scope>) -> bool {
-        Self::private_key(key).zip(o.as_object()).is_some_and(|(key, o)| o.set_private_field(self.mc, key, v))
+    /// Gives `o` the private field `key`, if it is an object that has these among its properties, and may get one more. Says which it is.
+    pub fn add_private_field(&self, o: JsObject<'scope>, key: JsSymbol<'scope>, value: Value<'scope>) -> Option<usize> {
+        if !o.has_private_slots() || o.non_extensible() || Self::private_lookup(o, key).is_some() {
+            return None;
+        }
+        o.push_private(self.mc, key.description.as_deref()?, value);
+        Some(o.props().len() - 1)
     }
 
     pub fn private_get(&mut self, obj: Value<'scope>, key: JsSymbol<'scope>) -> Result<Value<'scope>, Error> {
@@ -83,6 +98,11 @@ impl<'scope> Scope<'scope, '_> {
             }
             _ => return Err(self.throw(ErrorKind::Type, &alloc::format!("Cannot initialize {} twice on the same object", Self::private_label(key)))),
         };
+        if let Slot::Data(v) = merged.slot
+            && self.add_private_field(o, key, v).is_some()
+        {
+            return Ok(());
+        }
         let mut d = o.borrow_mut(self.mc);
         match d.privates.iter_mut().find(|(k, _)| ScopeLocal::ptr_eq(*k, key)) {
             Some((_, p)) => *p = merged,

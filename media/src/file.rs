@@ -323,6 +323,8 @@ impl Feeder<'_> {
             };
             let used = self.buffer.map_or(0, |buffer| source.trim(buffer, SAMPLE_BYTES));
             let (time, _) = source.ahead(source.position());
+            // Before playing too, a decoder may need more until it gives the first picture.
+            let ahead = if source.is_drained() { TIME_AHEAD } else { ahead };
             // The last two let playback go on if samples are very large or have wrong times.
             if time < ahead && (used < SAMPLE_BYTES || (time < SECOND && used < MOST_SAMPLE_BYTES)) {
                 return Ok(());

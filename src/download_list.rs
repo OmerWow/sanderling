@@ -124,6 +124,11 @@ impl DownloadList {
         }
     }
 
+    /// Draws it again in the new colours.
+    pub fn theme_changed(&mut self) {
+        self.is_drawn = false;
+    }
+
     pub fn draw(&mut self, fonts: &mut Fonts, theme: Theme) {
         if !self.is_drawn {
             self.is_drawn = true;

@@ -30,6 +30,12 @@ impl Attrs {
     const WRITABLE: u8 = 1 << 1;
     const CONFIGURABLE: u8 = 1 << 2;
 
+    /// A private field: only its name finds it, which no script has, and nothing that goes over the properties of an object says that it is there.
+    const HIDDEN: u8 = 1 << 3;
+
+    /// Those of a private field, which stays as it is in a frozen object too.
+    pub(crate) const PRIVATE: Self = Self(Self::WRITABLE | Self::CONFIGURABLE | Self::HIDDEN);
+
     /// Those of a property that an assignment makes.
     pub(crate) const PLAIN: Self = Self(Self::ENUMERABLE | Self::WRITABLE | Self::CONFIGURABLE);
 
@@ -43,6 +49,10 @@ impl Attrs {
 
     pub fn configurable(self) -> bool {
         self.0 & Self::CONFIGURABLE != 0
+    }
+
+    fn hidden(self) -> bool {
+        self.0 & Self::HIDDEN != 0
     }
 }
 
@@ -566,8 +576,9 @@ impl<'scope> Shape<'scope> {
     /// The shape of an object that had this one when it was sealed or frozen, which is the same for all of them.
     fn closed(&self, mc: &Mutation<'scope>, frozen: bool) -> ShapeRef<'scope> {
         let kept = if frozen { Attrs::ENUMERABLE } else { Attrs::ENUMERABLE | Attrs::WRITABLE };
-        let keys = self.keys().map(|(key, attrs)| (key, Attrs(attrs.0 & kept)));
-        if self.keys().all(|(_, attrs)| attrs.0 & !kept == 0) {
+        let close = |attrs: Attrs| if attrs.hidden() { attrs } else { Attrs(attrs.0 & kept) };
+        let keys = self.keys().map(|(key, attrs)| (key, close(attrs)));
+        if self.keys().all(|(_, attrs)| close(attrs) == attrs) {
             return self.handle(mc);
         }
         self.next(mc, "", if frozen { Self::FROZEN } else { Self::SEALED }, || Self::build(mc, self.root, keys))
@@ -615,7 +626,8 @@ impl<'scope> Shape<'scope> {
 }
 
 /// Names and values by place, in the order they came. What is removed leaves a hole, so that the others stay where they are: large objects are often
-/// used as maps. Once more than half are holes, all moves together, which happens nowhere else than in [`Self::remove`].
+/// used as maps. Once more than half are holes, all moves together, in [`Self::remove`], or in [`Self::push`] when a small one gets
+/// its index. Whoever calls these says that the object changed.
 #[derive(Collect)]
 pub struct Dict<'scope> {
     #[collect(require_static)]
@@ -974,8 +986,20 @@ impl<'scope> Props<'scope> {
         }
     }
 
-    /// Goes over the keys, in the order they were added.
+    /// Goes over the keys, in the order they were added, but for those of private fields.
     pub fn each_key(&self, mut each: impl FnMut(&str, Attrs)) {
+        self.each_place(|_, k, a| each(k, a));
+    }
+
+    /// As [`Self::each_key`], with the number of each property. Those of private fields are left out.
+    pub fn each_place(&self, mut each: impl FnMut(usize, &str, Attrs)) {
+        let mut at = 0;
+        let mut each = |k: &str, a: Attrs| {
+            if !a.hidden() {
+                each(at, k, a);
+            }
+            at += 1;
+        };
         match self.dict_cell() {
             Some(d) => d.borrow().all().for_each(|(k, a, _)| each(k, a)),
             None => self.shape_ref().into_iter().flat_map(Shape::keys).for_each(|(k, a)| each(k, a)),
@@ -1015,7 +1039,7 @@ impl<'scope> Props<'scope> {
 
     /// Whether all properties are sealed, or frozen.
     pub(crate) fn is_closed(&self, frozen: bool) -> bool {
-        let closed = |attrs: Attrs| !attrs.configurable() && !(frozen && attrs.writable());
+        let closed = |attrs: Attrs| attrs.hidden() || !attrs.configurable() && !(frozen && attrs.writable());
         match self.dict_cell() {
             Some(d) => d.borrow().all().all(|(_, attrs, _)| closed(attrs)),
             None => self.shape_ref().is_none_or(|s| s.attr_bytes().iter().all(|&a| closed(Attrs(a)))),
@@ -1030,8 +1054,9 @@ impl<'scope> Props<'scope> {
         }
     }
 
+    /// All properties but private fields.
     pub fn entries(&self) -> Vec<(SmallStr, Property<'scope>)> {
-        self.all().into_iter().map(|(k, a, s)| (k, Property::from((s, a)))).collect()
+        self.all().into_iter().filter(|(_, a, _)| !a.hidden()).map(|(k, a, s)| (k, Property::from((s, a)))).collect()
     }
 
     fn with_dict(&self, mc: &Mutation<'scope>, f: impl FnOnce(&mut Dict<'scope>)) {
@@ -1081,7 +1106,10 @@ impl<'scope> Props<'scope> {
     }
 
     pub fn push(&self, mc: &Mutation<'scope>, key: &str, prop: Property<'scope>, wide: bool, root: impl Fn() -> Root<'scope>) {
-        let attrs = Attrs::from(&prop);
+        self.push_as(mc, key, prop.slot, Attrs::from(&prop), wide, root);
+    }
+
+    pub(crate) fn push_as(&self, mc: &Mutation<'scope>, key: &str, slot: Slot<'scope>, attrs: Attrs, wide: bool, root: impl Fn() -> Root<'scope>) {
         while !self.is_dict() {
             let from = self.shape();
             let to = match from {
@@ -1093,11 +1121,11 @@ impl<'scope> Props<'scope> {
                     Root::Alone => Shape::rooted(mc, 0, &[(SmallStr::from(key), attrs)]),
                 },
             };
-            if self.advance(mc, from, to, prop.slot) {
+            if self.advance(mc, from, to, slot) {
                 return;
             }
         }
-        self.with_dict(mc, |d| d.push(key, attrs, prop.slot));
+        self.with_dict(mc, |d| d.push(key, attrs, slot));
     }
 
     pub fn push_to(&self, mc: &Mutation<'scope>, to: ShapeRef<'scope>, slot: Slot<'scope>) {

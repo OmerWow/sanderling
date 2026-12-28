@@ -324,7 +324,7 @@ impl Executor<'_> {
                     }
                 };
             }
-            Op::GetKeyed if let Some(v) = Scope::private_field(st.regs[x], st.regs[y]) => st.regs[d] = v,
+            Op::GetKeyed if let Some(v) = self.lookups.private(st.regs[x], st.regs[y]) => st.regs[d] = v,
             Op::GetKeyed => {
                 let (o, key) = (st.regs[x], st.regs[y]);
                 let number = o.as_object().zip(key.as_number()).and_then(|(o, i)| Scope::typed_number(o, i));
@@ -346,7 +346,7 @@ impl Executor<'_> {
                 };
             }
             Op::SetKeyed | Op::SetKeyedSloppy if st.regs[x].as_object().is_some_and(|o| o.put_element(a.mc, st.regs[y], st.regs[d])) => {}
-            Op::SetKeyed if a.set_private_field(st.regs[x], st.regs[y], st.regs[d]) => {}
+            Op::SetKeyed if self.lookups.set_private(a.mc, st.regs[x], st.regs[y], st.regs[d]) => {}
             Op::SetKeyed | Op::SetKeyedSloppy if a.typed_set_number(st.regs[x], st.regs[y], st.regs[d]) => {
                 if let Some(o) = st.regs[x].as_object() {
                     prepared.found_numbers(self, f.insn, o);
@@ -362,6 +362,7 @@ impl Executor<'_> {
                 }
             }
             Op::SetInArrayLiteral if st.regs[x].as_object().zip(st.regs[y].as_number()).is_some_and(|(o, i)| o.put_new_element(a.mc, i, st.regs[d])) => {}
+            Op::DefineKeyed if self.lookups.add_private(a, st.regs[x], st.regs[y], st.regs[d]) => {}
             Op::DefineKeyed | Op::DefineInLiteral | Op::SetInArrayLiteral | Op::DefineInLiteralNamed | Op::DefineKeyedNamed => {
                 let (v, key) = (st.regs[d], st.regs[y]);
                 if matches!(op, Op::DefineInLiteralNamed | Op::DefineKeyedNamed)
@@ -380,6 +381,7 @@ impl Executor<'_> {
                 }
                 st.regs[d] = Value::Bool(ok);
             }
+            Op::In if self.lookups.private(st.regs[y], st.regs[x]).is_some() => st.regs[d] = Value::Bool(true),
             Op::In => {
                 st.regs[d] = Value::Bool(match self.lookups.has_keyed(a, st.regs[y], st.regs[x]) {
                     Some(has) => has,
@@ -1239,8 +1241,25 @@ impl Executor<'_> {
                     ic.meets_list();
                     return Ok(f64::from(n).into());
                 }
-                if let Some(v) = ic.export(ob, name) {
-                    return Ok(v);
+                // Above all what a page gives of itself comes here, by getters that lie some prototypes above objects of many shapes.
+                if ic.met_many() && let Some(found) = self.lookups.near(ob, prepared.property_name(self, pc, name)) {
+                    return match found {
+                        lookups::Found::Value(v) => Ok(v),
+                        lookups::Found::Getter(g) => self.get_by(a, None, g, ob),
+                    };
+                }
+                if !ob.is_plain() {
+                    if let Some(front) = j8framework::Object::front(ob)
+                        && let Some(found) = self.lookups.of_front(a, front, prepared.property_name(self, pc, name), name)
+                    {
+                        return match found {
+                            lookups::Found::Value(v) => Ok(v),
+                            lookups::Found::Getter(g) => self.get_by(a, None, g, ob),
+                        };
+                    }
+                    if let Some(v) = ic.export(ob, name) {
+                        return Ok(v);
+                    }
                 }
                 if let Some(n) = ic.number(ob) {
                     return Ok(n.into());

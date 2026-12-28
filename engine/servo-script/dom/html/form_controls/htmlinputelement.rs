@@ -819,6 +819,35 @@ impl HTMLInputElement {
             .suffers_from_being_missing(no_gc, self, value)
     }
 
+    /// Sanderling: whether no value can be wrong for this element, which is so for most.
+    fn has_no_constraints(&self) -> bool {
+        matches!(
+            *self.input_type(),
+            InputType::Button(_) |
+                InputType::Checkbox(_) |
+                InputType::Hidden(_) |
+                InputType::Password(_) |
+                InputType::Reset(_) |
+                InputType::Search(_) |
+                InputType::Submit(_) |
+                InputType::Tel(_) |
+                InputType::Text(_)
+        ) && !self
+            .upcast::<Element>()
+            .attrs()
+            .borrow()
+            .iter()
+            .any(|attr| {
+                matches!(
+                    *attr.local_name(),
+                    local_name!("maxlength") |
+                        local_name!("minlength") |
+                        local_name!("pattern") |
+                        local_name!("required")
+                )
+            })
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#suffering-from-a-type-mismatch>
     fn suffers_from_type_mismatch(&self, value: &DOMString) -> bool {
         if value.is_empty() {
@@ -2373,8 +2402,7 @@ impl HTMLInputElement {
                 perform_radio_group_validation(cx, self, self.radio_group_name().as_ref())
             },
             _ => {
-                self.validity_state(cx)
-                    .perform_validation_and_update(cx, ValidationFlags::all());
+                self.validate(cx, ValidationFlags::all());
             },
         }
         self.update_user_valid_state(cx.no_gc());
@@ -2386,7 +2414,36 @@ impl HTMLInputElement {
         self.maybe_update_shared_selection();
         self.update_related_validity_states(cx);
         if self.upcast::<Node>().is_connected() {
-            self.input_type().as_specific().update_shadow_tree(cx, self);
+            if self.upcast::<Element>().is_shadow_host() {
+                self.input_type().as_specific().update_shadow_tree(cx, self);
+            } else {
+                self.make_shadow_tree_later(cx.no_gc());
+            }
+        }
+    }
+
+    /// Sanderling: has the nodes that show this element made before the next layout. A script
+    /// that rebuilds its lists over and over removes most elements before anything shows them.
+    fn make_shadow_tree_later(&self, no_gc: &NoGC) {
+        self.owner_document_unrooted(no_gc)
+            .make_shadow_tree_before_layout(self);
+    }
+
+    /// Makes what [`Self::make_shadow_tree_later`] put off.
+    pub(crate) fn make_shadow_tree_now(&self, cx: &mut JSContext) {
+        self.input_type().as_specific().update_shadow_tree(cx, self);
+        self.input_type()
+            .as_specific()
+            .update_placeholder_contents(cx, self);
+    }
+
+    fn placeholder_contents_changed(&self, cx: &mut JSContext) {
+        if self.upcast::<Element>().is_shadow_host() {
+            self.input_type()
+                .as_specific()
+                .update_placeholder_contents(cx, self);
+        } else if self.upcast::<Node>().is_connected() {
+            self.make_shadow_tree_later(cx.no_gc());
         }
     }
 
@@ -2545,7 +2602,8 @@ impl HTMLInputElement {
                 .set_read_write_state(cx.no_gc(), read_write);
         }
 
-        if matches!(*self.input_type(), InputType::File(_)) && self.upcast::<Node>().is_connected()
+        if matches!(*self.input_type(), InputType::File(_)) &&
+            self.upcast::<Element>().is_shadow_host()
         {
             self.input_type().as_specific().update_shadow_tree(cx, self);
         }
@@ -2585,8 +2643,7 @@ impl VirtualMethods for HTMLInputElement {
                 self.update_default_state_indirectly(cx.no_gc());
             },
             local_name!("min") | local_name!("max") => {
-                self.validity_state(cx)
-                    .perform_validation_and_update(cx, ValidationFlags::all());
+                self.validate(cx, ValidationFlags::all());
             },
             local_name!("size") => {
                 let size = mutation.new_value(attr).map(|value| value.as_uint());
@@ -2694,12 +2751,9 @@ impl VirtualMethods for HTMLInputElement {
                 }
 
                 self.update_placeholder_shown_state(cx.no_gc());
-                self.input_type()
-                    .as_specific()
-                    .update_placeholder_contents(cx, self);
+                self.placeholder_contents_changed(cx);
 
-                self.validity_state(cx)
-                    .perform_validation_and_update(cx, ValidationFlags::all());
+                self.validate(cx, ValidationFlags::all());
                 self.update_checked_state(cx.no_gc());
                 self.update_indeterminate_state(cx.no_gc());
                 self.update_default_state_indirectly(cx.no_gc());
@@ -2753,9 +2807,7 @@ impl VirtualMethods for HTMLInputElement {
                     }
                 }
                 self.update_placeholder_shown_state(cx.no_gc());
-                self.input_type()
-                    .as_specific()
-                    .update_placeholder_contents(cx, self);
+                self.placeholder_contents_changed(cx);
             },
             local_name!("readonly") => {
                 if self.input_type().is_textual() {
@@ -2834,8 +2886,11 @@ impl VirtualMethods for HTMLInputElement {
     }
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
+        let document = self.owner_document_unrooted(cx.no_gc());
+        document.forget_late_shadow_tree(self);
+
         // Always attempt to hide IME when unbinding input elements from the tree.
-        self.owner_document_unrooted(cx.no_gc())
+        document
             .embedder_controls()
             .hide_embedder_control_for_element(self.upcast());
 
@@ -2846,8 +2901,7 @@ impl VirtualMethods for HTMLInputElement {
             .as_specific()
             .unbind_from_tree(cx, self, form_owner, context);
 
-        self.validity_state(cx)
-            .perform_validation_and_update(cx, ValidationFlags::all());
+        self.validate(cx, ValidationFlags::all());
     }
 
     // This represents behavior for which the UIEvents spec and the
@@ -2949,6 +3003,16 @@ impl Validatable for HTMLInputElement {
             .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
     }
 
+    fn validate(&self, cx: &mut JSContext, flags: ValidationFlags) {
+        // Most elements never fail, and then nobody needs the object.
+        if self.validity_state.get().is_none() && self.perform_validation(cx, flags).is_empty() {
+            ValidityState::update_pseudo_classes_of(cx, self.upcast(), ValidationFlags::empty());
+            return;
+        }
+        self.validity_state(cx)
+            .perform_validation_and_update(cx, flags);
+    }
+
     fn satisfies_constraints(&self) -> bool {
         let Some(validity_state) = self.validity_state.get() else {
             return true;
@@ -2981,6 +3045,9 @@ impl Validatable for HTMLInputElement {
         validate_flags: ValidationFlags,
     ) -> ValidationFlags {
         let mut failed_flags = ValidationFlags::empty();
+        if self.has_no_constraints() {
+            return failed_flags;
+        }
         let value = self.Value();
 
         if validate_flags.contains(ValidationFlags::VALUE_MISSING) &&

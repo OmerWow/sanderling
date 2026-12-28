@@ -487,6 +487,8 @@ impl Places {
     pub const NAME_READ: u64 = 0x7000 << Self::NUMBER_SHIFT;
     pub const NAME_WRITTEN: u64 = 0x7001 << Self::NUMBER_SHIFT;
     pub const NAME_DEFINED: u64 = 0x7002 << Self::NUMBER_SHIFT;
+    /// The tag of the name of a property that is known not to be there is its number plus this.
+    pub const NAME_MISSING: u64 = 0x7004 << Self::NUMBER_SHIFT;
     /// The tag of the property `length` of ordinary objects that is read: whoever has it looks for [`Layout::OBJECT_ORDINARY_BIT`], as others have
     /// a `length` that is not among their properties, though an array may have the same shape as an ordinary object.
     pub const LENGTH_READ: u64 = 0x7003 << Self::NUMBER_SHIFT;
@@ -494,6 +496,9 @@ impl Places {
     pub const NUMBER_KEY: u64 = 0xFFFF << ValueBits::TAG_SHIFT;
     /// The tag of a key for what may be written there is that of what is read, exclusive or this.
     pub const WRITTEN_KEY: u64 = 1 << 63;
+    /// The tag of the name of a private field for objects that get it is that of what is read, exclusive or this: no address is odd. What is read or written has
+    /// to be there, else that is an error, so nothing is kept for one that is missing.
+    pub const DEFINED_KEY: u64 = 1;
 
     /// A table, made where it is to be.
     pub fn new() -> Box<Self> {
@@ -524,6 +529,12 @@ impl Places {
             ValueKind::Number(n) => crate::index_of_number(n).map(|i| Self::NUMBER_KEY | u64::from(i)),
             _ => None,
         }
+    }
+
+    /// The tag of the private field with the name `key`.
+    #[inline]
+    pub fn private_tag(key: crate::JsSymbol<'_>) -> u64 {
+        Value::Symbol(key).bits()
     }
 
     /// What stands in [`Place::shape`] for `d` beside the stamp, if it can be known by that.
@@ -753,5 +764,5 @@ impl Places {
 
 const _: () = assert!(size_of::<Place>() == 32 && size_of::<ValueCell<'static>>() == Layout::CELL);
 const _: () = assert!(ValueTag::ACCESSOR == ValueTag::LAZY + 1);
-const _: () = assert!((ValueBits::boxed(ValueTag::CONTEXT, 0) >> ValueBits::TAG_SHIFT) < 0xFFFF && ValueBits::boxed(ValueTag::STRING, 0) >> 63 == 1);
+const _: () = assert!((ValueBits::boxed(ValueTag::CONTEXT, 0) >> ValueBits::TAG_SHIFT) < 0xFFFF && ValueBits::boxed(ValueTag::STRING, 0) >> 63 == 1 && ValueBits::boxed(ValueTag::SYMBOL, 0) >> 63 == 1);
 const _: () = assert!(Object::PROTO_OFFSET < 64);

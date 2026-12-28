@@ -7085,6 +7085,19 @@ impl<'a> Script<'a> {
                 let (registers, unread) = (code.registers.max(code.params.checked_add(2)?), code.unread());
                 self.set_of_proxy([d, x, y], w.a(), registers, unread)?;
             }
+            Op::GetKeyed if w.is_private() => {
+                let (ask, far, found) = (self.cold(), self.cold(), self.block());
+                let out = self.b.append_block_param(found, I64);
+                let (object, key) = (self.word(x), self.word(y));
+                let place = self.place_of(object, key, Layout::OBJECT_ORDINARY_BIT, false, far);
+                let word = self.load(I64, place, 0);
+                self.b.ins().jump(found, &[BlockArg::Value(word)]);
+                self.b.switch_to_block(far);
+                let word = self.keyed(x, y, ask);
+                self.b.ins().jump(found, &[BlockArg::Value(word)]);
+                self.b.switch_to_block(found);
+                self.word_or_ask(op, Some((d, out, None)), None, ask);
+            }
             Op::GetKeyed if self.takes_list(x, y) => {
                 self.forget_named();
                 let ask = self.cold();
@@ -7131,6 +7144,17 @@ impl<'a> Script<'a> {
                 }
                 self.word_or_ask(op, Some((d, out, None)), None, ask);
             }
+            Op::SetKeyed if Layout::PLAIN_WRITES && w.is_private() => {
+                let (ask, done) = (self.cold(), self.block());
+                let word = self.word(d);
+                let key = self.word(y);
+                let tag = self.b.ins().bxor_imm_s(key, Places::WRITTEN_KEY.cast_signed());
+                self.set_known(x, tag, Layout::OBJECT_ORDINARY_BIT, true, word, done, ask);
+                let ask = self.set_keyed([d, x, y], false, ask, done);
+                self.b.switch_to_block(done);
+                // The object keeps its shape, and no other property may be the same.
+                self.word_or_ask(op, None, None, ask);
+            }
             Op::SetKeyed | Op::SetKeyedSloppy if Layout::PLAIN_WRITES && self.takes_list(x, y) => {
                 let ask = self.cold();
                 let word = self.word(d);
@@ -7157,6 +7181,19 @@ impl<'a> Script<'a> {
                 let ask = self.set_keyed([d, x, y], op == Op::SetInArrayLiteral, ask, done);
                 self.b.switch_to_block(done);
                 // It may have got the property, and others may be the same object.
+                self.seen.values_mut().for_each(|seen| (seen.shape, seen.store, seen.marks) = (None, None, None));
+                self.forget_globals();
+                self.word_or_ask(op, None, None, ask);
+            }
+            Op::DefineKeyed if Layout::PLAIN_WRITES && w.is_private() => {
+                let (ask, done) = (self.cold(), self.block());
+                let word = self.word(d);
+                let key = self.word(y);
+                let tag = self.b.ins().bxor_imm_s(key, Places::DEFINED_KEY.cast_signed());
+                // An array may have the same shape, but private fields elsewhere.
+                self.set_known(x, tag, Layout::OBJECT_ORDINARY_BIT, false, word, done, ask);
+                self.b.switch_to_block(done);
+                // As for an assignment.
                 self.seen.values_mut().for_each(|seen| (seen.shape, seen.store, seen.marks) = (None, None, None));
                 self.forget_globals();
                 self.word_or_ask(op, None, None, ask);
@@ -7491,10 +7528,15 @@ impl<'a> Script<'a> {
             Op::In => {
                 let (first, found) = (self.block(), self.block());
                 let out = self.b.append_block_param(found, I64);
-                self.word(x);
-                self.word(y);
+                let (key, object) = (self.word(x), self.word(y));
                 let before = self.state();
-                self.b.ins().jump(first, &[]);
+                if w.is_private() {
+                    self.place_of(object, key, Layout::OBJECT_ORDINARY_BIT, false, first);
+                    let is = self.bits(ValueBits::TRUE);
+                    self.b.ins().jump(found, &[BlockArg::Value(is)]);
+                } else {
+                    self.b.ins().jump(first, &[]);
+                }
                 let ask = self.by_executor(Helpers::HAS, [x, y], first, found);
                 self.b.switch_to_block(found);
                 self.restore(before);

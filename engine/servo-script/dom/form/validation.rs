@@ -30,6 +30,12 @@ pub(crate) trait Validatable {
         false
     }
 
+    /// Sanderling: checks the element again and updates what follows from that.
+    fn validate(&self, cx: &mut JSContext, flags: ValidationFlags) {
+        self.validity_state(cx)
+            .perform_validation_and_update(cx, flags);
+    }
+
     // Check if element satisfies its constraints, excluding custom errors
     fn perform_validation(
         &self,

@@ -88,6 +88,17 @@ pub trait Exotic: Sync {
 
     fn own_keys<'scope>(&self, a: &mut Scope<'scope, '_>, o: JsObject<'scope>) -> Result<Vec<PropertyKey<'scope>>, Error>;
 
+    /// The prototype of `o`, if reading a property that this has, or inherits, comes down to reading it there with `o` as `this`. If there is a second
+    /// object, that must not have the property: it holds what scripts added to `o`. Not for names that are numbers. Runs no script.
+    fn front<'scope>(&self, _: JsObject<'scope>) -> Option<(JsObject<'scope>, Option<JsObject<'scope>>)> {
+        None
+    }
+
+    /// As [`Self::get`] for the number `i`, if that is quicker.
+    fn get_index<'scope>(&self, _: &mut Scope<'scope, '_>, _: JsObject<'scope>, _i: u32) -> Option<Result<Value<'scope>, Error>> {
+        None
+    }
+
     /// Never changes, nor differs between objects with this behaviour.
     fn calls(&self) -> Calls {
         Calls::No

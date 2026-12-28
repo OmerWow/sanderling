@@ -406,6 +406,7 @@ impl PlatformFontMethods for PlatformFont {
             zero_horizontal_advance,
             ic_horizontal_advance,
             space_advance,
+            square_glyph: None,
         };
         debug!("Font metrics (@{pt_size} pt): {metrics:?}");
         metrics

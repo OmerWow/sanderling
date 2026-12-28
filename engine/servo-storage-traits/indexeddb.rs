@@ -542,7 +542,8 @@ pub enum ConnectionMsg {
         id: Uuid,
         /// The name of the connection.
         name: String,
-        version: u64,
+        /// The version to upgrade to, nothing if the database is to be deleted.
+        version: Option<u64>,
         old_version: u64,
     },
     /// A `blocked` event should be fired for a connection.
@@ -551,6 +552,13 @@ pub enum ConnectionMsg {
         id: Uuid,
         version: u64,
         old_version: u64,
+    },
+    /// Sanderling: a `blocked` event should be fired at a request to delete a database.
+    DeleteBlocked { id: Uuid, old_version: u64 },
+    /// Sanderling: a request to delete a database is done. The result is the version it had.
+    Deleted {
+        id: Uuid,
+        result: BackendResult<u64>,
     },
     /// A backend error related to the database occurred.
     DatabaseError {
@@ -637,6 +645,8 @@ pub enum SyncOperation {
         sender: GenericSender<BackendResult<u64>>,
         origin: ImmutableOrigin,
         db_name: String,
+        /// The id of the connection it belongs to.
+        connection: Uuid,
         mode: IndexedDBTxnMode,
         scope: Vec<String>,
     },
@@ -669,6 +679,9 @@ pub enum SyncOperation {
         Option<u64>,
         // The id of the request.
         Uuid,
+        // Sanderling: the page process that asks. The gateway fills this in, whatever the process
+        // says. It is 0 for pages in the browser's own process.
+        u64,
         // Note: the storage bottle (and thus the on-disk path) is resolved
         // browser-side from the authenticated origin above, never supplied by
         // the page process. See IndexedDBManager::trusted_bottle_map.
@@ -676,7 +689,7 @@ pub enum SyncOperation {
 
     /// Deletes the database
     DeleteDatabase(
-        GenericCallback<BackendResult<u64>>,
+        GenericCallback<ConnectionMsg>,
         ImmutableOrigin,
         // Database name.
         String,
@@ -695,6 +708,10 @@ pub enum SyncOperation {
         pending_upgrades: HashMap<String, HashSet<Uuid>>,
         origin: ImmutableOrigin,
     },
+
+    /// Sanderling: a page process has ended, perhaps without giving back what it had. Only the
+    /// gateway sends this.
+    ProcessEnded(u64),
 
     NotifyEndOfVersionChange {
         id: Uuid,

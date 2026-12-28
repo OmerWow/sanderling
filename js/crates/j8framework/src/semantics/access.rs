@@ -361,9 +361,12 @@ impl<'scope> Scope<'scope, '_> {
             let k = self.to_string(key)?;
             return Err(self.nullish_error(target, "read", &k));
         }
-        if let (ValueKind::Object(_), ValueKind::Number(x)) = (target.kind(), key.kind())
+        if let (ValueKind::Object(o), ValueKind::Number(x)) = (target.kind(), key.kind())
             && let Some(i) = index_of_number(x)
         {
+            if let Some(got) = o.get().exotic().and_then(|by| by.get_index(self, o, i)) {
+                return got;
+            }
             return self.get_named(target, IndexText::new(i).as_str());
         }
         let k = self.to_property_key(key)?;

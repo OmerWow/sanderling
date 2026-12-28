@@ -13,6 +13,7 @@ use style::str::HTML_SPACE_CHARACTERS;
 
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::str::DOMString;
+use crate::dom::document::visited;
 use crate::dom::element::referrer_policy_for_element;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlareaelement::HTMLAreaElement;
@@ -524,6 +525,7 @@ pub(crate) fn follow_hyperlink(
         let Ok(url) = document.encoding_parse_a_url(&href) else {
             return;
         };
+        visited::note(cx.no_gc(), &document, &url);
 
         // Step 11: Let referrerPolicy be the current state of subject's referrerpolicy content attribute.
         let referrer_policy = referrer_policy_for_element(subject);

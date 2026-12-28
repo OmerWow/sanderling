@@ -44,6 +44,7 @@ use script_bindings::num::Finite;
 use script_bindings::root::{Dom, DomRoot, DomSlice};
 use script_bindings::str::DOMString;
 use script_traits::{ConstellationInputEvent, MouseButtons};
+use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_config::pref;
 use servo_constellation_traits::{
     KeyboardScroll, LoadData, NavigationHistoryBehavior, ScriptToConstellationMessage,
@@ -105,8 +106,9 @@ use crate::realms::enter_auto_realm;
 struct ButtonClickState {
     #[no_trace]
     down_point: Option<Point2D<f32, CSSPixel>>,
-    /// Sanderling: what the button was pressed on.
-    down_target: Option<Dom<Node>>,
+    /// Sanderling: what the button was pressed on, and everything around it at that time, from the
+    /// inside out.
+    down_targets: Vec<Dom<Node>>,
     last_click_time: Option<Instant>,
     #[no_trace]
     last_click_point: Option<Point2D<f32, CSSPixel>>,
@@ -148,7 +150,10 @@ impl MouseClickTracker {
 
         let state = self.state.entry(NoTrace(button)).or_default();
         state.down_point = Some(point_in_frame);
-        state.down_target = Some(Dom::from_ref(target));
+        state.down_targets = target
+            .inclusive_ancestors(ShadowIncluding::Yes)
+            .map(|node| Dom::from_ref(&*node))
+            .collect();
 
         let (Some(previous_point), Some(previous_time)) =
             (state.last_click_point, state.last_click_time)
@@ -192,7 +197,12 @@ impl MouseClickTracker {
         mouse_button: MouseButton,
     ) -> Option<(Point2D<f32, CSSPixel>, DomRoot<Node>)> {
         let state = self.state.get_mut(&NoTrace(mouse_button))?;
-        let target = state.down_target.take()?.as_rooted();
+        // As in other browsers, when the page has removed what was pressed, the press counts for what
+        // it was in.
+        let target = mem::take(&mut state.down_targets)
+            .iter()
+            .find(|node| node.is_connected())?
+            .as_rooted();
         Some((state.down_point.take()?, target))
     }
 
@@ -234,6 +244,8 @@ pub(crate) struct DocumentEventHandler {
     /// Input events waiting for the next "update the rendering", with the state used to
     /// coalesce them.
     pending_input_state: DomRefCell<PendingInputEvents>,
+    /// Sanderling: whether the mouse went from this document into a frame in it.
+    is_mouse_in_frame: Cell<bool>,
     /// State that is stored to track and count clicks per-mouse button.
     button_click_state: DomRefCell<MouseClickTracker>,
     /// The current button state of the mouse. This is used to ensure that
@@ -291,6 +303,7 @@ impl DocumentEventHandler {
         Self {
             window: Dom::from_ref(window),
             pending_input_state: Default::default(),
+            is_mouse_in_frame: Default::default(),
             button_click_state: Default::default(),
             mouse_button_state: Cell::new(MouseButtons::empty()),
             current_hover_target: Default::default(),
@@ -351,6 +364,15 @@ impl DocumentEventHandler {
             }
 
             pending.wheel_event_index = Some(pending.pending_input_events.len());
+        }
+
+        // Sanderling: a move after a button or after the mouse has left must not come before it.
+        // Otherwise, a page that the mouse is back on hears last that it has left.
+        if matches!(
+            event.event.event,
+            InputEvent::MouseButton(..) | InputEvent::MouseLeftViewport(..)
+        ) {
+            pending.mouse_move_event_index = None;
         }
 
         pending.pending_input_events.push(event);
@@ -475,7 +497,7 @@ impl DocumentEventHandler {
                     result
                 },
                 InputEvent::Keyboard(keyboard_event) => {
-                    self.handle_keyboard_event(cx, keyboard_event)
+                    self.handle_keyboard_event(cx, keyboard_event, event.event.time)
                 },
                 InputEvent::Ime(ime_event) => self.handle_ime_event(cx, ime_event),
                 #[cfg(feature = "gamepad")]
@@ -565,6 +587,8 @@ impl DocumentEventHandler {
         input_event: &ConstellationInputEvent,
         mouse_leave_event: &MouseLeftViewportEvent,
     ) {
+        self.is_mouse_in_frame
+            .set(mouse_leave_event.focus_moving_to_another_iframe);
         if let Some(current_hover_target) = self.current_hover_target.get() {
             let current_hover_target = current_hover_target.upcast::<Node>();
             for element in current_hover_target
@@ -648,17 +672,22 @@ impl DocumentEventHandler {
         let is_compatibility_event_for_touch = input_event.is_compatibility_event_for_touch();
 
         let common_ancestor = match related_target.as_ref() {
-            Some(related_target) => event_target
-                .common_ancestor_in_flat_tree(cx.no_gc(), related_target)
-                .unwrap_or_else(|| DomRoot::from_ref(event_target)),
-            None => DomRoot::from_ref(event_target),
+            Some(related_target) => Some(
+                event_target
+                    .common_ancestor_in_flat_tree(cx.no_gc(), related_target)
+                    .unwrap_or_else(|| DomRoot::from_ref(event_target)),
+            ),
+            // Sanderling: a frame is part of what is around it, so nothing of that was left.
+            None if self.is_mouse_in_frame.get() => Some(DomRoot::from_ref(event_target)),
+            // Sanderling: from or to outside of the page, which is everything.
+            None => None,
         };
 
         // We need to create a target chain in case the event target shares
         // its boundaries with its ancestors.
         let mut targets: Vec<_> = event_target
             .inclusive_ancestors_in_flat_tree_unrooted(cx.no_gc())
-            .take_while(|node| *node != *common_ancestor)
+            .take_while(|node| common_ancestor.as_deref().is_none_or(|end| ***node != *end))
             .map(|node| node.as_rooted())
             .collect();
 
@@ -929,6 +958,7 @@ impl DocumentEventHandler {
         // Send mousemove event. Routed to the capture target when capture is active.
         mouse_event.upcast::<Event>().fire(cx, &pointer_target);
 
+        self.is_mouse_in_frame.set(false);
         self.update_current_hover_target_and_status(cx, Some(new_target));
     }
 
@@ -1205,6 +1235,9 @@ impl DocumentEventHandler {
             input_event.active_keyboard_modifiers,
             click_count,
         );
+        mouse_event
+            .upcast::<Event>()
+            .set_time_stamp(input_event.event.time);
 
         match mouse_button_event.action {
             MouseButtonAction::Down => {
@@ -1440,6 +1473,7 @@ impl DocumentEventHandler {
                 click_count,
             );
             let event = mouse_event.upcast::<Event>();
+            event.set_time_stamp(input_event.event.time);
             event.dispatch(cx, element.upcast(), false);
             event.flags()
         };
@@ -1937,6 +1971,7 @@ impl DocumentEventHandler {
         &self,
         cx: &mut JSContext,
         keyboard_event: EmbedderKeyboardEvent,
+        time: CrossProcessInstant,
     ) -> InputEventResult {
         let event_type = keyboard_event.event.state.event_type().into();
         // We should update the state of the focus handler even if the default action
@@ -1960,6 +1995,7 @@ impl DocumentEventHandler {
         );
 
         let event = keyevent.upcast::<Event>();
+        event.set_time_stamp(time);
         event.set_composed(true);
         // <https://html.spec.whatwg.org/multipage/#close-requests>
         // > Some example close requests are:
@@ -1998,6 +2034,7 @@ impl DocumentEventHandler {
             );
             keypress_event.upcast::<Event>().set_composed(true);
             let event = keypress_event.upcast::<Event>();
+            event.set_time_stamp(time);
             event.fire(cx, target);
             flags |= event.flags();
         }
@@ -2224,6 +2261,7 @@ impl DocumentEventHandler {
         );
 
         let dom_event = dom_event.upcast::<Event>();
+        dom_event.set_time_stamp(input_event.event.time);
         dom_event.set_trusted(true);
         dom_event.set_composed(true);
         dom_event.fire(cx, node.upcast());

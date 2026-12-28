@@ -18,6 +18,7 @@ mod blocks;
 mod executable;
 mod facts;
 mod kept;
+mod objects;
 mod script;
 mod simd;
 mod sink;
@@ -110,8 +111,8 @@ impl Tier for Cranelift {
         Compiled::Coming
     }
 
-    fn shelf(&self, address: &str) -> Option<Arc<dyn Shelf>> {
-        kept::shelf(address).map(|s| s as Arc<dyn Shelf>)
+    fn shelf(&self, address: &str, length: usize) -> Option<Arc<dyn Shelf>> {
+        kept::shelf(address, length).map(|s| s as Arc<dyn Shelf>)
     }
 
     fn script(&self, job: MachineJob) -> bool {
@@ -131,7 +132,7 @@ impl Tier for Cranelift {
                 let size = code.len();
                 batch.add([code, Vec::new()], move |at, memory| {
                     if let Some(shelf) = job.shelf.clone().and_then(|s| s.as_any().downcast::<Kept>().ok()) {
-                        shelf.keep(&job.source.code, &entries, job.sites, &script::merged(&job), &memory, at[0] - memory.base(), size);
+                        shelf.keep(&job.source, &entries, job.sites, &script::merged(&job), &memory, at[0] - memory.base(), size);
                     }
                     let sites = script::merged(&job).iter().map(|m| Site::new(m.called.pc, Arc::clone(&m.called.source.code), m.up)).collect();
                     // SAFETY: the code is a function of that kind, and `Script` keeps to the rules.

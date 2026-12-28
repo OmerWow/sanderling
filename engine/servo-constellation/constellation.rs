@@ -1562,6 +1562,14 @@ where
             EmbedderToConstellationMessage::ForwardInputEvent(webview_id, event, hit_test) => {
                 self.forward_input_event(webview_id, event, hit_test);
             },
+            EmbedderToConstellationMessage::SetHeldModifiers(modifiers) => {
+                let held = Modifiers::ALT
+                    | Modifiers::CONTROL
+                    | Modifiers::META
+                    | Modifiers::SHIFT;
+                self.active_keyboard_modifiers.remove(held);
+                self.active_keyboard_modifiers.insert(modifiers & held);
+            },
             EmbedderToConstellationMessage::RefreshCursor(pipeline_id) => {
                 self.handle_refresh_cursor(pipeline_id)
             },
@@ -2066,6 +2074,9 @@ where
                     focused_child_browsing_context_id,
                     sequence,
                 );
+            },
+            ScriptToConstellationMessage::RefuseFocusOfFrame(refused, keeps_focus) => {
+                self.handle_refuse_focus_of_frame(source_pipeline_id, refused, keeps_focus);
             },
             ScriptToConstellationMessage::FocusRemoteBrowsingContext(
                 focused_browsing_context_id,
@@ -5650,6 +5661,54 @@ where
         self.focus_browsing_context(Some(pipeline_id), focused_browsing_context_id);
     }
 
+    /// Sanderling: gives the focus back to where it was before a frame took it that is not
+    /// rendered. The frame does not hear of it: scripts that hold on to the focus, as those of
+    /// dialogs do, would take it again at once, and so on without end.
+    fn handle_refuse_focus_of_frame(
+        &mut self,
+        pipeline_id: PipelineId,
+        refused: BrowsingContextId,
+        keeps_focus: Option<BrowsingContextId>,
+    ) {
+        let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+            return warn!("{pipeline_id}: Refused the focus of a frame after closure");
+        };
+        let (webview_id, parent) = (pipeline.webview_id, pipeline.browsing_context_id);
+        let Some(webview) = self.webviews.get(&webview_id) else {
+            return warn!("{webview_id}: Refused the focus of a frame after closure");
+        };
+        // The focus may have moved on in the meantime.
+        let focused = webview.focused_browsing_context_id;
+        if !self.is_inclusive_descendant(focused, refused) {
+            return;
+        }
+        let keeps_focus = keeps_focus.filter(|id| self.browsing_contexts.contains_key(id));
+        if let Some(webview) = self.webviews.get_mut(&webview_id) {
+            webview.focused_browsing_context_id = keeps_focus.unwrap_or(parent);
+        }
+        // That frame has been told that it lost the focus.
+        if let Some(pipeline) = keeps_focus
+            .and_then(|id| self.browsing_contexts.get(&id))
+            .and_then(|browsing_context| self.pipelines.get(&browsing_context.pipeline_id))
+        {
+            let pipeline_id = pipeline.id;
+            let message = ScriptThreadMessage::FocusDocumentAsPartOfFocusingSteps(
+                pipeline_id,
+                pipeline.focus_sequence,
+                None,
+            );
+            if let Err(error) = pipeline.event_loop.send(message) {
+                self.handle_send_error(pipeline_id, error);
+            }
+        }
+    }
+
+    /// Sanderling: whether a browsing context is another one or somewhere inside it.
+    fn is_inclusive_descendant(&self, id: BrowsingContextId, ancestor: BrowsingContextId) -> bool {
+        self.ancestor_or_self_pipelines_of_browsing_context_iter(id)
+            .any(|pipeline| pipeline.browsing_context_id == ancestor)
+    }
+
     fn handle_focus_remote_browsing_context(
         &mut self,
         target: BrowsingContextId,
@@ -5786,8 +5845,13 @@ where
 
         // > For each entry entry in `new chain`, in reverse order, run these
         // > substeps: [...]
-        let mut child_browsing_context_id = None;
-        for &pipeline in new_focus_chain_pipelines.iter().rev() {
+        // Changed for Sanderling: every document is told which of its own frames leads to the focus.
+        // It was told of the frame that it is in itself, so that with a frame in a frame, the outer
+        // documents took the focus off everything.
+        for (index, &pipeline) in new_focus_chain_pipelines.iter().enumerate().rev() {
+            let child_browsing_context_id = index
+                .checked_sub(1)
+                .map(|inner| new_focus_chain_pipelines[inner].browsing_context_id);
             // Don't send a message to the browsing context that initiated this
             // focus operation. It already knows that it has gotten focus.
             if Some(pipeline.id) != initiator_pipeline_id &&
@@ -5801,8 +5865,10 @@ where
             {
                 send_errors.push((pipeline.id, error));
             }
-            child_browsing_context_id = Some(pipeline.browsing_context_id);
         }
+        let child_browsing_context_id = new_focus_chain_pipelines
+            .last()
+            .map(|pipeline| pipeline.browsing_context_id);
 
         if let Some(pipeline) = first_common_pipeline_in_chain &&
             Some(pipeline.id) != initiator_pipeline_id &&

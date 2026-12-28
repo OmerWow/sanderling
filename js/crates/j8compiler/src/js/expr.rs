@@ -11,7 +11,7 @@ use oxc_ast::ast::{
 use oxc_span::{GetSpan, Span};
 use rustc_hash::FxHashSet as HashSet;
 
-use super::Compiler;
+use super::{Compiler, Frame};
 use crate::class_info::Private;
 use crate::emit::{Label, Reg};
 use crate::flavor::{Flavor, Kind};
@@ -20,6 +20,9 @@ use crate::scope::{Decls, Hidden, NEW_TARGET, THIS};
 const DYNAMIC_IMPORT_ARGS: u16 = 3;
 const IMPORT_PHASE_EVALUATION: i32 = 2;
 const REGEXP_FLAGS: [(char, u16); 9] = [('g', 1), ('i', 1 << 1), ('m', 1 << 2), ('y', 1 << 3), ('u', 1 << 4), ('s', 1 << 5), ('l', 1 << 6), ('d', 1 << 7), ('v', 1 << 8)];
+
+/// Gives the element or property of the literal in the first register that has this number the value of the expression. The second register and the one after are temporary.
+type Set<'s, 'a, C> = dyn Fn(&mut C, usize, &'a Expression<'a>, Reg, Reg) -> Result<(), Error> + 's;
 
 /// What a binary operator compiles to.
 #[derive(Clone, Copy)]
@@ -472,7 +475,7 @@ impl<'a> Compiler<'a, '_> {
                     }
                 }
                 let obj = self.value(&p.right)?;
-                self.op(Op::In, d, key, obj);
+                self.e().op_private(Op::In, d, key, obj);
             }
             Expression::StaticMemberExpression(m) => self.static_member(m, d)?,
             Expression::ComputedMemberExpression(m) => self.computed_member(m, d)?,
@@ -831,19 +834,90 @@ impl<'a> Compiler<'a, '_> {
         if shallow {
             return Ok(());
         }
-        let index = self.temp();
-        let v = self.temp();
-        for (i, (e, b)) in elements.iter().zip(&boilerplate).enumerate() {
-            if b.is_some() {
-                continue;
-            }
-            let e = e.as_expression().ok_or_else(|| self.unsupported(span, "array element"))?;
-            self.int(index, i32::try_from(i).unwrap_or(i32::MAX));
-            self.expr(e, v)?;
-            self.op(Op::SetInArrayLiteral, v, d, index);
+        let mut rest = Vec::new();
+        for (i, _) in boilerplate.iter().enumerate().filter(|(_, b)| b.is_none()) {
+            rest.push((i, elements[i].as_expression().ok_or_else(|| self.unsupported(span, "array element"))?));
         }
-        self.release(index);
+        self.fill(d, Self::long(span), &rest, &|c, i, e, d, temps| {
+            let v = temps.offset(1);
+            c.int(temps, i32::try_from(i).unwrap_or(i32::MAX));
+            c.expr(e, v)?;
+            c.op(Op::SetInArrayLiteral, v, d, temps);
+            Ok(())
+        })
+    }
+
+    /// Whether the literal at `span` may have too many constants for a function.
+    fn long(span: Span) -> bool {
+        /// With fewer bytes than this it cannot.
+        const LONG: u32 = 1 << 17;
+        span.size() >= LONG
+    }
+
+    /// Runs `set` for each of the `values` of the literal in `d`, with two temporary registers.
+    ///
+    /// A function has room for 65,536 constants, and there are scripts with megabytes of data in a single literal. So with `apart`,
+    /// functions of their own fill in its data, some thousand constants each. As data has no effects, the order does not matter
+    /// where each value goes to a place of its own.
+    fn fill(&mut self, d: Reg, apart: bool, values: &[(usize, &'a Expression<'a>)], set: &Set<'_, 'a, Self>) -> Result<(), Error> {
+        const MANY: usize = 1 << 12;
+        /// Not worth a function.
+        const FEW: usize = 64;
+        let temps = self.temps(2);
+        let (mut group, mut constants) = (Vec::new(), 0);
+        for &(i, e) in values {
+            match if apart { Self::constants_of_data(e, 0) } else { None } {
+                None => set(self, i, e, d, temps)?,
+                Some(n) => {
+                    group.push((i, e));
+                    constants += n + 1;
+                }
+            }
+            if constants >= MANY {
+                self.fill_apart(d, temps, &group, set)?;
+                group.clear();
+                constants = 0;
+            }
+        }
+        if constants >= FEW {
+            self.fill_apart(d, temps, &group, set)?;
+        } else {
+            group.into_iter().try_for_each(|(i, e)| set(self, i, e, d, temps))?;
+        }
+        self.release(temps);
         Ok(())
+    }
+
+    /// As [`Self::fill`] for `values` that are only data, in a function that gets the literal.
+    fn fill_apart(&mut self, d: Reg, temp: Reg, values: &[(usize, &'a Expression<'a>)], set: &Set<'_, 'a, Self>) -> Result<(), Error> {
+        let (index, strict) = (self.open_function(), self.strict_here());
+        self.frames.push(Frame::new(index, "", Flavor { strict, ..Flavor::default() }, 1, strict, self.long));
+        let temps = self.temps(2);
+        values.iter().try_for_each(|&(i, e)| set(self, i, e, Reg::param(0), temps))?;
+        self.undefined(temps);
+        self.op(Op::Return, Reg(0), temps, Reg(0));
+        let index = self.close_function(None)?;
+        self.closure(temp, index);
+        self.call_with(temp, temp, None, &[d]);
+        Ok(())
+    }
+
+    /// At most how many constants `e` takes, if it is only data: literals in literals.
+    fn constants_of_data(e: &Expression<'_>, depth: u32) -> Option<usize> {
+        const DEEP: u32 = 200;
+        match e {
+            _ if depth > DEEP => None,
+            Expression::ArrayExpression(a) => a.elements.iter().try_fold(1, |n, e| match e {
+                ArrayExpressionElement::Elision(_) => Some(n),
+                e => Some(n + Self::constants_of_data(e.as_expression()?, depth + 1)?),
+            }),
+            Expression::ObjectExpression(o) => o.properties.iter().try_fold(1, |n, p| match p {
+                ObjectPropertyKind::ObjectProperty(p) if p.kind == PropertyKind::Init && !p.method && !p.computed => Some(n + 1 + Self::constants_of_data(&p.value, depth + 1)?),
+                _ => None,
+            }),
+            Expression::UnaryExpression(u) => Self::literal_value(&u.argument).map(|_| 1),
+            e => Self::literal_value(e).map(|_| 1),
+        }
     }
 
     /// How many registers there have to be for [`Self::lay_amid`], if that can do it: one of `elements` is spread, and there are not many.
@@ -1045,6 +1119,7 @@ impl<'a> Compiler<'a, '_> {
         let mut in_boilerplate = 0;
         // The names that get values later, and so after the ones that are in the object from the start.
         let mut later = HashSet::default();
+        let mut twice = false;
         for p in &o.properties {
             let ObjectPropertyKind::ObjectProperty(p) = p else { break };
             if p.computed || p.kind != PropertyKind::Init || p.method {
@@ -1056,7 +1131,7 @@ impl<'a> Compiler<'a, '_> {
             }
             let value = Self::literal_value(&p.value);
             if value.is_none() {
-                later.insert(name);
+                twice |= !later.insert(name);
             } else if later.contains(name) {
                 // It is to have this value in the end.
                 break;
@@ -1073,8 +1148,24 @@ impl<'a> Compiler<'a, '_> {
         if home {
             self.store(Hidden::HOME, true, d);
         }
+        let rest: Vec<_> = o.properties[..in_boilerplate]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| match p {
+                ObjectPropertyKind::ObjectProperty(p) if Self::literal_value(&p.value).is_none() => Some((i, &p.value)),
+                _ => None,
+            })
+            .collect();
+        // The last value of a name is the one that counts, so then they have to come in order.
+        self.fill(d, Self::long(o.span) && !twice, &rest, &|c, i, e, d, temps| {
+            let ObjectPropertyKind::ObjectProperty(p) = &o.properties[i] else { return Ok(()) };
+            let name = c.static_name(&p.key, false).unwrap_or_default();
+            c.expr_named(e, name, temps)?;
+            c.define_named(temps, d, name);
+            Ok(())
+        })?;
         let v = self.temp();
-        for (i, p) in o.properties.iter().enumerate() {
+        for p in &o.properties[in_boilerplate..] {
             let p = match p {
                 ObjectPropertyKind::ObjectProperty(p) => p,
                 ObjectPropertyKind::SpreadProperty(sp) => {
@@ -1086,14 +1177,6 @@ impl<'a> Compiler<'a, '_> {
                     continue;
                 }
             };
-            if i < in_boilerplate {
-                if Self::literal_value(&p.value).is_none() {
-                    let name = self.static_name(&p.key, false).unwrap_or_default();
-                    self.expr_named(&p.value, name, v)?;
-                    self.define_named(v, d, name);
-                }
-                continue;
-            }
             let accessor = p.kind != PropertyKind::Init;
             if accessor || p.method {
                 let mkind = match p.kind {

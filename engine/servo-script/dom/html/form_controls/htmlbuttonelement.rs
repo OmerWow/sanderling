@@ -347,8 +347,7 @@ impl HTMLButtonElement {
             ButtonType::Auto
         };
         self.button_type.set(value);
-        self.validity_state(cx)
-            .perform_validation_and_update(cx, ValidationFlags::all());
+        self.validate(cx, ValidationFlags::all());
 
         if let Some(form) = self.form_owner() {
             form.invalidate_default_button(cx.no_gc());
@@ -474,8 +473,7 @@ impl VirtualMethods for HTMLButtonElement {
             ),
             local_name!("form") => {
                 self.form_attribute_mutated(cx, mutation);
-                self.validity_state(cx)
-                    .perform_validation_and_update(cx, ValidationFlags::empty());
+                self.validate(cx, ValidationFlags::empty());
             },
             _ => {},
         }
@@ -504,6 +502,16 @@ impl Validatable for HTMLButtonElement {
     fn validity_state(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
         self.validity_state
             .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
+    }
+
+    fn validate(&self, cx: &mut JSContext, flags: ValidationFlags) {
+        // Most elements never fail, and then nobody needs the object.
+        if self.validity_state.get().is_none() && self.perform_validation(cx, flags).is_empty() {
+            ValidityState::update_pseudo_classes_of(cx, self.upcast(), ValidationFlags::empty());
+            return;
+        }
+        self.validity_state(cx)
+            .perform_validation_and_update(cx, flags);
     }
 
     fn satisfies_constraints(&self) -> bool {

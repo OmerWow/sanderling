@@ -11,7 +11,7 @@ use wasmparser::{
     TableType, TypeRef, ValType, ValidPayload, Validator, WasmFeatures,
 };
 
-use body::Body;
+use body::{Body, Form};
 
 mod body;
 mod emit;
@@ -187,9 +187,12 @@ impl ModuleBuilder<'_> {
             let (params, results) = (u32::try_from(sig.params.len()).unwrap_or(0), u32::try_from(sig.results.len()).unwrap_or(0));
             let validator =
                 || FuncToValidate { resources: func.resources.clone(), index: func.index, ty: func.ty, features: func.features }.into_validator(wasmparser::FuncValidatorAllocations::default());
-            let f = match Body::new(self.bytes, validator(), body.clone()).compile(ty, params, results, false) {
-                Err(e) if Body::too_long(&e) => Body::new(self.bytes, validator(), body).compile(ty, params, results, true)?,
-                r => r?,
+            let mut form = Form::default();
+            let f = loop {
+                match Body::new(self.bytes, validator(), body.clone(), form).compile(ty, params, results) {
+                    Err(e) => form = form.after(&e, &body)?.ok_or(e)?,
+                    Ok(f) => break f,
+                }
             };
             self.module.functions.push(f);
             return Ok(());
@@ -307,7 +310,8 @@ impl ModuleBuilder<'_> {
 
 impl CompileWasm for WasmModule {
     fn compile_wasm(bytes: &[u8]) -> Result<Self, WasmError> {
-        let mut validator = Validator::new_with_features(WasmFeatures::WASM3);
+        // Most of what is out there with exceptions still has the older instructions for them, which all browsers run.
+        let mut validator = Validator::new_with_features(WasmFeatures::WASM3 | WasmFeatures::LEGACY_EXCEPTIONS);
         let mut b = ModuleBuilder { bytes, module: WasmModule::default(), functions: Vec::new() };
         for payload in Parser::new(0).parse_all(bytes) {
             b.payload(&mut validator, payload?)?;

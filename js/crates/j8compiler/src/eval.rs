@@ -1,9 +1,16 @@
+use alloc::vec::Vec;
+
 use rustc_hash::FxHashSet as HashSet;
 
 use j8framework::{Error, Source};
-use oxc_ast::{AstKind, ast::Expression};
+use oxc_ast::{
+    AstKind,
+    ast::{Expression, Program},
+};
 use oxc_semantic::SemanticBuilderReturn;
 use oxc_span::{GetSpan, Span};
+
+use crate::redeclared::{self, Again};
 
 /// The caller's nearest non-arrow this environment, as used by PerformEval.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -50,7 +57,7 @@ impl EvalCaller {
         matches!(self, Self::Method | Self::Derived | Self::Initializer)
     }
 
-    pub(crate) fn check(self, src: &Source<'_>, checked: &SemanticBuilderReturn<'_>) -> Result<(), Error> {
+    pub(crate) fn check(self, src: &Source<'_>, program: &Program<'_>, checked: &SemanticBuilderReturn<'_>) -> Result<(), Error> {
         let mut inherited_super = HashSet::default();
         let nodes = checked.semantic.nodes();
         if self.has_home() {
@@ -80,11 +87,22 @@ impl EvalCaller {
         // The AST is parsed as Script. Discard only contextual diagnostics tied
         // to the exact AST nodes that inherit the caller's this environment.
         for d in checked.diagnostics.errors() {
-            let allowed = d.labels.iter().any(|label| {
-                let span = Span::new(label.offset(), label.offset().saturating_add(label.len()));
-                inherited_super.contains(&(d.message.as_ref(), span))
-            });
-            if !allowed {
+            let spans: Vec<Span> = d.labels.iter().map(|label| Span::new(label.offset(), label.offset().saturating_add(label.len()))).collect();
+            let allowed = spans.iter().any(|&span| inherited_super.contains(&(d.message.as_ref(), span)));
+            let is_right = || {
+                let [function, again] = spans[..] else { return false };
+                if !d.message.ends_with("has already been declared") {
+                    return false;
+                }
+                // After a `let` of the name, the check tells of the function where it means that.
+                let once = || checked.diagnostics.errors().filter(|d| d.labels.first().is_some_and(|l| l.offset() == function.start as _)).count() == 1;
+                match redeclared::right(program, function, again) {
+                    Some(Again::Var) => true,
+                    Some(Again::Lexical) => once(),
+                    None => false,
+                }
+            };
+            if !allowed && !is_right() {
                 return Err(src.syntax(d.labels.first().map(|l| l.offset() as usize), d));
             }
         }

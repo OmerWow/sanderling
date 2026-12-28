@@ -35,14 +35,14 @@ pub trait Tier {
         Compiled::Never
     }
 
-    /// Where the machine code of the script from `address` lasts longer than the program runs, if anywhere.
-    fn shelf(&self, _address: &str) -> Option<Arc<dyn Shelf>> {
+    /// Where the machine code of the script from `address`, which is `length` bytes long, lasts longer than the script does, if anywhere.
+    fn shelf(&self, _address: &str, _length: usize) -> Option<Arc<dyn Shelf>> {
         None
     }
 
     /// How often functions of JavaScript get hot before the first one is compiled: code that runs only for a moment, as
-    /// that of most pages does, is done before compiling pays. It does not hold for scripts whose machine code is kept
-    /// ([`Tier::shelf`]).
+    /// that of most pages does, is done before compiling pays. It does not hold for scripts whose machine code
+    /// [lasts](Shelf::lasts).
     fn patience(&self) -> u32 {
         0
     }
@@ -57,10 +57,22 @@ pub trait Tier {
     fn hurry(&self, _key: usize) {}
 }
 
-/// The machine code of scripts from before the program started.
+/// What the machine code of a function goes by that its bytecode does not say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Nature {
+    /// The function takes only objects as they are for `this`.
+    pub wraps_this: bool,
+    /// It is a constructor whose parent makes the object.
+    pub derived: bool,
+}
+
+/// The machine code of scripts from before they were loaded this time.
 pub trait Shelf: Send + Sync {
+    /// Whether it is there for the next run of the program too, so that compiling early pays.
+    fn lasts(&self) -> bool;
+
     /// That of a function, if it is there.
-    fn find(&self, code: &Code) -> Option<Machine>;
+    fn find(&self, code: &Code, nature: Nature) -> Option<Machine>;
 
     /// For the tier it is of.
     fn as_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Send + Sync>;

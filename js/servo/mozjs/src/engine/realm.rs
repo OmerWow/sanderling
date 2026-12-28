@@ -322,9 +322,8 @@ pub(crate) unsafe fn JS_NewGlobalObject(
         global.remove(a.mc, "WebAssembly");
     }
     let shared = &realm.creation;
-    if !shared.sharedMemoryAndAtomics_ {
-        global.remove(a.mc, "Atomics");
-    }
+    // `Atomics` works on memory that is not shared too, and is in every page of the other browsers. Programs made for threads ask it for
+    // things without them.
     if !shared.sharedMemoryAndAtomics_ || !shared.defineSharedArrayBufferConstructor_ {
         global.remove(a.mc, "SharedArrayBuffer");
     }

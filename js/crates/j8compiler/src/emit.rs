@@ -252,6 +252,11 @@ impl Emitter {
         self.push(Insn::dab(op, d.0, a.0, b))
     }
 
+    /// As [`Self::op`], with a private name in the register that has the key.
+    pub fn op_private(&mut self, op: Op, d: Reg, a: Reg, b: Reg) -> u32 {
+        self.push(Insn::dab(op, d.0, a.0, b.0).with_private())
+    }
+
     /// `R` / `I` with raw field values.
     pub fn op3(&mut self, op: Op, d: u16, a: u16, b: u16) -> u32 {
         self.push(Insn::dab(op, d, a, b))

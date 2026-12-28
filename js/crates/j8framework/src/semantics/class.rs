@@ -67,7 +67,7 @@ impl<'scope> Scope<'scope, '_> {
     pub fn set_function_name(&mut self, f: JsObject<'scope>, key: Value<'scope>, prefix: Option<&str>) -> Result<(), Error> {
         let name = match self.to_property_key(key)? {
             PropertyKey::String(s) => alloc::string::String::from(&**s),
-            PropertyKey::Symbol(s) => match s.description.as_deref() {
+            PropertyKey::Symbol(s) => match s.label() {
                 Some(d) if s.private => alloc::string::String::from(d),
                 Some(d) => alloc::format!("[{d}]"),
                 None => alloc::string::String::new(),

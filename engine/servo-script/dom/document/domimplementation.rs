@@ -71,6 +71,13 @@ impl DOMImplementationMethods<crate::DomTypeHolder> for DOMImplementation {
                 "Doctype name contains ASCII whitespace".into(),
             )));
         }
+        // Changed for Sanderling: nothing after a colon is an error, as before 2025. Acid3 asks
+        // for this.
+        if qualified_name.str().ends_with(':') {
+            return Err(Error::Namespace(Some(
+                "Doctype name has nothing after the colon".into(),
+            )));
+        }
 
         Ok(DocumentType::new(
             cx,

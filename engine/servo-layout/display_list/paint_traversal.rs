@@ -629,7 +629,7 @@ impl TraversalState {
                 let mut new_vector = (*propagated_text_decorations).clone();
                 new_vector.push(FragmentTextDecoration {
                     line: *line,
-                    color: style.resolve_color(style.get_text_decoration_color()),
+                    color: style.painted_color(|style| style.get_text_decoration_color()),
                     style: style.slow_clone_text_decoration_style(),
                     thickness: style.slow_clone_text_decoration_thickness(),
                     underline_offset: resolve_underline_offset(style),

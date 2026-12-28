@@ -501,7 +501,7 @@ impl Checked {
 
     fn of(src: &Source<'_>, program: &oxc_ast::ast::Program<'_>, caller: EvalCaller) -> Result<Self, Error> {
         let checked = SemanticBuilder::new().with_stats(Self::room(src.text)).with_build_nodes(caller.has_home()).with_check_syntax_error(true).build(program);
-        caller.check(src, &checked)?;
+        caller.check(src, program, &checked)?;
         let scoping = checked.semantic.scoping();
         let written_once = scoping.symbol_ids().filter(|&id| scoping.get_resolved_references(id).filter(|r| r.is_write()).count() == 1).map(|id| scoping.symbol_span(id).start).collect();
         Ok(Self { written_once })

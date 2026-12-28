@@ -22,6 +22,7 @@ use paint_api::viewport_description::{
 };
 use paint_api::{PipelineExitSource, SendableFrameTree, VisibleArea, WebViewTrait};
 use rustc_hash::FxHashMap;
+use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_constellation_traits::{
     EmbedderToConstellationMessage, ScrollStateUpdate, WindowSizeType,
@@ -744,6 +745,7 @@ impl WebViewRenderer {
         let input_event_and_id = InputEventAndId {
             event: InputEvent::Touch(event),
             id,
+            time: CrossProcessInstant::now(),
         };
 
         let result = self.dispatch_input_event_with_hit_testing(render_api, input_event_and_id);

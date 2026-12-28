@@ -249,12 +249,60 @@
       same(`record of worker ${round} that is gone`, kept ?? "none", "none");
       if (kept) break;
     }
-    // Deleting does not wait for connections yet. They must notice.
-    await result(indexedDB.deleteDatabase("of a worker"));
-    let error = "none";
-    try { database.transaction("things"); } catch ({ name }) { error = name; }
-    same("using a deleted database", error, "InvalidStateError");
     database.close();
+  }
+
+  // Deleting a database waits until all others have let go of it.
+  async function deletedWhileOpen() {
+    const make = (name) => {
+      const request = indexedDB.open(name, 3);
+      request.onupgradeneeded = () => request.result.createObjectStore("things");
+      return result(request);
+    };
+    const events = [];
+    const note = (what) => ({ type, oldVersion, newVersion }) => events.push([what, type, oldVersion, newVersion]);
+
+    // One page closes it when asked, and one when a transaction is done.
+    const [polite, busy] = [await make("asked for"), await make("asked for")];
+    polite.onversionchange = (event) => { note("polite")(event); polite.close(); };
+    const change = busy.transaction("things", "readwrite");
+    busy.onversionchange = () => busy.close();
+    const changed = finished(change).then(() => events.push("changed"));
+    const store = change.objectStore("things");
+    let left = 50;
+    (function again() { if (left--) store.put(left, left).onsuccess = again; })();
+    let request = indexedDB.deleteDatabase("asked for");
+    request.onsuccess = note("deletion");
+    await Promise.all([changed, new Promise((resolve) => request.addEventListener("success", resolve))]);
+    same("deleting with an answer", events.filter((event) => event[1] !== "blocked"),
+      [["polite", "versionchange", 3, null], "changed", ["deletion", "success", 3, null]]);
+
+    // One says nothing. It can go on, and who opens the database meanwhile gets the new one.
+    events.length = 0;
+    const silent = await make("asked for");
+    request = indexedDB.deleteDatabase("asked for");
+    const blocked = new Promise((resolve) => request.onblocked = (event) => { note("deletion")(event); resolve(); });
+    request.onsuccess = note("deletion");
+    const next = indexedDB.open("asked for");
+    await blocked;
+    const late = silent.transaction("things", "readwrite");
+    late.objectStore("things").put(1, 1);
+    same("change of a database to delete", await finished(late), "complete");
+    silent.close();
+    const database = await result(next);
+    same("deleting without an answer", events, [["deletion", "blocked", 3, null], ["deletion", "success", 3, null]]);
+    same("the new database", [database.version, database.objectStoreNames.length], [1, 0]);
+    database.close();
+
+    // A worker has it, and ends.
+    const worker = new Worker(URL.createObjectURL(new Blob([
+      `indexedDB.open("asked for").onsuccess = (event) => { self.kept = event.target.result; postMessage("open"); };`])));
+    await new Promise((resolve) => { worker.onmessage = resolve; });
+    request = indexedDB.deleteDatabase("asked for");
+    await new Promise((resolve) => request.onblocked = resolve);
+    worker.terminate();
+    const later = new Promise((_, reject) => setTimeout(reject, 10000, new Error("deleting still waits for a worker that is gone")));
+    await Promise.race([result(request), later]);
   }
 
   // Says where the page is, and how long each of many databases took, for whoever waits for the end.
@@ -318,6 +366,7 @@
       database.close();
       await pagesThatHoldOthersUp();
       await workerThatGoesAway();
+      await deletedWhileOpen();
       await manyDatabases();
     } catch (error) {
       problems.push(String(error));

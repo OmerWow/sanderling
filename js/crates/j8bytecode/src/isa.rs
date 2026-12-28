@@ -1141,6 +1141,10 @@ pub enum Op {
     /// WebAssembly global `g = d`.
     #[op(code = 0x828, fmt = U, ext = M, wasm = 0x24, asm = "gl.set", args = [reg, count])]
     GlobalSet,
+    // ---- M: atomics ----
+    /// The atomic access of memory argument `#k`, whose `lane` is the operator's code after `0xfe`: its operands from `base`, and its result there too.
+    #[op(code = 0x829, fmt = R, ext = M, asm = "mem.atomic", args = [none, pool, reg])]
+    MemoryAtomic,
     // ---- G: references ----
     /// `d = ` the null reference of heap type `#k`.
     #[op(code = 0xa00, fmt = U, ext = G, wasm = 0xd0, asm = "ref.null", args = [reg, pool])]
@@ -1203,17 +1207,17 @@ pub enum Op {
     /// `d = ` a default struct `#k`.
     #[op(code = 0xa13, fmt = U, ext = G, safepoint, wasm = 0xfb_0001, asm = "struct.new.default", args = [reg, pool])]
     StructNewDefault,
-    /// `d = a`.field `n`.
-    #[op(code = 0xa14, fmt = I, ext = G, wasm = 0xfb_0002, asm = "struct.get", args = [reg, reg, count])]
+    /// `d = a`.field `#k`.
+    #[op(code = 0xa14, fmt = I, ext = G, wasm = 0xfb_0002, asm = "struct.get", args = [reg, reg, pool])]
     StructGet,
-    /// `d = a`.field `n`, packed, sign-extended.
-    #[op(code = 0xa15, fmt = I, ext = G, wasm = 0xfb_0003, asm = "struct.get.s", args = [reg, reg, count])]
+    /// `d = a`.field `#k`, packed, sign-extended.
+    #[op(code = 0xa15, fmt = I, ext = G, wasm = 0xfb_0003, asm = "struct.get.s", args = [reg, reg, pool])]
     StructGetS,
-    /// `d = a`.field `n`, packed, zero-extended.
-    #[op(code = 0xa16, fmt = I, ext = G, wasm = 0xfb_0004, asm = "struct.get.u", args = [reg, reg, count])]
+    /// `d = a`.field `#k`, packed, zero-extended.
+    #[op(code = 0xa16, fmt = I, ext = G, wasm = 0xfb_0004, asm = "struct.get.u", args = [reg, reg, pool])]
     StructGetU,
-    /// `a`.field `n = d`.
-    #[op(code = 0xa17, fmt = I, ext = G, wasm = 0xfb_0005, asm = "struct.set", args = [reg, reg, count])]
+    /// `a`.field `#k = d`.
+    #[op(code = 0xa17, fmt = I, ext = G, wasm = 0xfb_0005, asm = "struct.set", args = [reg, reg, pool])]
     StructSet,
     /// `base = ` an array `#k` of length `base + 1` filled with `base`.
     #[op(code = 0xa18, fmt = R, ext = G, safepoint, wasm = 0xfb_0006, asm = "array.new", args = [pool, none, reg])]
@@ -1257,6 +1261,9 @@ pub enum Op {
     /// Copy element segment `s` into an array: array, index, offset and count from `base`.
     #[op(code = 0xa25, fmt = R, ext = G, wasm = 0xfb_0013, asm = "array.init.elem", args = [count, none, reg])]
     ArrayInitElem,
+    /// The array of the next instruction has elements as `#k`; nothing by itself.
+    #[op(code = 0xa26, fmt = U, ext = G, asm = "array.of", args = [none, pool])]
+    ArrayOf,
     // ---- V: SIMD: a v128 is the register pair `r`, `r + 1`; every operand register names the first of its pair ----
     /// `d = i8x16.swizzle(a, b)`.
     #[op(code = 0xc00, fmt = R, ext = V, wasm = 0xfd_000e, asm = "i8x16.swizzle")]

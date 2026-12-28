@@ -1199,6 +1199,11 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
                 }
                 shared_memory_regions.push(OsIpcSharedMemory::from_fd(fd));
             }
+            // Sanderling: this process has no room for more open files, so the system has thrown
+            // away some of the message's channels and memory. The rest would make no sense.
+            if cmsg.msghdr.msg_flags & libc::MSG_CTRUNC != 0 {
+                return Err(UnixError::ChannelClosed);
+            }
 
             if bytes_read >= mem::size_of_val(&fragment_size) && bytes_read == fragment_size {
                 break;

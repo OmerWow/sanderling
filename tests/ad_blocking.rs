@@ -52,6 +52,7 @@ other.example##.only-there
 127.0.0.1##+js(set-cookie-reload, supporter, 1)
 127.0.0.1##+js(set-local-storage-item, supporter, true)
 127.0.0.1##+js(ra, style, body[style*=overflow], stay)
+127.0.0.1##+js(rc, ads-missing|covered, body)
 127.0.0.1##+js(rmnt, script, /^[a-z]+\(['"]removed/)
 127.0.0.1##+js(unknown, 1)
 127.0.0.1##+js(youtube)
@@ -59,7 +60,7 @@ other.example##+js(set, notHere, 1)
 "#;
 
 /// Tests for ad blockers, as sites have them. What a filter ends adds nothing.
-const TESTS: &str = r#"<!DOCTYPE html><title>tests</title><body><p id="box"></p>
+const TESTS: &str = r#"<!DOCTYPE html><title>tests</title><body class="page ads-missing"><p id="box"></p>
 <script>const results = [], add = (name) => results.push(name), quiet = [];
     onerror = (message) => add("error " + message);</script>
 <script>wall = { isOn: true }; add("wall " + wall.isOn); add("cookie " + document.cookie);
@@ -79,6 +80,7 @@ const TESTS: &str = r#"<!DOCTYPE html><title>tests</title><body><p id="box"></p>
     dispatchEvent(new Event("test-a")); dispatchEvent(new Event("test-c"));
     function showWall() { add("shown"); }
     setTimeout(() => showWall(1, 2)); setTimeout(() => add("timer"));
+    add("classes " + document.body.className);
     box.innerHTML = "Please allow ads"; add("box " + box.innerHTML);
     box.innerHTML = "fine"; add("box " + box.innerHTML);
     document.body.style.overflow = "hidden";
@@ -408,7 +410,7 @@ fn ads_are_blocked_and_hidden() {
     let results = browser.evaluate("results.toSorted().join('|')");
     assert_eq!(
         results,
-        "after|box |box fine|cookie supporter=1|elsewhere undefined|fetched 0|good event|made\
+        "after|box |box fine|classes page|cookie supporter=1|elsewhere undefined|fetched 0|good event|made\
          |native true|stored true|timer|wall event|wall false"
     );
     assert_eq!(

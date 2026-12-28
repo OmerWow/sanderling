@@ -4,11 +4,14 @@
 use std::path::PathBuf;
 
 use sanderling::downloads;
+use winit::window::Theme;
 
 use super::bookmark_bar::Choice;
 use super::{Browser, data_folder};
 use crate::address;
+use crate::appearance::{Appearance, SystemTheme};
 use crate::menu::Row;
+use crate::settings::Settings;
 use crate::strip::{self, Target};
 
 /// The first is what None stands for in the settings.
@@ -76,6 +79,7 @@ impl Browser {
         let has_bar = self.bookmarks.as_ref().is_some_and(|all| all.shows_bar());
         let mut rows = vec![
             Row::new("Search engine", Choice::SearchEngines).with_arrow(),
+            Row::new("Light or dark mode", Choice::Appearances).with_arrow(),
             Row::separator(),
             row(
                 "Block ads and trackers",
@@ -131,11 +135,57 @@ impl Browser {
         rows
     }
 
+    pub(super) fn appearance_rows(&self) -> Vec<Row<Choice>> {
+        let now = self.settings.appearance;
+        let row = |label, appearance| {
+            Row::new(label, Choice::Appear(appearance)).with_check(appearance == now)
+        };
+        vec![
+            row("Same as the system", None),
+            row("Light", Some(Appearance::Light)),
+            row("Dark", Some(Appearance::Dark)),
+        ]
+    }
+
+    pub(super) fn appear(&mut self, appearance: Option<Appearance>) {
+        self.settings.appearance = appearance;
+        self.save_settings();
+        self.shared.system_theme.refresh();
+        self.apply_appearance();
+    }
+
+    /// Puts the frame of the window, the browser's own interface and the pages into the theme that
+    /// the settings and the system say. Call this when one of them changes.
+    pub(super) fn apply_appearance(&mut self) {
+        let theme = show_appearance(&self.settings, &self.shared.system_theme, &self.window);
+        if theme != self.theme {
+            self.set_theme(theme);
+        }
+    }
+
     pub(super) fn search_with(&mut self, engine: Option<String>) {
         address::set_search(engine.clone());
         self.settings.search = engine;
         self.save_settings();
     }
+}
+
+/// Gives the frame of the window the theme that the user has chosen. Returns the one for the rest.
+pub(super) fn show_appearance(
+    settings: &Settings,
+    system: &SystemTheme,
+    window: &winit::window::Window,
+) -> Theme {
+    let chosen = settings.appearance.map(Appearance::theme);
+    if cfg!(target_os = "linux") {
+        let theme = chosen.unwrap_or_else(|| system.get(window));
+        // With X11, winit takes None for dark.
+        window.set_theme(Some(theme));
+        return theme;
+    }
+    // First, because a window with a theme of its own hides the system's on macOS.
+    window.set_theme(chosen);
+    chosen.unwrap_or_else(|| system.get(window))
 }
 
 /// Where the user can put extensions. Next to the program on Windows, and in the data folder where

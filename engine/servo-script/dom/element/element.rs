@@ -473,6 +473,11 @@ impl Element {
             .insert(hint);
     }
 
+    /// Sanderling: match selectors again for the element and all that is in it.
+    pub(crate) fn restyle_with_descendants(&self, no_gc: &NoGC) {
+        self.add_restyle_hint(no_gc, RestyleHint::restyle_subtree());
+    }
+
     pub(crate) fn has_dirty_descendants(&self) -> bool {
         self.upcast::<Node>()
             .get_flag(NodeFlags::HAS_DIRTY_DESCENDANTS)
@@ -2208,9 +2213,7 @@ impl Element {
         // https://html.spec.whatwg.org/multipage/#enabling-and-disabling-form-controls:-the-disabled-attribute
         // > If an element is disabled, it is barred from constraint validation.
         if let Some(validatable) = self.as_maybe_validatable() {
-            validatable
-                .validity_state(cx)
-                .perform_validation_and_update(cx, ValidationFlags::all());
+            validatable.validate(cx, ValidationFlags::all());
         } else if let Some(internals) = self.get_element_internals() {
             internals.validity_state(cx).update_pseudo_classes(cx);
         }
@@ -5664,6 +5667,7 @@ impl VirtualMethods for Element {
         //
         // 1. Let document be removedNode's node document.
         let document = self.owner_document_unrooted(cx.no_gc());
+        document.forget_pending_restyle(self);
 
         // 2. If document's focused area is removedNode, then set document's focused area to
         // document's viewport, and set document's relevant global object's navigation API's focus
@@ -5925,9 +5929,7 @@ impl Element {
     pub(crate) fn is_invalid(&self, cx: &mut JSContext, needs_update: bool) -> bool {
         if let Some(validatable) = self.as_maybe_validatable() {
             if needs_update {
-                validatable
-                    .validity_state(cx)
-                    .perform_validation_and_update(cx, ValidationFlags::all());
+                validatable.validate(cx, ValidationFlags::all());
             }
             return validatable.is_instance_validatable(cx.no_gc()) &&
                 !validatable.satisfies_constraints();
@@ -5983,9 +5985,11 @@ impl Element {
         }
 
         // Add a pending restyle for this node which captures a snapshot of the state
-        // before the change.
-        {
-            let document = self.owner_document_unrooted(no_gc);
+        // before the change. An element that is not shown needs none, as it gets a full restyle
+        // once it is. Each would also stay in memory until the next layout, with all it refers
+        // to: form fields change their state when they are made, and again when they are removed.
+        let document = self.owner_document_unrooted(no_gc);
+        if self.upcast::<Node>().is_connected() && document.has_browsing_context() {
             let mut entry = document.ensure_pending_restyle(self);
             if entry.snapshot.is_none() {
                 entry.snapshot = Some(Snapshot::new());

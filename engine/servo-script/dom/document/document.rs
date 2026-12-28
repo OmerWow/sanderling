@@ -186,6 +186,7 @@ use crate::dom::focusevent::FocusEvent;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::hashchangeevent::HashChangeEvent;
 use crate::dom::history::History;
+use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlareaelement::HTMLAreaElement;
 use crate::dom::html::htmlbaseelement::HTMLBaseElement;
@@ -563,6 +564,8 @@ pub(crate) struct Document {
     /// Information on elements needing restyle to ship over to layout when the
     /// time comes.
     pending_restyles: DomRefCell<FxHashMap<Dom<Element>, NoTrace<PendingRestyle>>>,
+    /// Sanderling: the inputs whose shadow trees are made before the next layout.
+    late_shadow_trees: DomRefCell<FxHashSet<Dom<HTMLInputElement>>>,
     /// Sanderling: nodes whose children have changed since the last reflow, where a `:has()`
     /// may have looked.
     parents_changed_for_has_selectors: DomRefCell<FxHashSet<Dom<Node>>>,
@@ -928,6 +931,16 @@ impl Document {
             self.salvageable.set(false);
         }
 
+        // Sanderling: another page waits for this one to close a database.
+        if self
+            .window
+            .as_global_scope()
+            .indexeddb_factory()
+            .is_some_and(|factory| factory.is_in_the_way())
+        {
+            self.salvageable.set(false);
+        }
+
         self.clean_up_media_elements(cx.no_gc());
 
         // Step 3. For each WebTransport object transport whose relevant global object is window, run the context cleanup steps given transport.
@@ -950,6 +963,19 @@ impl Document {
 
         // If any element has requested to open a control, we should hide all of them
         self.embedder_controls().hide_all_embedder_controls();
+    }
+
+    /// Sanderling: gives this page up if it is only kept for going back.
+    pub(crate) fn discard_if_left(&self) {
+        if self.is_fully_active() || !self.salvageable.get() || self.window_detached() {
+            return;
+        }
+        self.salvageable.set(false);
+        let _ = self
+            .window
+            .as_global_scope()
+            .script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::DiscardDocument);
     }
 
     pub(crate) fn track_websocket(&self, websocket: &WebSocket) {
@@ -4775,6 +4801,7 @@ impl Document {
             parent_place: Default::default(),
             appropriate_template_contents_owner_document: Default::default(),
             pending_restyles: DomRefCell::new(FxHashMap::default()),
+            late_shadow_trees: Default::default(),
             parents_changed_for_has_selectors: Default::default(),
             nodes_moved_for_has_selectors: Default::default(),
             needs_restyle: Cell::new(RestyleReason::DOMChanged),
@@ -5335,8 +5362,48 @@ impl Document {
         })
     }
 
+    /// Sanderling: `input` is shown by nodes of its own, which are made before the next layout.
+    pub(crate) fn make_shadow_tree_before_layout(&self, input: &HTMLInputElement) {
+        self.late_shadow_trees
+            .borrow_mut()
+            .insert(Dom::from_ref(input));
+    }
+
+    pub(crate) fn forget_late_shadow_tree(&self, input: &HTMLInputElement) {
+        let mut late = self.late_shadow_trees.borrow_mut();
+        if !late.is_empty() {
+            late.remove(&Dom::from_ref(input));
+        }
+    }
+
+    /// Makes the nodes asked for with [`Self::make_shadow_tree_before_layout`].
+    pub(crate) fn make_late_shadow_trees(&self, cx: &mut JSContext) {
+        if self.late_shadow_trees.borrow().is_empty() {
+            return;
+        }
+        let inputs: Vec<_> = self
+            .late_shadow_trees
+            .borrow_mut()
+            .drain()
+            .map(|input| DomRoot::from_ref(&*input))
+            .collect();
+        for input in inputs {
+            if input.upcast::<Node>().is_connected() {
+                input.make_shadow_tree_now(cx);
+            }
+        }
+    }
+
+    /// Sanderling: `element` left the document. Until the next layout it would stay in memory.
+    pub(crate) fn forget_pending_restyle(&self, element: &Element) {
+        let mut pending = self.pending_restyles.borrow_mut();
+        if !pending.is_empty() {
+            pending.remove(&Dom::from_ref(element));
+        }
+    }
+
     pub(crate) fn element_attr_will_change(&self, el: &Element, attr: AttrRef<'_>) {
-        if !el.upcast::<Node>().is_connected() {
+        if !el.upcast::<Node>().is_connected() || !self.has_browsing_context {
             // Disconnected elements don’t need styling, and will get a full restyle when/if
             // connected later. For elements created by scripts, it is common to set attributes
             // before inserting them.

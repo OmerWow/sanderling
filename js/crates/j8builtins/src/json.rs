@@ -555,12 +555,10 @@ impl<'scope> Writer<'scope> {
         }
         let props = d.object().props();
         let direct = o.get().is_plain() && !props.is_dict();
-        let mut at = 0;
-        props.each_key(|k, attrs| {
+        props.each_place(|at, k, attrs| {
             if attrs.enumerable() {
                 keys.push((SmallStr::from(k), direct.then_some(at)));
             }
-            at += 1;
         });
         if keys.iter().any(|(k, _)| Self::numeric(k)) {
             // Array indices come first, in order.

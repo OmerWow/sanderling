@@ -186,12 +186,23 @@ impl SendableTaskSource {
 
     /// This queues a task that will not be cancelled when its associated global scope gets destroyed.
     pub(crate) fn queue_unconditionally(&self, task: impl TaskOnce + 'static) {
+        self.send(task, Some(self.pipeline_id));
+    }
+
+    /// Added for Sanderling: the task also runs when the page is not shown, but kept for going back.
+    pub(crate) fn queue_for_inactive_page(&self, task: impl TaskOnce + 'static) {
+        if !self.canceller.cancelled() {
+            self.send(self.canceller.wrap_task(task), None);
+        }
+    }
+
+    fn send(&self, task: impl TaskOnce + 'static, pipeline_id: Option<PipelineId>) {
         if self
             .sender
             .send(CommonScriptMsg::Task(
                 self.name.into(),
                 Box::new(task),
-                Some(self.pipeline_id),
+                pipeline_id,
                 self.name,
             ))
             .is_err()

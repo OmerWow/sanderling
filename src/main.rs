@@ -3,6 +3,7 @@
 
 mod address;
 mod agent;
+mod appearance;
 mod bookmarks;
 mod browser;
 mod canvas;

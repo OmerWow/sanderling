@@ -41,6 +41,8 @@ If Sanderling is started while it runs, the new link opens in the running window
 
 Ctrl or the middle button opens a link in a new tab, also in a frame. Tabs can be dragged, and a right click on one has the rest, also for Ctrl+Tab to go through the tabs in order (`tabs_in_order` in `settings.json`). Copied links keep the letters of all languages, except in the name of the site, where letters that look alike could mislead.
 
+Sanderling is light or dark as the system is. "Light or dark mode" in the settings of the menu button chooses one of them instead (`appearance` in `settings.json`, `"light"` or `"dark"`). It counts for the browser's own interface and for pages that have a dark version (`prefers-color-scheme`); pages without one stay as they are, unless an extension such as Dark Reader changes them. `src/appearance.rs` finds out what the system is set to.
+
 "Show tabs at the side" in the menu of a tab puts the tabs into a list at the left. Its right edge can be dragged, and the button at its top leaves only the icons; the names then show while the mouse is there. `vertical_tabs`, `narrow_tabs` and `tabs_width` in `settings.json` keep that. The list is in `src/side.rs`.
 
 Printing shows the sheets first, as they will come out. It uses the styles that a page has for `print`, and leaves backgrounds out unless "Backgrounds" is ticked. `src/printing.rs` describes how it works. The printer, the paper and that choice are remembered (`printer`, `paper` and `print_backgrounds` in `settings.json`). Linux needs CUPS (`lp`) for printers, but not for PDFs. `sanderling --pdf page.pdf https://example.com` saves a page as a PDF without opening a window.
@@ -71,7 +73,7 @@ The lists come with the program in the folder `lists`. Newer versions are fetche
 
 A request is checked in 2 to 3 microseconds, on the network's threads. Elements are hidden by a stylesheet with only the rules that the page's classes, ids and links can match. The code is in `src/ad_block`. `cargo test --release --lib real_lists -- --nocapture` measures it.
 
-Some sites test for ad blockers and cover the page until ads are allowed. The lists have rules for many of them, such as `example.com##+js(set, name, value)`, which change what a page's scripts can do. `src/ad_block/page_script.js` does the kinds that EasyList and EasyPrivacy use, only on the sites named. Sanderling's own rules, one for Yahoo's test, are in `src/ad_block/own.txt`.
+Some sites test for ad blockers and cover the page until ads are allowed. The lists have rules for many of them, such as `example.com##+js(set, name, value)`, which change what a page's scripts can do. `src/ad_block/page_script.js` does the kinds that EasyList and EasyPrivacy use, only on the sites named. Sanderling's own rules, such as one for Yahoo's test and one that ends AccuWeather's wait for its ads, are in `src/ad_block/own.txt`.
 
 Ads in YouTube's videos come from the site itself, so no address can be blocked. `src/ad_block/youtube.js` jumps over them, unseen and without sound, as soon as they begin. Videos without an ad start as fast as before. YouTube still holds back a video that came with one, often for 5 to 15 seconds. YouTube changes its ads often, so this can stop working until an update. Ads that a site joins into the video itself are not blocked.
 

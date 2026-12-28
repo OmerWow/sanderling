@@ -228,7 +228,22 @@ impl Insn {
         if found != op.spec().fmt() {
             return Err(InsnError::BadFormat { op, found });
         }
-        if self.0.trailing_zeros() >= 2 { Ok(op) } else { Err(InsnError::ReservedBits(op)) }
+        let reserved = if matches!(op, Op::GetKeyed | Op::SetKeyed | Op::DefineKeyed | Op::In) { 0b11 & !Self::PRIVATE } else { 0b11 };
+        if self.0 & reserved == 0 { Ok(op) } else { Err(InsnError::ReservedBits(op)) }
+    }
+
+    /// Set if the key of an [`Op::GetKeyed`], [`Op::SetKeyed`], [`Op::DefineKeyed`] or [`Op::In`] is surely a private name. They do the same without it.
+    const PRIVATE: u64 = 1;
+
+    /// This, for a private name.
+    #[must_use]
+    pub const fn with_private(self) -> Self {
+        Self(self.0 | Self::PRIVATE)
+    }
+
+    /// Whether it is known to be for a private name.
+    pub const fn is_private(self) -> bool {
+        self.0 & Self::PRIVATE != 0
     }
 
     pub const fn d(self) -> u16 {

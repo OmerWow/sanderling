@@ -26,6 +26,7 @@ use crate::dom::RootedPromise;
 use crate::dom::bindings::codegen::Bindings::IDBFactoryBinding::{
     IDBDatabaseInfo, IDBFactoryMethods,
 };
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, ErrorToJsval, Fallible};
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::reflector::DomGlobal;
@@ -37,7 +38,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::indexeddb::idbopendbrequest::IDBOpenDBRequest;
 use crate::dom::indexeddb::key::{convert_value_to_key, map_backend_error_to_dom_error};
 use crate::dom::promise::Promise;
-use crate::dom::types::IDBTransaction;
+use crate::dom::types::{IDBTransaction, Window};
 
 /// A non-jstraceable string wrapper for use in `HashMapTracedValues`.
 #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
@@ -52,6 +53,9 @@ pub struct IDBFactory {
     /// TODO: remove when we are sure they are not needed anymore.
     connections:
         DomRefCell<HashMapTracedValues<DBName, HashMapTracedValues<Uuid, Dom<IDBOpenDBRequest>>>>,
+
+    /// Sanderling: requests to delete a database that are not done.
+    deletions: DomRefCell<HashMapTracedValues<Uuid, Dom<IDBOpenDBRequest>>>,
 
     /// <https://www.w3.org/TR/IndexedDB-3/#transaction>
     /// Active transactions associated with this factory's global.
@@ -76,6 +80,7 @@ impl IDBFactory {
         IDBFactory {
             reflector_: Reflector::new(),
             connections: Default::default(),
+            deletions: Default::default(),
             indexeddb_transactions: Default::default(),
             key_generators: Default::default(),
             callback: Default::default(),
@@ -274,6 +279,7 @@ impl IDBFactory {
             .task_manager()
             .database_access_task_source()
             .to_sendable();
+        let is_page = global.is::<Window>();
         let callback = GenericCallback::new(move |message| {
             let Some(response_listener) = response_listener.lock().clone() else {
                 return;
@@ -282,6 +288,13 @@ impl IDBFactory {
                 Ok(inner) => inner,
                 Err(err) => return error!("Error in IndexedDB factory callback {:?}.", err),
             };
+            if is_page && let ConnectionMsg::VersionChange { name, id, .. } = &response {
+                let factory = response_listener.clone();
+                let (name, id) = (name.clone(), *id);
+                task_source.queue_for_inactive_page(task!(indexeddb_in_the_way: move || {
+                    factory.root().note_in_the_way(name, &id);
+                }));
+            }
             // Step 5.3: Queue a database task to run these steps:
             task_source.queue(task!(set_request_result_to_database: move |cx| {
                 let factory = response_listener.root();
@@ -399,16 +412,15 @@ impl IDBFactory {
                 old_version,
             } => {
                 let global = self.global();
-                let Some(request) = self.get_request(name.clone(), &id) else {
-                    return debug_assert!(
-                        false,
-                        "There should be a request to handle ConnectionMsg::VersionChange."
-                    );
-                };
-                let connection = request.connection();
-
                 // Step 10.2: fire a version change event named versionchange at entry with db’s version and version.
-                connection.dispatch_versionchange(cx, old_version, Some(version));
+                // Note: version is null if the database is to be deleted.
+                // Sanderling: the backend waits for an answer in any case.
+                if let Some(connection) = self
+                    .get_request(name.clone(), &id)
+                    .and_then(|request| request.pending_connection())
+                {
+                    connection.dispatch_versionchange(cx, old_version, version);
+                }
 
                 // Step 10.3: Wait for all of the events to be fired.
                 // Note: backend is at this step; sending a message to continue algo there.
@@ -441,6 +453,26 @@ impl IDBFactory {
 
                 // Step 10.4: fire a version change event named blocked at request with db’s version and version.
                 request.dispatch_blocked(cx, old_version, Some(version));
+            },
+            ConnectionMsg::DeleteBlocked { id, old_version } => {
+                let request = self
+                    .deletions
+                    .borrow()
+                    .get(&id)
+                    .map(|request| request.as_rooted());
+                if let Some(request) = request {
+                    request.dispatch_blocked(cx, old_version, None);
+                }
+            },
+            ConnectionMsg::Deleted { id, result } => {
+                let request = self
+                    .deletions
+                    .borrow_mut()
+                    .remove(&id)
+                    .map(|request| request.as_rooted());
+                if let Some(request) = request {
+                    request.handle_delete_db(cx, result);
+                }
             },
             ConnectionMsg::TxnMaybeCommit { db_name, txn } => {
                 let factory = Trusted::new(self);
@@ -539,6 +571,7 @@ impl IDBFactory {
             String::from(name),
             version,
             request.get_id(),
+            0, // The gateway knows the process.
         );
 
         // Note: algo continues in parallel.
@@ -550,6 +583,31 @@ impl IDBFactory {
             return Err(());
         }
         Ok(())
+    }
+
+    /// Sanderling: another page waits for a connection of this page to close. If this page is only
+    /// kept for going back, it cannot answer and must not hold up others, so it goes away.
+    fn note_in_the_way(&self, name: String, id: &Uuid) {
+        let Some(connection) = self
+            .get_request(name, id)
+            .and_then(|request| request.pending_connection())
+        else {
+            return;
+        };
+        connection.note_in_the_way();
+        if let Some(window) = self.global().downcast::<Window>() {
+            window.Document().discard_if_left();
+        }
+    }
+
+    /// Sanderling: whether another page waits for this one to close a database.
+    pub(crate) fn is_in_the_way(&self) -> bool {
+        self.connections
+            .borrow()
+            .values()
+            .flat_map(|requests| requests.values())
+            .filter_map(|request| request.pending_connection())
+            .any(|connection| connection.is_in_the_way())
     }
 
     pub(crate) fn abort_pending_upgrades_and_close_databases(&self) {
@@ -656,10 +714,19 @@ impl IDBFactoryMethods<crate::DomTypeHolder> for IDBFactory {
         let request = IDBOpenDBRequest::new(cx, &self.global());
 
         // Step 4: Runs in parallel
-        if request
-            .delete_database(storage_key, String::from(name))
+        let id = request.get_id();
+        let callback = self.get_or_setup_callback();
+        self.deletions
+            .borrow_mut()
+            .insert(id, Dom::from_ref(&*request));
+        let operation =
+            SyncOperation::DeleteDatabase(callback, storage_key, String::from(name), id);
+        if global
+            .storage_threads()
+            .send(IndexedDBThreadMsg::Sync(operation))
             .is_err()
         {
+            self.deletions.borrow_mut().remove(&id);
             return Err(Error::Operation(None));
         }
 

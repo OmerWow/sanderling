@@ -136,6 +136,13 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         self.element.is_html_element()
     }
 
+    // Sanderling: Servo does not have this. See dom/document/visited.rs.
+    fn is_visited_link(&self) -> bool {
+        self.element
+            .get_state_for_layout()
+            .contains(ElementState::VISITED)
+    }
+
     fn is_mathml_element(&self) -> bool {
         *self.element.namespace() == ns!(mathml)
     }
@@ -780,6 +787,12 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
         self.element.is_root()
     }
 
+    // Changed for Sanderling: the root element is nobody's child, so `:first-child` and the like
+    // do not match it, as before Selectors Level 4. Acid3 asks for this.
+    fn ignores_nth_child_selectors(&self) -> bool {
+        self.element.is_root()
+    }
+
     fn is_empty(&self) -> bool {
         self.as_node()
             .dom_children()
@@ -811,12 +824,18 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
     fn match_non_ts_pseudo_class(
         &self,
         pseudo_class: &NonTSPseudoClass,
-        _: &mut MatchingContext<Self::Impl>,
+        context: &mut MatchingContext<Self::Impl>,
     ) -> bool {
         match *pseudo_class {
-            // https://github.com/servo/servo/issues/8718
-            NonTSPseudoClass::Link | NonTSPseudoClass::AnyLink => self.is_link(),
-            NonTSPseudoClass::Visited => false,
+            NonTSPseudoClass::AnyLink => self.is_link(),
+            // Sanderling: whether the link was visited must not decide here, or pages could find
+            // out. A link gets a style for each case, see `is_visited_link`.
+            NonTSPseudoClass::Link => {
+                self.is_link() && context.visited_handling().matches_unvisited()
+            },
+            NonTSPseudoClass::Visited => {
+                self.is_link() && context.visited_handling().matches_visited()
+            },
 
             NonTSPseudoClass::CustomState(ref state) => self.has_custom_state(&state.0),
             NonTSPseudoClass::Lang(ref lang) => self.match_element_lang(None, lang),

@@ -177,6 +177,10 @@ pub struct CachedResource {
 /// not fit goes to the disk.
 const MAX_MEMORY: usize = 64 * 1024 * 1024;
 
+/// Added for Sanderling: how much of that may be parts of films and sound. Players keep what they
+/// need themselves, and hardly ever ask again.
+const MAX_MEDIA_MEMORY: usize = 8 * 1024 * 1024;
+
 /// Added for Sanderling: how many bytes have to arrive before the size is looked at again.
 const TRIM_AFTER: usize = 8 * 1024 * 1024;
 
@@ -337,6 +341,15 @@ impl CachedResource {
             ResponseBody::Done(body) | ResponseBody::Receiving(body) => body.len(),
             ResponseBody::Empty => 0,
         }
+    }
+
+    /// Added for Sanderling: whether this is a film or sound, or a part of one.
+    fn is_media(&self) -> bool {
+        let content_type = self.metadata.content_type.as_ref();
+        content_type.is_some_and(|Serde(content_type)| {
+            let kind = content_type.to_string();
+            kind.starts_with("video/") || kind.starts_with("audio/")
+        })
     }
 
     /// Whether this [`CachedResource`] can be used to answer the given `Request`. This
@@ -1288,9 +1301,10 @@ impl HttpCache {
     }
 
     /// Added for Sanderling: moves the files that were not used for the longest time from the memory
-    /// to the disk until the rest fits into [`MAX_MEMORY`].
+    /// to the disk until the rest fits into [`MAX_MEMORY`], and films into [`MAX_MEDIA_MEMORY`].
     fn trim(&self) {
         let mut total = 0;
+        let mut media = 0;
         let mut finished = Vec::new();
         for (key, entry) in self.entries.iter() {
             // Whatever is locked is in use.
@@ -1304,20 +1318,27 @@ impl HttpCache {
                     .iter()
                     .map(|resource| resource.last_used.load(Ordering::Relaxed))
                     .max();
-                finished.push((last_used, size, key));
+                let is_media = resources.iter().any(CachedResource::is_media);
+                if is_media {
+                    media += size;
+                }
+                finished.push((last_used, size, is_media, key));
             }
         }
-        if total <= MAX_MEMORY {
+        if total <= MAX_MEMORY && media <= MAX_MEDIA_MEMORY {
             return;
         }
         finished.sort_unstable_by_key(|(last_used, ..)| *last_used);
         let mut removed = Vec::new();
-        for (_, size, key) in finished {
-            if total <= MAX_MEMORY {
-                break;
+        for (_, size, is_media, key) in finished {
+            if total <= MAX_MEMORY && !(is_media && media > MAX_MEDIA_MEMORY) {
+                continue;
             }
             if let Some(entry) = self.entries.remove(&key) {
                 total -= size;
+                if is_media {
+                    media -= size;
+                }
                 removed.push(entry);
             }
         }

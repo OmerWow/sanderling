@@ -159,6 +159,68 @@ pub(crate) trait FontTableMethods {
     fn buffer(&self) -> &[u8];
 }
 
+/// Sanderling: a glyph that fills its whole place with a rectangle. Fonts made for tests have one.
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub struct SquareGlyph {
+    pub glyph: GlyphId,
+    /// The upper edge, measured down from the baseline. It is as wide as the font's size.
+    pub top: Au,
+    /// The lower edge, measured down from the baseline.
+    pub bottom: Au,
+}
+
+/// The outline of a glyph, as long as it has only straight lines.
+#[derive(Default)]
+struct Corners {
+    points: Vec<(f32, f32)>,
+    outlines: usize,
+    curved: bool,
+}
+
+impl Corners {
+    /// The upper and lower edge, if this is one upright rectangle from 0 to `width`.
+    fn full_width(mut self, width: f32) -> Option<(f32, f32)> {
+        if self.points.len() == 5 && self.points.first() == self.points.last() {
+            self.points.pop();
+        }
+        let &[a, b, c, d] = self.points.as_slice() else {
+            return None;
+        };
+        let upright = (a.0 == b.0 && b.1 == c.1 && c.0 == d.0 && d.1 == a.1) ||
+            (a.1 == b.1 && b.0 == c.0 && c.1 == d.1 && d.0 == a.0);
+        let near = |x: f32, y: f32| (x - y).abs() <= 0.01;
+        let (top, bottom) = (a.1.max(c.1), a.1.min(c.1));
+        (self.outlines == 1 &&
+            !self.curved &&
+            upright &&
+            near(a.0.min(c.0), 0.0) &&
+            near(a.0.max(c.0), width) &&
+            top > bottom)
+            .then_some((top, bottom))
+    }
+}
+
+impl PathSink for Corners {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.outlines += 1;
+        self.points.push((x, y));
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.points.push((x, y));
+    }
+
+    fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {
+        self.curved = true;
+    }
+
+    fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {
+        self.curved = true;
+    }
+
+    fn close(&mut self) {}
+}
+
 #[derive(Clone, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Serialize)]
 pub struct FontMetrics {
     pub underline_size: Au,
@@ -178,6 +240,10 @@ pub struct FontMetrics {
     /// The advance of the space character (' ') in this font or if there is no space,
     /// the average char advance.
     pub space_advance: Au,
+    /// Sanderling: the glyph of "X", if it is a full rectangle, as in the font Ahem. Text is
+    /// smoothed at its edges and boxes sit on whole pixels, so a box behind such a letter would
+    /// show around it. Layout draws the letter as a box instead.
+    pub square_glyph: Option<SquareGlyph>,
 }
 
 impl FontMetrics {
@@ -379,7 +445,11 @@ impl Font {
     }
 
     pub fn metrics(&self) -> &Arc<FontMetrics> {
-        self.metrics.get_or_init(|| Arc::new(self.handle.metrics()))
+        self.metrics.get_or_init(|| {
+            let mut metrics = self.handle.metrics();
+            metrics.square_glyph = self.square_glyph();
+            Arc::new(metrics)
+        })
     }
 
     /// Return a reference to the [`SkrifaFont`] for this [`Font`].
@@ -633,6 +703,31 @@ impl Font {
         if let Some(outline) = self.skrifa_font().outline_glyphs().get(glyph_id.into()) {
             let _ = outline.draw(&options, DrawMemory::Scratch, sink);
         }
+    }
+
+    /// Sanderling: see [`FontMetrics::square_glyph`].
+    fn square_glyph(&self) -> Option<SquareGlyph> {
+        let glyph = self.glyph_index('X')?;
+        let size = self.descriptor.pt_size.to_f32_px();
+        // Nearly every font ends here, before anything is drawn.
+        if size <= 0.0 || (self.glyph_h_advance(glyph) as f32 - size).abs() > 0.01 {
+            return None;
+        }
+        let flags = self.webrender_font_instance_flags();
+        if flags.contains(FontInstanceFlags::SYNTHETIC_BOLD) ||
+            !self.handle.variations().is_empty()
+        {
+            return None;
+        }
+
+        let mut corners = Corners::default();
+        self.draw_outline(glyph, &mut corners);
+        let (top, bottom) = corners.full_width(size)?;
+        Some(SquareGlyph {
+            glyph,
+            top: Au::from_f32_px(-top),
+            bottom: Au::from_f32_px(-bottom),
+        })
     }
 
     /// Get the [`FontBaseline`] for this font.

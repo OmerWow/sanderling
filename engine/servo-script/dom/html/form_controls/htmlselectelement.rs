@@ -301,8 +301,7 @@ impl HTMLSelectElement {
     }
 
     fn update_related_validity_states(&self, cx: &mut JSContext) {
-        self.validity_state(cx)
-            .perform_validation_and_update(cx, ValidationFlags::VALUE_MISSING);
+        self.validate(cx, ValidationFlags::VALUE_MISSING);
         self.update_user_valid_state(cx.no_gc());
     }
 

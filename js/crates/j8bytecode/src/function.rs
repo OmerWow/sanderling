@@ -1,7 +1,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::{Op, ScopeType, Table, Text, VariableMode, WasmRefType};
+use crate::{Op, ScopeType, Table, Text, VariableMode, WasmRefType, WasmStorageType};
 
 #[derive(Clone, Debug)]
 pub enum Constant {
@@ -39,6 +39,11 @@ pub enum Constant {
     },
     /// A WebAssembly type index: of `struct.new`, `array.new`, ….
     Type(u32),
+    /// A field of a WebAssembly struct, by how many words come before it, or the elements of an array: of `struct.get`, `array.of`, ….
+    Field {
+        word: u32,
+        storage: WasmStorageType,
+    },
     AsyncIteratorSymbol,
     Reserved,
 }
@@ -94,6 +99,18 @@ pub struct WasmMemArg {
     pub memory: u32,
     pub offset: u64,
     pub lane: u8,
+}
+
+/// How many operands and results the atomic operator with this code after `0xfe` has.
+pub const fn atomic_shape(code: u8) -> (usize, usize) {
+    match code {
+        0x00 => (2, 1),
+        0x01 | 0x02 => (3, 1),
+        0x10..=0x16 => (1, 1),
+        0x17..=0x1d => (2, 0),
+        0x48..=0x4e => (3, 1),
+        _ => (2, 1),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

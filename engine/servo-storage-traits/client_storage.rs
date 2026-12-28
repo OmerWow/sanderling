@@ -23,6 +23,12 @@ impl ClientStorageThreadHandle {
         ClientStorageThreadHandle { sender }
     }
 
+    /// Sanderling: while the browser closes, the storage thread may have ended already. The message
+    /// is dropped then, and with it its `sender`, so that whoever waits for an answer gets an error.
+    fn send_or_drop(&self, message: ClientStorageThreadMessage) {
+        let _ = self.sender.send(message);
+    }
+
     pub fn obtain_a_storage_bottle_map(
         &self,
         storage_type: StorageType,
@@ -38,7 +44,7 @@ impl ClientStorageThreadHandle {
             origin,
             sender,
         };
-        self.sender.send(message).unwrap();
+        self.send_or_drop(message);
         receiver
     }
 
@@ -53,7 +59,7 @@ impl ClientStorageThreadHandle {
             name,
             sender,
         };
-        self.sender.send(message).unwrap();
+        self.send_or_drop(message);
         receiver
     }
 
@@ -68,7 +74,7 @@ impl ClientStorageThreadHandle {
             name,
             sender,
         };
-        self.sender.send(message).unwrap();
+        self.send_or_drop(message);
         receiver
     }
 

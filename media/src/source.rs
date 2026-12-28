@@ -41,6 +41,8 @@ struct State {
     told: Micros,
     /// Grows with every change, so that none is missed.
     version: u64,
+    /// Whether a decoder has used up all samples, and none has come since.
+    is_drained: bool,
 }
 
 struct Buffer {
@@ -395,6 +397,7 @@ impl MediaSource {
 
     /// Puts tracks and samples in directly, for files.
     pub fn feed(&self, buffer: u64, piece: Piece) -> Result<(), Invalid> {
+        self.state().is_drained = false;
         self.with(buffer, |buffer| {
             match piece {
                 Piece::Start { tracks, .. } => {
@@ -474,7 +477,47 @@ impl MediaSource {
     }
 
     pub fn next(&self, kind: Kind, cursor: &mut Cursor) -> Next {
+        let mut state = self.state();
+        let next = state.next(kind, cursor);
+        if matches!(next, Next::Missing) && !state.is_drained {
+            state.is_drained = true;
+            state.version += 1;
+            self.changed.notify_all();
+        }
+        next
+    }
+
+    /// Whether a decoder waits for samples. It may need more than the first picture, or hear that
+    /// there are no more, before it gives that.
+    pub fn is_drained(&self) -> bool {
+        self.state().is_drained
+    }
+
+    /// Where the group ends that is being read.
+    pub fn end_of(&self, kind: Kind, cursor: &Cursor) -> Option<Micros> {
         let state = self.state();
+        let groups = &state.track(kind)?.groups;
+        groups.iter().find(|group| Some(group.id) == cursor.group()).map(|group| group.end)
+    }
+
+    /// How much there is from here on without a gap in all tracks, and whether that is all
+    /// there will be.
+    pub fn ahead(&self, time: Micros) -> (Micros, bool) {
+        let state = self.state();
+        let range = state
+            .buffered()
+            .into_iter()
+            .find(|range| {
+                range.start <= time + SMALL_GAP.max(state.gap_at(time)) && range.end > time
+            });
+        let last = state.ended && range.as_ref().is_none_or(|range| Some(range) == state.buffered().last());
+        (range.map_or(0, |range| range.end - time), last)
+    }
+}
+
+impl State {
+    fn next(&self, kind: Kind, cursor: &mut Cursor) -> Next {
+        let state = self;
         if state.closed {
             return Next::End;
         }
@@ -515,29 +558,6 @@ impl MediaSource {
         }
     }
 
-    /// Where the group ends that is being read.
-    pub fn end_of(&self, kind: Kind, cursor: &Cursor) -> Option<Micros> {
-        let state = self.state();
-        let groups = &state.track(kind)?.groups;
-        groups.iter().find(|group| Some(group.id) == cursor.group()).map(|group| group.end)
-    }
-
-    /// How much there is from here on without a gap in all tracks, and whether that is all
-    /// there will be.
-    pub fn ahead(&self, time: Micros) -> (Micros, bool) {
-        let state = self.state();
-        let range = state
-            .buffered()
-            .into_iter()
-            .find(|range| {
-                range.start <= time + SMALL_GAP.max(state.gap_at(time)) && range.end > time
-            });
-        let last = state.ended && range.as_ref().is_none_or(|range| Some(range) == state.buffered().last());
-        (range.map_or(0, |range| range.end - time), last)
-    }
-}
-
-impl State {
     fn track(&self, kind: Kind) -> Option<&TrackBuffer> {
         self.buffers
             .iter()

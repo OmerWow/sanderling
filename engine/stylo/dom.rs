@@ -680,8 +680,6 @@ pub trait TElement:
     }
 
     /// Returns true if this element is a visited link.
-    ///
-    /// Servo doesn't support visited styles yet.
     fn is_visited_link(&self) -> bool {
         false
     }

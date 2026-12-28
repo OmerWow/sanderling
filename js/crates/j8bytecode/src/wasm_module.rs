@@ -47,6 +47,14 @@ pub enum WasmStorageType {
     Val(WasmValType),
 }
 
+impl WasmStorageType {
+    /// Registers that a value takes.
+    #[must_use]
+    pub fn words(self) -> u32 {
+        if self == Self::Val(WasmValType::V128) { 2 } else { 1 }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WasmFieldType {
     pub storage: WasmStorageType,

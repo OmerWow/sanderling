@@ -223,6 +223,73 @@ pub(super) fn layout_layer(
     })
 }
 
+/// Sanderling: the largest images that [`snap_pattern`] is for, in CSS pixels.
+const PATTERN_SIZE: f32 = 8.0;
+
+/// Tiny images that repeat are patterns made of single pixels. If the display is enlarged by, say,
+/// 1.11 and they with it, their pixels mix and the pattern is gone. So each pixel of the image gets
+/// a whole number of the display's. Acid2 has a pattern like this in the eyes.
+///
+/// Returns whether it changed the layer.
+pub(super) fn snap_pattern(
+    fragment_builder: &super::BuilderForBoxFragment,
+    painter: &BackgroundPainter,
+    builder: &mut DisplayListBuilder,
+    layer_index: usize,
+    image_size: units::DeviceSize,
+    layer: &mut BackgroundLayer,
+) -> bool {
+    let scale = builder.device_pixel_ratio.get();
+    if scale == 1.0 ||
+        image_size.width.max(image_size.height) > PATTERN_SIZE ||
+        layer.tile_size != units::LayoutSize::new(image_size.width, image_size.height)
+    {
+        return false;
+    }
+    let b = painter.style.get_background();
+    let RepeatXY(Repeat::Repeat, Repeat::Repeat) = *get_cyclic(&b.background_repeat.0, layer_index)
+    else {
+        return false;
+    };
+
+    let painting_area = painter.painting_area(fragment_builder, builder, layer_index);
+    let positioning_area = painter.positioning_area(fragment_builder, builder, layer_index);
+    let pixel = scale.round().max(1.0) / scale;
+    // Where the first copy begins that is visible, and how large all of them are.
+    let snap = |position: &LengthPercentage,
+                size: f32,
+                positioning: (f32, f32),
+                painting: (f32, f32)| {
+        let (positioning_start, positioning_end) = positioning;
+        let (painting_start, painting_end) = painting;
+        let position = position
+            .to_used_value(Au::from_f32_px(positioning_end - positioning_start - size))
+            .to_f32_px();
+        let first = (positioning_start * scale).round() / scale + position.round() * pixel;
+        let tile = size * pixel;
+        let start = first - tile * ((first - painting_start) / tile).ceil();
+        (start, painting_end)
+    };
+    let (left, right) = snap(
+        get_cyclic(&b.background_position_x.0, layer_index),
+        image_size.width,
+        (positioning_area.min.x, positioning_area.max.x),
+        (painting_area.min.x, painting_area.max.x),
+    );
+    let (top, bottom) = snap(
+        get_cyclic(&b.background_position_y.0, layer_index),
+        image_size.height,
+        (positioning_area.min.y, positioning_area.max.y),
+        (painting_area.min.y, painting_area.max.y),
+    );
+    layer.bounds = units::LayoutRect::new(
+        units::LayoutPoint::new(left, top),
+        units::LayoutPoint::new(right, bottom),
+    );
+    layer.tile_size = units::LayoutSize::new(image_size.width * pixel, image_size.height * pixel);
+    true
+}
+
 pub(super) fn layout_tiles(
     properties: TileProperties,
     painting_area: units::LayoutRect,

@@ -89,7 +89,7 @@ pub(crate) struct Event {
 
     /// <https://dom.spec.whatwg.org/#dom-event-timestamp>
     #[no_trace]
-    time_stamp: CrossProcessInstant,
+    time_stamp: Cell<CrossProcessInstant>,
 
     /// <https://dom.spec.whatwg.org/#event-path>
     #[custom_trace]
@@ -134,7 +134,7 @@ impl Event {
             cancelable: Cell::new(false),
             bubbles: Cell::new(false),
             is_trusted: Cell::new(false),
-            time_stamp: CrossProcessInstant::now(),
+            time_stamp: Cell::new(CrossProcessInstant::now()),
             path: DomRefCell::default(),
             related_target: Default::default(),
         }
@@ -783,6 +783,16 @@ impl Event {
         self.flags.get()
     }
 
+    pub(crate) fn time_stamp(&self) -> CrossProcessInstant {
+        self.time_stamp.get()
+    }
+
+    /// Added for Sanderling: an event of the mouse or the keyboard happened before the page hears of
+    /// it. Pages measure with this how long a button was held.
+    pub(crate) fn set_time_stamp(&self, time: CrossProcessInstant) {
+        self.time_stamp.set(time);
+    }
+
     pub(crate) fn set_trusted(&self, trusted: bool) {
         self.is_trusted.set(trusted);
     }
@@ -1144,7 +1154,7 @@ impl EventMethods<crate::DomTypeHolder> for Event {
     fn TimeStamp(&self, cx: &mut JSContext) -> DOMHighResTimeStamp {
         self.global()
             .performance(cx)
-            .to_dom_high_res_time_stamp(self.time_stamp)
+            .to_dom_high_res_time_stamp(self.time_stamp.get())
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-initevent>

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
 
+use crate::appearance::Appearance;
 use crate::printing::Paper;
 
 pub const FILE: &str = "settings.json";
@@ -20,6 +21,8 @@ pub struct Settings {
     pub start_pages: Vec<Url>,
     /// Whether the tabs that were open when the browser closed open again when it starts.
     pub reopen_tabs: bool,
+    /// Whether the browser is light or dark. None is as the system is.
+    pub appearance: Option<Appearance>,
     /// Whether the tabs are in a list at the side, and not in a row at the top.
     pub vertical_tabs: bool,
     /// Whether that list shows only the icons.
@@ -94,10 +97,11 @@ mod tests {
 
     #[test]
     fn keeps_what_it_understands() {
-        let text = br#"{"zoom": 1.5, "webgl": "sometimes", "of_a_newer_version": [1], "ad_blocking": false}"#;
+        let text = br#"{"zoom": 1.5, "webgl": "sometimes", "appearance": "dark", "of_a_newer_version": [1], "ad_blocking": false}"#;
         let settings = Settings::read(text).unwrap();
         assert_eq!(settings.zoom, Some(1.5));
         assert_eq!(settings.webgl, None);
+        assert_eq!(settings.appearance, Some(Appearance::Dark));
         assert_eq!(settings.ad_blocking, Some(false));
         assert!(Settings::read(b"{").is_err());
     }

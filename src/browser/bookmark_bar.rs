@@ -19,6 +19,7 @@ use super::print_page::PrintChoice;
 use super::tab_menu::TabAction;
 use super::{Browser, TextAction, edit};
 use crate::address;
+use crate::appearance::Appearance;
 use crate::bookmarks::{Bookmarks, Item, Place, Root};
 use crate::editor::{Editor, Purpose, Wish};
 use crate::keys;
@@ -71,6 +72,10 @@ pub enum Choice {
     SearchEngines,
     /// The address of a search. None is Brave Search.
     SearchWith(Option<String>),
+    /// The menu for light and dark.
+    Appearances,
+    /// None is as the system is.
+    Appear(Option<Appearance>),
     ShowDownloads,
     Find,
     PrintPage,
@@ -123,6 +128,7 @@ impl Choice {
                 | Self::Report
                 | Self::Settings
                 | Self::SearchEngines
+                | Self::Appearances
         )
     }
 }
@@ -432,6 +438,7 @@ impl Browser {
                 Choice::Report => self.report_rows(),
                 Choice::Settings => self.settings_rows(),
                 Choice::SearchEngines => self.search_rows(),
+                Choice::Appearances => self.appearance_rows(),
                 _ => self.history_rows(),
             };
             self.open_menu(rows, area, true);
@@ -545,6 +552,7 @@ impl Browser {
             Choice::CopyReport => self.copy_report(),
             Choice::Restart => self.restart(),
             Choice::SearchWith(engine) => self.search_with(engine),
+            Choice::Appear(appearance) => self.appear(appearance),
             Choice::ShowDownloads => self.show_downloads(),
             Choice::Find => self.open_find_bar(),
             Choice::PrintPage => self.print_page(),
@@ -570,6 +578,7 @@ impl Browser {
             | Choice::Report
             | Choice::Settings
             | Choice::SearchEngines
+            | Choice::Appearances
             | Choice::MoveTo(_) => {}
         }
     }

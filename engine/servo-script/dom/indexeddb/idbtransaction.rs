@@ -145,7 +145,7 @@ impl IDBTransaction {
         scope: &DOMStringList,
     ) -> Fallible<DomRoot<IDBTransaction>> {
         let serial_number =
-            IDBTransaction::create_transaction(global, connection.get_name(), mode, scope)?;
+            IDBTransaction::create_transaction(global, connection, mode, scope)?;
         Ok(IDBTransaction::new_with_serial(
             cx,
             global,
@@ -181,7 +181,7 @@ impl IDBTransaction {
 
     fn create_transaction(
         global: &GlobalScope,
-        db_name: DOMString,
+        connection: &IDBDatabase,
         mode: IDBTransactionMode,
         scope: &DOMStringList,
     ) -> Fallible<u64> {
@@ -201,13 +201,14 @@ impl IDBTransaction {
             .send(IndexedDBThreadMsg::Sync(SyncOperation::CreateTransaction {
                 sender,
                 origin: global.origin().immutable().clone(),
-                db_name: String::from(db_name),
+                db_name: String::from(connection.get_name()),
+                connection: connection.id(),
                 mode: backend_mode,
                 scope,
             }))
             .expect("Failed to send IndexedDBThreadMsg::Sync");
 
-        // Sanderling: another page can have deleted the database, which does not wait for this one.
+        // Sanderling: the database can be gone, for example if its file could not be read.
         let Ok(Ok(serial_number)) = receiver.recv() else {
             return Err(Error::InvalidState(None));
         };

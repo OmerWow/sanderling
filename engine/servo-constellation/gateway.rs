@@ -52,6 +52,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -518,7 +519,7 @@ impl Rights {
                 SyncOperation::Version(_, origin, ..) |
                 SyncOperation::AbortPendingUpgrades { origin, .. } |
                 SyncOperation::NotifyEndOfVersionChange { origin, .. } => self.can_have(origin),
-                SyncOperation::Exit(_) => false,
+                SyncOperation::ProcessEnded(_) | SyncOperation::Exit(_) => false,
             },
             IndexedDBThreadMsg::Async(origin, ..) |
             IndexedDBThreadMsg::AsyncSchemaOperation { origin, .. } => self.can_have(origin),
@@ -719,13 +720,48 @@ pub(crate) fn resource_threads(threads: ResourceThreads, rights: &Rights) -> Res
     ))
 }
 
+/// Tells the databases when a page process has ended, also if it crashed: the channel from it
+/// closes then, and with it goes what checks its messages.
+struct DatabaseUser {
+    id: u64,
+    databases: GenericSender<IndexedDBThreadMsg>,
+}
+
+impl DatabaseUser {
+    fn new(databases: GenericSender<IndexedDBThreadMsg>) -> Self {
+        // 0 is the browser itself.
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            databases,
+        }
+    }
+}
+
+impl Drop for DatabaseUser {
+    fn drop(&mut self) {
+        // This fails when the browser ends.
+        _ = self
+            .databases
+            .send(IndexedDBThreadMsg::Sync(SyncOperation::ProcessEnded(
+                self.id,
+            )));
+    }
+}
+
 pub(crate) fn storage_threads(threads: StorageThreads, rights: &Rights) -> StorageThreads {
     let (client_storage, databases, local_storage, caches) = threads.into_parts();
+    let process = DatabaseUser::new(databases.clone());
     StorageThreads::new(
         checked(client_storage, rights, |rights, message| {
             rights.check_client_storage(message)
         }),
-        checked(databases, rights, |rights, message| {
+        checked(databases, rights, move |rights, message| {
+            // Without this the closure would take the number alone, and not say when it goes.
+            let process = &process;
+            if let IndexedDBThreadMsg::Sync(SyncOperation::OpenDatabase(.., from)) = message {
+                *from = process.id;
+            }
             rights.check_database(message)
         }),
         checked(local_storage, rights, |rights, message| {

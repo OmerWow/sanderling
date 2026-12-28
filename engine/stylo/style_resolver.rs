@@ -197,7 +197,9 @@ where
         let inside_link = parent_style.is_some_and(|s| s.visited_style().is_some());
 
         let visited_rules = if self.context.shared.visited_styles_enabled
-            && (inside_link || self.element.is_link())
+            // Sanderling: links that were not visited do without the second style, which costs
+            // time. How long it takes tells a page nothing new: see `visited.rs` in servo-script.
+            && (inside_link || self.element.is_visited_link())
         {
             if self.needs_visited_matching() {
                 let visited_matching_results =

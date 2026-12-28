@@ -20,7 +20,7 @@ use j8framework::{Error, JsObject, Places, Scope, ValueBits, ValueKind};
 use j8lockfree::OnceBox;
 
 use crate::bindings;
-use crate::jit::Shelf;
+use crate::jit::{Nature, Shelf};
 use crate::lookups::{Found, Name};
 use crate::{Budget, ExecutionData, Executor, Flow, Frame, Loaded, NO_IC, State, ic, interp};
 
@@ -649,6 +649,9 @@ native! {
     fn has[](ctx: *mut MachineCtx, key: u64, of: u64) -> u64 {
         // SAFETY: the machine code's, which gives values. Nothing here runs a script or collects.
         let (exe, a, key, of) = unsafe { (&*(*ctx).exe.cast::<Executor<'_>>(), &*(*ctx).a.cast::<Scope<'_, '_>>(), j8framework::Value::from_bits(key), j8framework::Value::from_bits(of)) };
+        if exe.lookups.private(of, key).is_some() {
+            return ValueBits::TRUE;
+        }
         let known = exe.lookups.has_keyed(a, of, key).or_else(|| a.find_keyed(of.as_object()?, key).map(|found| found.is_some()));
         known.map_or(ValueBits::UNINIT, |has| j8framework::Value::from(has).bits())
     }
@@ -931,8 +934,8 @@ impl Machine {
     }
 }
 
-/// Whether some bytecode is the one that was merged.
-type Same = Arc<dyn Fn(&Code) -> bool + Send + Sync>;
+/// Whether some function is like the one that was merged.
+type Same = Arc<dyn Fn(&Code, Nature) -> bool + Send + Sync>;
 
 /// What the frame of a call is made of, next to its function.
 #[derive(Clone, Copy)]
@@ -1066,10 +1069,10 @@ impl Site {
         Self::with(self.pc, merged, self.same.clone(), self.up)
     }
 
-    fn is_for(&self, code: &Arc<Code>) -> bool {
+    fn is_for(&self, code: &Arc<Code>, nature: Nature) -> bool {
         match (self.merged.get(), &self.same) {
             (Some(merged), _) => Arc::ptr_eq(merged, code),
-            (None, Some(same)) => same(code) && Arc::ptr_eq(self.merged.get_or_init(|| Arc::clone(code)), code),
+            (None, Some(same)) => same(code, nature) && Arc::ptr_eq(self.merged.get_or_init(|| Arc::clone(code)), code),
             (None, None) => false,
         }
     }
@@ -1467,6 +1470,11 @@ impl Source {
             numbers: if trusts { prepared.names.iter().map(|name| name.get().0).collect() } else { Box::default() },
             unrun: prepared.unrun().collect(),
         }
+    }
+
+    /// See [`Nature`].
+    pub fn nature(&self) -> Nature {
+        Nature { wraps_this: self.wraps_this, derived: self.derived }
     }
 
     /// See [`Self::marks`]: for all instructions that met objects of several shapes.
@@ -1894,7 +1902,7 @@ impl Executor<'_> {
     /// and most do not run for long: that takes a third of the time so, and the code is a third as large. Tests that compile early want all there is.
     fn begins_simple(&self, loaded: &Loaded) -> bool {
         const LEAST: u32 = 100;
-        self.machine_threshold.0 >= LEAST && self.shelf_of(loaded).is_none()
+        self.machine_threshold.0 >= LEAST && !self.lasts(loaded)
     }
 
     /// The execution has used up what it was granted, some thousand instructions: looks which functions run now. Those with simple machine code that are
@@ -1921,8 +1929,8 @@ impl Executor<'_> {
                 heat.simple.set(false);
                 let mut callees = Vec::new();
                 self.callees(&mut callees, &mut Vec::new(), (None, 0), (&loaded.bytecode().insns, prepared), Some(&mut crate::Relied::default()));
-                // Else there is nothing that the first left out.
-                if !callees.is_empty() {
+                // Else there is nothing that the first left out, unless that was for any page.
+                if !callees.is_empty() || self.shelf_of(loaded).is_some() {
                     self.ask(loaded, prepared);
                 }
             }
@@ -1952,6 +1960,11 @@ impl Executor<'_> {
     /// Where the machine code of the function is from, unless a debugger is to see each instruction.
     fn shelf_of<'l>(&self, loaded: &'l Loaded) -> Option<&'l Arc<dyn Shelf>> {
         loaded.script()?.shelf.as_ref().filter(|_| self.debug.is_none())
+    }
+
+    /// See [`Shelf::lasts`].
+    fn lasts(&self, loaded: &Loaded) -> bool {
+        self.shelf_of(loaded).is_some_and(|shelf| shelf.lasts())
     }
 
     /// Whether the calls of a function can go without a frame, as far as that is not up to its instructions.
@@ -2006,26 +2019,34 @@ impl Executor<'_> {
     /// So many times hot, a function is compiled whatever patience there is left for others: one long loop would take all of it, in the interpreter.
     const ENOUGH: u8 = 8;
 
-    /// Takes a function that is hot a step further. Functions whose machine code is kept are compiled after half the calls and without
+    /// Takes a function that is hot a step further. Functions whose machine code lasts are compiled after half the calls and without
     /// patience: it is for the next time as well.
     #[cold]
     fn hot(&self, loaded: &Loaded, prepared: &ExecutionData) {
         let heat = &prepared.heat;
         if matches!(*heat.stage.borrow(), Stage::New) {
-            let machine = self.shelf_of(loaded).and_then(|shelf| shelf.find(loaded.bytecode()));
+            let machine = self.shelf_of(loaded).and_then(|shelf| shelf.find(loaded.bytecode(), loaded.nature()));
+            /// So often a function runs before it gets the machine code that was kept, for what better one is to go by.
+            const LEARN: u32 = 16;
             let found = machine.is_some();
             let made = Arc::new(OnceBox::default());
             made.get_or_init(|| machine);
             heat.stage.replace(if found { Stage::Asked(made) } else { Stage::Interpreted });
+            if found && self.machine_threshold.0 > LEARN && !self.lasts(loaded) && self.debug.is_none() {
+                prepared.watch();
+                prepared.record_calls(loaded.bytecode());
+                heat.simple.set(true);
+                return heat.count.set(self.machine_threshold.0 - LEARN);
+            }
             if !found && self.machine_threshold.0 > 1 {
                 if self.wasm_tier.is_some() && self.debug.is_none() {
                     prepared.watch();
                 }
-                let early = if self.shelf_of(loaded).is_some() { self.machine_threshold.0 / 2 } else { 0 };
+                let early = if self.lasts(loaded) { self.machine_threshold.0 / 2 } else { 0 };
                 heat.count.set(1 + self.last_look() + early);
                 return heat.seen.set(heat.count.get());
             }
-        } else if let Some(left) = self.patience.get().checked_sub(1).filter(|_| heat.waits.get() < Self::ENOUGH && self.shelf_of(loaded).is_none()) {
+        } else if let Some(left) = self.patience.get().checked_sub(1).filter(|_| heat.waits.get() < Self::ENOUGH && !self.lasts(loaded)) {
             heat.count.set(0);
             heat.waits.set(heat.waits.get() + 1);
             return self.patience.set(left);
@@ -2050,16 +2071,20 @@ impl Executor<'_> {
         let sites = heat.all.borrow().iter().flat_map(|m| m.get()).flatten().map(|m| m.sites.len()).sum();
         /// A function that was compiled so often is one for which little stays as it was.
         const VERSIONS: usize = 32;
-        // What is kept for another run would be wrong there.
-        let trusts = TRUSTS.load(core::sync::atomic::Ordering::Relaxed) && self.shelf_of(loaded).is_none() && heat.all.borrow().len() < VERSIONS;
+        // Of a page's script only the first machine code is kept, and what comes after it is made for this page.
+        let shelf = self.shelf_of(loaded).filter(|shelf| shelf.lasts() || !heat.is_made());
+        // What is kept would be wrong elsewhere.
+        let trusts = TRUSTS.load(core::sync::atomic::Ordering::Relaxed) && shelf.is_none() && heat.all.borrow().len() < VERSIONS;
         let mut kept = trusts.then(crate::Relied::default);
         let source = Source::new(self, loaded, prepared, kept.as_mut());
         let (mut callees, mut all) = (Vec::new(), Vec::new());
         // Each level is a frame that may have to be opened.
         let more = if trusts { MachineCtx::SPARE - 2 } else { 0 };
-        heat.simple.set(heat.all.borrow().is_empty() && self.begins_simple(loaded));
+        let first = heat.all.borrow().is_empty();
+        let alone = first && self.begins_simple(loaded);
+        heat.simple.set(alone || first && shelf.is_some_and(|shelf| !shelf.lasts()));
         heat.samples.set(0);
-        if !heat.simple.get() {
+        if !alone {
             self.callees(&mut callees, &mut all, (None, more), (&loaded.bytecode().insns, prepared), kept.as_mut());
         }
         let mut reaches = 0;
@@ -2105,7 +2130,7 @@ impl Executor<'_> {
         heat.apart.set(false);
         heat.guesses.set(trusts);
         let (places, changes) = if source.guesses() { (core::ptr::from_ref(self.lookups.places()).expose_provenance(), Places::changes().expose_provenance()) } else { (0, 0) };
-        let job = MachineJob { shelf: self.shelf_of(loaded).cloned(), source, callees, sites, reaches, places, changes, calls, again: heat.is_made(), made: Arc::clone(&made) };
+        let job = MachineJob { shelf: shelf.cloned(), source, callees, sites, reaches, places, changes, calls, again: heat.is_made(), made: Arc::clone(&made) };
         heat.stage.replace(match self.wasm_tier.as_ref().filter(|_| self.debug.is_none()) {
             Some(t) if t.script(job) => Stage::Asked(made),
             _ => Stage::Never,
@@ -2510,6 +2535,26 @@ impl Executor<'_> {
         exe.lookups.get(a, ic, o, name)
     }
 
+    /// Has `getter`, whose function `f` is not of a script, give the property of `of` that instruction `pc` reads. None if it is called too deep.
+    ///
+    /// # Safety
+    /// As for [`Self::for_machine`].
+    #[inline]
+    unsafe fn ask_native<'scope>(ctx: *mut MachineCtx, pc: u32, (f, getter): (j8framework::ClosureFn, JsObject<'scope>), of: j8framework::Value<'scope>, ret: usize) -> Option<usize> {
+        // SAFETY: the caller's.
+        unsafe {
+            let (exe, a, st) = (&*(*ctx).exe.cast::<Executor<'_>>(), &mut *(*ctx).a.cast::<Scope<'scope, '_>>(), (*ctx).state());
+            let level = st.level() + 1;
+            if level >= crate::STACK_LIMIT {
+                return None;
+            }
+            let frame = st.f_mut();
+            (frame.insn, frame.pc) = (pc as usize, pc as usize + 1);
+            let made = exe.native_at(a, level, j8framework::Value::Undefined, |a| a.at_home_of(getter, |a| f(a, getter, of, &[])));
+            Some(Self::native_done(&mut *ctx, pc as usize, made, ret))
+        }
+    }
+
     /// As [`Self::unwrap_call`], for the window of the running frame.
     ///
     /// # Safety
@@ -2765,6 +2810,15 @@ impl Executor<'_> {
         fn machine_getter[](ctx: *mut MachineCtx, pc: u32, x: u32, registers: u32, ret: u32) -> usize {
             // SAFETY: the machine code's.
             unsafe {
+                if x & Helpers::IN_PLACE != 0 {
+                    let (base, [getter, of]) = Self::callee(&*ctx, registers as usize);
+                    if let Some(getter) = getter.as_object()
+                        && let Some((f, _)) = getter.native_closure()
+                        && let Some(status) = Self::ask_native(ctx, pc, (f, getter), of, base + ret as usize)
+                    {
+                        return status;
+                    }
+                }
                 let (base, [of, _]) = Self::callee(&*ctx, (x & !Helpers::IN_PLACE) as usize);
                 let top = base + registers as usize;
                 let w = (*ctx).running().0.bytecode().insns[pc as usize];
@@ -2794,15 +2848,10 @@ impl Executor<'_> {
                 let Some(getter) = getter else {
                     return Self::for_machine(ctx, pc, false, |exe, a, st, loaded, prepared, w, budget| exe.step_op::<{ Op::GetNamed.code() }, false>(a, st, loaded, prepared, w, budget)) as usize;
                 };
-                if let Some((f, _)) = getter.native_closure() {
-                    let (exe, a, st) = (&*(*ctx).exe.cast::<Executor<'_>>(), &mut *(*ctx).a.cast::<Scope<'_, '_>>(), (*ctx).state());
-                    let level = st.level() + 1;
-                    if level < crate::STACK_LIMIT {
-                        let frame = st.f_mut();
-                        (frame.insn, frame.pc) = (pc as usize, pc as usize + 1);
-                        let made = exe.native_at(a, level, j8framework::Value::Undefined, |a| a.at_home_of(getter, |a| f(a, getter, of, &[])));
-                        return Self::native_done(&mut *ctx, pc as usize, made, base + ret as usize);
-                    }
+                if let Some((f, _)) = getter.native_closure()
+                    && let Some(status) = Self::ask_native(ctx, pc, (f, getter), of, base + ret as usize)
+                {
+                    return status;
                 }
                 match Self::open_known::<false>(&mut *ctx, pc as usize, top, [getter.into(), of], 0, base + ret as usize) {
                     Some(enter) => enter.0.get(),
@@ -3000,7 +3049,7 @@ impl Executor<'_> {
                 Some(n.into())
             } else if let Some(v) = o.element(key) {
                 Some(v)
-            } else if let Some(v) = Scope::private_field(of, key) {
+            } else if let Some(v) = exe.lookups.private(of, key) {
                 Some(v)
             } else {
                 match exe.lookups.get_keyed(a, of, key) {
@@ -3027,7 +3076,7 @@ impl Executor<'_> {
                 (&*ctx.exe.cast::<Executor<'_>>(), &mut *ctx.a.cast::<Scope<'_, '_>>(), [places as usize & 0xFFFF, places as usize >> 16, key as usize].map(|r| *window.add(r)))
             };
             let Some(o) = of.as_object() else { return 0 };
-            if o.put_next_element(a.mc, &a.context, key, value) || o.put_element(a.mc, key, value) || a.set_private_field(of, key, value) {
+            if o.put_next_element(a.mc, &a.context, key, value) || o.put_element(a.mc, key, value) || exe.lookups.set_private(a.mc, of, key, value) {
                 return 1;
             }
             if a.typed_set_number(of, key, value) {
@@ -3166,7 +3215,7 @@ impl Executor<'_> {
                 // One of another realm is not merged: it does not run in this one.
                 let closure = callee.as_object().filter(|o| o.get().owner() == ctx.owner).and_then(|o| o.closure());
                 let loaded = closure.map(|c| exe.code(&c));
-                let merged = loaded.and_then(|l| Some((l, l.prepared.get().filter(|p| Self::merges(l, p, op == Some(Op::Construct)))?))).filter(|(l, _)| site.is_for(l.body().code.get().expect("it is prepared")));
+                let merged = loaded.and_then(|l| Some((l, l.prepared.get().filter(|p| Self::merges(l, p, op == Some(Op::Construct)))?))).filter(|(l, _)| site.is_for(l.body().code.get().expect("it is prepared"), l.nature()));
                 site.code.set(None);
                 site.callee.set(Callee::NONE);
                 match (closure, merged) {

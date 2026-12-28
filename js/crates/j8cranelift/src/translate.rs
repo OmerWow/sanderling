@@ -4,15 +4,16 @@
 //! another type is converted on the way in and out, which Cranelift takes out again where the two meet. What is not
 //! translated goes to the executor's callbacks (`WasmJitFunction`) with the registers in a file on the native stack.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I8, I16, I32, I64};
 use cranelift_codegen::ir::{self, AbiParam, Block, BlockArg, InstBuilder, JumpTableData, MemFlagsData, SigRef, Signature, StackSlot, StackSlotData, StackSlotKind, Type, Value};
 use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use j8bytecode::{Constant, Insn, Op, WasmValType};
+use j8bytecode::{Constant, Ext, Insn, Op, WasmValType, atomic_shape};
 use j8executor::{WasmCtx, WasmJitFunction};
+use j8framework::Layout;
 
 use crate::blocks::Blocks;
 
@@ -100,7 +101,7 @@ pub struct Translator<'a> {
     registers: Vec<Variable>,
     base: Variable,
     len: Variable,
-    ctx: Value,
+    pub ctx: Value,
     io: Value,
     /// The registers as the callbacks see them.
     file: StackSlot,
@@ -112,6 +113,8 @@ pub struct Translator<'a> {
     within: HashMap<Value, u64>,
     /// The vectors that two registers' words are, in the block at hand.
     pub vectors: HashMap<(Value, Value), Value>,
+    /// The references that are known not to be null, in the block at hand.
+    pub some: HashSet<Value>,
     copied: usize,
 }
 
@@ -129,7 +132,7 @@ impl<'a> Translator<'a> {
         b.switch_to_block(first);
         let (ctx, io) = (b.block_params(first)[0], b.block_params(first)[1]);
         let at = blocks.starts.iter().map(|&pc| (pc, b.create_block())).collect();
-        Self { b, f, blocks, target, convention, at, registers, base, len, ctx, io, file, signatures: HashMap::new(), traps: HashMap::new(), exit: None, within: HashMap::new(), vectors: HashMap::new(), copied: 0 }
+        Self { b, f, blocks, target, convention, at, registers, base, len, ctx, io, file, signatures: HashMap::new(), traps: HashMap::new(), exit: None, within: HashMap::new(), vectors: HashMap::new(), some: HashSet::new(), copied: 0 }
     }
 
     pub fn run(mut self, kind: Kind) -> Option<()> {
@@ -171,6 +174,7 @@ impl<'a> Translator<'a> {
                 self.b.switch_to_block(block);
                 self.within.clear();
                 self.vectors.clear();
+                self.some.clear();
                 open = true;
                 if let Some(&length) = self.blocks.loops.get(&pc) {
                     self.poll(i64::try_from(length).ok()?);
@@ -199,7 +203,7 @@ impl<'a> Translator<'a> {
         i32::try_from(i.checked_mul(8)?).ok()
     }
 
-    fn constant(&mut self, bits: u64) -> Value {
+    pub fn constant(&mut self, bits: u64) -> Value {
         self.b.ins().iconst(I64, bits.cast_signed())
     }
 
@@ -208,7 +212,7 @@ impl<'a> Translator<'a> {
         Some(self.b.ins().load(I64, MemFlagsData::trusted(), base, Self::word_at(i)?))
     }
 
-    fn context(&mut self, offset: i32) -> Value {
+    pub fn context(&mut self, offset: i32) -> Value {
         self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, offset)
     }
 
@@ -261,13 +265,15 @@ impl<'a> Translator<'a> {
     // ---- control ----
 
     /// Goes to `out` when `c` is set and on when not.
-    fn leave_if(&mut self, c: Value, out: Block, args: &[BlockArg]) {
+    pub fn leave_if(&mut self, c: Value, out: Block, args: &[BlockArg]) {
         let on = self.b.create_block();
         self.b.ins().brif(c, out, args, on, &[]);
         self.b.switch_to_block(on);
+        // What the registers have is known there too.
+        self.b.seal_block(on);
     }
 
-    fn trap_block(&mut self, code: u64) -> Block {
+    pub fn trap_block(&mut self, code: u64) -> Block {
         if let Some(&t) = self.traps.get(&code) {
             return t;
         }
@@ -277,7 +283,7 @@ impl<'a> Translator<'a> {
         t
     }
 
-    fn trap_if(&mut self, c: Value, code: u64) {
+    pub fn trap_if(&mut self, c: Value, code: u64) {
         let t = self.trap_block(code);
         self.leave_if(c, t, &[]);
     }
@@ -288,7 +294,7 @@ impl<'a> Translator<'a> {
     }
 
     /// Leaves with the status of a callback unless it returned.
-    fn check(&mut self, status: Value) {
+    pub fn check(&mut self, status: Value) {
         let out = *self.exit.get_or_insert_with(|| {
             let out = self.b.create_block();
             self.b.set_cold_block(out);
@@ -330,16 +336,18 @@ impl<'a> Translator<'a> {
         let spent = self.b.ins().icmp_imm(IntCC::SignedLessThanOrEqual, left, 0);
         self.b.ins().brif(spent, stop, &[], on, &[]);
         self.b.switch_to_block(stop);
+        self.b.seal_block(stop);
         let status = self.call(self.f.poll, &[self.ctx]);
         self.check(status);
         self.reload();
         self.b.ins().jump(on, &[]);
         self.b.switch_to_block(on);
+        self.b.seal_block(on);
     }
 
     // ---- the runtime ----
 
-    fn call(&mut self, address: u64, args: &[Value]) -> Value {
+    pub fn call(&mut self, address: u64, args: &[Value]) -> Value {
         let address = self.constant(address);
         self.call_value(address, args)
     }
@@ -358,12 +366,12 @@ impl<'a> Translator<'a> {
         self.b.def_var(self.len, len);
     }
 
-    fn file(&mut self, r: usize) -> Option<Value> {
+    pub fn file(&mut self, r: usize) -> Option<Value> {
         Some(self.b.ins().stack_addr(I64, self.file, Self::word_at(r)?))
     }
 
     /// Writes registers to the file.
-    fn spill(&mut self, registers: impl Iterator<Item = usize>) -> Option<()> {
+    pub fn spill(&mut self, registers: impl Iterator<Item = usize>) -> Option<()> {
         for r in registers {
             let v = self.get(r)?;
             self.b.ins().stack_store(I64, v, self.file, Self::word_at(r)?);
@@ -372,7 +380,7 @@ impl<'a> Translator<'a> {
     }
 
     /// Reads registers back from the file. Those that nothing reads later leave no code.
-    fn unspill(&mut self, registers: impl Iterator<Item = usize>) -> Option<()> {
+    pub fn unspill(&mut self, registers: impl Iterator<Item = usize>) -> Option<()> {
         for r in registers {
             let v = self.b.ins().stack_load(I64, I64, self.file, Self::word_at(r)?);
             self.put(r, v)?;
@@ -442,6 +450,14 @@ impl<'a> Translator<'a> {
                 self.b.ins().brif(v, yes, &[], no, &[]);
                 return Some(false);
             }
+            Op::BrOnCast | Op::BrOnCastFail => {
+                let (to, on) = (self.at[Blocks::targets(self.f, pc)?.first()?], *self.at.get(&(pc + 1))?);
+                let (yes, no) = if op == Op::BrOnCast { (to, on) } else { (on, to) };
+                let v = self.get(a)?;
+                let target = self.target_type(b)?;
+                self.to_cast(pc, v, target, yes, no)?;
+                return Some(false);
+            }
             Op::JumpTable32 => {
                 let Some(Constant::JumpTable(cases)) = self.f.code.constants.get(b) else { return None };
                 let on = *self.at.get(&(pc + 1))?;
@@ -473,15 +489,15 @@ impl<'a> Translator<'a> {
                 let status = self.call_function(u64::from(w.d()), b, b + a)?;
                 self.after_call(status, b)?;
             }
-            Op::CallIndirect | Op::CallRef => {
-                let (address, what) = match self.f.code.constants.get(d) {
-                    Some(&Constant::Indirect { table, ty }) if op == Op::CallIndirect => (self.f.indirect, (u64::from(table) << 32) | u64::from(ty)),
-                    _ if op == Op::CallRef => (self.f.call_ref, 0),
-                    _ => return None,
-                };
-                self.spill(b..b + a)?;
-                let (what, callee, args) = (self.constant(what), self.get(b + a)?, self.file(b)?);
-                let status = self.call(address, &[self.ctx, what, callee, args]);
+            Op::CallIndirect => {
+                let Some(&Constant::Indirect { table, ty }) = self.f.code.constants.get(d) else { return None };
+                let at = self.get(b + a)?;
+                let status = self.call_element(table, ty, at, b, b + a)?;
+                self.after_call(status, b)?;
+            }
+            Op::CallRef => {
+                let callee = self.get(b + a)?;
+                let status = self.call_reference(callee, b, b + a)?;
                 self.after_call(status, b)?;
             }
             Op::ReturnCall | Op::ReturnCallIndirect | Op::ReturnCallRef => {
@@ -504,9 +520,14 @@ impl<'a> Translator<'a> {
                     self.vector_access(m.op, d, a, m.offset, 0)?;
                 }
             }
-            Op::MemorySize | Op::RefFunc => self.step(pc, 0..0, d..d + 1)?,
-            Op::MemoryGrow => self.step(pc, a..a + 1, d..d + 1)?,
+            Op::MemorySize | Op::TableSize => self.step(pc, 0..0, d..d + 1)?,
+            Op::MemoryGrow | Op::TableGet => self.step(pc, a..a + 1, d..d + 1)?,
             Op::MemoryCopy | Op::MemoryFill | Op::MemoryInit => self.step(pc, b..b + 3, 0..0)?,
+            Op::MemoryAtomic => {
+                let Some(&Constant::MemArg(m)) = self.f.code.constants.get(a) else { return None };
+                let (operands, results) = atomic_shape(m.lane);
+                self.step(pc, b..b + operands, b..b + results)?;
+            }
             _ => {
                 if let Some((access, store)) = Access::of(op)
                     && self.f.memory64.is_some()
@@ -517,6 +538,8 @@ impl<'a> Translator<'a> {
                     self.write(d, v?)?;
                 } else if let Some(v) = self.binary(op, a, b) {
                     self.write(d, v?)?;
+                } else if op.spec().ext() == Ext::G {
+                    return self.object(pc, op, w);
                 } else if !Blocks::targets(self.f, pc)?.is_empty() {
                     return None;
                 } else {
@@ -771,6 +794,7 @@ impl<'a> Translator<'a> {
     fn global(&mut self, d: usize, g: u32, set: bool) -> Option<()> {
         let index = usize::try_from(g).ok()?;
         let narrow = match self.f.globals.get(index)? {
+            WasmValType::Ref(_) if Layout::PLAIN_WRITES => false,
             WasmValType::I32 | WasmValType::F32 => true,
             WasmValType::I64 | WasmValType::F64 => false,
             t => {
@@ -809,13 +833,24 @@ impl<'a> Translator<'a> {
     /// this module's, has some and there is native stack left, else through the executor.
     fn call_function(&mut self, index: u64, from: usize, to: usize) -> Option<Value> {
         let Some(local) = index.checked_sub(u64::from(self.f.imports)) else { return self.call_out(index, from, to) };
-        let (slow, near, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let (slow, join) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(slow);
         self.b.append_block_param(join, I64);
         let cell = self.constant(self.f.entries + local * 8);
+        let status = self.enter(cell, slow, from, to)?;
+        self.b.ins().jump(join, &[status.into()]);
+        self.b.switch_to_block(slow);
+        let status = self.call_out(index, from, to)?;
+        self.b.ins().jump(join, &[status.into()]);
+        self.b.switch_to_block(join);
+        Some(self.b.block_params(join)[0])
+    }
+
+    /// Calls the machine code whose address is in `cell`, with the argument words in registers `from..to`; goes to `slow` if there is none, or no native stack left.
+    pub fn enter(&mut self, cell: Value, slow: Block, from: usize, to: usize) -> Option<Value> {
         let entry = self.b.ins().load(I64, MemFlagsData::trusted(), cell, 0);
-        self.b.ins().brif(entry, near, &[], slow, &[]);
-        self.b.switch_to_block(near);
+        let none = self.b.ins().icmp_imm(IntCC::Equal, entry, 0);
+        self.leave_if(none, slow, &[]);
         let (here, limit) = (self.file(0)?, self.context(WasmCtx::LIMIT));
         let deep = self.b.ins().icmp(IntCC::UnsignedLessThan, here, limit);
         self.leave_if(deep, slow, &[]);
@@ -826,13 +861,7 @@ impl<'a> Translator<'a> {
             let v = if r < to { self.get(r)? } else { self.constant(0) };
             args.push(v);
         }
-        let status = self.call_value(entry, &args);
-        self.b.ins().jump(join, &[status.into()]);
-        self.b.switch_to_block(slow);
-        let status = self.call_out(index, from, to)?;
-        self.b.ins().jump(join, &[status.into()]);
-        self.b.switch_to_block(join);
-        Some(self.b.block_params(join)[0])
+        Some(self.call_value(entry, &args))
     }
 
     fn call_out(&mut self, index: u64, from: usize, to: usize) -> Option<Value> {

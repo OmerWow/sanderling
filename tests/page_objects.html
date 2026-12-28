@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Objects of a page</title>
+<style>
+    input:invalid { color: rgb(1, 2, 3) }
+    input:valid { color: rgb(4, 5, 6) }
+    input:placeholder-shown { border-top-width: 7px }
+</style>
+<div id="place"></div>
+<img name="pic" id="picid">
+<form name="frm" id="frmid"><input name="length" id="item"></form>
+<script>
+    // What fields of forms and the objects of a page say, much of it asked so often that it is
+    // found by a short way. Chromium answers the same.
+    const wrong = [];
+    const once = (name, ask, right) => {
+        let found;
+        try { found = ask(); } catch (error) { found = `E ${error.name}`; }
+        found = typeof found == "object" ? JSON.stringify(found) : String(found);
+        if (found != right) wrong.push(`${name}: ${found} instead of ${right}`);
+    };
+    const often = (name, ask, right) => once(name, () => {
+        let found;
+        for (let count = 0; count < 3000; count++) found = ask(count);
+        return found;
+    }, right);
+    const mk = (html) => {
+        const parent = document.createElement("div");
+        parent.innerHTML = html;
+        return parent;
+    };
+    const col = (element) => getComputedStyle(element).color;
+
+    const run = () => {
+        once("detached required", ()=>{const i=document.createElement('input');i.required=true;return [i.matches(':invalid'),i.validity.valueMissing,i.checkValidity()]}, "[true,true,false]");
+        once("required then value", ()=>{const i=document.createElement('input');i.required=true;i.value='a';return [i.matches(':valid'),i.validity.valueMissing]}, "[true,false]");
+        once("required removed", ()=>{const i=document.createElement('input');i.required=true;const a=i.matches(':invalid');i.required=false;return [a,i.matches(':valid'),i.matches(':invalid')]}, "[true,true,false]");
+        once("email", ()=>{const i=mk('<input type=email value="x">').firstChild;const a=i.validity.typeMismatch;i.type='text';return [a,i.validity.typeMismatch,i.matches(':valid')]}, "[true,false,true]");
+        once("text to email", ()=>{const i=mk('<input value="x">').firstChild;const a=i.matches(':valid');i.type='email';return [a,i.matches(':valid'),i.validity.typeMismatch]}, "[true,false,true]");
+        once("number range", ()=>{const i=mk('<input type=number min=3 max=5 value=9>').firstChild;return [i.matches(':out-of-range'),i.matches(':in-range'),i.validity.rangeOverflow]}, "[true,false,true]");
+        once("text with min", ()=>{const i=mk('<input min=3 max=5 value=9>').firstChild;return [i.matches(':out-of-range'),i.matches(':in-range'),i.validity.valid]}, "[false,false,true]");
+        once("checkbox required", ()=>{const i=mk('<input type=checkbox required>').firstChild;const a=i.validity.valueMissing;i.checked=true;return [a,i.validity.valueMissing,i.matches(':valid')]}, "[true,false,true]");
+        once("radio required", ()=>{const d=mk('<form><input type=radio name=a required><input type=radio name=a></form>');const [x,y]=d.querySelectorAll('input');const a=[x.matches(':invalid'),y.matches(':invalid')];y.checked=true;return [...a,x.matches(':valid'),y.matches(':valid')]}, "[true,true,true,true]");
+        once("custom error", ()=>{const i=document.createElement('input');i.setCustomValidity('no');const a=[i.matches(':invalid'),i.validationMessage];i.setCustomValidity('');return [...a,i.matches(':valid')]}, "[true,\"no\",true]");
+        once("button custom", ()=>{const i=document.createElement('button');i.setCustomValidity('no');const a=i.matches(':invalid');i.setCustomValidity('');return [a,i.matches(':valid'),i.validity.valid]}, "[true,true,true]");
+        once("disabled", ()=>{const i=document.createElement('input');i.required=true;i.disabled=true;const a=[i.matches(':invalid'),i.willValidate];i.disabled=false;return [...a,i.matches(':invalid')]}, "[false,false,true]");
+        once("readonly", ()=>{const i=document.createElement('input');i.readOnly=true;return [i.matches(':valid'),i.willValidate]}, "[false,false]");
+        once("fieldset", ()=>{const d=mk('<fieldset><input required></fieldset>');const a=d.firstChild.matches(':invalid');d.querySelector('input').value='a';const b=d.firstChild.matches(':valid');return [a,b]}, "[true,true]");
+        once("form", ()=>{const d=mk('<form><input required></form>');const a=d.firstChild.matches(':invalid');d.querySelector('input').value='a';return [a,d.firstChild.matches(':valid'),d.firstChild.checkValidity()]}, "[true,true,true]");
+        once("style after move", ()=>{place.innerHTML='<input required><p></p>';const i=place.firstChild;col(i);i.remove();i.required=false;place.appendChild(i);return col(i)}, "rgb(4, 5, 6)");
+        once("style remove, change, insert in one", ()=>{place.innerHTML='<input required>';const i=place.firstChild;const a=col(i);i.value='z';i.remove();place.appendChild(i);const b=col(i);i.value='';return [a,b,col(i)]}, "[\"rgb(1, 2, 3)\",\"rgb(4, 5, 6)\",\"rgb(1, 2, 3)\"]");
+        once("change style without move", ()=>{place.innerHTML='<input class=a>';const i=place.firstChild;const a=col(i);i.required=true;const b=col(i);i.value='q';return [a,b,col(i)]}, "[\"rgb(4, 5, 6)\",\"rgb(1, 2, 3)\",\"rgb(4, 5, 6)\"]");
+        once("sizes", ()=>{place.innerHTML='<input value=abc><input type=checkbox><input type=button value="A long button text"><input type=submit><input placeholder="text">';return [...place.children].map(x=>x.offsetWidth>0&&x.offsetHeight>0)}, "[true,true,true,true,true]");
+        once("button grows with value", ()=>{place.innerHTML='<input type=button value=a>';const i=place.firstChild;const a=i.offsetWidth;i.value='a much longer text';const b=i.offsetWidth;i.type='text';const c=i.value;i.type='button';return [b>a,c,i.offsetWidth>a]}, "[true,\"a much longer text\",true]");
+        once("type changes before layout", ()=>{place.innerHTML='<input value="a much longer text">';const i=place.firstChild;i.type='checkbox';const a=i.offsetWidth<40;i.type='button';return [a,i.offsetWidth>60]}, "[true,true]");
+        once("innerHTML of input", ()=>{place.innerHTML='<input value=1>';place.offsetWidth;return place.innerHTML+place.firstChild.childNodes.length}, "<input value=\"1\">0");
+        once("shadowRoot", ()=>{place.innerHTML='<input value=1>';const a=place.firstChild.shadowRoot;place.offsetWidth;return [a,place.firstChild.shadowRoot]}, "[null,null]");
+        once("clone", ()=>{place.innerHTML='<input value=1>';place.offsetWidth;const c=place.cloneNode(true);place.after(c);const w=c.firstChild.offsetWidth>0;c.remove();return w}, "true");
+        once("selection", ()=>{place.innerHTML='<input value=hello>';const i=place.firstChild;i.focus();i.setSelectionRange(1,3);const a=[i.selectionStart,i.selectionEnd];place.offsetWidth;return [...a,i.selectionStart,i.selectionEnd,document.activeElement===i]}, "[1,3,1,3,true]");
+        once("focus of removed", ()=>{const i=place.firstChild;i.remove();return document.activeElement===document.body}, "true");
+        once("range, color", ()=>{place.innerHTML='<input type=range value=30><input type=color value="#ff0000">';return [place.children[0].offsetWidth>50,place.children[1].offsetWidth>10,place.children[1].value]}, "[true,true,\"#ff0000\"]");
+        once("reset", ()=>{const d=mk('<form><input value=a><input type=checkbox checked></form>').firstChild;d[0].value='b';d[1].checked=false;d.reset();return [d[0].value,d[1].checked]}, "[\"a\",true]");
+        once("textarea lines", ()=>{const t=document.createElement('textarea');t.value='a\r\nb\rc\n';return [t.value.length,t.textLength]}, "[6,6]");
+        once("observer", ()=>{const o=new MutationObserver(()=>{});const d=document.createElement('p');o.observe(d,{attributes:true,childList:true});d.id='a';d.append('x');const n=o.takeRecords().length;o.disconnect();d.id='b';return [n,o.takeRecords().length]}, "[2,0]");
+        often("document names", ()=>[document.nodeType,document.title,typeof document.body,document.readyState.length>0,document.nodeName], "[9,\"Objects of a page\",\"object\",true,\"#document\"]");
+        often("image by name", ()=>[document.pic===document.images[0],document.picid===document.images[0],document.frm===document.forms[0]], "[true,true,true]");
+        often("no such name", ()=>[document.nothing,'nothing' in document], "[null,false]");
+        once("own hides", ()=>{const f=()=>document.compatMode;let a;for(let i=0;i<3000;i++)a=f();document.compatMode2=1;Object.defineProperty(document,'compatMode',{value:'mine',configurable:true});const b=f();delete document.compatMode;return [a,b,f()]}, "[\"CSS1Compat\",\"mine\",\"CSS1Compat\"]");
+        once("own function hides", ()=>{const f=()=>document.getElementById('place');let a;for(let i=0;i<3000;i++)a=f();document.getElementById=()=>'mine';const b=f();delete document.getElementById;return [a===place,b,f()===place]}, "[true,\"mine\",true]");
+        once("prototype changes", ()=>{const f=()=>document.charset;let a;for(let i=0;i<3000;i++)a=f();const d=Object.getOwnPropertyDescriptor(Document.prototype,'charset');Object.defineProperty(Document.prototype,'charset',{get(){return 'new'},configurable:true});const b=f();Object.defineProperty(Document.prototype,'charset',d);const c=f();HTMLDocument.prototype.charset2=5;return [a,b,c,document.charset2]}, "[\"UTF-8\",\"new\",\"UTF-8\",5]");
+        once("added below", ()=>{const f=()=>document.contentType;let a;for(let i=0;i<3000;i++)a=f();Object.defineProperty(HTMLDocument.prototype,'contentType',{value:'below',configurable:true});const b=f();delete HTMLDocument.prototype.contentType;return [a,b,f()]}, "[\"text/html\",\"below\",\"text/html\"]");
+        once("new prototype", ()=>{const f=()=>document.dir;let a;for(let i=0;i<3000;i++)a=f();const p=Object.getPrototypeOf(document);Object.setPrototypeOf(document,{dir:'other',__proto__:p});const b=f();Object.setPrototypeOf(document,p);return [a,b,f()]}, "[\"\",\"other\",\"\"]");
+        once("named after", ()=>{const f=()=>document.later;let a;for(let i=0;i<3000;i++)a=f();const i=document.createElement('img');i.name='later';place.append(i);const b=f()===i;i.remove();return [a,b,f()]}, "[null,true,null]");
+        often("collection", ()=>{const c=document.getElementsByTagName('form');return [c.length,c[0]===c.item(0),c[1],c.frm===c[0],c.frmid===c[0],typeof c.item,c.nothing]}, "[1,true,null,true,true,\"function\",null]");
+        often("collection with item called length", ()=>{const c=document.getElementsByTagName('input');return [typeof c.length,typeof c.item,c.namedItem('item')?.id]}, "[\"number\",\"function\",\"item\"]");
+        often("node list", ()=>{const c=document.querySelectorAll('form');return [c.length,c[0]===document.forms[0],c[-1],c['0']===c[0],c[4294967295],c[2147483648],c[1.5]]}, "[1,true,null,true,null,null,null]");
+        once("indices of a proxy with a prototype", ()=>{const c=document.querySelectorAll('form');NodeList.prototype[7]='seven';const a=c[7];delete NodeList.prototype[7];return [a,c[7]]}, "[\"seven\",null]");
+        often("dataset", ()=>{place.dataset.fooBar='1';place.dataset.toString2='x';return [place.dataset.fooBar,place.dataset.nothing,typeof place.dataset.hasOwnProperty]}, "[\"1\",null,\"function\"]");
+        often("style", ()=>{place.style.color='red';place.style.setProperty('--x','2');return [place.style.color,place.style.length>0,place.style.getPropertyValue('--x'),place.style[0]]}, "[\"red\",true,\"2\",\"color\"]");
+        often("class list", ()=>{place.className='a b';return [place.classList.length,place.classList[0],place.classList.contains('b'),place.classList.value]}, "[2,\"a\",true,\"a b\"]");
+        often("attributes", ()=>[place.attributes.length>0,place.attributes.id.value,place.attributes[0].name], "[true,\"place\",\"id\"]");
+        often("window", ()=>[window.frm===undefined,window.picid===document.images[0],typeof window.setTimeout,window.nothing,self===window], "[false,true,\"function\",null,true]");
+        often("many kinds", i=>{const l=[place,document,document.forms[0],document.images[0],place.attributes[0],document.createTextNode('q'),document.createElement('b'),document.createComment('')];return l.map(x=>x.nodeType+x.nodeName).join()}, "1DIV,9#document,1FORM,1IMG,2id,3#text,1B,8#comment");
+        once("getter on wrong object", ()=>{const g=Object.getOwnPropertyDescriptor(Node.prototype,'nodeType').get;const f=o=>g.call(o);try{for(let i=0;i<3000;i++)f(place);f({})}catch(e){return e.name}}, "TypeError");
+        once("object made of a node", ()=>{const o=Object.create(place);const f=x=>x.nodeType;for(let i=0;i<3000;i++)f(place);try{return f(o)}catch(e){return e.name}}, "TypeError");
+        once("object made of document", ()=>{const o=Object.create(document);const f=x=>x.nodeType;for(let i=0;i<3000;i++)f(document);try{return f(o)}catch(e){return e.name}}, "TypeError");
+        once("proxy of document", ()=>{const o=new Proxy(document,{});const f=x=>x.nodeType;for(let i=0;i<3000;i++)f(document);try{return f(o)}catch(e){return e.name}}, "TypeError");
+        return wrong.join("\n") || "ok";
+    };
+</script>

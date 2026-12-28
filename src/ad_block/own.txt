@@ -12,6 +12,8 @@ yahoo.com##.cls-ad-rail
 yahoo.com##.ad-container
 ! CNN keeps the place of the ad above its header free, also when the ad is hidden.
 cnn.com##.header__wrapper-outer:style(min-height: 0 !important)
+! AccuWeather covers its articles with grey boxes for three seconds, to give its ads time to load.
+accuweather.com##+js(rc, ads-not-loaded, body)
 ! Sites have these services check that a visitor is not a robot. EasyPrivacy blocks them, as they
 ! examine the browser, and then the site takes the visitor for a robot and locks them out:
 ! nytimes.com, reuters.com, wsj.com (all DataDome). What only measures, such as px-cloud.net/b/,

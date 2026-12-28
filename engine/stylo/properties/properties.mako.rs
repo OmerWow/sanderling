@@ -1839,6 +1839,31 @@ impl ComputedValues {
         color.resolve_to_absolute(self.get_inherited_text().get_color())
     }
 
+    /// Sanderling: the colors for a visited link, if the element is one or is in one. Everything
+    /// that is not a color is wrong in there.
+    #[inline]
+    pub fn shown_visited_style(&self) -> Option<&ComputedValues> {
+        self.visited_style()
+            .filter(|_| self.flags.contains(ComputedValueFlags::IS_RELEVANT_LINK_VISITED))
+    }
+
+    /// Sanderling: a color as it has to be painted, which scripts must not see: the one for
+    /// visited links in those. How transparent it is does not depend on that, as in other
+    /// browsers.
+    #[inline]
+    pub fn painted_color(
+        &self,
+        color: impl Fn(&ComputedValues) -> &computed::Color,
+    ) -> crate::color::AbsoluteColor {
+        let own = self.resolve_color(color(self));
+        let Some(visited) = self.shown_visited_style() else {
+            return own;
+        };
+        let mut shown = visited.resolve_color(color(visited));
+        shown.alpha = own.alpha;
+        shown
+    }
+
     /// Returns which longhand properties have different values in the two
     /// ComputedValues.
     #[cfg(feature = "gecko_debug")]

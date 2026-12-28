@@ -76,6 +76,25 @@ impl ServoRestyleDamage {
         let mut any_style_changed = !damage.is_empty();
         let mut reset_only = all_inherited_style_structs_equal(old, new);
 
+        // Sanderling: links that were visited have other colors.
+        let visited_change = match (old.shown_visited_style(), new.shown_visited_style()) {
+            (None, None) => None,
+            (Some(old), Some(new)) => {
+                let looks_same = old.get_inherited_text() == new.get_inherited_text()
+                    && old.get_text() == new.get_text()
+                    && old.get_background() == new.get_background()
+                    && old.get_border() == new.get_border()
+                    && old.get_outline() == new.get_outline();
+                (!looks_same).then_some(())
+            },
+            _ => Some(()),
+        };
+        if visited_change.is_some() {
+            damage.insert(ServoRestyleDamage::REPAINT);
+            any_style_changed = true;
+            reset_only = false;
+        }
+
         let old_custom_props = old.custom_properties();
         let new_custom_props = new.custom_properties();
         let mut custom_properties_changed = false;

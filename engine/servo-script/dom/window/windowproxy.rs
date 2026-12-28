@@ -1044,7 +1044,10 @@ impl WindowProxy {
             ))
         } else if let Some(parent_proxy) = self.parent() {
             // Step 4. Assert: parentDoc is fully active.
-            assert!(parent_proxy.currently_active().is_some());
+            // Sanderling: it is not if the tab has just gone to another page, as above.
+            if parent_proxy.currently_active().is_none() {
+                return None;
+            }
             parent_proxy.document_origin_and_internal_ancestor_origin_objects_list()
         } else {
             None

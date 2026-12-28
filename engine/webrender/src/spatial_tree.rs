@@ -1253,8 +1253,20 @@ fn calculate_snapping_transform(
                 // Assume animations start at the identity transform for snapping purposes.
                 // We still want to incorporate the reference frame offset however.
                 // TODO(aosmond): Is there a better known starting point?
-                PropertyBinding::Binding(..) => {
-                    ScaleOffset::from_offset(origin_offset.to_untyped())
+                PropertyBinding::Binding(_, ref value) => {
+                    // Sanderling: a frame that is to be snapped, which is only the one around each
+                    // page, begins with its real transform. That has the scale of the display.
+                    // Without it, boxes sat on whole CSS pixels, not on those of the display, and
+                    // boxes that touch had gaps on a display enlarged to, say, 125 %.
+                    let start = match info.kind {
+                        ReferenceFrameKind::Transform { should_snap: true, .. } => {
+                            ScaleOffset::from_transform(value)
+                        }
+                        _ => None,
+                    };
+                    start
+                        .unwrap_or_else(ScaleOffset::identity)
+                        .then(&ScaleOffset::from_offset(origin_offset.to_untyped()))
                 }
             }
         }

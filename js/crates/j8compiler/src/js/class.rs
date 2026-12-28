@@ -312,7 +312,7 @@ impl<'a> Compiler<'a, '_> {
         if static_brand {
             let key = self.temp();
             self.load(static_brand_binding, key);
-            self.op(Op::DefineKeyed, ctor, ctor, key);
+            self.e().op_private(Op::DefineKeyed, ctor, ctor, key);
             self.release(key);
         }
         if self.classes.last().is_some_and(|i| i.fields) {
@@ -370,6 +370,9 @@ impl<'a> Compiler<'a, '_> {
                         }
                     };
                     match k {
+                        Some(k) if matches!(p.key, PropertyKey::PrivateIdentifier(_)) => {
+                            self.e().op_private(Op::DefineKeyed, v, this, k);
+                        }
                         Some(k) => self.op(if anonymous && fname.is_none() { Op::DefineKeyedNamed } else { Op::DefineKeyed }, v, this, k),
                         None => self.define_named(v, this, fname.unwrap_or_default()),
                     }
@@ -407,8 +410,16 @@ impl<'a> Compiler<'a, '_> {
         let brand = self.brand_of(name, statik);
         let b = self.temp();
         self.load(brand, b);
-        self.op(Op::GetKeyed, b, obj, b);
+        self.e().op_private(Op::GetKeyed, b, obj, b);
         self.release(b);
+    }
+
+    /// `pair`, the getter and the setter of a private accessor in an array, becomes the one that is wanted.
+    fn private_function(&mut self, pair: Reg, which: i32) {
+        let i = self.temp();
+        self.int(i, which);
+        self.op(Op::GetKeyed, pair, pair, i);
+        self.release(i);
     }
 
     /// `d = obj.#name`.
@@ -417,7 +428,7 @@ impl<'a> Compiler<'a, '_> {
             Some(Private::Field) | None => {
                 let k = self.temp();
                 self.load(name, k);
-                self.op(Op::GetKeyed, d, obj, k);
+                self.e().op_private(Op::GetKeyed, d, obj, k);
                 self.release(k);
             }
             Some(Private::Method { statik }) => {
@@ -432,7 +443,7 @@ impl<'a> Compiler<'a, '_> {
                 }
                 let getter = self.temp();
                 self.load(name, getter);
-                self.runtime(Runtime::LoadPrivateGetter, getter, 1);
+                self.private_function(getter, 0);
                 self.call_with(d, getter, Some(obj), &[]);
                 self.release(getter);
             }
@@ -445,7 +456,7 @@ impl<'a> Compiler<'a, '_> {
             Some(Private::Field) | None => {
                 let key = self.temp();
                 self.load(name, key);
-                self.op(Op::SetKeyed, v, obj, key);
+                self.e().op_private(Op::SetKeyed, v, obj, key);
                 self.release(key);
             }
             Some(Private::Method { statik }) => {
@@ -460,7 +471,7 @@ impl<'a> Compiler<'a, '_> {
                 }
                 let setter = self.temp();
                 self.load(name, setter);
-                self.runtime(Runtime::LoadPrivateSetter, setter, 1);
+                self.private_function(setter, 1);
                 self.call_with(setter, setter, Some(obj), &[v]);
                 self.release(setter);
             }
@@ -538,7 +549,7 @@ impl<'a> Compiler<'a, '_> {
         if optional {
             self.branch_if(Op::JumpIfUndefined, key, &mut skip);
         }
-        self.op(Op::DefineKeyed, this, this, key);
+        self.e().op_private(Op::DefineKeyed, this, this, key);
         self.bind(&mut skip);
         self.release(key);
     }

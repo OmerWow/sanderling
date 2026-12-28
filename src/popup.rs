@@ -150,6 +150,10 @@ impl Popup {
         }
     }
 
+    pub fn set_theme(&self, theme: servo::Theme) {
+        self.webview.notify_theme_change(theme);
+    }
+
     pub fn is_closed(&self) -> bool {
         self.page.is_closed.get()
     }

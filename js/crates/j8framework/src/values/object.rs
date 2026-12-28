@@ -77,10 +77,6 @@ pub enum ObjectKind<'scope> {
     Proxy(ProxyData<'scope>),
     IteratorHelper(Box<IteratorHelper<'scope>>),
     WrappedIterator(crate::IterRecord<'scope>),
-    AccessorPair {
-        get: Option<JsObject<'scope>>,
-        set: Option<JsObject<'scope>>,
-    },
     AsyncFromSyncIterator(crate::IterRecord<'scope>),
     ArrayBuffer(Box<BufferData>),
     Date(f64),
@@ -318,7 +314,7 @@ impl<'scope> ObjectState<'scope> {
 impl fmt::Debug for ObjectState<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self.kind {
-            ObjectKind::Ordinary | ObjectKind::Arguments(_) | ObjectKind::AccessorPair { .. } | ObjectKind::CollectionEra { .. } => "Object",
+            ObjectKind::Ordinary | ObjectKind::Arguments(_) | ObjectKind::CollectionEra { .. } => "Object",
             ObjectKind::Error(_) => "Error",
             ObjectKind::Array => "Array",
             ObjectKind::Function(_) | ObjectKind::Native(_) | ObjectKind::Bound(_) | ObjectKind::Resolver { .. } | ObjectKind::NativeClosure(_) => "Function",
@@ -841,9 +837,21 @@ impl<'scope> Object<'scope> {
         unsafe { self.data.peek() }.map(|state| &state.kind)
     }
 
+    /// Whether private fields are among the properties, as those of most objects are: others have them in [`ObjectState::privates`].
+    #[inline]
+    pub(crate) fn has_private_slots(&self) -> bool {
+        self.has_ordinary_properties() && self.is_plain()
+    }
+
     /// The value of private field `key`, unless there is none or it belongs to an accessor.
     #[inline]
-    pub(crate) fn private_field(&self, key: JsSymbol<'scope>) -> Option<Value<'scope>> {
+    pub fn private_field(&self, key: JsSymbol<'scope>) -> Option<Value<'scope>> {
+        if let Some(slot) = self.private_slot(key) {
+            return match self.props.slot(slot) {
+                Slot::Data(v) => Some(v),
+                Slot::Accessor { .. } => None,
+            };
+        }
         // SAFETY: nothing here runs a script, collects or changes the object.
         let state = unsafe { self.data.peek() }?;
         match state.privates.iter().find(|(k, _)| ScopeLocal::ptr_eq(*k, key))?.1.slot {
@@ -852,9 +860,19 @@ impl<'scope> Object<'scope> {
         }
     }
 
+    /// Which of the properties private field `key` is, if it is one.
+    #[inline]
+    pub(crate) fn private_slot(&self, key: JsSymbol<'scope>) -> Option<usize> {
+        if self.has_private_slots() { self.props.position(key.description.as_deref()?) } else { None }
+    }
+
     /// Changes private field `key`, if there is one that can be: what [`Self::borrow_mut`] keeps up to date for others stays as it is.
     #[inline]
-    pub(crate) fn set_private_field(&self, mc: &Mutation<'scope>, key: JsSymbol<'scope>, value: Value<'scope>) -> bool {
+    pub fn set_private_field(&self, mc: &Mutation<'scope>, key: JsSymbol<'scope>, value: Value<'scope>) -> bool {
+        if let Some(slot) = self.private_slot(key) {
+            self.props.set_slot(mc, slot, Slot::Data(value));
+            return true;
+        }
         if !self.data.has_value() {
             return false;
         }
@@ -1216,6 +1234,12 @@ impl<'scope> Object<'scope> {
     #[inline]
     pub fn is_plain(&self) -> bool {
         self.class() & Class::PLAIN != 0
+    }
+
+    /// See [`Exotic::front`](crate::Exotic::front).
+    #[inline]
+    pub fn front(o: JsObject<'scope>) -> Option<(JsObject<'scope>, Option<JsObject<'scope>>)> {
+        o.get().exotic()?.front(o)
     }
 
     /// How the embedder answers for this object, if it is one of its exotic objects.
@@ -1644,6 +1668,12 @@ impl<'scope> Object<'scope> {
 
     pub fn position(&self, key: &str) -> Option<usize> {
         self.props.position(key)
+    }
+
+    /// The object gets the private field `key` (see [`crate::SymbolData::private`]), which it does not have.
+    pub(crate) fn push_private(&self, mc: &Mutation<'scope>, key: &str, value: Value<'scope>) {
+        self.props.push_as(mc, key, Slot::Data(value), crate::Attrs::PRIVATE, self.is_wide(), || self.root(mc));
+        self.note_change();
     }
 
     fn push_prop(&self, mc: &Mutation<'scope>, key: &str, prop: Property<'scope>) {

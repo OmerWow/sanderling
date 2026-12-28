@@ -43,14 +43,14 @@ pub use cache::CodeCache;
 pub use debug::{Action, Breakpoint, BreakpointId, Debugger, PauseOnExceptions, Paused, Reason, ScopeKind, ScopeView};
 pub use event_loop::{CHECK, EventLoop, EventLoopSet, Reclaimer, SLICE, Ticket};
 pub use interrupt::Interrupter;
-pub use jit::{CallSeen, Compiled, DeoptFrame, Entry, Function as JitFunction, GlobalFeedback, PropertyFeedback, ScopeLayout, Shelf, StringFeedback, Tier, Tiered, TypeHistory};
+pub use jit::{CallSeen, Compiled, DeoptFrame, Entry, Function as JitFunction, GlobalFeedback, Nature, PropertyFeedback, ScopeLayout, Shelf, StringFeedback, Tier, Tiered, TypeHistory};
 pub use bindings::Import;
 pub use machine::{CacheLayout, CallLayout, Called, Direct, Gives, GlobalLayout, Helpers, Hint, InContext, Launcher, Machine, MachineCtx, MachineJob, Marked, Site, Source, set_trusts};
 pub use ic::{Case, Reaches, Shapes, What};
 pub use meter::{Meter, Purse, Usage, Verdict};
 pub use wasm::{
     CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmCtx, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance,
-    WasmInstantiateError, WasmJitFunction, WasmLinkError, WasmMachine, WasmMemory, WasmMemoryOwner, WasmRef, WasmStore, WasmTable, WasmTag, WasmThrow, WasmTrap, WasmTypes, WasmValue, WebAssembly,
+    WasmInstantiateError, WasmField, WasmJitFunction, WasmLinkError, WasmMake, WasmMachine, WasmMemory, WasmMemoryOwner, WasmObject, WasmRef, WasmStore, WasmSupertypes, WasmTable, WasmTableLayout, WasmTag, WasmThrow, WasmTrap, WasmTypeOf, WasmTypes, WasmValue, WebAssembly,
 };
 
 const STACK_LIMIT: usize = 10_000;
@@ -577,6 +577,11 @@ impl Loaded {
             Some(prepared) => prepared,
             None => self.prepare(),
         }
+    }
+
+    /// See [`Nature`]. Only a function that is prepared knows.
+    fn nature(&self) -> Nature {
+        Nature { wraps_this: self.wraps_this.get(), derived: self.derived }
     }
 
     #[cold]
@@ -1350,7 +1355,8 @@ impl Executor<'_> {
     pub fn load(&self, mc: &j8framework::Mutation<'_>, unit: CodeUnit, file: &str, text: ScriptText) -> FuncId {
         let base = self.next_function();
         let waiting = unit.functions.iter().find(|f| f.waits()).and_then(|f| f.deferred.clone());
-        self.load_functions(mc, base, base, unit.functions, Arc::new(source::Script::new(text, self.wasm_tier.as_ref().and_then(|t| t.shelf(file)))));
+        let length = text.len();
+        self.load_functions(mc, base, base, unit.functions, Arc::new(source::Script::new(text, self.wasm_tier.as_ref().and_then(|t| t.shelf(file, length)))));
         let main = FuncId(base + CodeUnit::MAIN);
         if let Some(deferred) = waiting {
             self.fresh.borrow_mut().push((main, deferred));
@@ -3359,22 +3365,8 @@ impl Executor<'_> {
                 let desc = text(a, arg(0))?;
                 Ok(Value::Symbol(a.private_name(&desc)))
             }
-            Runtime::CreatePrivateAccessors => Ok(ObjectData { kind: ObjectKind::AccessorPair { get: arg(0).as_object(), set: arg(1).as_object() }, ..ObjectData::default() }.alloc(a.mc).into()),
-            Runtime::LoadPrivateGetter | Runtime::LoadPrivateSetter => Ok(
-                match arg(0).as_object().map(|o| match o.borrow().kind {
-                    ObjectKind::AccessorPair { get, set } => {
-                        if rt == Runtime::LoadPrivateGetter {
-                            get
-                        } else {
-                            set
-                        }
-                    }
-                    _ => None,
-                }) {
-                    Some(Some(fo)) => fo.into(),
-                    _ => Value::Undefined,
-                },
-            ),
+            // The array is for the class alone, whose code takes one of these out.
+            Runtime::CreatePrivateAccessors => Ok(a.array_from_slice(&[arg(0), arg(1)]).into()),
             Runtime::LoadFromSuper | Runtime::LoadKeyedFromSuper => a.super_get(arg(1), arg(2), arg(0)),
             Runtime::StoreToSuper | Runtime::StoreKeyedToSuper => {
                 a.super_set(arg(1), arg(2), arg(3), arg(0))?;

@@ -5,6 +5,8 @@ use alloc::vec::Vec;
 
 use j8bytecode::{WasmCompositeType, WasmFieldType, WasmFuncType, WasmHeapType, WasmModule, WasmRefType, WasmStorageType, WasmSubType, WasmValType};
 
+use super::gc::WasmObject;
+
 const REC: u32 = 1 << 31;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +25,11 @@ pub struct Field {
 }
 
 impl Field {
+    /// The one that `index` words come before.
+    pub fn new(index: u32, storage: WasmStorageType) -> Self {
+        Self { is_ref: matches!(storage, WasmStorageType::Val(WasmValType::Ref(_))), index, storage }
+    }
+
     pub fn is_vector(self) -> bool {
         self.storage == WasmStorageType::Val(WasmValType::V128)
     }
@@ -36,48 +43,67 @@ impl Field {
             WasmStorageType::Val(_) => 8,
         }
     }
-
-    pub fn words(self) -> u32 {
-        if self.is_vector() { 2 } else { 1 }
-    }
 }
 
+/// Where the fields of a struct are: each has a word, a vector two, in the order of the type. So the fields of a type are at the same places in all of its subtypes.
+/// The elements of an array, which has one field here, take only as many bytes as they need.
 #[derive(Clone, Debug, Default)]
 pub struct Layout {
     pub fields: Box<[Field]>,
-    pub refs: u32,
+    pub array: bool,
     pub words: u32,
+    /// Which words are references, a bit for each; if there are too many, how many words there are and [`WasmObject::LONG`], and `maps` has the bits.
+    pub map: u32,
+    pub maps: Box<[u32]>,
 }
 
-impl<'a> FromIterator<&'a WasmStorageType> for Layout {
-    fn from_iter<I: IntoIterator<Item = &'a WasmStorageType>>(storages: I) -> Self {
-        let (mut refs, mut words) = (0, 0);
-        let fields = storages
+impl Layout {
+    pub fn new<'a>(storages: impl IntoIterator<Item = &'a WasmStorageType>, array: bool) -> Self {
+        let mut words = 0;
+        let fields: Box<[Field]> = storages
             .into_iter()
             .map(|&storage| {
-                let is_ref = matches!(storage, WasmStorageType::Val(WasmValType::Ref(_)));
-                let slot = if is_ref { &mut refs } else { &mut words };
-                let f = Field { is_ref, index: *slot, storage };
-                *slot += f.words();
+                let f = Field::new(words, storage);
+                words += storage.words();
                 f
             })
             .collect();
-        Self { fields, refs, words }
+        let mut maps = alloc::vec![0u32; words.div_ceil(u32::BITS) as usize];
+        for f in fields.iter().filter(|f| f.is_ref) {
+            maps[(f.index / u32::BITS) as usize] |= 1 << (f.index % u32::BITS);
+        }
+        // The highest bit says that they are elsewhere.
+        let short = words < u32::BITS;
+        let map = if short { maps.first().copied().unwrap_or(0) } else { words | WasmObject::LONG };
+        Self { fields, array, words, map, maps: if short { Box::default() } else { maps.into() } }
     }
 }
 
 pub struct TypeInfo {
     pub sub: WasmSubType,
+    /// How many types it is below.
+    pub depth: usize,
     pub layout: Arc<Layout>,
 }
 
-#[derive(Default)]
 pub struct Types {
+    /// The first is of no type.
     list: Vec<TypeInfo>,
+    /// For each of `list`, its first [`Self::DEPTHS`] supertypes, from the outermost on to itself: machine code looks for a type at that type's own depth.
+    pub supers: Vec<[u32; Self::DEPTHS]>,
     groups: BTreeMap<Box<[WasmSubType]>, u32>,
 }
 
+impl Default for Types {
+    fn default() -> Self {
+        let sub = WasmSubType { is_final: true, supertype: None, composite: WasmCompositeType::Struct(Box::default()) };
+        Self { list: alloc::vec![TypeInfo { sub, depth: 0, layout: Arc::default() }], supers: alloc::vec![[u32::MAX; Self::DEPTHS]], groups: BTreeMap::new() }
+    }
+}
+
 impl Types {
+    pub const DEPTHS: usize = 8;
+
     pub fn get(&self, id: u32) -> &TypeInfo {
         &self.list[id as usize]
     }
@@ -112,11 +138,16 @@ impl Types {
         for t in &key {
             let sub = t.map(&|i| if i & REC == 0 { i } else { base + (i & !REC) });
             let layout = match &sub.composite {
-                WasmCompositeType::Struct(fs) => fs.iter().map(|f: &WasmFieldType| &f.storage).collect(),
-                WasmCompositeType::Array(f) => core::iter::once(&f.storage).collect(),
+                WasmCompositeType::Struct(fs) => Layout::new(fs.iter().map(|f: &WasmFieldType| &f.storage), false),
+                WasmCompositeType::Array(f) => Layout::new([&f.storage], true),
                 WasmCompositeType::Func(_) => Layout::default(),
             };
-            self.list.push(TypeInfo { sub, layout: Arc::new(layout) });
+            let (depth, mut supers) = sub.supertype.map_or((0, [u32::MAX; Self::DEPTHS]), |s| (self.get(s).depth + 1, self.supers[s as usize]));
+            if let Some(own) = supers.get_mut(depth) {
+                *own = u32::try_from(self.list.len()).unwrap_or(u32::MAX);
+            }
+            self.supers.push(supers);
+            self.list.push(TypeInfo { sub, depth, layout: Arc::new(layout) });
         }
         self.groups.insert(key, base);
         base

@@ -12,8 +12,11 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::text::{AssumeUnder4GB, Utf8CodeUnits, Utf16CodeUnits, Utf32CodeUnits};
 
 fn contents_vec(contents: impl Into<String>) -> Vec<String> {
+    let contents = contents.into();
+    if !contents.contains('\n') {
+        return vec![contents];
+    }
     let mut contents: Vec<_> = contents
-        .into()
         .split('\n')
         .map(|line| format!("{line}\n"))
         .collect();

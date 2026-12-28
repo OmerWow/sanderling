@@ -157,6 +157,13 @@ impl Element {
             .contains(FocusableAreaKind::Sequential)
     }
 
+    /// Sanderling: whether the focus can be in the document of this `<iframe>`. As in Chromium, a
+    /// frame that is not rendered never has it.
+    pub(crate) fn frame_can_have_focus(&self, cx: &mut JSContext) -> bool {
+        let node: &Node = self.upcast();
+        node.is_connected() && self.has_css_layout_box_deprecated(cx) && !node.is_inert(cx)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#focusable-area>
     pub(crate) fn is_focusable_area(&self, cx: &mut JSContext) -> bool {
         !self.focusable_area_kind(cx).is_empty()

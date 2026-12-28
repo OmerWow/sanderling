@@ -12,7 +12,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::{Compiled, Tier};
 
-use super::entity::{Code, Ptr, WasmFunc, WasmInstance};
+use super::entity::{Code, Ptr, WasmFunc, WasmInstance, WasmTypeOf};
+use super::gc::Objects;
 use super::{Activation, WasmStore, WasmTrap};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -29,7 +30,7 @@ macro_rules! native {
 
 native! { type Entry = fn(*mut u8, *mut u64, u64, u64, u64, u64, u64, u64) -> u64; }
 
-/// The state machine code reads and writes through its first argument. The fields up to `globals` are at the
+/// The state machine code reads and writes through its first argument. The fields up to `room` are at the
 /// offsets the `WasmCtx::…` constants give.
 #[repr(C)]
 pub struct WasmCtx<'a, 'scope> {
@@ -43,17 +44,22 @@ pub struct WasmCtx<'a, 'scope> {
     /// The lowest native stack address machine code calls machine code from (0 outside machine code).
     limit: u64,
     osr: u64,
+    /// The address of each global's word: see [`WasmInstance::cells`].
     globals: u64,
-    store: *mut WasmStore<'a, 'scope>,
+    /// The instance of the running function.
     instance: *const WasmInstance<'scope>,
-    /// Behind `globals`: the address of each global's word, 0 for a reference or a `v128` (the collector may move
-    /// globals, so it is rebuilt whenever machine code is entered or comes back from a callback).
-    cells: Vec<u64>,
+    /// Its types: see [`Make`].
+    types: u64,
+    /// See [`Types::supers`].
+    supers: u64,
+    /// Where memory for objects is taken from.
+    room: u64,
+    store: *mut WasmStore<'a, 'scope>,
     /// What `budget` was when what was used was last taken.
     granted: i64,
 }
 
-const _: () = assert!(core::mem::offset_of!(WasmCtx<'_, '_>, budget) == 0 && core::mem::offset_of!(WasmCtx<'_, '_>, globals) == 56);
+const _: () = assert!(core::mem::offset_of!(WasmCtx<'_, '_>, budget) == 0 && core::mem::offset_of!(WasmCtx<'_, '_>, room) == 88);
 
 /// The layout of `WasmCtx` and the statuses machine code returns.
 impl WasmCtx<'_, '_> {
@@ -65,6 +71,10 @@ impl WasmCtx<'_, '_> {
     pub const LIMIT: i32 = 40;
     pub const OSR: i32 = 48;
     pub const GLOBALS: i32 = 56;
+    pub const INSTANCE: i32 = 64;
+    pub const TYPES: i32 = 72;
+    pub const SUPERS: i32 = 80;
+    pub const ROOM: i32 = 88;
     pub const RETURNED: u64 = 0;
     pub const TRAPPED: u64 = 1;
     pub const THREW: u64 = 2;
@@ -93,9 +103,11 @@ impl<'a, 'scope> WasmCtx<'a, 'scope> {
             limit: 0,
             osr: 0,
             globals: 0,
-            store: core::ptr::null_mut(),
             instance: core::ptr::null(),
-            cells: Vec::new(),
+            types: 0,
+            supers: 0,
+            room: 0,
+            store: core::ptr::null_mut(),
             granted: Self::CHUNK,
         }
     }
@@ -157,18 +169,19 @@ impl<'a, 'scope> WasmCtx<'a, 'scope> {
         self.refresh();
     }
 
-    /// Reloads memory 0's base and length, which a call may have grown, and where the globals are.
+    /// Reloads what a call may have changed: memory 0's base and length, and where the globals and the types are.
     fn refresh(&mut self) {
         if self.instance.is_null() {
             return;
         }
         let instance = unsafe { self.instance() };
-        self.cells.clear();
-        self.cells.extend(instance.globals.iter().map(|g| match g.get().map(j8framework::paragc::ScopeLocal::get) {
-            Some(g) if !matches!(g.ty.content, j8bytecode::WasmValType::Ref(_) | j8bytecode::WasmValType::V128) => g.value.as_ptr() as usize as u64,
-            _ => 0,
-        }));
-        self.globals = self.cells.as_ptr() as usize as u64;
+        // SAFETY: `run` set it, before it set the instance.
+        let store = unsafe { self.store() };
+        self.globals = instance.cells(store.mc);
+        self.types = instance.makes.as_ptr() as usize as u64;
+        // This is for each call out of machine code, so it does without the cell's count.
+        // SAFETY: the types are of this thread's isolate, and whoever adds to them calls nothing meanwhile.
+        self.supers = unsafe { (*store.types.0.as_ptr()).supers.as_ptr() } as usize as u64;
         let m = instance.memories.first().and_then(j8framework::GcSlot::get);
         let (base, len) = m.map_or((0, 0), |m| {
             let d = m.get().data();
@@ -238,9 +251,13 @@ pub struct WasmJitFunction<'a> {
     pub entries: u64,
     /// The type of each global of the module.
     pub globals: &'a [j8bytecode::WasmValType],
+    /// The types of the module.
+    pub types: &'a [WasmTypeOf],
     /// The function's `Code`, which `step` takes.
     pub this: u64,
     pub step: u64,
+    pub object: u64,
+    pub cast: u64,
     pub call: u64,
     pub global: u64,
     pub indirect: u64,
@@ -281,7 +298,7 @@ pub struct WasmMachine {
     pub osr: u64,
 }
 
-const TRAPS: [WasmTrap; 20] = [
+const TRAPS: [WasmTrap; 23] = [
     WasmTrap::Unreachable,
     WasmTrap::IntegerDivideByZero,
     WasmTrap::IntegerOverflow,
@@ -302,6 +319,9 @@ const TRAPS: [WasmTrap; 20] = [
     WasmTrap::Exception,
     WasmTrap::Unsupported,
     WasmTrap::Terminated,
+    WasmTrap::UnalignedAtomic,
+    WasmTrap::CannotWait,
+    WasmTrap::NotShared,
 ];
 
 impl From<u64> for WasmTrap {
@@ -344,6 +364,40 @@ impl WasmJit {
             ctx.refresh();
             ctx.status(r)
         }
+    }
+
+    native! {
+        /// Runs instruction `pc` of `code`, one on objects, over the registers at `regs`. Nothing is collected, and nothing that machine code took from the context changes.
+        fn object<'a, 'scope>(ctx: *mut WasmCtx<'a, 'scope>, pc: u64, regs: *mut u64, code: *const Code) -> u64 {
+            // SAFETY: machine code runs, which is that of the function `code`.
+            let (ctx, code) = unsafe { (&mut *ctx, &*code) };
+            // SAFETY: as above.
+            let (mut objects, w, pc) = unsafe { Self::objects(ctx, code, pc) };
+            objects.registers = regs;
+            objects.count = code.registers as usize;
+            let r = w.op().ok_or(WasmTrap::Unsupported).and_then(|op| objects.run(op, pc, w));
+            let work = objects.work;
+            ctx.work(work);
+            ctx.status(r)
+        }
+    }
+
+    native! {
+        /// Whether `v` is what instruction `pc` of `code`, a cast, asks for.
+        fn cast<'a, 'scope>(ctx: *mut WasmCtx<'a, 'scope>, pc: u64, v: u64, code: *const Code) -> u64 {
+            // SAFETY: as in `object`.
+            let (objects, w, _) = unsafe { Self::objects(&mut *ctx, &*code, pc) };
+            u64::from(objects.cast(v, w).unwrap_or(false))
+        }
+    }
+
+    /// # Safety
+    /// Machine code of the function `code` runs.
+    unsafe fn objects<'c, 'scope>(ctx: &mut WasmCtx<'c, 'scope>, code: &'c Code, pc: u64) -> (Objects<'c, 'scope>, j8bytecode::Insn, usize) {
+        // SAFETY: the caller's.
+        let (store, instance) = unsafe { (ctx.store(), ctx.instance()) };
+        let pc = usize::try_from(pc).unwrap_or(usize::MAX);
+        (Objects { mc: store.mc, types: store.types, registers: core::ptr::null_mut(), count: 0, instance, code: &code.code, work: 0 }, code.code.insns[pc], pc)
     }
 
     native! {
@@ -415,8 +469,8 @@ impl WasmJit {
         let caller = ctx.instance;
         if let Some(inst) = callee.instance.get() {
             let instance = inst.get();
-            let code = instance.module.code(callee.index);
-            if let Some(m) = Self::jitted(store, &code) {
+            let code = instance.module.code_here(callee.index);
+            if let Some(m) = Self::jitted(store, code) {
                 ctx.enter(instance);
                 let status = unsafe { enter(m.call, core::ptr::from_mut(ctx), args, usize::from(code.code.params)) };
                 ctx.instance = caller;
@@ -469,8 +523,11 @@ impl WasmJit {
             imports: code.imports,
             entries: code.entries(),
             globals: &code.globals,
+            types: &code.types,
             this: Arc::as_ptr(code) as usize as u64,
             step: Self::step as *const () as usize as u64,
+            object: Self::object as *const () as usize as u64,
+            cast: Self::cast as *const () as usize as u64,
             call: Self::call as *const () as usize as u64,
             global: Self::global as *const () as usize as u64,
             indirect: Self::indirect as *const () as usize as u64,
@@ -527,6 +584,7 @@ impl WasmJit {
         let caller = store.ctx.instance;
         let this = core::ptr::from_mut(store);
         store.ctx.store = this;
+        store.ctx.room = store.mc.gc_scope().room() as usize as u64;
         store.ctx.status = WasmCtx::RETURNED;
         store.ctx.enter(instance);
         let outer = store.ctx.limit == 0;

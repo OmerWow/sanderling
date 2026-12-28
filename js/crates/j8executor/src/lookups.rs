@@ -315,6 +315,54 @@ impl Lookups {
         near.or_else(|| self.get(a, ic, o, name))
     }
 
+    /// The property `text`, whose number is `name`, of `front`, an ordinary object that is asked before the one that it is the prototype of (see
+    /// [`j8framework::Exotic::front`]), if there is one and it is easy to find again.
+    #[inline]
+    pub fn of_front<'scope>(&self, a: &Scope<'scope, '_>, (front, added): (JsObject<'scope>, Option<JsObject<'scope>>), name: Name, text: &str) -> Option<Found<'scope>> {
+        if let Some(added) = added
+            && !self.is_missing(added, name, text)
+        {
+            return None;
+        }
+        let found = match self.near(front, name) {
+            Some(found) => found,
+            None => self.look_in_front(a, front, name, text)?,
+        };
+        // Nothing may be there either, and then the other object is to be asked.
+        (!matches!(found, Found::Value(v) if matches!(v.kind(), ValueKind::Undefined))).then_some(found)
+    }
+
+    /// Whether `o`, an ordinary object without a prototype, is known not to have the property `text`, whose number is `name`.
+    #[inline]
+    fn is_missing(&self, o: JsObject<'_>, name: Name, text: &str) -> bool {
+        let (Some(places), Some(tag)) = (self.places.get(), name.tag(Places::NAME_MISSING)) else { return false };
+        places.find(o, tag).is_some() || {
+            let d = o.get();
+            let missing = d.is_plain() && d.has_ordinary_properties() && d.proto().is_none() && d.props().position(text).is_none();
+            if missing {
+                places.keep(o, tag, 0, None);
+            }
+            missing
+        }
+    }
+
+    #[cold]
+    fn look_in_front<'scope>(&self, a: &Scope<'scope, '_>, front: JsObject<'scope>, name: Name, text: &str) -> Option<Found<'scope>> {
+        name.tag(Places::NAME_READ)?;
+        let d = front.get();
+        if text.starts_with(|c: char| c.is_ascii_digit() || c == '-') || !d.is_plain() || !d.has_ordinary_properties() {
+            return None;
+        }
+        if d.props().is_dict() {
+            d.settle(a.mc);
+        }
+        let ic = Ic::default();
+        ic.fill_get(a.mc, front, text);
+        let found = ic.lookup(name.known()).filter(|found| found.kind != Kind::Absent)?;
+        self.keep_near(front, &found, name);
+        Ic::follow(front, &found)
+    }
+
     /// Has machine code find property `text`, whose number is `name`, by itself in all objects of the shape of `o`, if it can.
     pub fn share(&self, o: JsObject<'_>, name: Name, text: &str) {
         if let Some(places) = self.places.get() {
@@ -584,6 +632,45 @@ impl Lookups {
             places.keep(o, tag, usize::from(found.depth), (found.kind != Kind::Absent).then_some(found.slot as usize));
         }
         Some(Found::Value(value))
+    }
+
+    /// The private field of `o` that `key` is the name of, if it has that. Machine code finds it from now on.
+    #[inline]
+    pub fn private<'scope>(&self, o: Value<'scope>, key: Value<'scope>) -> Option<Value<'scope>> {
+        let (o, key) = (o.as_object()?, Scope::private_key(key)?);
+        let known = self.places.get().map(|places| (places, Places::private_tag(key)));
+        if let Some(found) = known.and_then(|(places, tag)| places.find(o, tag)) {
+            return Some(found);
+        }
+        if let Some(slot) = Scope::private_slot(o, key) {
+            if let Some((places, tag)) = known {
+                places.keep(o, tag, 0, Some(slot));
+            }
+            return o.get().props().read_data(slot);
+        }
+        o.private_field(key)
+    }
+
+    /// Changes the private field of `o` that `key` is the name of, if it has that. Machine code finds it from now on.
+    #[inline]
+    pub fn set_private<'scope>(&self, mc: &Mutation<'scope>, o: Value<'scope>, key: Value<'scope>, v: Value<'scope>) -> bool {
+        let (Some(o), Some(key)) = (o.as_object(), Scope::private_key(key)) else { return false };
+        let Some(slot) = Scope::private_slot(o, key) else { return o.set_private_field(mc, key, v) };
+        if let Some(places) = self.places.get() {
+            places.keep(o, Places::private_tag(key) ^ Places::WRITTEN_KEY, 0, Some(slot));
+        }
+        o.get().props().write_data(mc, slot, v)
+    }
+
+    /// Gives `o` the private field that `key` is the name of, if it can have it among its properties and lacks it. Machine code does so from now on.
+    pub fn add_private<'scope>(&self, a: &Scope<'scope, '_>, o: Value<'scope>, key: Value<'scope>, v: Value<'scope>) -> bool {
+        let (Some(o), Some(key)) = (o.as_object(), Scope::private_key(key)) else { return false };
+        let kind = Places::kind(&o.get());
+        let Some(slot) = a.add_private_field(o, key, v) else { return false };
+        if let (Some(kind), Some(places)) = (kind, self.places.get()) {
+            places.keep_added(o, Places::private_tag(key) ^ Places::DEFINED_KEY, kind, slot);
+        }
+        true
     }
 
     /// The property of `o` itself, no array, with a whole number for a name.

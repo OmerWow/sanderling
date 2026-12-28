@@ -15,14 +15,13 @@ use net_traits::blob_url_store::UrlWithBlobClaim;
 use script_bindings::cell::DomRefCell;
 use style::attr::AttrValue;
 use stylo_atoms::Atom;
-use stylo_dom::ElementState;
 
 use crate::dom::bindings::codegen::Bindings::HTMLAnchorElementBinding::HTMLAnchorElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
-use crate::dom::document::Document;
+use crate::dom::document::{Document, visited};
 use crate::dom::domtokenlist::DOMTokenList;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element, reflect_referrer_policy_attribute};
@@ -119,11 +118,7 @@ impl VirtualMethods for HTMLAnchorElement {
         // > as defined for those keywords in the link types section.
         match *attr.local_name() {
             local_name!("href") => {
-                self.upcast::<Element>().set_state(
-                    cx.no_gc(),
-                    ElementState::UNVISITED,
-                    !mutation.is_removal(),
-                );
+                visited::address_changed(cx.no_gc(), self.upcast(), !mutation.is_removal());
 
                 // Adding or removing the `href` attribute can cause the node's accessibility role
                 // to change, and we also need to ensure the URL property is accurate.

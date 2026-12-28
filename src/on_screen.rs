@@ -35,6 +35,41 @@ pub fn point(window: &Window, on_window: DevicePoint) -> Option<ScreenPoint> {
     ))
 }
 
+/// Whether the mouse is above the window although Windows has just said that it left, which happens
+/// when something else was in between for a moment. The next move makes it watch the mouse again.
+#[cfg(windows)]
+pub fn is_mouse_above(window: &Window) -> bool {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, WindowFromPoint};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = window.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return false;
+    };
+    let window = handle.hwnd.get() as _;
+    let mut point = POINT { x: 0, y: 0 };
+    // SAFETY: RECT is plain numbers, for which zero is fine.
+    let mut area = unsafe { std::mem::zeroed() };
+    // SAFETY: the window exists as long as `handle`, and the others are places of the right type.
+    let is_in_window = unsafe {
+        GetCursorPos(&mut point) != 0
+            && WindowFromPoint(point) == window
+            && ScreenToClient(window, &mut point) != 0
+            && GetClientRect(window, &mut area) != 0
+    };
+    is_in_window && (0..area.right).contains(&point.x) && (0..area.bottom).contains(&point.y)
+}
+
+/// Only Windows says wrongly that the mouse has left.
+#[cfg(not(windows))]
+pub fn is_mouse_above(_: &Window) -> bool {
+    false
+}
+
 /// The size of the screen without the taskbar.
 #[cfg(windows)]
 fn available(window: &Window) -> Option<Size2D<i32, servo::DevicePixel>> {

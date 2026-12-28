@@ -1089,9 +1089,15 @@ where
 {
     let index: usize = Deserialize::deserialize(deserializer)?;
     OS_IPC_CHANNELS_FOR_DESERIALIZATION.with(|os_ipc_channels_for_deserialization| {
-        // FIXME(pcwalton): This could panic if the data was corrupt and the index was out of
-        // bounds. We should return an `Err` result instead.
-        Ok(os_ipc_channels_for_deserialization.borrow_mut()[index].to_sender())
+        // Sanderling: as published, a wrong index was a panic, which ended the router and with it
+        // the browser.
+        match os_ipc_channels_for_deserialization
+            .borrow_mut()
+            .get_mut(index)
+        {
+            Some(channel) => Ok(channel.to_sender()),
+            None => Err(D::Error::custom("the message has no such channel")),
+        }
     })
 }
 
@@ -1118,8 +1124,12 @@ where
     let index: usize = Deserialize::deserialize(deserializer)?;
 
     OS_IPC_CHANNELS_FOR_DESERIALIZATION.with(|os_ipc_channels_for_deserialization| {
-        // FIXME(pcwalton): This could panic if the data was corrupt and the index was out
-        // of bounds. We should return an `Err` result instead.
-        Ok(os_ipc_channels_for_deserialization.borrow_mut()[index].to_receiver())
+        match os_ipc_channels_for_deserialization
+            .borrow_mut()
+            .get_mut(index)
+        {
+            Some(channel) => Ok(channel.to_receiver()),
+            None => Err(D::Error::custom("the message has no such channel")),
+        }
     })
 }
