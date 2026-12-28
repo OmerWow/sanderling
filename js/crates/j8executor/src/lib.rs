@@ -160,6 +160,7 @@ impl ExecutionData {
     fn new(code: &Arc<j8bytecode::Code>) -> Self {
         let (mut properties, mut globals, mut types, mut loops, mut kinds, mut imports, mut images) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
         let mut calls = 0u32;
+        let (mut keeps_args, mut asks_target, mut forwards_args) = (false, false, false);
         let next = |count: &mut u32| {
             let i = *count;
             *count += 1;
@@ -169,10 +170,21 @@ impl ExecutionData {
             .insns
             .iter()
             .map(|w| {
+                // Collect frame requirements while assigning feedback slots.
+                let op = w.op();
+                match op {
+                    Some(Op::ConstructForward) => {
+                        forwards_args = true;
+                        keeps_args = true;
+                    }
+                    Some(Op::NewMappedArguments | Op::NewUnmappedArguments | Op::NewRestParameter | Op::ArgumentsLength | Op::ArgumentsAt | Op::CallArguments | Op::ApplyArguments | Op::ConstructArguments) => keeps_args = true,
+                    Some(Op::LoadNewTarget) => asks_target = true,
+                    _ => {}
+                }
                 if Self::is_call(w) {
                     calls += 1;
                 }
-                (w.op(), calls)
+                (op, calls)
             })
             .map(|(op, calls)| match op {
                 Some(Op::Call) => calls - 1,
@@ -189,8 +201,7 @@ impl ExecutionData {
                 None => NO_IC,
             })
             .collect();
-        let keeps_args = code.insns.iter().any(|w| matches!(w.op(), Some(Op::NewMappedArguments | Op::NewUnmappedArguments | Op::NewRestParameter | Op::ConstructForward | Op::ArgumentsLength | Op::ArgumentsAt | Op::CallArguments | Op::ApplyArguments | Op::ConstructArguments)));
-        let forwards = code.insns.iter().any(|w| w.op() == Some(Op::ConstructForward))
+        let forwards = forwards_args
             && code.insns.iter().all(|w| {
                 // Fields and private methods would take others.
                 let checks = matches!(w.op(), Some(Op::FindConstructor | Op::CheckSuperConstructor | Op::CheckSuperNotCalled | Op::CheckSuperCalled | Op::JumpIfTrue | Op::JumpIfUndefined | Op::JumpIfNotUndefined | Op::JumpIfReceiver | Op::ConstructForward | Op::Return));
@@ -214,7 +225,7 @@ impl ExecutionData {
             strings: code.constants.iter().map(|_| KeptString::default()).collect(),
             keeps_args,
             forwards,
-            asks_target: code.insns.iter().any(|w| w.op() == Some(Op::LoadNewTarget)),
+            asks_target,
             params: code.params,
             registers: code.registers,
             module: Cell::new(None),
@@ -1583,11 +1594,17 @@ impl Executor<'_> {
         let filled = base + 2 + argc.min(params);
         let regs = &mut st.regs;
         regs[base + 1] = receiver;
-        let side = st.side.len();
-        st.side.extend_from_slice(&[new_target, constructed]);
-        if prepared.keeps_args {
-            st.side.extend_from_slice(&regs[base + 2..base + 2 + argc]);
-        }
+        // Keep the full layout for constructors, saved arguments and external tiers.
+        let side = if matches!(how, Opening::Call) && !prepared.keeps_args && self.tier.is_none() && self.debug.is_none() {
+            Frame::NO_HEADER
+        } else {
+            let side = st.side.len();
+            st.side.extend_from_slice(&[new_target, constructed]);
+            if prepared.keeps_args {
+                st.side.extend_from_slice(&regs[base + 2..base + 2 + argc]);
+            }
+            side
+        };
         regs.truncate(filled);
         regs.resize(top, Value::Undefined);
         // The callee is in its place for some instructions only.
@@ -1639,7 +1656,7 @@ impl Executor<'_> {
         };
         let params = usize::from(own.params);
         let registers = usize::from(own.registers).max(2 + params);
-        let room = st.regs.capacity() >= base + registers && st.side.capacity() - st.side.len() >= 2 && st.frames.len() < st.frames.capacity();
+        let room = st.regs.capacity() >= base + registers && st.frames.len() < st.frames.capacity();
         if loaded.class_constructor || own.keeps_args || !room || st.level() + 1 >= STACK_LIMIT || a.profiler.is_enabled() || !self.stays_cold(own) {
             return false;
         }
@@ -1650,15 +1667,19 @@ impl Executor<'_> {
                 return false;
             }
         }
-        window.set(w.b(), callee);
+        // An unnamed call already has its callee in the first register.
+        if NAMED {
+            window.set(w.b(), callee);
+        }
         window.set(w.b() + 1, receiver);
         st.regs.truncate(base + 2 + argc.min(params));
-        let (side, ret) = (st.side.len(), usize::from(if NAMED { w.b() } else { w.d() }));
+        // These are ordinary calls with no saved arguments. Frame::new_target and
+        // Frame::constructed already supply the two defaults for a missing header.
+        let side = Frame::NO_HEADER;
+        let ret = usize::from(if NAMED { w.b() } else { w.d() });
         // SAFETY: there is room, see above.
         unsafe {
             fill(&mut st.regs, base + registers);
-            put(&mut st.side, Value::Undefined);
-            put(&mut st.side, Value::Uninit);
             put(&mut st.frames, Frame { func: closure.func, loaded: LoadedRef::from(loaded), pc: 0, insn: 0, base, registers, ret, side, argc, note: Frame::SLOW, construct: false });
         }
         true

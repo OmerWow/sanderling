@@ -2036,10 +2036,12 @@ impl Executor<'_> {
             let found = machine.is_some();
             if found {
                 self.jit_policy.event("cache_hit", loaded.bytecode().insns.len(), heat.waits.get());
+                let made = Arc::new(OnceBox::default());
+                made.get_or_init(|| machine);
+                heat.stage.replace(Stage::Asked(made));
+            } else {
+                heat.stage.replace(Stage::Interpreted);
             }
-            let made = Arc::new(OnceBox::default());
-            made.get_or_init(|| machine);
-            heat.stage.replace(if found { Stage::Asked(made) } else { Stage::Interpreted });
             if found && self.machine_threshold.0 > LEARN && !self.lasts(loaded) && self.debug.is_none() {
                 prepared.watch();
                 prepared.record_calls(loaded.bytecode());
