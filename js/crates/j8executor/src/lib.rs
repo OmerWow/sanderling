@@ -1638,7 +1638,7 @@ impl Executor<'_> {
     /// functions. False, and nothing done, if it does. `callee` is from [`Self::callee_short`].
     #[expect(clippy::inline_always, reason = "see `Executor::step_short`")]
     #[inline(always)]
-    fn call_short<'scope, const NAMED: bool>(&self, a: &Scope<'scope, '_>, st: &mut State<'scope>, prepared: &ExecutionData, w: j8bytecode::Insn, caller: &Frame, window: &interp::Window<'scope>, callee: Value<'scope>) -> bool {
+    fn call_short<'scope, const NAMED: bool>(&self, a: &Scope<'scope, '_>, st: &mut State<'scope>, prepared: &ExecutionData, w: j8bytecode::Insn, caller: &Frame, window: &interp::Window<'scope>, callee: Value<'scope>, budget: &mut Budget<'_>) -> bool {
         let insn = caller.insn;
         let (argc, base) = (usize::from(w.a()), caller.base + usize::from(w.b()));
         let this = window.get(w.b() + 1);
@@ -1678,9 +1678,21 @@ impl Executor<'_> {
         let side = Frame::NO_HEADER;
         let ret = usize::from(if NAMED { w.b() } else { w.d() });
         // SAFETY: there is room, see above.
+        unsafe { fill(&mut st.regs, base + registers) };
+        // Most functions start with ContextOf on the callee. Reuse the
+        // closure we just resolved. Only fold the ordinary handler, never
+        // an entry into machine code, first-run tracking or type recording.
+        let mut pc = 0;
+        if let Some(&first) = own.code.insns.first()
+            && first.a() == 0 && own.handlers[0].get() == interp::HandlerIndex::CONTEXT_OF
+        {
+            st.regs[base + usize::from(first.d())] = closure.env.map_or(Value::Undefined, Value::context);
+            budget.tick -= 1;
+            pc = 1;
+        }
+        // SAFETY: the frame capacity was checked together with the registers.
         unsafe {
-            fill(&mut st.regs, base + registers);
-            put(&mut st.frames, Frame { func: closure.func, loaded: LoadedRef::from(loaded), pc: 0, insn: 0, base, registers, ret, side, argc, note: Frame::SLOW, construct: false });
+            put(&mut st.frames, Frame { func: closure.func, loaded: LoadedRef::from(loaded), pc, insn: 0, base, registers, ret, side, argc, note: Frame::SLOW, construct: false });
         }
         true
     }

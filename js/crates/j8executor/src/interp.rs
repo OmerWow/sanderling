@@ -1749,8 +1749,8 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
                 }
             } else {
                 let done = match const { Executor::op_of(OP) } {
-                    Op::Call => callee.is_some_and(|callee| core.exe.call_short::<false>(core.a, st, prepared, w, frame, &window, callee)),
-                    Op::CallNamed => callee.is_some_and(|callee| core.exe.call_short::<true>(core.a, st, prepared, w, frame, &window, callee)),
+                    Op::Call => callee.is_some_and(|callee| core.exe.call_short::<false>(core.a, st, prepared, w, frame, &window, callee, core.budget)),
+                    Op::CallNamed => callee.is_some_and(|callee| core.exe.call_short::<true>(core.a, st, prepared, w, frame, &window, callee, core.budget)),
                     _ => st.return_short(window.get(w.a())),
                 };
                 if done {
@@ -1959,6 +1959,9 @@ pub(crate) const fn steps() -> [machine::Step; CODES] {
 pub(crate) struct HandlerIndex(u16);
 
 impl HandlerIndex {
+    /// The unrecorded closure environment load at function entry.
+    pub const CONTEXT_OF: Self = Self(Op::ContextOf.code());
+
     /// Of [`into_machine`].
     pub const MACHINE: Self = Self(2 * CODES as u16);
 
