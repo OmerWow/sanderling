@@ -10,6 +10,7 @@ use vello_cpu::kurbo::{BezPath, Point, Rect, RoundedRect, Vec2};
 use winit::window::Theme;
 
 use crate::canvas::{Canvas, Color};
+use crate::frame::FrameView;
 use crate::text::{Fonts, Line};
 use crate::text_field::TextField;
 
@@ -19,8 +20,18 @@ pub const BOOKMARKS_HEIGHT: f64 = 30.0;
 pub const fn height(has_tabs: bool) -> f64 {
     BAR_HEIGHT + if has_tabs { TABS_HEIGHT } else { 0.0 }
 }
-const TABS_HEIGHT: f64 = 36.0;
+const TABS_HEIGHT: f64 = 40.0;
 const BAR_HEIGHT: f64 = 40.0;
+/// How far the tabs stay away from the top of the window and from the bar.
+const TAB_GAP: f64 = 6.0;
+/// How round a tab is.
+const TAB_RADIUS: f64 = 8.0;
+/// How round the bar is where it meets the tabs.
+const BAR_RADIUS: f64 = 10.0;
+/// The width of a button for the window. The same as in Windows.
+const WINDOW_BUTTON: f64 = 46.0;
+/// What always stays free next to them, for moving the window.
+const HANDLE: f64 = 40.0;
 const MARGIN: f64 = 8.0;
 const WIDEST_TAB: f64 = 220.0;
 const NARROWEST_TAB: f64 = 44.0;
@@ -43,6 +54,8 @@ const PRIVATE_HINT: &str = "To keep a page here, click the star in the address b
 
 pub struct Colors {
     pub back: Color,
+    /// The same where what is behind the window shows through.
+    pub clear_back: Color,
     pub front: Color,
     pub field: Color,
     pub hover: Color,
@@ -52,8 +65,13 @@ pub struct Colors {
     pub selection: Color,
 }
 
+/// Windows blends what shows through with light or dark by itself. macOS only blurs it, so more of
+/// our own colour has to make sure that the names of the tabs can be read.
+const IS_MAC: bool = cfg!(target_os = "macos");
+
 const LIGHT: Colors = Colors {
     back: Color::from_rgb8(0xdf, 0xe1, 0xe6),
+    clear_back: Color::from_rgba8(0xdf, 0xe1, 0xe6, if IS_MAC { 0xd0 } else { 0x80 }),
     front: Color::from_rgb8(0xfa, 0xfa, 0xfc),
     field: Color::from_rgb8(0xea, 0xec, 0xf0),
     hover: Color::from_rgba8(0, 0, 0, 0x14),
@@ -65,6 +83,7 @@ const LIGHT: Colors = Colors {
 
 const DARK: Colors = Colors {
     back: Color::from_rgb8(0x17, 0x18, 0x1c),
+    clear_back: Color::from_rgba8(0x0c, 0x0d, 0x10, if IS_MAC { 0xb0 } else { 0x80 }),
     front: Color::from_rgb8(0x2a, 0x2c, 0x33),
     field: Color::from_rgb8(0x1b, 0x1c, 0x21),
     hover: Color::from_rgba8(0xff, 0xff, 0xff, 0x1c),
@@ -77,6 +96,7 @@ const DARK: Colors = Colors {
 /// For private windows, whatever the system's theme is, so that nobody takes one for another.
 const PRIVATE: Colors = Colors {
     back: Color::from_rgb8(0x1f, 0x14, 0x38),
+    clear_back: Color::from_rgba8(0x1f, 0x14, 0x38, 0xb0),
     front: Color::from_rgb8(0x35, 0x24, 0x5c),
     field: Color::from_rgb8(0x25, 0x18, 0x43),
     hover: Color::from_rgba8(0xff, 0xff, 0xff, 0x1c),
@@ -91,6 +111,13 @@ pub fn colors(theme: Theme) -> &'static Colors {
         _ if crate::private::is_private() => &PRIVATE,
         Theme::Light => &LIGHT,
         Theme::Dark => &DARK,
+    }
+}
+
+impl Colors {
+    /// What is behind the tabs.
+    pub fn behind_tabs(&self, is_clear: bool) -> Color {
+        if is_clear { self.clear_back } else { self.back }
     }
 }
 
@@ -126,6 +153,10 @@ pub enum Target {
     SideEdge,
     /// The rest of it.
     Side,
+    Minimize,
+    /// Also makes the window as it was before.
+    Maximize,
+    CloseWindow,
 }
 
 #[derive(Clone)]
@@ -204,6 +235,7 @@ pub struct View<'a> {
     pub width: f64,
     pub scale: f64,
     pub theme: Theme,
+    pub frame: FrameView,
     pub tabs: &'a [TabView],
     /// Whether the tabs are here, and not at the side.
     pub has_tabs: bool,
@@ -278,6 +310,7 @@ pub enum DropPlace {
 #[derive(Default)]
 struct Parts<'a> {
     width: f64,
+    frame: FrameView,
     /// None if they are at the side.
     tabs: Option<usize>,
     active: usize,
@@ -292,7 +325,12 @@ struct Parts<'a> {
 struct Layout {
     /// The bottom of the address bar.
     bottom: f64,
+    /// For making the window small, large, and closing it. They are in the highest row.
+    window_buttons: Option<[Rect; 3]>,
     tabs: Vec<(usize, Rect)>,
+    /// How far up a click still is on the tabs. In a window as large as the screen that is the
+    /// edge of the screen, where the mouse gets without aiming.
+    tabs_top: f64,
     new_tab: Option<Rect>,
     back: Rect,
     forward: Rect,
@@ -315,6 +353,7 @@ impl Layout {
     fn new(parts: &Parts) -> Self {
         let &Parts {
             width,
+            frame,
             tabs,
             active,
             update,
@@ -325,26 +364,45 @@ impl Layout {
         let has_tabs = tabs.is_some();
         let tabs = tabs.unwrap_or(0);
         let height = height(has_tabs);
-        let room = (width - 3.0 * MARGIN - BUTTON).max(NARROWEST_TAB);
+        // The highest row of the strip has the window's buttons at its ends.
+        let buttons = match frame.has_buttons {
+            true => 3.0 * WINDOW_BUTTON,
+            false => 0.0,
+        };
+        let is_own = frame.has_buttons || frame.left > 0.0;
+        let taken = buttons + if is_own { HANDLE } else { 0.0 };
+        let top_row = if has_tabs { TABS_HEIGHT } else { BAR_HEIGHT };
+        let window_buttons = frame.has_buttons.then(|| {
+            [3.0, 2.0, 1.0].map(|place| {
+                let left = width - place * WINDOW_BUTTON;
+                Rect::new(left, 0.0, left + WINDOW_BUTTON, top_row)
+            })
+        });
+        let (tabs_left, tabs_taken, bar_left, bar_right) = match has_tabs {
+            true => (MARGIN + frame.left, taken, MARGIN, width - MARGIN),
+            false => (MARGIN, 0.0, MARGIN + frame.left, width - MARGIN - taken),
+        };
+        let room = width - tabs_left - 2.0 * MARGIN - BUTTON - tabs_taken;
+        let room = room.max(NARROWEST_TAB);
         let tab_width = (room / tabs.max(1) as f64).clamp(NARROWEST_TAB, WIDEST_TAB);
         let shown = shown_tabs(tabs, active, (room / tab_width + 0.001) as usize);
         let tabs: Vec<_> = shown
             .enumerate()
             .map(|(place, tab)| {
-                let left = MARGIN + place as f64 * tab_width;
-                let right = left + tab_width - 2.0;
-                (tab, Rect::new(left, 5.0, right, TABS_HEIGHT))
+                let left = tabs_left + place as f64 * tab_width;
+                let right = left + tab_width - 4.0;
+                (tab, Rect::new(left, TAB_GAP, right, TABS_HEIGHT - TAB_GAP))
             })
             .collect();
         let button = |left: f64, middle: f64| {
             Rect::from_center_size((left + BUTTON / 2.0, middle), (BUTTON, BUTTON - 4.0))
         };
         let middle = height - BAR_HEIGHT / 2.0;
-        let after_tabs = tabs.last().map_or(MARGIN, |(_, tab)| tab.x1 + 4.0);
-        let menu_left = width - MARGIN - BUTTON;
+        let after_tabs = tabs.last().map_or(tabs_left, |(_, tab)| tab.x1 + 4.0);
+        let menu_left = bar_right - BUTTON;
         let extensions_left = menu_left - extensions as f64 * BUTTON;
         let downloads_left = extensions_left - if has_downloads { BUTTON } else { 0.0 };
-        let address_left = 1.5 * MARGIN + 3.0 * BUTTON;
+        let address_left = bar_left + 0.5 * MARGIN + 3.0 * BUTTON;
         let shield_left = downloads_left - BUTTON;
         // On a narrow window the address matters more. The menu of the address bar has it too.
         let update = update
@@ -395,11 +453,13 @@ impl Layout {
         }
         Self {
             bottom: height,
-            new_tab: has_tabs.then(|| button(after_tabs, (TABS_HEIGHT + 5.0) / 2.0)),
+            window_buttons,
+            new_tab: has_tabs.then(|| button(after_tabs, TABS_HEIGHT / 2.0)),
             tabs,
-            back: button(MARGIN, middle),
-            forward: button(MARGIN + BUTTON, middle),
-            reload: button(MARGIN + 2.0 * BUTTON, middle),
+            tabs_top: if frame.is_maximized { 0.0 } else { TAB_GAP },
+            back: button(bar_left, middle),
+            forward: button(bar_left + BUTTON, middle),
+            reload: button(bar_left + 2.0 * BUTTON, middle),
             address,
             star: has_star.then(|| Rect::from_center_size(star, (STAR, STAR))),
             update,
@@ -417,7 +477,14 @@ impl Layout {
     }
 
     fn at(&self, point: Point) -> Option<Target> {
-        let tab = self.tabs.iter().find(|(_, tab)| tab.contains(point));
+        // First, because in a narrow window they are over the rest.
+        let targets = [Target::Minimize, Target::Maximize, Target::CloseWindow];
+        let mut buttons = self.window_buttons.iter().flatten().zip(targets);
+        if let Some((_, target)) = buttons.find(|(place, _)| place.contains(point)) {
+            return Some(target);
+        }
+        let mut tabs = self.tabs.iter();
+        let tab = tabs.find(|(_, tab)| Rect::new(tab.x0, self.tabs_top, tab.x1, tab.y1).contains(point));
         if let Some((index, tab)) = tab {
             return Some(match close_button(*tab) {
                 Some(close) if close.contains(point) => Target::CloseTab(*index),
@@ -532,6 +599,11 @@ impl Strip {
         self.canvas.show(0, 0);
     }
 
+    /// See `Canvas::fill_window`.
+    pub fn fill_window(&self, place: (i32, i32, i32, i32), color: Color) {
+        self.canvas.fill_window(place, color);
+    }
+
     /// The position in the address closest to a click, given the place of the click.
     pub fn address_position(&self, view: &View, x: f64) -> usize {
         let start = view.layout().text_area().x0 * view.scale - self.address_offset;
@@ -548,9 +620,16 @@ impl Strip {
         let bottom = layout.bar.map_or(layout.bottom, |bar| bar.y1);
         canvas.begin(side(view.width), side(bottom));
         let whole = Rect::new(0.0, 0.0, view.width, bottom);
-        canvas.fill(&scaled(whole, scale), colors.back);
-        let bar = Rect::new(0.0, layout.bottom - BAR_HEIGHT, view.width, bottom);
-        canvas.fill(&scaled(bar, scale), colors.front);
+        canvas.fill(&scaled(whole, scale), colors.behind_tabs(view.frame.is_clear));
+        let bar = scaled(
+            Rect::new(0.0, layout.bottom - BAR_HEIGHT, view.width, bottom),
+            scale,
+        );
+        let radius = if view.has_tabs { BAR_RADIUS * scale } else { 0.0 };
+        canvas.fill(
+            &RoundedRect::from_rect(bar, (radius, radius, 0.0, 0.0)),
+            colors.front,
+        );
 
         for (index, place) in &layout.tabs {
             let look = TabLook {
@@ -561,8 +640,7 @@ impl Strip {
                 has_letter: false,
             };
             if let Some(color) = look.back(colors) {
-                let radii = (8.0 * scale, 8.0 * scale, 0.0, 0.0);
-                canvas.fill(&RoundedRect::from_rect(scaled(*place, scale), radii), color);
+                canvas.fill(&rounded(*place, TAB_RADIUS, scale), color);
             }
             draw_tab(
                 canvas,
@@ -573,6 +651,25 @@ impl Strip {
                 look,
                 scale,
             );
+        }
+
+        // Between tabs that have nothing behind them, for telling them apart.
+        let is_plain = |index: usize| {
+            index != view.active
+                && !matches!(view.hovered,
+                    Some(Target::Tab(hovered) | Target::CloseTab(hovered)) if hovered == index)
+        };
+        for pair in layout.tabs.windows(2) {
+            let [(one, place), (other, next)] = pair else {
+                continue;
+            };
+            if is_plain(*one) && is_plain(*other) {
+                let left = ((place.x1 + next.x0) / 2.0 * scale).floor();
+                let (top, bottom) = (place.y0 + 7.0, place.y1 - 7.0);
+                let width = scale.round().max(1.0);
+                let line = Rect::new(left, top * scale, left + width, bottom * scale);
+                canvas.fill(&line, colors.hover);
+            }
         }
 
         let mut button = |place: Rect, target, icon: &[&[(f64, f64)]], is_on| {
@@ -673,6 +770,10 @@ impl Strip {
             canvas.fill(&scaled(line, scale), colors.accent);
         }
 
+        if let Some(places) = layout.window_buttons {
+            draw_window_buttons(canvas, view, colors, places);
+        }
+
         self.draw_address(fonts, view, colors, &layout);
         self.canvas.finish();
     }
@@ -766,6 +867,7 @@ impl View<'_> {
     fn layout(&self) -> Layout {
         Layout::new(&Parts {
             width: self.width,
+            frame: self.frame,
             tabs: self.has_tabs.then_some(self.tabs.len()),
             active: self.active,
             update: self.update,
@@ -778,6 +880,11 @@ impl View<'_> {
 
     pub fn at(&self, x: f64, y: f64) -> Option<Target> {
         self.layout().at(Point::new(x, y))
+    }
+
+    /// Where the button for the largest size is, if it is ours.
+    pub fn maximize_area(&self) -> Option<Rect> {
+        self.layout().window_buttons.map(|[_, place, _]| place)
     }
 
     /// The place in the row of tabs that is at `x`, or the closest one that shows.
@@ -1130,6 +1237,35 @@ fn draw_extension(
     draw_badge(canvas, fonts, &button.badge, back, place, scale);
 }
 
+/// The buttons for the window, with thin lines as those of Windows.
+fn draw_window_buttons(canvas: &mut Canvas, view: &View, colors: &Colors, places: [Rect; 3]) {
+    let scale = view.scale;
+    let targets = [Target::Minimize, Target::Maximize, Target::CloseWindow];
+    let large = if view.frame.is_maximized { RESTORE } else { MAXIMIZE };
+    let icons = [MINIMIZE, large, CLOSE_WINDOW];
+    for ((place, target), icon) in places.into_iter().zip(targets).zip(icons) {
+        let is_hovered = view.hovered == Some(target);
+        let is_close = target == Target::CloseWindow;
+        if is_hovered {
+            let color = if is_close { CLOSE_RED } else { colors.hover };
+            canvas.fill(&scaled(place, scale), color);
+        }
+        let color = match is_hovered {
+            true if is_close => Color::WHITE,
+            // As the system does for a window that the keys do not go to.
+            false if !view.frame.is_focused => colors.faint,
+            _ => colors.text,
+        };
+        // On whole pixels, so that the lines are sharp.
+        let center = place.center();
+        let width = scale.round().max(1.0);
+        let shift = if width as u32 % 2 == 1 { 0.5 } else { 0.0 };
+        let on_pixel = |at: f64| ((at * scale).floor() + shift) / scale;
+        let center = Point::new(on_pixel(center.x), on_pixel(center.y));
+        draw_lines_of(canvas, center, icon, scale, width, color);
+    }
+}
+
 /// A shield, with a line through it while the ad blocker is off.
 fn draw_shield(
     canvas: &mut Canvas,
@@ -1224,12 +1360,35 @@ fn draw_badge(
     canvas.text(&line, size, (x, (shape.y1 - 2.8) * scale), color);
 }
 
+/// What Windows has behind its button for closing.
+const CLOSE_RED: Color = Color::from_rgb8(0xc4, 0x2b, 0x1c);
+
 /// Dark enough for white letters.
 const URGENT: Color = Color::from_rgb8(0xb3, 0x3a, 0x1e);
 
 const STROKE: &[&[(f64, f64)]] = &[&[(-7.0, 6.0), (7.0, -6.0)]];
 pub const PLUS: &[&[(f64, f64)]] = &[&[(-5.0, 0.0), (5.0, 0.0)], &[(0.0, -5.0), (0.0, 5.0)]];
 pub const CROSS: &[&[(f64, f64)]] = &[&[(-3.5, -3.5), (3.5, 3.5)], &[(-3.5, 3.5), (3.5, -3.5)]];
+const MINIMIZE: &[&[(f64, f64)]] = &[&[(-5.0, 0.0), (5.0, 0.0)]];
+const MAXIMIZE: &[&[(f64, f64)]] = &[&[
+    (-5.0, -5.0),
+    (5.0, -5.0),
+    (5.0, 5.0),
+    (-5.0, 5.0),
+    (-5.0, -5.0),
+]];
+const RESTORE: &[&[(f64, f64)]] = &[
+    &[
+        (-5.0, -3.0),
+        (3.0, -3.0),
+        (3.0, 5.0),
+        (-5.0, 5.0),
+        (-5.0, -3.0),
+    ],
+    &[(-3.0, -3.0), (-3.0, -5.0), (5.0, -5.0), (5.0, 3.0), (3.0, 3.0)],
+];
+const CLOSE_WINDOW: &[&[(f64, f64)]] =
+    &[&[(-5.0, -5.0), (5.0, 5.0)], &[(-5.0, 5.0), (5.0, -5.0)]];
 const CHEVRONS: &[&[(f64, f64)]] = &[
     &[(-5.0, -4.0), (-1.0, 0.0), (-5.0, 4.0)],
     &[(1.0, -4.0), (5.0, 0.0), (1.0, 4.0)],
@@ -1280,6 +1439,17 @@ pub fn draw_lines(
     scale: f64,
     color: Color,
 ) {
+    draw_lines_of(canvas, center, lines, scale, 1.5 * scale, color);
+}
+
+fn draw_lines_of(
+    canvas: &mut Canvas,
+    center: Point,
+    lines: &[&[(f64, f64)]],
+    scale: f64,
+    width: f64,
+    color: Color,
+) {
     let mut path = BezPath::new();
     for line in lines {
         for (index, (x, y)) in line.iter().enumerate() {
@@ -1290,7 +1460,15 @@ pub fn draw_lines(
             }
         }
     }
-    canvas.stroke(&path, 1.5 * scale, color);
+    canvas.stroke(&path, width, color);
+}
+
+pub fn mix(one: Color, other: Color, part: f32) -> Color {
+    let mut mixed = one;
+    for (component, other) in mixed.components.iter_mut().zip(other.components) {
+        *component += (other - *component) * part;
+    }
+    mixed
 }
 
 pub fn scaled(place: Rect, scale: f64) -> Rect {
@@ -1325,6 +1503,7 @@ mod tests {
                 extensions: 2,
                 has_star: true,
                 bookmarks: Some(&bookmarks),
+                ..Parts::default()
             });
             let at = |place: Rect| layout.at(place.center()).unwrap();
             for (index, place) in &layout.tabs {
@@ -1378,6 +1557,61 @@ mod tests {
         assert_eq!(layout.bottom, BAR_HEIGHT);
         assert_eq!(layout.at(layout.back.center()), Some(Target::Back));
         assert!(layout.tabs.is_empty() && layout.new_tab.is_none());
+    }
+
+    #[test]
+    fn frame_of_our_own() {
+        let ours = FrameView {
+            has_buttons: true,
+            ..FrameView::default()
+        };
+        let mac = FrameView {
+            left: 78.0,
+            ..FrameView::default()
+        };
+        // The narrowest window there can be, and a large one.
+        for width in [500.0, 1920.0] {
+            for tabs in [None, Some(1), Some(60)] {
+                let layout = |frame| {
+                    Layout::new(&Parts {
+                        width,
+                        frame,
+                        tabs,
+                        extensions: 1,
+                        ..Parts::default()
+                    })
+                };
+                let own = layout(ours);
+                let [small, large, close] = own.window_buttons.unwrap();
+                assert_eq!(own.at(small.center()), Some(Target::Minimize));
+                assert_eq!(own.at(large.center()), Some(Target::Maximize));
+                assert_eq!(own.at(close.center()), Some(Target::CloseWindow));
+                assert_eq!(own.at(Point::new(width - 0.5, 0.5)), Some(Target::CloseWindow));
+                // Next to them there is always something to move the window with.
+                let handle = |x: f64| Point::new(x, small.center().y);
+                assert_eq!(own.at(handle(small.x0 - 2.0)), None);
+                assert_eq!(own.at(handle(small.x0 - HANDLE + 2.0)), None);
+                assert!(own.address.width() > 100.0);
+
+                let mac = layout(mac);
+                assert!(mac.window_buttons.is_none());
+                assert_eq!(mac.at(Point::new(40.0, 20.0)), None);
+                assert!(mac.address.width() > 100.0);
+            }
+        }
+        let tabs = |is_maximized| {
+            Layout::new(&Parts {
+                width: 800.0,
+                frame: FrameView {
+                    is_maximized,
+                    ..ours
+                },
+                tabs: Some(1),
+                ..Parts::default()
+            })
+        };
+        assert_eq!(tabs(true).at(Point::new(50.0, 0.0)), Some(Target::Tab(0)));
+        assert_eq!(tabs(false).at(Point::new(50.0, 0.0)), None);
     }
 
     #[test]

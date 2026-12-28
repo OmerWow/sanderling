@@ -128,7 +128,7 @@ impl Tier for Cranelift {
         let key = job.key();
         let insns = job.source.code.insns.len() + job.callees.iter().map(|c| c.source.code.insns.len()).sum::<usize>();
         let work = insns * if self.behind { LATER } else { 1 } * if job.again { LATER } else { 1 };
-        let job: Job = Box::new(move |c: &mut Compiler, batch: &mut Batch| match c.script(isa, &job) {
+        let job: Job = Box::new(move |c: &mut Compiler, batch: &mut Batch| match job.is_wanted().then(|| c.script(isa, &job)).flatten() {
             Some((code, entries)) => {
                 let size = code.len();
                 batch.add([code, Vec::new()], move |at, memory| {
@@ -266,7 +266,9 @@ impl Workers {
             MORE.notify_one();
             return true;
         }
-        let most = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, Self::MOST));
+        // Asking takes about 10 microseconds on Linux, which reads files for it, and scripts wait
+        static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let most = *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, Self::MOST)));
         if workers.threads < most && std::thread::Builder::new().name(String::from("Machine code")).spawn(Self::serve).is_ok() {
             workers.threads += 1;
         }

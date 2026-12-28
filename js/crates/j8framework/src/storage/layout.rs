@@ -86,12 +86,12 @@ impl Layout {
     pub const ENV_INLINE_CELLS: usize = Env::SLOTS_OFFSET + 16;
     /// Of another object with the cells, or of memory that is like it: they begin at [`Self::STORE_CELLS`] there.
     pub const ENV_BOXED_PTR: usize = Env::SLOTS_OFFSET + 8;
-    pub const FAST_CLOSURE_TAG: u8 = 0;
-    pub const FAST_CLOSURE: usize = 8;
+    pub const FAST_CLOSURE_TAG: u8 = Object::FAST_CLOSURE_TAG;
+    pub const FAST_CLOSURE: usize = Object::FAST_CLOSURE;
     pub const FAST_NATIVE_TAG: u8 = Object::FAST_NATIVE_TAG;
     /// Of a bound function without arguments of its own: the function that it calls and the `this` it gives that are at these places.
     pub const FAST_BOUND_TAG: u8 = Object::FAST_BOUND_TAG;
-    pub const FAST_BOUND: [usize; 2] = [8, 16];
+    pub const FAST_BOUND: [usize; 2] = Object::FAST_BOUND;
     pub const FAST_NATIVE_FN: usize = Object::FAST_NATIVE_FN;
     /// The [`crate::Reads`].
     pub const FAST_NATIVE_READS: usize = Object::FAST_NATIVE_FN - core::mem::offset_of!(crate::Native, f) + core::mem::offset_of!(crate::Native, reads);

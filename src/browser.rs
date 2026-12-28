@@ -24,6 +24,7 @@ mod starting;
 mod suggesting;
 mod tab_menu;
 mod updating;
+mod window_frame;
 mod windows;
 
 use std::cell::{Cell, RefCell};
@@ -67,11 +68,12 @@ use winit::window::{CursorIcon, Theme, WindowId};
 use self::address_clicks::AddressClick;
 use self::bookmark_bar::{Choice, Drag};
 use self::extension_installs::Card;
-use self::main_menu::show_appearance;
+use self::main_menu::{frame_theme, show_appearance};
 use self::passkeys::Passkeys;
 use self::print_page::Printing;
 use self::tab_menu::TabDrag;
 use self::updating::OpenTabs;
+use self::window_frame::FramePress;
 use self::windows::{Changes, Shared, Start, Wish as WindowWish};
 use crate::address;
 use crate::appearance::SystemTheme;
@@ -80,6 +82,7 @@ use crate::download_list::{DownloadList, Wish};
 use crate::editor::Editor;
 use crate::files;
 use crate::find_bar::FindBar;
+use crate::frame::{self, Frame};
 use crate::full_screen_note::FullScreenNote;
 use crate::history::History;
 use crate::import::{self, sign_ins};
@@ -433,6 +436,7 @@ struct Browser {
     left_from: Option<DevicePoint>,
     is_mouse_on_page: bool,
     pressed: Option<Pressed>,
+    frame_press: FramePress,
     /// Whether the left button is down in place of the right one, see `meant_button`.
     is_control_click: bool,
     /// The link that the button of the mouse went down on.
@@ -495,6 +499,14 @@ impl Browser {
             }
             attributes = attributes.with_maximized(from.is_maximized);
         }
+        // The system's frame should not show for a moment, so Windows shows the window only once it
+        // has ours.
+        let has_own_frame = !options.is_hidden() && !settings.system_frame;
+        let is_shown_later = has_own_frame && cfg!(windows);
+        if is_shown_later {
+            attributes = attributes.with_visible(false);
+        }
+        attributes = frame::prepare(attributes, has_own_frame);
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             use winit::platform::startup_notify::{
@@ -519,9 +531,15 @@ impl Browser {
             None => Rc::new(TextSize::new(waker.clone_box())),
         };
         text_size.refresh(&window);
-        let window = Rc::new(Window::new(window, text_size.get()));
+        let frame = Frame::new(&window, has_own_frame);
+        let first_theme = match settings.appearance {
+            Some(appearance) => appearance.theme(),
+            None => window.theme().unwrap_or(Theme::Light),
+        };
+        frame.set_theme(&window, frame_theme(first_theme));
+        let window = Rc::new(Window::new(window, frame, text_size.get()));
         window.set_interface_size(settings.interface_size());
-        if options.left_monitor && !options.is_hidden() {
+        if is_shown_later || (options.left_monitor && !options.is_hidden()) {
             // Windows opens it on the main monitor and then moves it, so show it only now.
             window.set_visible(true);
         }
@@ -536,6 +554,16 @@ impl Browser {
         context
             .make_current()
             .map_err(|error| format!("could not draw to the window: {error:?}"))?;
+        let strip = Strip::new(context.clone());
+        // Linux does not say here which theme it has.
+        if has_own_frame && cfg!(not(target_os = "linux")) {
+            // Starting the engine takes a moment, in which the window should not be a hole.
+            let colors = strip::colors(first_theme);
+            let size = window.inner_size();
+            let whole = (0, 0, size.width as i32, size.height as i32);
+            strip.fill_window(whole, colors.behind_tabs(window.frame.is_clear()));
+            context.present();
+        }
 
         // While the engine starts, because there can be many.
         let bookmarks = files.as_ref().map(|files| {
@@ -634,7 +662,7 @@ impl Browser {
             overlays: Vec::new(),
             tabs,
             servo,
-            strip: Strip::new(context.clone()),
+            strip,
             side: None,
             fonts: Fonts::new(),
             context,
@@ -711,6 +739,7 @@ impl Browser {
             left_from: None,
             is_mouse_on_page: false,
             pressed: None,
+            frame_press: FramePress::default(),
             is_control_click: false,
             pressed_link: None,
             hovered: None,
@@ -1006,6 +1035,9 @@ impl Browser {
                     self.hovered,
                 );
                 self.strip.draw(&mut self.fonts, &view);
+                let scale = view.scale;
+                let maximize = view.maximize_area().map(|area| strip::scaled(area, scale));
+                self.window.frame.set_maximize_button(maximize);
             }
             self.strip.show();
             self.draw_side();
@@ -1065,6 +1097,7 @@ impl Browser {
             let room = self.room();
             (self.full_screen_note).draw(&site, &mut self.fonts, self.theme, room);
         }
+        self.draw_frame();
         self.window.pre_present_notify();
         self.context.present();
     }
@@ -1304,6 +1337,7 @@ impl Browser {
 
     /// Call this when the window has another size.
     fn resized(&mut self) {
+        self.frame_changed();
         self.close_popup();
         self.close_lists();
         self.arrange_side();
@@ -1560,6 +1594,9 @@ impl Browser {
     fn mouse_moved(&mut self, position: PhysicalPosition<f64>) {
         self.cursor = DevicePoint::new(position.x as f32, position.y as f32);
         self.left_from = None;
+        if self.drag_frame() {
+            return;
+        }
         if self.pressed == Some(Pressed::Address) {
             return self.drag_address();
         }
@@ -1621,13 +1658,18 @@ impl Browser {
         if overlay.is_some_and(|overlay| overlay.mouse_moved(self.cursor)) {
             self.window.request_redraw();
         }
+        let edge = self.window_edge().filter(|_| self.pressed.is_none());
         let is_on_page = match self.pressed {
             Some(pressed) => pressed == Pressed::Page,
-            None => on_popup.is_none() && !is_on_strip && !is_on_list && !is_covered,
+            None => edge.is_none() && on_popup.is_none() && !is_on_strip && !is_on_list && !is_covered,
         };
         self.point_at_start_page(is_on_page);
         let hovered = match self.pressed {
-            None if on_popup.is_none() && !is_on_list => self.target(),
+            None if on_popup.is_none() && !is_on_list && edge.is_none() => {
+                // While a button for the window is held, the others do not light up.
+                let held = self.frame_press.held();
+                self.target().filter(|target| held.is_none_or(|held| held == *target))
+            }
             _ => None,
         };
         if hovered != self.hovered {
@@ -1660,6 +1702,7 @@ impl Browser {
         } else {
             self.window.set_cursor_visible(true);
             self.window.set_cursor(match hovered {
+                _ if edge.is_some() => edge.map_or(CursorIcon::Default, CursorIcon::from),
                 Some(Target::Address) => CursorIcon::Text,
                 Some(Target::SideEdge) => CursorIcon::EwResize,
                 None if self.picking_element() && !self.on_devtools() => CursorIcon::Crosshair,
@@ -1702,6 +1745,9 @@ impl Browser {
 
     fn mouse_button(&mut self, state: ElementState, button: MouseButton) {
         self.note_input();
+        if self.click_frame(state, button) {
+            return;
+        }
         let on_popup = self
             .popup
             .as_ref()
@@ -1978,7 +2024,9 @@ impl Browser {
     }
 
     fn click(&mut self, button: MouseButton) {
-        let Some(target) = self.target() else { return };
+        let Some(target) = self.target() else {
+            return self.press_on_frame(button);
+        };
         if self.click_bar(target, button) {
             return;
         }
@@ -2895,7 +2943,9 @@ impl ApplicationHandler<Wake> for App {
                 browser.scale_changed();
             }
             WindowEvent::ThemeChanged(_) => browser.apply_appearance(),
+            WindowEvent::Moved(_) => browser.frame_changed(),
             WindowEvent::Focused(true) => {
+                browser.focus_frame(true);
                 browser.refresh_bookmarks();
                 browser.shared.text_size.refresh(&browser.window);
                 browser.shared.system_theme.refresh();
@@ -2907,6 +2957,7 @@ impl ApplicationHandler<Wake> for App {
                 }
             }
             WindowEvent::Focused(false) => {
+                browser.focus_frame(false);
                 browser.tabs.stop_cycling();
                 browser.close_suggestions();
             }
@@ -2996,6 +3047,7 @@ fn view<'a>(
         width: f64::from(window.inner_size().width) / scale,
         scale,
         theme,
+        frame: window.frame.view(window, scale),
         tabs: views,
         has_tabs: tabs.side.get().is_none(),
         active: tabs.active_index(),

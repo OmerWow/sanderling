@@ -485,7 +485,11 @@ fn pages_come_at_once() {
     browser.hover(NO_LINK, long);
     assert!(browser.asked().is_empty(), "{:?}", browser.asked());
 
-    // It stays over a page, which is there before the button is down.
+    // It stays over a page, which is there before the button is down. Coming back to the link soon
+    // does not fetch it again.
+    browser.hover(1, long);
+    assert_eq!(browser.asked(), ["/page"]);
+    browser.hover(NO_LINK, Duration::from_millis(100));
     browser.hover(1, long);
     assert_eq!(browser.asked(), ["/page"]);
     browser.mouse(MouseButtonAction::Down, 1);
@@ -511,6 +515,8 @@ fn pages_come_at_once() {
     }
     let guesses = browser.asked().len();
     assert!((1..8).contains(&guesses), "{guesses}");
+    // Until what was fetched is too old to be used.
+    browser.hover(NO_LINK, Duration::from_secs(6));
     browser.hover(1, long);
     assert_eq!(browser.asked().len(), guesses);
 }

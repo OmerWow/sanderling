@@ -230,6 +230,7 @@ function appearance() {
       toggle("bookmarks_bar", "Bookmarks bar"),
       toggle("vertical_tabs", "Tabs at the side"),
       toggle("tabs_in_order", "Ctrl+Tab goes through tabs in order", "Otherwise to the tab used last."),
+      toggle("system_frame", "Title bar of the system", state.system_frame_waits ? "Counts from the next start." : undefined),
     ),
   ];
 }

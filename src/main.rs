@@ -14,6 +14,7 @@ mod download_list;
 mod editor;
 mod files;
 mod find_bar;
+mod frame;
 #[cfg(windows)]
 mod frames;
 mod full_screen_note;

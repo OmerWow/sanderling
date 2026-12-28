@@ -58,6 +58,7 @@ enum Change {
     BookmarksBar(bool),
     VerticalTabs(bool),
     TabsInOrder(bool),
+    SystemFrame(bool),
     Zoom(f32),
     InterfaceSize(f64),
     ReopenTabs(bool),
@@ -183,6 +184,11 @@ impl Browser {
             Change::TabsInOrder(is_on) => {
                 self.settings.tabs_in_order = is_on;
                 self.save_settings();
+            }
+            Change::SystemFrame(is_on) => {
+                self.settings.system_frame = is_on;
+                self.save_settings();
+                self.arrange_frame();
             }
             Change::Zoom(zoom) => {
                 let before = self.tabs.zoom.get();
@@ -370,6 +376,8 @@ impl Browser {
             "bookmarks_bar": self.bookmarks.as_ref().is_some_and(|all| all.shows_bar()),
             "vertical_tabs": settings.vertical_tabs,
             "tabs_in_order": settings.tabs_in_order,
+            "system_frame": settings.system_frame,
+            "system_frame_waits": cfg!(not(target_os = "linux")),
             "zoom": settings.zoom.unwrap_or(1.0),
             "interface_size": settings.interface_size(),
             "reopen_tabs": settings.reopen_tabs,

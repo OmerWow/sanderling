@@ -25,6 +25,9 @@ pub struct Settings {
     pub reopen_tabs: bool,
     /// Whether the browser is light or dark. None is as the system is.
     pub appearance: Option<Appearance>,
+    /// Whether the window has the system's title bar, and not our own with the tabs in it. On
+    /// Linux it counts at once, elsewhere from the next start.
+    pub system_frame: bool,
     /// Whether the tabs are in a list at the side, and not in a row at the top.
     pub vertical_tabs: bool,
     /// Whether that list shows only the icons.

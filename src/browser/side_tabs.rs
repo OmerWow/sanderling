@@ -117,6 +117,7 @@ impl Browser {
             &View {
                 scale: self.window.scale_factor(),
                 theme: self.theme,
+                is_clear: self.window.frame.is_clear(),
                 tabs: &tabs,
                 active,
                 hovered: self.hovered,

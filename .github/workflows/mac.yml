@@ -187,8 +187,8 @@ jobs:
           [ -z "$VERSION" ] || version="$VERSION"
           # Only a version for people to download counts its users, see src/usage.rs.
           release="$version"; case "$version" in 0.0.0-*) release= ;; esac
-          SANDERLING_RELEASE="$release" cargo build --profile preview --locked --bin sanderling
-          cargo build --profile preview --locked -p sanderling-release
+          SANDERLING_RELEASE="$release" python3 packaging/profile/build.py --profile preview --locked --bin sanderling
+          python3 packaging/profile/build.py --profile preview --locked -p sanderling-release
           python3 packaging/macos/package.py app "$version"
           folder=target/package/macos
           check() {

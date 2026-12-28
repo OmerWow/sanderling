@@ -1611,6 +1611,11 @@ impl MachineJob {
         Arc::as_ptr(made).addr()
     }
 
+    /// Whether the function that it is for is still there: a page may have been left meanwhile.
+    pub fn is_wanted(&self) -> bool {
+        Arc::strong_count(&self.made) > 1
+    }
+
     /// The answer, given once: none if the function stays with the interpreter.
     pub fn install(&self, machine: Option<Machine>) {
         let mut machine = Some(machine);

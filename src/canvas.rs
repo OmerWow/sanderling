@@ -135,7 +135,7 @@ impl Canvas {
     /// Fills a part of the window, given its left, top, width and height, without a picture.
     pub fn fill_window(&self, (left, top, width, height): (i32, i32, i32, i32), color: Color) {
         let gl = self.window.glow_gl_api();
-        let [red, green, blue, _] = color.components;
+        let [red, green, blue, alpha] = color.premultiply().components;
         // OpenGL counts from the bottom.
         let bottom = self.window.size().height as i32 - top - height;
         self.window.prepare_for_rendering();
@@ -143,7 +143,7 @@ impl Canvas {
         unsafe {
             gl.enable(glow::SCISSOR_TEST);
             gl.scissor(left, bottom, width.max(0), height.max(0));
-            gl.clear_color(red, green, blue, 1.0);
+            gl.clear_color(red, green, blue, alpha);
             gl.clear(glow::COLOR_BUFFER_BIT);
             gl.disable(glow::SCISSOR_TEST);
         }

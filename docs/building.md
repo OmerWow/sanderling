@@ -32,6 +32,14 @@ Sanderling runs on Wayland and X11. When it is started again, the window that is
 
 You need a Mac with Apple silicon, macOS 12 or later, Xcode's command line tools, CMake and rustup. `packaging/macos/package.py` makes the app; `.github/workflows/mac.yml` has the exact steps.
 
+## Building as for the downloads
+
+```
+python3 packaging/profile/build.py --profile preview --locked --bin sanderling
+```
+
+This is `cargo build` with a record of what runs often, see `packaging/profile/README.md`. Plain `cargo build --profile preview --bin sanderling` works as well and makes a browser that does the same, about a tenth slower.
+
 ## Measuring
 
 ```
