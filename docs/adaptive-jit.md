@@ -46,6 +46,8 @@ python tools/bench_engine.py target/preview11 target/release/sanderling --page p
 
 The default `suite` measures the card grid followed by several scripts on the same page. Choose `app` or `article` for a standalone repository page. The `components` variant registers 96 custom elements and uses them as the cards. The `pricing` page times one invocation before any warm-up, then eight invocations after twelve warm-ups. Its navigation includes all 21 invocations.
 
+Use `--page reports` to run the same 6,000 calls to the report validator and aggregator in a fresh page. Compare its `metrics` time with the same entry in `suite` to check for effects of the earlier scripts. Keep the two results separate.
+
 The browser measures `load_ms` from the navigation request until the load completes. The `ms` entries time work inside a script, excluding its initial parse. Avoid running builds alongside measurements. Keep raw samples so that background load and differences between paired runs remain visible.
 
 ## Locate layout costs

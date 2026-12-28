@@ -90,13 +90,14 @@ CHECK = (
 )
 
 
+REPORT_TOTALS = [6000, 1000, 2000, 600]
 EXPECTED = [
     "app ready",
     3230600,
     29035600,
     1771685,
     746839398,
-    [6000, 1000, 2000, 600],
+    REPORT_TOTALS,
     748149579,
     [98800, 4701, 2000, 12000],
 ]
@@ -199,6 +200,14 @@ def workload(name):
     """Serve each page separately so load_ms covers one navigation."""
     if name == "suite":
         return suite(), ["app", *CASES], EXPECTED
+    if name == "reports":
+        # Same input and totals as the suite, without preceding compiler jobs.
+        html = (
+            "<!doctype html><script>const t=performance.now();const value=(function(){"
+            + CASES["metrics"]
+            + "})();document.title=JSON.stringify([[performance.now()-t,value]]);</script>"
+        )
+        return html.encode(), ["metrics"], [REPORT_TOTALS]
     if name == "layout":
         return layout()
     html = page("app")
@@ -329,7 +338,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("builds", nargs="+", type=Path)
     parser.add_argument("--rounds", type=int, default=12)
-    parser.add_argument("--page", choices=("suite", "layout", "app", "article", "components", "pricing"), default="suite")
+    parser.add_argument("--page", choices=("suite", "layout", "reports", "app", "article", "components", "pricing"), default="suite")
     parser.add_argument("--trace", action="store_true", help="Diagnostic runs only")
     parser.add_argument("--legacy", action="store_true", help="Disable adaptive promotion throughout")
     parser.add_argument("--output", type=Path, required=True)
