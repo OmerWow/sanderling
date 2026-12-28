@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 
 use j8framework::paragc::Words;
-use libmimalloc_sys::{mi_is_in_heap_region, mi_usable_size};
+use sanderling_memory::{is_ours, size_of_block};
 
 const WORD: usize = size_of::<usize>();
 
@@ -74,13 +74,12 @@ impl Held {
 }
 
 impl Search<'_> {
-    /// Whether what this program allocates comes from mimalloc, which can be asked about any address.
+    /// Whether what this program allocates comes from Sanderling's allocator, which can be asked about any address.
     fn is_allocator() -> bool {
         thread_local!(static IS: Cell<Option<bool>> = const { Cell::new(None) });
         IS.get().unwrap_or_else(|| {
             let any = Box::new(0u64);
-            // SAFETY: any address may be asked for.
-            let is = unsafe { mi_is_in_heap_region((&raw const *any).cast::<c_void>()) };
+            let is = is_ours((&raw const *any).addr());
             IS.set(Some(is));
             is
         })
@@ -107,9 +106,8 @@ impl Search<'_> {
 
     /// The size of the block that `address` is in, if the allocator gave it out.
     fn block(address: usize) -> Option<(usize, usize)> {
-        let p = core::ptr::with_exposed_provenance::<c_void>(address);
-        // SAFETY: any address may be asked for, and one in a page of the allocator for the size of its blocks.
-        unsafe { mi_is_in_heap_region(p).then(|| (address, mi_usable_size(p))) }
+        let size = size_of_block(address);
+        (size > 0).then_some((address, size))
     }
 
     /// Reads the block that `address` is in. It may be in the middle, as with the tables of hash maps, so as much is read before it as after it.

@@ -63,27 +63,8 @@ pub fn process_memory() -> Option<usize> {
 
 /// Sanderling: how much memory belongs to this process alone, in bytes. That is all of it, also
 /// what the JavaScript engine and the graphics driver claimed. Takes some microseconds.
-#[cfg(all(windows, mimalloc_enabled))]
-pub fn process_memory() -> Option<usize> {
-    use std::ptr::null_mut;
-
-    let mut committed = 0;
-    // SAFETY: mimalloc skips the values with null pointers. On Windows it asks the system for this
-    // one, so it is not only about its own memory.
-    unsafe {
-        libmimalloc_sys::mi_process_info(
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            &mut committed,
-            null_mut(),
-            null_mut(),
-        )
-    };
-    (committed > 0).then_some(committed)
-}
+#[cfg(all(windows, sanderling_memory_enabled))]
+pub use sanderling_memory::process_memory;
 
 /// Sanderling: how much memory belongs to this process alone, in bytes. That is all of it, also
 /// what the JavaScript engine and the graphics driver claimed. Takes some microseconds.
@@ -108,7 +89,7 @@ pub fn process_memory() -> Option<usize> {
 #[cfg(not(any(
     target_os = "linux",
     target_os = "macos",
-    all(windows, mimalloc_enabled)
+    all(windows, sanderling_memory_enabled)
 )))]
 pub fn process_memory() -> Option<usize> {
     None
@@ -226,71 +207,49 @@ mod platform {
     }
 }
 
-#[cfg(mimalloc_enabled)]
+#[cfg(sanderling_memory_enabled)]
 mod platform {
     use std::os::raw::c_void;
 
-    use libmimalloc_sys::{
-        mi_collect, mi_is_in_heap_region, mi_option_set, mi_option_t, mi_usable_size,
-    };
-    pub use mimalloc::MiMalloc as Allocator;
+    pub use sanderling_memory::Allocator;
 
     /// Get the size of a heap block, or 0 if it was not allocated by this allocator.
     ///
     /// # Safety
     ///
-    /// Passing a pointer to freed memory to this function results in undefined behavior.
+    /// None is needed: any address may be asked for.
     pub unsafe extern "C" fn usable_size(ptr: *const c_void) -> usize {
-        unsafe {
-            if !mi_is_in_heap_region(ptr) {
-                return 0;
-            }
-            let size = mi_usable_size(ptr);
-            #[cfg(feature = "allocation-tracking")]
+        let size = sanderling_memory::size_of_block(ptr.addr());
+        #[cfg(feature = "allocation-tracking")]
+        if size > 0 {
             crate::ALLOC.note_allocation(ptr, size);
-            size
         }
+        size
     }
 
     #[cfg(not(windows))]
     pub mod libc_compat {
-        pub use libmimalloc_sys::{mi_free as free, mi_malloc as malloc, mi_realloc as realloc};
+        pub use sanderling_memory::{c_free as free, malloc, realloc};
     }
-
-    /// From mimalloc.h. `libmimalloc-sys` leaves it out.
-    #[expect(non_upper_case_globals)]
-    const mi_option_purge_delay: mi_option_t = 15;
-    #[cfg(windows)]
-    #[expect(non_upper_case_globals)]
-    const mi_option_page_commit_on_demand: mi_option_t = 40;
 
     /// Sanderling: keep the heap small. Call this first thing in `main`.
     ///
-    /// On Linux, mimalloc asks for huge pages, which keep a lot of memory that is never used.
-    /// Its own option for this is read before `main`, so this has to tell the kernel directly.
-    /// It then gives freed memory back after a second. Doing so at once costs little time.
+    /// On Linux, the system may use huge pages, which keep a lot of memory that is never used.
     pub fn save_memory() {
         #[cfg(target_os = "linux")]
         unsafe {
             libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
         }
-        unsafe { mi_option_set(mi_option_purge_delay, 0) };
-        // Windows sets memory aside as soon as a program claims it, used or not. mimalloc claims
-        // blocks of up to 4 MiB for every size and thread, so let it do so bit by bit.
-        #[cfg(windows)]
-        unsafe {
-            mi_option_set(mi_option_page_commit_on_demand, 1)
-        };
     }
 
     /// Sanderling: gives freed memory back to the system, also that of threads which have ended.
     /// Takes some milliseconds, so call it only after a page has loaded or something
     /// large has closed. It does not reach memory that other running threads allocated.
     pub fn release_memory() {
+        sanderling_memory::collect();
+        // Libraries of the system, such as graphics drivers, use its own allocator.
         // SAFETY: These can be called at any time.
         unsafe {
-            mi_collect(true);
-            // The JavaScript engine does not use mimalloc but the system's allocator.
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             libc::malloc_trim(0);
             #[cfg(windows)]
@@ -308,7 +267,7 @@ mod platform {
     }
 }
 
-#[cfg(all(not(windows), not(jemalloc_enabled), not(mimalloc_enabled)))]
+#[cfg(all(not(windows), not(jemalloc_enabled), not(sanderling_memory_enabled)))]
 mod platform {
     pub use std::alloc::System as Allocator;
     use std::os::raw::c_void;
@@ -345,7 +304,7 @@ mod platform {
     }
 }
 
-#[cfg(all(windows, not(mimalloc_enabled)))]
+#[cfg(all(windows, not(sanderling_memory_enabled)))]
 mod platform {
     pub use std::alloc::System as Allocator;
     use std::os::raw::c_void;

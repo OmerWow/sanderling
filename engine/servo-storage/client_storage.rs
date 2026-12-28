@@ -3,12 +3,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 use std::collections::HashMap;
 use std::fmt::Debug;
-use std::path::PathBuf;
-use std::str::FromStr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::{fs, thread};
 
 use log::warn;
-use rusqlite::{Connection, OptionalExtension, Transaction};
+use sanderling_store::redb::{ReadableTable, TableDefinition, WriteTransaction};
+use sanderling_store::{Store, earlier, sqlite};
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
 use servo_base::id::{BrowsingContextId, WebViewId};
 use servo_url::ImmutableOrigin;
@@ -18,7 +19,7 @@ use storage_traits::client_storage::{
 };
 use uuid::Uuid;
 
-use crate::shared::name_in_memory;
+use crate::shared::{StoreError, delete_in_memory, make_in_memory};
 
 /// <https://storage.spec.whatwg.org/#storage-quota>
 /// The storage quota of a storage shelf is an implementation-defined conservative estimate of the
@@ -55,366 +56,250 @@ trait RegistryEngine {
     fn estimate(&mut self, origin: ImmutableOrigin) -> Result<(u64, u64), String>;
 }
 
-struct SqliteEngine {
-    connection: Connection,
+/// Local storage shelves: the id of each, and whether it is persistent, by origin.
+///
+/// <https://storage.spec.whatwg.org/#storage-shelf>
+///
+/// Sanderling: Servo kept all of this in SQLite, with a table for each term of the specification.
+/// But a shelf has one bucket, and a bucket has the same bottles as all others, so their ids can
+/// be computed from the one of the shelf.
+const SHELVES: TableDefinition<&str, (i64, bool)> = TableDefinition::new("shelves");
+/// The paths of databases, by the id of their bottle and their name.
+const DATABASES: TableDefinition<(i64, &str), &str> = TableDefinition::new("databases");
+
+/// The most memory for what was read, in bytes.
+const CACHE_SIZE: usize = 1024 * 1024;
+/// The file that earlier versions used.
+const EARLIER_FILE: &str = "reg.sqlite";
+/// The ids of session storage shelves start here, those of local ones at 1.
+const FIRST_SESSION_SHELF: i64 = 1 << 40;
+/// More than there are endpoints.
+const BOTTLES_PER_SHELF: i64 = 8;
+
+struct RegistryFile {
+    store: Arc<Store>,
     /// None if nothing may go to the disk.
     base_dir: Option<PathBuf>,
-    /// One connection to each database in memory, which would end with the last page that uses it.
-    in_memory: HashMap<String, Connection>,
+    /// The ids of the session storage shelves, by browsing context and origin. They end with the
+    /// browser.
+    session_shelves: HashMap<(String, String), i64>,
 }
 
-impl SqliteEngine {
-    fn new(base_dir: PathBuf) -> rusqlite::Result<Self> {
-        let db_path = base_dir.join("reg.sqlite");
-        let connection = Connection::open(db_path)?;
-        // Sanderling: as for the databases themselves. Otherwise each time that a page opens a
-        // database waits for the disk several times.
-        for pragma in ["PRAGMA journal_mode = WAL;", "PRAGMA synchronous = NORMAL;"] {
-            let _ = connection.execute(pragma, []);
-        }
-        Self::init(&connection)?;
-        Ok(SqliteEngine {
-            connection,
-            base_dir: Some(base_dir),
-            in_memory: HashMap::new(),
-        })
-    }
-
-    fn memory() -> rusqlite::Result<Self> {
-        let connection = Connection::open_in_memory()?;
-        Self::init(&connection)?;
-        Ok(SqliteEngine {
-            connection,
-            base_dir: None,
-            in_memory: HashMap::new(),
-        })
-    }
-
-    fn init(connection: &Connection) -> rusqlite::Result<()> {
-        connection.execute(r#"PRAGMA foreign_keys = ON;"#, [])?;
-        connection.execute(
-            r#"CREATE TABLE IF NOT EXISTS sheds (
-            id INTEGER PRIMARY KEY,
-            storage_type TEXT NOT NULL,
-            browsing_context TEXT
-        );"#,
-            [],
-        )?;
-
-        // Note: indices required for ON CONFLICT to work.
-        connection.execute(
-            r#"CREATE UNIQUE INDEX IF NOT EXISTS idx_sheds_local
-        ON sheds(storage_type) WHERE browsing_context IS NULL;"#,
-            [],
-        )?;
-        connection.execute(
-            r#"CREATE UNIQUE INDEX IF NOT EXISTS idx_sheds_session
-        ON sheds(browsing_context) WHERE browsing_context IS NOT NULL;"#,
-            [],
-        )?;
-
-        connection.execute(
-            r#"CREATE TABLE IF NOT EXISTS shelves (
-            id INTEGER PRIMARY KEY,
-            shed_id INTEGER NOT NULL,
-            origin TEXT NOT NULL,
-            UNIQUE (shed_id, origin),
-            FOREIGN KEY (shed_id) REFERENCES sheds(id) ON DELETE CASCADE
-        );"#,
-            [],
-        )?;
-
-        // Note: name is to support https://wicg.github.io/storage-buckets/
-        connection.execute(
-            r#"CREATE TABLE IF NOT EXISTS buckets (
-            id INTEGER PRIMARY KEY,
-            shelf_id INTEGER NOT NULL UNIQUE,
-            persisted BOOLEAN DEFAULT 0,
-            name TEXT,
-            mode TEXT,
-            expires DATETIME,
-            FOREIGN KEY (shelf_id) REFERENCES shelves(id) ON DELETE CASCADE
-        );"#,
-            [],
-        )?;
-
-        // Note: quota not in db, hardcoded at https://storage.spec.whatwg.org/#storage-endpoint-quota
-        connection.execute(
-            r#"CREATE TABLE IF NOT EXISTS bottles (
-                    id INTEGER PRIMARY KEY,
-                    bucket_id INTEGER NOT NULL,
-                    identifier TEXT NOT NULL,  -- "idb", "ls", "opfs", "cache"
-                    UNIQUE (bucket_id, identifier),
-                    FOREIGN KEY (bucket_id) REFERENCES buckets(id) ON DELETE CASCADE
-                );"#,
-            [],
-        )?;
-
-        connection.execute(
-            r#"CREATE TABLE IF NOT EXISTS databases (
-                    id INTEGER PRIMARY KEY,
-                    bottle_id INTEGER NOT NULL,
-                    name TEXT NOT NULL,
-                    UNIQUE (bottle_id, name),
-                    FOREIGN KEY (bottle_id) REFERENCES bottles(id) ON DELETE CASCADE
-                );
-                "#,
-            [],
-        )?;
-
-        connection.execute(
-            r#"CREATE TABLE IF NOT EXISTS directories (
-                id INTEGER PRIMARY KEY,
-                database_id INTEGER NOT NULL UNIQUE,
-                path TEXT NOT NULL,
-                FOREIGN KEY (database_id) REFERENCES databases(id) ON DELETE CASCADE
-            );"#,
-            [],
-        )?;
-
-        connection.execute_batch(
-            r#"
-                CREATE UNIQUE INDEX IF NOT EXISTS sheds_local_identity_idx
-                ON sheds(storage_type)
-                WHERE storage_type = 'local' AND browsing_context IS NULL;
-
-                CREATE UNIQUE INDEX IF NOT EXISTS sheds_session_identity_idx
-                ON sheds(storage_type, browsing_context)
-                WHERE storage_type = 'session' AND browsing_context IS NOT NULL;
-
-                CREATE UNIQUE INDEX IF NOT EXISTS shelves_origin_shed_identity_idx
-                ON shelves(origin, shed_id);
-            "#,
-        )?;
-        // TODO: Delete expired and non-persistent buckets on startup
-        Ok(())
-    }
-}
-
-fn ensure_storage_shed(
-    storage_type: &StorageType,
-    browsing_context: Option<String>,
-    tx: &Transaction,
-) -> rusqlite::Result<i64> {
-    match browsing_context {
-        Some(browsing_context) => {
-            tx.execute(
-                "INSERT INTO sheds (storage_type, browsing_context) VALUES (?1, ?2) ON CONFLICT DO NOTHING;",
-                (storage_type.as_str(), browsing_context.as_str()),
-            )?;
-
-            tx.query_row(
-                "SELECT id FROM sheds WHERE storage_type = ?1 AND browsing_context = ?2;",
-                (storage_type.as_str(), browsing_context.as_str()),
-                |row| row.get(0),
-            )
-        },
-        None => {
-            tx.execute(
-                "INSERT INTO sheds (storage_type, browsing_context) VALUES (?1, NULL) ON CONFLICT DO NOTHING;",
-                [storage_type.as_str()],
-            )?;
-
-            tx.query_row(
-                "SELECT id FROM sheds WHERE storage_type = ?1 AND browsing_context IS NULL;",
-                [storage_type.as_str()],
-                |row| row.get(0),
-            )
-        },
-    }
-}
-
-/// <https://storage.spec.whatwg.org/#create-a-storage-bucket>
-fn create_a_storage_bucket(
-    shelf_id: i64,
-    storage_type: StorageType,
-    tx: &Transaction,
-) -> rusqlite::Result<i64> {
-    // Step 1. Let bucket be null.
-    // Step 2. If type is "local", then set bucket to a new local storage bucket.
-    let bucket_id: i64 = if let StorageType::Local = storage_type {
-        tx.query_row(
-            "INSERT INTO buckets (mode, shelf_id) VALUES (?1, ?2)
-             ON CONFLICT(shelf_id) DO UPDATE SET shelf_id = excluded.shelf_id
-             RETURNING id;",
-            [Mode::default().as_str(), &shelf_id.to_string()],
-            |row| row.get(0),
-        )?
-    } else {
-        // Step 3. Otherwise:
-        // Step 3.1. Assert: type is "session".
-        // Step 3.2. Set bucket to a new session storage bucket.
-        tx.query_row(
-            "INSERT INTO buckets (shelf_id) VALUES (?1)
-             ON CONFLICT(shelf_id) DO UPDATE SET shelf_id = excluded.shelf_id
-             RETURNING id;",
-            [&shelf_id.to_string()],
-            |row| row.get(0),
-        )?
+fn bottle_id(shelf_id: i64, identifier: &StorageIdentifier) -> i64 {
+    // These numbers are in files, so they must not change.
+    let number = match identifier {
+        StorageIdentifier::Caches => 0,
+        StorageIdentifier::IndexedDB => 1,
+        StorageIdentifier::LocalStorage => 2,
+        StorageIdentifier::ServiceWorkerRegistrations => 3,
+        StorageIdentifier::SessionStorage => 4,
     };
-
-    // Step 4. For each endpoint of registered storage endpoints whose types contain type,
-    // set bucket’s bottle map[endpoint’s identifier] to
-    // a new storage bottle whose quota is endpoint’s quota.
-
-    // <https://storage.spec.whatwg.org/#registered-storage-endpoints>
-    let registered_endpoints = match storage_type {
-        StorageType::Local => vec![
-            StorageIdentifier::Caches,
-            StorageIdentifier::IndexedDB,
-            StorageIdentifier::LocalStorage,
-            StorageIdentifier::ServiceWorkerRegistrations,
-        ],
-        StorageType::Session => vec![StorageIdentifier::SessionStorage],
-    };
-
-    for identifier in registered_endpoints {
-        tx.execute(
-            "INSERT INTO bottles (bucket_id, identifier) VALUES (?1, ?2)
-             ON CONFLICT(bucket_id, identifier) DO NOTHING;",
-            (bucket_id, identifier.as_str()),
-        )?;
-    }
-
-    // Step 5. Return bucket.
-    Ok(bucket_id)
-}
-
-/// <https://storage.spec.whatwg.org/#create-a-storage-shelf>
-fn create_a_storage_shelf(
-    shed: i64,
-    origin: &ImmutableOrigin,
-    storage_type: StorageType,
-    tx: &Transaction,
-) -> rusqlite::Result<StorageShelf> {
-    // To create a storage shelf, given a storage type type, run these steps:
-    // Step 1. Let shelf be a new storage shelf.
-    // Step 2.  Set shelf’s bucket map["default"] to the result of running create a storage bucket with type.
-    let shelf_id: i64 = tx.query_row(
-        "INSERT INTO shelves (shed_id, origin) VALUES (?1, ?2)
-         ON CONFLICT(shed_id, origin) DO UPDATE SET origin = excluded.origin
-         RETURNING id;",
-        [
-            &shed.to_string(),
-            &origin.ascii_serialization().into_owned(),
-        ],
-        |row| row.get(0),
-    )?;
-
-    // Step 3. Return shelf.
-    Ok(StorageShelf {
-        default_bucket_id: create_a_storage_bucket(shelf_id, storage_type, tx)?,
-    })
+    shelf_id * BOTTLES_PER_SHELF + number
 }
 
 /// <https://storage.spec.whatwg.org/#obtain-a-storage-shelf>
-fn obtain_a_storage_shelf(
-    shed: i64,
-    origin: &ImmutableOrigin,
-    storage_type: StorageType,
-    tx: &Transaction,
-) -> rusqlite::Result<StorageShelf> {
-    create_a_storage_shelf(shed, origin, storage_type, tx)
+///
+/// Returns the id of the local storage shelf for the origin.
+fn obtain_shelf(change: &WriteTransaction, origin: &str) -> Result<i64, StoreError> {
+    let mut shelves = change.open_table(SHELVES)?;
+    if let Some(shelf) = shelves.get(origin)? {
+        return Ok(shelf.value().0);
+    }
+    let mut highest = 0;
+    for shelf in shelves.iter()? {
+        highest = highest.max(shelf?.1.value().0);
+    }
+    shelves.insert(origin, (highest + 1, false))?;
+    Ok(highest + 1)
 }
 
-/// <https://storage.spec.whatwg.org/#storage-shelf>
-///
-/// A storage shelf exists for each storage key within a storage shed. It holds a bucket map, which
-/// is a map of strings to storage buckets.
-struct StorageShelf {
-    default_bucket_id: i64,
-}
-
-/// <https://storage.spec.whatwg.org/#obtain-a-local-storage-shelf>
-///
-/// To obtain a local storage shelf, given an environment settings object environment, return the
-/// result of running obtain a storage shelf with the user agent’s storage shed, environment, and
-/// "local".
-fn obtain_a_local_storage_shelf(
-    origin: &ImmutableOrigin,
-    tx: &Transaction,
-) -> Result<StorageShelf, String> {
-    if !origin.is_tuple() {
-        return Err("Storage is unavailable for opaque origins".to_owned());
+impl RegistryFile {
+    fn new(base_dir: PathBuf) -> Result<Self, StoreError> {
+        let store = Store::open(&base_dir.join("reg.redb"), CACHE_SIZE)?;
+        carry_over(&store, &base_dir.join(EARLIER_FILE))?;
+        Self::with(store, Some(base_dir))
     }
 
-    let shed =
-        ensure_storage_shed(&StorageType::Local, None, tx).map_err(|error| error.to_string())?;
-    obtain_a_storage_shelf(shed, origin, StorageType::Local, tx).map_err(|error| error.to_string())
+    fn memory() -> Result<Self, StoreError> {
+        Self::with(Store::in_memory()?, None)
+    }
+
+    fn with(store: Arc<Store>, base_dir: Option<PathBuf>) -> Result<Self, StoreError> {
+        let change = store.change()?;
+        change.open_table(SHELVES)?;
+        change.open_table(DATABASES)?;
+        store.commit(change)?;
+        Ok(Self {
+            store,
+            base_dir,
+            session_shelves: HashMap::new(),
+        })
+    }
+
+    /// <https://storage.spec.whatwg.org/#obtain-a-local-storage-shelf>
+    ///
+    /// Returns its id and whether its bucket is persistent.
+    fn obtain_local_shelf(&self, origin: &ImmutableOrigin) -> Result<(i64, bool), StoreError> {
+        let origin = origin.ascii_serialization();
+        let shelves = self.store.read()?.open_table(SHELVES)?;
+        if let Some(shelf) = shelves.get(&*origin)? {
+            return Ok(shelf.value());
+        }
+        let change = self.store.change()?;
+        let id = obtain_shelf(&change, &origin)?;
+        self.store.commit(change)?;
+        Ok((id, false))
+    }
+
+    /// The same for scripts, which cannot store anything in some documents.
+    fn shelf_for_script(&self, origin: &ImmutableOrigin) -> Result<(i64, bool), String> {
+        if !origin.is_tuple() {
+            return Err("Storage is unavailable for opaque origins".to_owned());
+        }
+        self.obtain_local_shelf(origin)
+            .map_err(|error| error.to_string())
+    }
+
+    /// <https://storage.spec.whatwg.org/#storage-usage>
+    ///
+    /// The storage usage of a storage shelf is an implementation-defined rough estimate of the
+    /// amount of bytes used by it.
+    ///
+    /// This cannot be an exact amount as user agents might, and are encouraged to, use
+    /// deduplication, compression, and other techniques that obscure exactly how much bytes a
+    /// storage shelf uses.
+    fn storage_usage(&self, shelf_id: i64) -> Result<u64, StoreError> {
+        let databases = self.store.read()?.open_table(DATABASES)?;
+        let first = shelf_id * BOTTLES_PER_SHELF;
+        let mut usage = 0;
+        for database in databases.range((first, "")..(first + BOTTLES_PER_SHELF, ""))? {
+            let path = PathBuf::from(database?.1.value());
+            // What is in memory has no size, and neither has what is just being deleted.
+            usage += directory_size(&path).unwrap_or(0);
+        }
+        Ok(usage)
+    }
+
+    fn path_of(&self, bottle_id: i64, name: &str) -> Result<Option<PathBuf>, StoreError> {
+        let databases = self.store.read()?.open_table(DATABASES)?;
+        let path = databases.get((bottle_id, name))?;
+        Ok(path.map(|path| PathBuf::from(path.value())))
+    }
 }
 
-/// <https://storage.spec.whatwg.org/#bucket-mode>
-///
-/// A local storage bucket has a mode, which is "best-effort" or "persistent". It is initially
-/// "best-effort".
-fn bucket_mode(bucket_id: i64, tx: &Transaction) -> rusqlite::Result<Mode> {
-    let mode: String = tx.query_row(
-        "SELECT mode FROM buckets WHERE id = ?1;",
-        [bucket_id],
-        |row| row.get(0),
-    )?;
-    Ok(Mode::from_str(&mode).unwrap_or_default())
+impl Drop for RegistryFile {
+    fn drop(&mut self) {
+        if self.base_dir.is_none() {
+            let paths = self.store.read().ok().and_then(|read| {
+                let databases = read.open_table(DATABASES).ok()?;
+                let paths = databases.iter().ok()?.filter_map(Result::ok);
+                Some(paths.map(|(_, path)| PathBuf::from(path.value())).collect())
+            });
+            let paths: Vec<_> = paths.unwrap_or_default();
+            for path in paths {
+                delete_in_memory(&path);
+            }
+        } else if let Err(error) = self.store.save() {
+            warn!("Could not save the list of databases: {error}");
+        }
+    }
 }
 
-/// <https://storage.spec.whatwg.org/#dom-storagemanager-persist>
-///
-/// Set bucket’s mode to "persistent".
-fn set_bucket_mode(bucket_id: i64, mode: Mode, tx: &Transaction) -> rusqlite::Result<()> {
-    tx.execute(
-        "UPDATE buckets SET mode = ?1, persisted = ?2 WHERE id = ?3;",
-        (mode.as_str(), matches!(mode, Mode::Persistent), bucket_id),
-    )?;
+/// Takes over the list of an earlier version. What only the new one has stays, unless the earlier
+/// version has deleted it since.
+fn carry_over(store: &Arc<Store>, path: &Path) -> Result<(), StoreError> {
+    if !earlier::is_due(store, EARLIER_FILE, path)? {
+        return Ok(());
+    }
+    let mut change = store.change()?;
+    let result = read_earlier(&change, path);
+    let is_damaged = result.as_ref().is_err_and(StoreError::is_damage);
+    if let Err(error) = result {
+        if !is_damaged {
+            return Err(error);
+        }
+        warn!("Could not take over {path:?}: {error}");
+        change = {
+            drop(change);
+            store.change()?
+        };
+    }
+    earlier::note(&change, EARLIER_FILE, path, is_damaged)?;
+    Ok(store.commit_now(change)?)
+}
+
+fn read_earlier(change: &WriteTransaction, path: &Path) -> Result<(), StoreError> {
+    let old = sqlite::Database::open(path)?;
+    let mut sheds = Vec::new();
+    old.table("sheds", &["id", "storage_type"])?.each(|row| {
+        if row.text(1)? == StorageType::Local.as_str() {
+            sheds.push(row.integer(0)?);
+        }
+        Ok(())
+    })?;
+    let mut origins = HashMap::new();
+    old.table("shelves", &["id", "shed_id", "origin"])?
+        .each(|row| {
+            if sheds.contains(&row.integer(1)?) {
+                origins.insert(row.integer(0)?, row.text(2)?);
+            }
+            Ok(())
+        })?;
+    let mut buckets = HashMap::new();
+    old.table("buckets", &["id", "shelf_id", "mode"])?
+        .each(|row| {
+            if let Some(origin) = origins.get(&row.integer(1)?) {
+                let is_persistent = row.text(2)? == Mode::Persistent.as_str();
+                buckets.insert(row.integer(0)?, (origin.clone(), is_persistent));
+            }
+            Ok(())
+        })?;
+    // Only this endpoint makes databases.
+    let mut bottles = HashMap::new();
+    old.table("bottles", &["id", "bucket_id", "identifier"])?
+        .each(|row| {
+            if row.text(2)? == StorageIdentifier::IndexedDB.as_str() &&
+                let Some((origin, _)) = buckets.get(&row.integer(1)?)
+            {
+                bottles.insert(row.integer(0)?, origin.clone());
+            }
+            Ok(())
+        })?;
+    let mut paths = HashMap::new();
+    old.table("directories", &["database_id", "path"])?
+        .each(|row| {
+            paths.insert(row.integer(0)?, row.text(1)?);
+            Ok(())
+        })?;
+    let mut found = Vec::new();
+    old.table("databases", &["id", "bottle_id", "name"])?
+        .each(|row| {
+            if let Some(origin) = bottles.get(&row.integer(1)?) &&
+                let Some(path) = paths.remove(&row.integer(0)?)
+            {
+                found.push((origin.clone(), row.text(2)?, path));
+            }
+            Ok(())
+        })?;
+
+    for (origin, is_persistent) in buckets.values() {
+        let id = obtain_shelf(change, origin)?;
+        if *is_persistent {
+            change.open_table(SHELVES)?.insert(&**origin, (id, true))?;
+        }
+    }
+    change
+        .open_table(DATABASES)?
+        .retain(|_, path| Path::new(path).is_dir())?;
+    for (origin, name, path) in found {
+        let bottle = bottle_id(obtain_shelf(change, &origin)?, &StorageIdentifier::IndexedDB);
+        change
+            .open_table(DATABASES)?
+            .insert((bottle, &*name), &*path)?;
+    }
     Ok(())
 }
 
-/// <https://storage.spec.whatwg.org/#storage-usage>
-///
-/// The storage usage of a storage shelf is an implementation-defined rough estimate of the amount
-/// of bytes used by it.
-///
-/// This cannot be an exact amount as user agents might, and are encouraged to, use deduplication,
-/// compression, and other techniques that obscure exactly how much bytes a storage shelf uses.
-fn storage_usage_for_bucket(bucket_id: i64, tx: &Transaction) -> Result<u64, String> {
-    let mut stmt = tx
-        .prepare(
-            "SELECT directories.path
-             FROM directories
-             JOIN databases ON directories.database_id = databases.id
-             JOIN bottles ON databases.bottle_id = bottles.id
-             WHERE bottles.bucket_id = ?1;",
-        )
-        .map_err(|error| error.to_string())?;
-
-    let rows = stmt
-        .query_map([bucket_id], |row| row.get::<_, String>(0))
-        .map_err(|error| error.to_string())?;
-
-    let mut usage = 0_u64;
-    for path in rows {
-        usage += directory_size(&PathBuf::from(path.map_err(|error| error.to_string())?))?;
-    }
-    Ok(usage)
-}
-
-/// <https://storage.spec.whatwg.org/#storage-quota>
-///
-/// The storage quota of a storage shelf is an implementation-defined conservative estimate of the
-/// total amount of bytes it can hold. This amount should be less than the total storage space on
-/// the device. It must not be a function of the available storage space on the device.
-///
-/// User agents are strongly encouraged to consider navigation frequency, recency of visits,
-/// bookmarking, and permission for "persistent-storage" when determining quotas.
-///
-/// Directly or indirectly revealing available storage space can lead to fingerprinting and leaking
-/// information outside the scope of the origin involved.
-fn storage_quota_for_bucket(_bucket_id: i64, _tx: &Transaction) -> Result<u64, String> {
-    Ok(STORAGE_SHELF_QUOTA_BYTES)
-}
-
-/// <https://storage.spec.whatwg.org/#storage-usage>
-///
-/// The storage usage of a storage shelf is an implementation-defined rough estimate of the amount
-/// of bytes used by it.
 fn directory_size(path: &PathBuf) -> Result<u64, String> {
     let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
     if metadata.is_file() {
@@ -433,8 +318,8 @@ fn directory_size(path: &PathBuf) -> Result<u64, String> {
     Ok(size)
 }
 
-impl RegistryEngine for SqliteEngine {
-    type Error = rusqlite::Error;
+impl RegistryEngine for RegistryFile {
+    type Error = StoreError;
 
     /// Create a database for the indexedDB endpoint.
     fn create_database(
@@ -442,65 +327,35 @@ impl RegistryEngine for SqliteEngine {
         bottle_id: i64,
         name: String,
     ) -> Result<(PathBuf, bool), ClientStorageErrorr<Self::Error>> {
-        let tx = self.connection.transaction()?;
-
-        // TODO: combine this into a single query (utilizing WITH and a join).
-        let database_id: i64 = tx
-            .query_row(
-                "INSERT INTO databases (bottle_id, name) VALUES (?1, ?2)
-             ON CONFLICT(bottle_id, name) DO UPDATE SET name = excluded.name
-            RETURNING id;",
-                (bottle_id, name),
-                |row| row.get(0),
-            )
-            .map_err(ClientStorageErrorr::Internal)?;
-
-        let existing_path: Option<String> = tx
-            .query_row(
-                "SELECT path FROM directories WHERE database_id = ?1;",
-                [database_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(ClientStorageErrorr::Internal)?;
-
-        if let Some(p) = existing_path {
-            // If it exists, we don't need the transaction anymore
-            return Ok((PathBuf::from(p), false));
+        if let Some(path) = self.path_of(bottle_id, &name)? {
+            return Ok((path, false));
         }
 
-        let dir = Uuid::new_v4().to_string();
-        let cluster = dir.chars().last().unwrap();
         let path = match &self.base_dir {
-            Some(base_dir) => base_dir
-                .join("bottles")
-                .join(cluster.to_string())
-                .join(dir),
-            None => name_in_memory(),
+            Some(base_dir) => {
+                let dir = Uuid::new_v4().to_string();
+                let cluster = dir.chars().last().unwrap();
+                base_dir
+                    .join("bottles")
+                    .join(cluster.to_string())
+                    .join(dir)
+            },
+            None => make_in_memory()?,
         };
+        let path_str = path.to_str().ok_or(StoreError::Damaged("the path"))?;
 
-        let path_str = path.to_str().ok_or_else(|| {
-            ClientStorageErrorr::Internal(rusqlite::Error::InvalidParameterName(String::from(
-                "path",
-            )))
-        })?;
-
-        tx.execute(
-            "INSERT INTO directories (database_id, path) VALUES (?1, ?2);",
-            (database_id, path_str),
-        )
-        .map_err(ClientStorageErrorr::Internal)?;
-
-        tx.commit().map_err(ClientStorageErrorr::Internal)?;
-
-        if self.base_dir.is_none() {
-            let connection = Connection::open(&path)?;
-            self.in_memory.insert(path_str.to_owned(), connection);
-            return Ok((path, true));
+        if self.base_dir.is_some() {
+            std::fs::create_dir_all(&path)
+                .map_err(|_| ClientStorageErrorr::DirectoryCreationFailed)?;
         }
-
-        std::fs::create_dir_all(&path).map_err(|_| ClientStorageErrorr::DirectoryCreationFailed)?;
-
+        let write = || -> Result<(), StoreError> {
+            let change = self.store.change()?;
+            change
+                .open_table(DATABASES)?
+                .insert((bottle_id, &*name), path_str)?;
+            Ok(self.store.commit(change)?)
+        };
+        write()?;
         Ok((path, true))
     }
 
@@ -510,39 +365,21 @@ impl RegistryEngine for SqliteEngine {
         bottle_id: i64,
         name: String,
     ) -> Result<(), ClientStorageErrorr<Self::Error>> {
-        let tx = self.connection.transaction()?;
-
-        let database_id: i64 = tx.query_row(
-            "SELECT id FROM databases WHERE bottle_id = ?1 AND name = ?2;",
-            (bottle_id, name.clone()),
-            |row| row.get(0),
-        )?;
-
-        let path: String = tx.query_row(
-            "SELECT path FROM directories WHERE database_id = ?1;",
-            [database_id],
-            |row| row.get(0),
-        )?;
-
-        tx.execute(
-            "DELETE FROM databases WHERE bottle_id = ?1 AND name = ?2;",
-            (bottle_id, name),
-        )?;
-
-        if tx.changes() == 0 {
+        let Some(path) = self.path_of(bottle_id, &name)? else {
             return Err(ClientStorageErrorr::DatabaseDoesNotExist);
-        }
-        // Note: directory deleted through SQL cascade.
+        };
+        let write = || -> Result<(), StoreError> {
+            let change = self.store.change()?;
+            change.open_table(DATABASES)?.remove((bottle_id, &*name))?;
+            Ok(self.store.commit(change)?)
+        };
+        write()?;
 
-        tx.commit()?;
-
-        if self.in_memory.remove(&path).is_some() {
+        if self.base_dir.is_none() {
+            delete_in_memory(&path);
             return Ok(());
         }
-
         // Delete the directory on disk.
-        // Note: on Windows this needs to be done outside of the transaction,
-        // because the transaction holds a file lock.
         std::fs::remove_dir_all(&path).map_err(|_| ClientStorageErrorr::DirectoryDeletionFailed)?;
 
         Ok(())
@@ -557,14 +394,13 @@ impl RegistryEngine for SqliteEngine {
         origin: ImmutableOrigin,
         sender: &GenericSender<ClientStorageThreadMessage>,
     ) -> Result<StorageProxyMap, ClientStorageErrorr<Self::Error>> {
-        let tx = self.connection.transaction()?;
-
         // Step 1. Let shed be null.
-        let shed_id: i64 = match storage_type {
-            StorageType::Local => {
-                // Step 2. If type is "local", then set shed to the user agent’s storage shed.
-                ensure_storage_shed(&storage_type, None, &tx)?
-            },
+        // Step 4. Let shelf be the result of running obtain a storage shelf, with shed,
+        // environment, and type.
+        // Step 5. If shelf is failure, then return failure.
+        let shelf_id = match storage_type {
+            // Step 2. If type is "local", then set shed to the user agent’s storage shed.
+            StorageType::Local => self.obtain_local_shelf(&origin)?.0,
             StorageType::Session => {
                 // Step 3: Otherwise:
                 // Step 3.1: Assert: type is "session".
@@ -576,117 +412,73 @@ impl RegistryEngine for SqliteEngine {
                 // Step 3.2: Set shed to environment’s global object’s associated Document’s
                 // node navigable’s traversable navigable’s storage shed.
                 // Note: using the browsing context of the webview as the traversable navigable.
-                ensure_storage_shed(
-                    &storage_type,
-                    Some(Into::<BrowsingContextId>::into(webview).to_string()),
-                    &tx,
-                )?
+                let context = Into::<BrowsingContextId>::into(webview).to_string();
+                let next = FIRST_SESSION_SHELF + self.session_shelves.len() as i64;
+                *self
+                    .session_shelves
+                    .entry((context, origin.ascii_serialization().into_owned()))
+                    .or_insert(next)
             },
         };
 
-        // Step 4. Let shelf be the result of running obtain a storage shelf, with shed,
-        // environment, and type.
-        // Step 5. If shelf is failure, then return failure.
-        let shelf = obtain_a_storage_shelf(shed_id, &origin, storage_type, &tx)?;
-
         // Step 6. Let bucket be shelf’s bucket map["default"].
-        let bucket_id = shelf.default_bucket_id;
-
-        let bottle_id: i64 = tx.query_row(
-            "SELECT id FROM bottles WHERE bucket_id = ?1 AND identifier = ?2;",
-            (bucket_id, storage_identifier.as_str()),
-            |row| row.get(0),
-        )?;
-
-        tx.commit()?;
-
         // Step 7. Let bottle be bucket’s bottle map[identifier].
 
         // Step 8. Let proxyMap be a new storage proxy map whose backing map is bottle’s map.
         // Step 9. Append proxyMap to bottle’s proxy map reference set.
         // Step 10. Return proxyMap.
         Ok(StorageProxyMap {
-            bottle_id,
+            bottle_id: bottle_id(shelf_id, &storage_identifier),
             handle: ClientStorageThreadHandle::new(sender.clone()),
         })
     }
 
+    /// <https://storage.spec.whatwg.org/#dom-storagemanager-persisted>
     fn persisted(&mut self, origin: ImmutableOrigin) -> Result<bool, String> {
-        let tx = self
-            .connection
-            .transaction()
-            .map_err(|error| error.to_string())?;
-
-        // <https://storage.spec.whatwg.org/#dom-storagemanager-persisted>
         // Let shelf be the result of running obtain a local storage shelf with this’s relevant
         // settings object.
-        let shelf = obtain_a_local_storage_shelf(&origin, &tx)?;
-
         // Let persisted be true if shelf’s bucket map["default"]'s mode is "persistent";
         // otherwise false.
-        // It will be false when there’s an internal error.
-        let persisted = bucket_mode(shelf.default_bucket_id, &tx)
-            .is_ok_and(|mode| mode == Mode::Persistent) &&
-            tx.commit().is_ok();
-
-        Ok(persisted)
+        Ok(self.shelf_for_script(&origin)?.1)
     }
 
+    /// <https://storage.spec.whatwg.org/#dom-storagemanager-persist>
     fn persist(
         &mut self,
         origin: ImmutableOrigin,
         permission_granted: bool,
     ) -> Result<bool, String> {
-        let tx = self
-            .connection
-            .transaction()
-            .map_err(|error| error.to_string())?;
-
-        // <https://storage.spec.whatwg.org/#dom-storagemanager-persist>
         // Let shelf be the result of running obtain a local storage shelf with this’s relevant
         // settings object.
-        let shelf = obtain_a_local_storage_shelf(&origin, &tx)?;
-
         // Let bucket be shelf’s bucket map["default"].
-        let bucket_id = shelf.default_bucket_id;
-
         // Let persisted be true if bucket’s mode is "persistent"; otherwise false.
-        // It will be false when there’s an internal error.
-        let mut persisted = bucket_mode(bucket_id, &tx).is_ok_and(|mode| mode == Mode::Persistent);
+        let (id, persisted) = self.shelf_for_script(&origin)?;
 
         // If persisted is false and permission is "granted", then:
         // Set bucket’s mode to "persistent".
         // If there was no internal error, then set persisted to true.
-        if !persisted && permission_granted {
-            persisted = set_bucket_mode(bucket_id, Mode::Persistent, &tx).is_ok();
+        if persisted || !permission_granted {
+            return Ok(persisted);
         }
-
-        if tx.commit().is_err() {
-            persisted = false;
-        }
-
-        Ok(persisted)
+        let write = || -> Result<(), StoreError> {
+            let change = self.store.change()?;
+            change
+                .open_table(SHELVES)?
+                .insert(&*origin.ascii_serialization(), (id, true))?;
+            Ok(self.store.commit(change)?)
+        };
+        Ok(write().is_ok())
     }
 
+    /// <https://storage.spec.whatwg.org/#dom-storagemanager-estimate>
     fn estimate(&mut self, origin: ImmutableOrigin) -> Result<(u64, u64), String> {
-        let tx = self
-            .connection
-            .transaction()
-            .map_err(|error| error.to_string())?;
-
-        // <https://storage.spec.whatwg.org/#dom-storagemanager-estimate>
         // Let shelf be the result of running obtain a local storage shelf with this’s relevant
         // settings object.
-        let shelf = obtain_a_local_storage_shelf(&origin, &tx)?;
-
+        let (id, _) = self.shelf_for_script(&origin)?;
         // Let usage be storage usage for shelf.
-        let usage = storage_usage_for_bucket(shelf.default_bucket_id, &tx)?;
+        let usage = self.storage_usage(id).map_err(|error| error.to_string())?;
         // Let quota be storage quota for shelf.
-        let quota = storage_quota_for_bucket(shelf.default_bucket_id, &tx)?;
-
-        tx.commit().map_err(|error| error.to_string())?;
-
-        Ok((usage, quota))
+        Ok((usage, STORAGE_SHELF_QUOTA_BYTES))
     }
 }
 
@@ -725,13 +517,13 @@ impl ClientStorageThreadFactory for ClientStorageThreadHandle {
                 // used, and databases went to the folder that the browser was started from.
                 let temp_dir = temp_dir;
                 let engine = match storage_dir {
-                    Some(storage_dir) => SqliteEngine::new(storage_dir).unwrap_or_else(|error| {
+                    Some(storage_dir) => RegistryFile::new(storage_dir).unwrap_or_else(|error| {
                         warn!(
                             "Failed to initialize ClientStorage engine into storage dir: {error:?}"
                         );
-                        SqliteEngine::memory().unwrap()
+                        RegistryFile::memory().unwrap()
                     }),
-                    None => SqliteEngine::memory().unwrap(),
+                    None => RegistryFile::memory().unwrap(),
                 };
                 let exit_sender =
                     ClientStorageThread::new(sender_clone, generic_receiver, engine).start();

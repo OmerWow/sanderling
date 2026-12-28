@@ -189,6 +189,9 @@ pub struct LoadData {
     /// Added for Sanderling: where the page around this one is, if this is for a frame. The
     /// constellation fills it in.
     pub parent_place: Option<FramePlace>,
+    /// Added for Sanderling: how far the page was scrolled when it was left, if this brings back
+    /// one that has not been kept.
+    pub scroll_to: Option<(f32, f32)>,
 }
 
 impl LoadData {
@@ -248,6 +251,7 @@ impl LoadData {
             is_initial_about_blank: false,
             has_transient_activation: false,
             parent_place: None,
+            scroll_to: None,
         }
     }
 
@@ -874,6 +878,10 @@ pub enum ScriptToConstellationMessage {
     SetFinalUrl(ServoUrl),
     /// A log entry, with the top-level browsing context id and thread name
     LogEntry(Option<ScriptEventLoopId>, Option<String>, LogEntry),
+    /// Added for Sanderling: the user has typed or chosen something in the document. Sent once.
+    EditedByUser,
+    /// Added for Sanderling: the document is left, scrolled as far as this.
+    LeftAt(f32, f32),
     /// Discard the document.
     DiscardDocument,
     /// Discard the browsing context.

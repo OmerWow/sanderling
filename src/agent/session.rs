@@ -896,14 +896,14 @@ pub fn parse(address: &str) -> Result<Url, String> {
 /// Puts marks around what a website has written, so that the agent can tell it from what the browser
 /// says. Everything that a page may have had a hand in goes through here. Each piece has a mark of its
 /// own that nobody can guess, as the agent could give one away, for example in a form.
-fn fence(content: &str) -> String {
+pub(crate) fn fence(content: &str) -> String {
     let mark = super::random_mark().expect("the system has random numbers");
     let content = defuse(content);
     format!("<page {mark}>\n{}\n</page {mark}>", content.trim_end())
 }
 
-/// Takes out what people would not see, and what looks like the marks of [`fence`].
-fn defuse(content: &str) -> String {
+/// Takes out what people would not see.
+pub(crate) fn without_unseen(content: &str) -> String {
     let mut clean = String::with_capacity(content.len());
     // Letters of some scripts and emojis have one or two of these behind them. Many in a row are a
     // text that only programs see.
@@ -917,6 +917,12 @@ fn defuse(content: &str) -> String {
             clean.push(letter);
         }
     }
+    clean
+}
+
+/// Takes out what people would not see, and what looks like the marks of [`fence`].
+fn defuse(content: &str) -> String {
+    let clean = without_unseen(content);
     let mut defused = String::with_capacity(clean.len());
     let mut rest = clean.as_str();
     while let Some(start) = rest.find('<') {

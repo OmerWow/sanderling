@@ -33,3 +33,7 @@ libc = "0.2"
 log = "0.4"
 num-traits = "0.2"
 paragc = { path = "../../vendor/paragc" }
+
+# As in the engine's own workspace.
+[patch.crates-io]
+regalloc2 = { path = "../../vendor/regalloc2" }

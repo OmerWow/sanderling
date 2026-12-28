@@ -63,12 +63,18 @@ pub fn open(window: &Window, open: impl FnOnce(PathBuf) + Send + 'static) {
     });
 }
 
-/// Lets the user choose where to save a PDF. `save` gets the path on another thread, or None.
-pub fn save_as(window: &Window, name: &str, save: impl FnOnce(Option<PathBuf>) + Send + 'static) {
+/// Lets the user choose where to save a file of the kind that `ending` stands for, such as "pdf".
+/// `save` gets the path on another thread, or None.
+pub fn save_as(
+    window: &Window,
+    name: &str,
+    ending: &str,
+    save: impl FnOnce(Option<PathBuf>) + Send + 'static,
+) {
     let dialog = AsyncFileDialog::new()
         .set_parent(window)
         .set_file_name(sanderling::downloads::safe(name))
-        .add_filter("PDF", &["pdf"]);
+        .add_filter(ending.to_uppercase(), &[ending]);
     let chosen: Chosen = Box::pin(path(dialog.save_file()));
     thread::spawn(move || save(pollster::block_on(chosen).and_then(|mut paths| paths.pop())));
 }

@@ -103,7 +103,7 @@ fn files_are_used_again() {
     });
     let folder = std::env::temp_dir().join(format!("sanderling-disk-cache-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
-    let cache = folder.join("cache.sqlite3");
+    let cache = folder.join("cache.redb");
     let asked = || {
         let mut log = std::mem::take(&mut *log.lock().unwrap());
         log.retain(|path| path != "/favicon.ico");

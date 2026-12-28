@@ -55,6 +55,8 @@ pub(crate) struct SVGSVGElement {
     viewbox_ratio: Cell<Option<f32>>,
     /// Whether the image cache knows what this looks like. If not, layout asks for it.
     is_serialized: Cell<bool>,
+    /// Whether it has changed, and the document draws it for the next frame.
+    is_undrawn: Cell<bool>,
     /// A hash of what the image cache was told last.
     serialized_hash: Cell<Option<u64>>,
 }
@@ -74,6 +76,7 @@ impl SVGSVGElement {
             uuid: Uuid::new_v4(),
             viewbox_ratio: Default::default(),
             is_serialized: Default::default(),
+            is_undrawn: Default::default(),
             serialized_hash: Default::default(),
         }
     }
@@ -147,6 +150,26 @@ impl SVGSVGElement {
             },
             _ => middle,
         }
+    }
+
+    /// Whether the image cache was ever told what this looks like.
+    pub(crate) fn was_serialized(&self) -> bool {
+        self.serialized_hash.get().is_some()
+    }
+
+    pub(crate) fn is_undrawn(&self) -> &Cell<bool> {
+        &self.is_undrawn
+    }
+
+    /// Whether this can be drawn for the next frame of `document`. If not, layout asks for it when
+    /// it comes back.
+    pub(crate) fn is_still_in(&self, document: &Document) -> bool {
+        let node = self.upcast::<Node>();
+        let is_there = node.is_connected() && *node.owner_doc() == *document;
+        if !is_there {
+            self.is_serialized.set(false);
+        }
+        is_there
     }
 
     pub(crate) fn write_down_again(&self, no_gc: &NoGC) {

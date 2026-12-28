@@ -115,10 +115,11 @@ const SETTLE: Duration = Duration::from_secs(2);
 
 /// The file with what pages have downloaded. Give it another name when Servo's `CachedResource`
 /// changes, because Servo cannot tell.
-const DISK_CACHE: &str = "cache-0.9.0-2.sqlite3";
+const DISK_CACHE: &str = "cache-0.9.0-2.redb";
 
-/// The one before, which could have pages from the local network in it.
-const OLD_DISK_CACHE: &str = "cache-0.9.0.sqlite3";
+/// Those of earlier versions, which nothing reads any more. The first ones could have pages from
+/// the local network in them.
+const EARLIER_DISK_CACHES: [&str; 2] = ["cache-0.9.0.sqlite3", "cache-0.9.0-2.sqlite3"];
 
 /// How much of what pages have downloaded is kept for the next time, in bytes.
 const DISK_CACHE_SIZE: u64 = 256 * 1024 * 1024;
@@ -128,6 +129,10 @@ const NOTCH: f64 = 100.0;
 
 /// How many icons of extensions' buttons are kept.
 const MOST_ICONS: usize = 64;
+
+/// How long a tab keeps the page that it has left, for the back button. Such a page can hold
+/// hundreds of megabytes. After this it is loaded again, except if something was typed there.
+const KEEP_LEFT_PAGES_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// Two clicks this close together are a double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
@@ -2076,7 +2081,7 @@ impl Browser {
             {
                 return self.close_find_bar();
             }
-            if self.devtools_focused() && !keys::has_command(self.modifiers) {
+            if self.devtools_focused() && !self.is_for_browser(event) {
                 return self.devtools_key(event);
             }
             if self.shortcut(event) || self.extension_shortcut(event.physical_key) {
@@ -3001,10 +3006,6 @@ fn start_engine(
     if let Some(profile) = &profile {
         std::fs::create_dir_all(profile)
             .map_err(|error| format!("could not make {}: {error}", profile.display()))?;
-        for end in ["", "-wal", "-shm"] {
-            // Fails when it is not there.
-            let _ = std::fs::remove_file(profile.join(format!("{OLD_DISK_CACHE}{end}")));
-        }
     }
     // What is in it is for no one else who uses this computer. Windows takes care of that.
     #[cfg(unix)]
@@ -3014,13 +3015,22 @@ fn start_engine(
     }
     let history = files.as_ref().map(|files| {
         let waker = waker.clone();
-        let path = files.join("history.sqlite3");
+        let path = files.join("history.redb");
         Rc::new(RefCell::new(History::open(path, move || waker.wake())))
     });
+    if let Some(profile) = &profile {
+        for earlier in EARLIER_DISK_CACHES {
+            sanderling_store::earlier::delete(&profile.join(earlier));
+        }
+    }
     let disk_cache = profile.as_ref().map(|profile| profile.join(DISK_CACHE));
     let disk_cache = disk_cache.as_ref().and_then(|path| path.to_str());
 
     let has_webgl = cfg!(feature = "webgl") && settings.webgl.unwrap_or(true);
+    // Private windows are a process of their own.
+    if private::is_private() || !settings.guess_links.unwrap_or(true) {
+        net::link_guesses::turn_off();
+    }
     let preferences = Preferences {
         network_http_disk_cache: disk_cache.unwrap_or_default().to_owned(),
         network_http_disk_cache_size: DISK_CACHE_SIZE,
@@ -3064,6 +3074,7 @@ fn start_engine(
         .protocol_registry(extensions.protocols())
         .build();
     servo.setup_logging();
+    servo.keep_left_pages_for(KEEP_LEFT_PAGES_FOR);
     // The normal windows see to it.
     let mut updates = None;
     if data.is_some() {
@@ -3131,8 +3142,23 @@ fn overlay<'a>(overlays: &'a mut [Overlay], tabs: &Tabs) -> Option<&'a mut Overl
         .find(|overlay| overlay.page == page)
 }
 
+/// Whether a key pastes into a text box.
+fn is_paste(key: &Key, modifiers: ModifiersState) -> bool {
+    match key {
+        Key::Named(NamedKey::Insert) => modifiers.shift_key(),
+        // AltGr counts as both on Windows, and types letters.
+        Key::Character(key) => {
+            keys::has_command(modifiers) && !modifiers.alt_key() && key.eq_ignore_ascii_case("v")
+        }
+        _ => false,
+    }
+}
+
 /// Does what a key does in a text box. Returns whether the text has changed.
 fn edit(field: &mut TextField, event: &KeyEvent, modifiers: ModifiersState) -> bool {
+    if is_paste(&event.logical_key, modifiers) {
+        return TextAction::Paste.apply(field);
+    }
     let shift = modifiers.shift_key();
     // AltGr counts as both on Windows, and types letters.
     let is_command = keys::has_command(modifiers) && !modifiers.alt_key();
@@ -3147,7 +3173,6 @@ fn edit(field: &mut TextField, event: &KeyEvent, modifiers: ModifiersState) -> b
         }
         Key::Named(NamedKey::Backspace) if by_word => field.delete(Motion::WordLeft),
         Key::Named(NamedKey::Backspace) => field.delete(Motion::Left),
-        Key::Named(NamedKey::Insert) if shift => return TextAction::Paste.apply(field),
         Key::Named(NamedKey::Insert) if is_command => return TextAction::Copy.apply(field),
         Key::Named(NamedKey::Delete) if shift && !by_word => return TextAction::Cut.apply(field),
         Key::Named(NamedKey::Delete) if by_word => field.delete(Motion::WordRight),
@@ -3156,7 +3181,6 @@ fn edit(field: &mut TextField, event: &KeyEvent, modifiers: ModifiersState) -> b
             "a" => return TextAction::SelectAll.apply(field),
             "c" => return TextAction::Copy.apply(field),
             "x" => return TextAction::Cut.apply(field),
-            "v" => return TextAction::Paste.apply(field),
             "z" if shift => field.redo(),
             "z" => return TextAction::Undo.apply(field),
             "y" => field.redo(),
@@ -3377,8 +3401,8 @@ pub fn preferences(has_webgl: bool) -> Preferences {
         layout_css_font_variations_enabled: true,
         layout_css_webkit_text_fill_color_enabled: true,
         user_agent: sanderling::identity::user_agent(),
-        // The page before stays in memory for the back button. Others are loaded again, mostly
-        // from the cache.
+        // The page before stays in memory for the back button, for `KEEP_LEFT_PAGES_FOR`. Others
+        // are loaded again, mostly from the cache.
         session_history_max_length: 1,
         ..Preferences::default()
     }

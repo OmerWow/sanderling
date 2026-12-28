@@ -1,4 +1,4 @@
-# Puts Microsoft's C and C++ runtime into the programs, so that no DLLs have to come with them. The
-# C and C++ libraries follow this by themselves. Rust needs a small part of that runtime too.
+# Puts Microsoft's C and C++ runtime into the programs, so that no DLLs have to come with them. Rust
+# needs a small part of that runtime.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]

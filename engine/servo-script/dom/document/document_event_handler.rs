@@ -28,6 +28,7 @@ use keyboard_types::{
 };
 use layout_api::{HitTestFlags, ScrollContainerQueryFlags, node_id_from_scroll_id};
 use rustc_hash::FxHashMap;
+use net_traits::{CoreResourceMsg, FetchChannels};
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::ElementBinding::ScrollLogicalPosition;
@@ -45,6 +46,7 @@ use script_bindings::root::{Dom, DomRoot, DomSlice};
 use script_bindings::str::DOMString;
 use script_traits::{ConstellationInputEvent, MouseButtons};
 use servo_base::cross_process_instant::CrossProcessInstant;
+use servo_base::generic_channel::GenericSend;
 use servo_config::pref;
 use servo_constellation_traits::{
     KeyboardScroll, LoadData, NavigationHistoryBehavior, ScriptToConstellationMessage,
@@ -651,8 +653,34 @@ impl DocumentEventHandler {
 
         self.hide_alt_image_tooltip();
 
-        self.current_hover_target.set(None);
+        let previous_hover_target = self.current_hover_target.take();
+        self.note_hovered_link(previous_hover_target.as_deref());
         self.most_recent_mousemove_point.set(None);
+    }
+
+    /// Added for Sanderling: tells the network side when the mouse comes to a link or leaves it.
+    fn note_hovered_link(&self, previous_target: Option<&Element>) {
+        let link_around = |element: &Element| {
+            element
+                .upcast::<Node>()
+                .inclusive_ancestors(ShadowIncluding::Yes)
+                .find_map(DomRoot::downcast::<HTMLAnchorElement>)
+        };
+        let old_link = previous_target.and_then(link_around);
+        let new_link = self.current_hover_target.get().as_deref().and_then(link_around);
+        if old_link == new_link || !self.window.is_top_level() {
+            return;
+        }
+        if old_link.is_some() {
+            let _ = self
+                .window
+                .as_global_scope()
+                .resource_threads()
+                .send(CoreResourceMsg::LeaveLink(self.window.webview_id()));
+        }
+        if let Some(link) = new_link {
+            prepare_to_follow_hyperlink(&link, FetchChannels::Hover);
+        }
     }
 
     fn handle_mouse_enter_leave_event(
@@ -974,6 +1002,7 @@ impl DocumentEventHandler {
 
         let previous_hover_target = self.current_hover_target.get();
         self.current_hover_target.set(new_hover_target.as_deref());
+        self.note_hovered_link(previous_hover_target.as_deref());
 
         self.update_image_alt_text(cx, new_hover_target.as_deref());
 
@@ -1333,7 +1362,7 @@ impl DocumentEventHandler {
                         .inclusive_ancestors(ShadowIncluding::Yes)
                         .find_map(DomRoot::downcast::<HTMLAnchorElement>)
                 {
-                    prepare_to_follow_hyperlink(&link);
+                    prepare_to_follow_hyperlink(&link, FetchChannels::Prefetch);
                 }
 
                 // Step 9. If mbutton is the secondary mouse button, then

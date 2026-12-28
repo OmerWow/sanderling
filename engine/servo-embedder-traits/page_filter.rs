@@ -23,6 +23,55 @@ pub enum Feature<'a> {
     Id(&'a str),
     /// The `href` attribute of a link, as it is written in the page.
     Link(&'a str),
+    /// An attribute that one of [`Names::attributes`] matches, by its place there.
+    Attribute(usize),
+    /// An element with one of the names in [`Names::elements`], by its place there.
+    Element(usize),
+}
+
+/// Tells whether an attribute can be a reason to hide its element.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AttributeTest {
+    /// In lower case. None are all elements.
+    pub element: Option<Box<str>>,
+    /// In lower case.
+    pub name: Box<str>,
+    pub part: Part,
+    pub value: Box<str>,
+}
+
+/// Where in an attribute the text has to be.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum Part {
+    /// Every value is right.
+    Any,
+    Whole,
+    Start,
+    End,
+    Somewhere,
+}
+
+impl AttributeTest {
+    /// Whether the value of an attribute with this name is right. Does not tell upper from lower
+    /// case, which matters in some attributes only.
+    pub fn matches(&self, value: &str) -> bool {
+        let (value, text) = (value.as_bytes(), self.value.as_bytes());
+        let Some(rest) = value.len().checked_sub(text.len()) else {
+            return self.part == Part::Any;
+        };
+        match self.part {
+            Part::Any => true,
+            Part::Whole => value.eq_ignore_ascii_case(text),
+            Part::Start => value[..text.len()].eq_ignore_ascii_case(text),
+            Part::End => value[rest..].eq_ignore_ascii_case(text),
+            Part::Somewhere => {
+                text.is_empty() ||
+                    value
+                        .windows(text.len())
+                        .any(|part| part.eq_ignore_ascii_case(text))
+            },
+        }
+    }
 }
 
 /// What a page shows from another address.
@@ -80,6 +129,9 @@ pub struct Names {
     ids: Box<[u32]>,
     links: Prefixes,
     id_starts: Prefixes,
+    /// The page tests these itself, and asks once about each that matches.
+    attributes: Box<[AttributeTest]>,
+    elements: Box<[Box<str>]>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -96,6 +148,8 @@ impl Names {
         ids: impl IntoIterator<Item = &'a str>,
         links: impl IntoIterator<Item = &'a str>,
         id_starts: impl IntoIterator<Item = &'a str>,
+        attributes: Vec<AttributeTest>,
+        elements: Vec<Box<str>>,
     ) -> Self {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let hashes = |names: &mut dyn Iterator<Item = &'a str>| {
@@ -107,7 +161,18 @@ impl Names {
             ids: hashes(&mut ids.into_iter()),
             links: Prefixes::new(links),
             id_starts: Prefixes::new(id_starts),
+            attributes: attributes.into(),
+            elements: elements.into(),
         }
+    }
+
+    pub fn attributes(&self) -> &[AttributeTest] {
+        &self.attributes
+    }
+
+    /// Names of elements that HTML does not have, in lower case. The same one can be there twice.
+    pub fn elements(&self) -> &[Box<str>] {
+        &self.elements
     }
 
     /// Another one for each that was made in this process, and never 0.
@@ -121,6 +186,8 @@ impl Names {
             Feature::Class(name) => has(&self.classes, name),
             Feature::Id(name) => has(&self.ids, name) || self.id_starts.may_start(name),
             Feature::Link(address) => self.links.may_start(address),
+            Feature::Attribute(place) => place < self.attributes.len(),
+            Feature::Element(place) => place < self.elements.len(),
         }
     }
 }
@@ -188,7 +255,14 @@ mod tests {
 
     #[test]
     fn names() {
-        let names = Names::new(["ad", "b"], ["x"], ["https://a.b/", "//c"], ["gpt-"]);
+        let names = Names::new(
+            ["ad", "b"],
+            ["x"],
+            ["https://a.b/", "//c"],
+            ["gpt-"],
+            Vec::new(),
+            vec!["ad-box".into()],
+        );
         for (feature, is_there) in [
             (Feature::Class("ad"), true),
             (Feature::Class("a"), false),
@@ -204,9 +278,42 @@ mod tests {
             // The third byte is in the middle of a character.
             (Feature::Link("//é"), false),
             (Feature::Link(""), false),
+            (Feature::Element(0), true),
+            (Feature::Element(1), false),
+            (Feature::Attribute(0), false),
         ] {
             assert_eq!(names.may_have(feature), is_there, "{feature:?}");
         }
-        assert_ne!(names.version(), Names::new([], [], [], []).version());
+        let others = Names::new([], [], [], [], Vec::new(), Vec::new());
+        assert_ne!(names.version(), others.version());
+    }
+
+    #[test]
+    fn attributes() {
+        for (part, value, is_right) in [
+            (Part::Any, "", true),
+            (Part::Any, "x", true),
+            (Part::Whole, "ad", true),
+            (Part::Whole, "AD", true),
+            (Part::Whole, "ads", false),
+            (Part::Start, "ads", true),
+            (Part::Start, "bad", false),
+            (Part::Start, "a", false),
+            // The second byte is in the middle of a character.
+            (Part::Start, "aé", false),
+            (Part::End, "bad", true),
+            (Part::End, "ads", false),
+            (Part::Somewhere, "bads", true),
+            (Part::Somewhere, "a d", false),
+            (Part::Somewhere, "", false),
+        ] {
+            let test = AttributeTest {
+                element: None,
+                name: "name".into(),
+                part,
+                value: "ad".into(),
+            };
+            assert_eq!(test.matches(value), is_right, "{part:?} {value}");
+        }
     }
 }

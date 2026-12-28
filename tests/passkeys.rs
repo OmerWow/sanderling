@@ -91,9 +91,24 @@ impl Browser {
 
     fn go(&self, address: &str) {
         self.view.load(Url::parse(address).unwrap());
+        self.wait_for_page(address);
+    }
+
+    fn wait_for_page(&self, address: &str) {
+        // The view has the new address before the page before it is gone, which has long been complete.
+        let there = Rc::new(Cell::new(false));
         self.wait_until(address, || {
-            self.view.url().is_some_and(|url| url.as_str() == address)
-                && self.view.load_status() == LoadStatus::Complete
+            let answer = there.clone();
+            let expected = format!("complete {address}");
+            self.view.evaluate_javascript(
+                "document.readyState + ' ' + document.URL",
+                move |value| {
+                    if value == Ok(JSValue::String(expected)) {
+                        answer.set(true);
+                    }
+                },
+            );
+            there.get() && self.view.load_status() == LoadStatus::Complete
         });
     }
 
@@ -179,9 +194,7 @@ fn passkeys() {
         .build();
     view.set_focused(true);
     let browser = Browser { servo, key, view };
-    browser.wait_until("the first page", || {
-        browser.view.load_status() == LoadStatus::Complete
-    });
+    browser.wait_for_page(&format!("{shop}/start"));
     browser.wait_for("String(document.hasFocus())", "true");
 
     // What sites look for. There are no passwords, so there is nothing about them.

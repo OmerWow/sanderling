@@ -92,7 +92,7 @@ fn open_files() -> (usize, usize) {
     let sockets = files.iter().filter(|file| file.starts_with("socket:"));
     let databases: HashSet<_> = files
         .iter()
-        .filter(|file| file.ends_with("indexeddb.sqlite"))
+        .filter(|file| file.ends_with("indexeddb.redb"))
         .collect();
     (sockets.count(), databases.len())
 }

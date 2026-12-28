@@ -36,6 +36,8 @@ impl ValueBits {
     pub const UNDEFINED: u64 = Self::boxed(ValueTag::UNDEFINED, 0);
     /// What is made only when somebody asks for it, but nothing: no property is like this.
     pub const NOTHING: u64 = Self::boxed(ValueTag::LAZY, 0);
+    /// `document.all`: a second word with the tag of undefined. What goes by the tag (`typeof`, truth, `==`) takes it for undefined, what goes by the word (`===`, `??`, `?.`, defaults) does not.
+    pub const DOCUMENT_ALL: u64 = Self::boxed(ValueTag::UNDEFINED, 1);
     pub const NULL: u64 = Self::boxed(ValueTag::NULL, 0);
     pub const UNINIT: u64 = Self::boxed(ValueTag::UNINIT, 0);
     pub const FALSE: u64 = Self::boxed(ValueTag::BOOL, 0);
@@ -50,6 +52,8 @@ impl ValueBits {
 #[allow(non_upper_case_globals, non_snake_case)]
 impl<'scope> Value<'scope> {
     pub const Undefined: Self = Self::word(ValueBits::UNDEFINED);
+    /// See [`ValueBits::DOCUMENT_ALL`]. [`crate::Scope::document_all`] has the object behind it.
+    pub const DocumentAll: Self = Self::word(ValueBits::DOCUMENT_ALL);
     pub const Null: Self = Self::word(ValueBits::NULL);
     pub const Uninit: Self = Self::word(ValueBits::UNINIT);
 
@@ -429,9 +433,25 @@ impl Value<'_> {
 
     #[inline]
     pub fn is_nullish(self) -> bool {
-        let is = matches!(self.bits, ValueBits::UNDEFINED | ValueBits::NULL);
-        debug_assert!(is == matches!(self.kind(), ValueKind::Undefined | ValueKind::Null), "each has one form");
-        is
+        matches!(self.bits, ValueBits::UNDEFINED | ValueBits::NULL)
+    }
+
+    /// Whether it is `== null`: null, undefined and `document.all`.
+    #[inline]
+    pub fn is_undetectable(self) -> bool {
+        const { assert!(ValueTag::NULL == ValueTag::UNDEFINED + 1) };
+        (self.bits >> ValueBits::TAG_SHIFT).wrapping_sub(ValueBits::BOXED_MIN >> ValueBits::TAG_SHIFT) < 2
+    }
+
+    /// Whether it is undefined itself, not `document.all`.
+    #[inline]
+    pub fn is_undefined(self) -> bool {
+        self.bits == ValueBits::UNDEFINED
+    }
+
+    #[inline]
+    pub fn is_document_all(self) -> bool {
+        self.bits == ValueBits::DOCUMENT_ALL
     }
 
     #[must_use]

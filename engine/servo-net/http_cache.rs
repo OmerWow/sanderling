@@ -248,6 +248,19 @@ const EARLY_LIMIT: Duration = Duration::from_secs(30);
 /// The same for the next page. The button of the mouse is down already when that is fetched.
 const EARLY_PAGE_LIMIT: Duration = Duration::from_secs(5);
 
+/// The same as [`note_early_request`] for a page that is guessed. `LinkGuesses` counts how often that
+/// is of use.
+pub(crate) fn note_guessed_page(request: &RequestBuilder) -> bool {
+    if request_filter::has_watchers() {
+        return false;
+    }
+    if let Some(tab) = request.target_webview_id {
+        let asker = (Asker::Tab(tab), Some(request.url.url()));
+        EARLY_REQUESTS.lock().insert(request.id, asker);
+    }
+    true
+}
+
 /// Returns whether to make the request at all.
 pub(crate) fn note_early_request(request: &RequestBuilder) -> bool {
     let url = request.url.url();

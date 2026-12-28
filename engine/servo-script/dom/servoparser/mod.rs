@@ -209,6 +209,12 @@ impl ServoParser {
         // Set by callers of this function and asserted here
         assert!(document.is_html_document());
 
+        if let Some(input) = &input &&
+            Self::parse_simple_html_document(cx, document, input, &url)
+        {
+            return;
+        }
+
         // Step 2. Create an HTML parser parser, associated with document.
         let parser = ServoParser::new(
             cx,
@@ -354,7 +360,67 @@ impl ServoParser {
         let Some(html) = simple_html::read(&input) else {
             return false;
         };
+        Self::append_simple_html(cx, html, document, target, ParsingAlgorithm::Fragment);
+        true
+    }
 
+    /// Sanderling: does the work of [`Self::parse_html_document`] for simple markup that is to be
+    /// a document of its own, as `DOMParser` makes them.
+    ///
+    /// Returns false, having done nothing, if the markup needs the full parser.
+    fn parse_simple_html_document(
+        cx: &mut JSContext,
+        document: &Document,
+        input: &DOMString,
+        url: &ServoUrl,
+    ) -> bool {
+        let input = input.str();
+        // What comes before the first element decides where the body starts.
+        if document.has_browsing_context() || !input.starts_with('<') {
+            return false;
+        }
+        let Some(html) = simple_html::read(&input) else {
+            return false;
+        };
+
+        // There is no doctype. The first element implies those around it.
+        document.set_quirks_mode(ServoQuirksMode::Quirks);
+        let reaction_stack = document.custom_element_reaction_stack();
+        let mut append = |cx: &mut JSContext, name, parent: &Node| {
+            let element = create_element_for_token(
+                cx,
+                QualName::new(None, ns!(html), name),
+                vec![],
+                document,
+                ElementCreator::ParserCreated(1),
+                ParsingAlgorithm::Normal,
+                &reaction_stack,
+                false,
+            );
+            let element = DomRoot::upcast::<Node>(element);
+            Node::insert(cx, &element, parent, None, SuppressObserver::Unsuppressed);
+            element
+        };
+        let root = append(cx, local_name!("html"), document.upcast());
+        append(cx, local_name!("head"), &root);
+        let body = append(cx, local_name!("body"), &root);
+        Self::append_simple_html(cx, html, document, &body, ParsingAlgorithm::Normal);
+
+        // As in `finish`.
+        document.update_the_current_document_readiness(cx, DocumentReadyState::Interactive);
+        document.start_the_end_loading_phase();
+        document.finish_load(LoadType::PageSource(url.clone()), cx);
+        true
+    }
+
+    /// Creates the nodes of `html` in `document` and adds them to `target`.
+    fn append_simple_html(
+        cx: &mut JSContext,
+        html: simple_html::SimpleHtml<'_>,
+        document: &Document,
+        target: &Node,
+        parsing_algorithm: ParsingAlgorithm,
+    ) {
         let reaction_stack = document.custom_element_reaction_stack();
         let mut attributes = html.attributes.into_iter();
         let mut parent = DomRoot::from_ref(target);
@@ -380,7 +446,7 @@ impl ServoParser {
                         attributes,
                         document,
                         ElementCreator::ParserCreated(1),
-                        ParsingAlgorithm::Fragment,
+                        parsing_algorithm,
                         &reaction_stack,
                         false,
                     );
@@ -403,7 +469,6 @@ impl ServoParser {
                 },
             }
         }
-        true
     }
 
     pub(crate) fn parse_html_script_input(cx: &mut JSContext, document: &Document, url: ServoUrl) {

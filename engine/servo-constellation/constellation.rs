@@ -94,6 +94,7 @@ use std::rc::{Rc, Weak};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use std::{process, thread};
 
 use accesskit::{ActionRequest, TreeId};
@@ -158,7 +159,8 @@ use servo_base::generic_channel::{
 };
 use servo_base::id::{
     BrowsingContextId, CONSTELLATION_PIPELINE_NAMESPACE_ID, FIRST_CONTENT_PIPELINE_NAMESPACE_ID,
-    HistoryStateId, MessagePortId, MessagePortRouterId, PainterId, PipelineId, PipelineNamespace,
+    BroadcastChannelRouterId, HistoryStateId, MessagePortId, MessagePortRouterId, PainterId,
+    PipelineId, PipelineNamespace,
     PipelineNamespaceId, PipelineNamespaceRequest, ScriptEventLoopId, ServiceWorkerId, WebViewId,
     WorkerId,
 };
@@ -477,6 +479,13 @@ pub struct Constellation<STF, SWF> {
     /// A map of router-id to ipc-sender, to route messages to ports.
     message_port_routers: FxHashMap<MessagePortRouterId, GenericCallback<MessagePortMsg>>,
 
+    /// Sanderling: the pipeline namespace (i.e. the process) that registered each message-port
+    /// router. Only that process may use it.
+    message_port_router_owners: FxHashMap<MessagePortRouterId, PipelineNamespaceId>,
+
+    /// Sanderling: the same for each broadcast-channel router.
+    broadcast_channel_router_owners: FxHashMap<BroadcastChannelRouterId, PipelineNamespaceId>,
+
     /// Bookkeeping for BroadcastChannel functionnality.
     broadcast_channels: BroadcastChannels,
 
@@ -586,6 +595,13 @@ pub struct Constellation<STF, SWF> {
 
     /// Whether Servo is online or not. This is controlled by the embedder.
     online: bool,
+
+    /// Added for Sanderling: how long pages that were left are kept for going back. `None` is for
+    /// as long as `session_history_max_length` allows.
+    keep_left_pages_for: Option<Duration>,
+
+    /// Added for Sanderling: when to look for pages that were left that long ago.
+    look_for_left_pages_at: Option<Instant>,
 }
 
 /// State needed to construct a constellation.
@@ -775,6 +791,8 @@ where
                     sw_managers: Default::default(),
                     message_ports: Default::default(),
                     message_port_routers: Default::default(),
+                    message_port_router_owners: Default::default(),
+                    broadcast_channel_router_owners: Default::default(),
                     broadcast_channels: Default::default(),
                     pipeline_interests: Default::default(),
                     pipelines: Default::default(),
@@ -822,6 +840,8 @@ where
                     user_contents_for_manager_id: Default::default(),
                     // Servo is online by default.
                     online: true,
+                    keep_left_pages_for: None,
+                    look_for_left_pages_at: None,
                 };
 
                 constellation.run();
@@ -1287,6 +1307,13 @@ where
             #[cfg_attr(not(feature = "multiprocess"), expect(unused))]
             RemoveProcess(usize),
         }
+        if self
+            .look_for_left_pages_at
+            .is_some_and(|time| time <= Instant::now())
+        {
+            self.let_go_of_left_pages();
+        }
+
         // Get one incoming request.
         // This is one of the few places where `Paint` is
         // allowed to panic. If one of the receiver.recv() calls
@@ -1312,7 +1339,14 @@ where
         let request = {
             let oper = {
                 let _span = profile_traits::trace_span!("handle_request::select").entered();
-                sel.select()
+                match self.look_for_left_pages_at {
+                    // Changed for Sanderling: when that time has come, the next call sees to it.
+                    Some(time) => match sel.select_deadline(time) {
+                        Ok(oper) => oper,
+                        Err(_) => return,
+                    },
+                    None => sel.select(),
+                }
             };
             let index = oper.index();
 
@@ -1519,6 +1553,10 @@ where
             // Close a top level browsing context.
             EmbedderToConstellationMessage::CloseWebView(webview_id) => {
                 self.handle_close_top_level_browsing_context(webview_id);
+            },
+            EmbedderToConstellationMessage::KeepLeftPagesFor(time) => {
+                self.keep_left_pages_for = Some(time);
+                self.look_for_left_pages_at = Some(Instant::now());
             },
             EmbedderToConstellationMessage::SetWebViewHasSystemFocus(
                 webview_id,
@@ -1852,6 +1890,12 @@ where
 
         match content {
             ScriptToConstellationMessage::CompleteMessagePortTransfer(router_id, ports) => {
+                // The receiving process completes the transfer into its own router. The ports keep
+                // the namespace of whoever first created them, so they are not namespace-checked;
+                // only the router is.
+                if !self.owns_message_router(&router_id, &source_pipeline_id) {
+                    return warn!("Rejected transfer completion into a router the sender does not own.");
+                }
                 self.handle_complete_message_port_transfer(router_id, ports);
             },
             ScriptToConstellationMessage::MessagePortTransferResult(
@@ -1859,28 +1903,73 @@ where
                 succeeded,
                 failed,
             ) => {
+                if let Some(router_id) = router_id &&
+                    !self.owns_message_router(&router_id, &source_pipeline_id)
+                {
+                    return warn!("Rejected transfer result for a router the sender does not own.");
+                }
                 self.handle_message_port_transfer_completed(router_id, succeeded);
                 self.handle_message_port_transfer_failed(failed);
             },
             ScriptToConstellationMessage::RerouteMessagePort(port_id, task) => {
+                // A reroute delivers a task to `port_id`; the sender is the holder of the port
+                // entangled with it, so it must manage that entangled peer.
+                let peer = self
+                    .message_ports
+                    .get(&port_id)
+                    .and_then(|info| info.entangled_with);
+                if !peer.is_some_and(|peer| self.manages_message_port(&source_pipeline_id, &peer)) {
+                    return warn!("Rejected reroute to a port the sender is not entangled with.");
+                }
                 self.handle_reroute_messageport(port_id, task);
             },
             ScriptToConstellationMessage::MessagePortShipped(port_id) => {
+                if !self.manages_message_port(&source_pipeline_id, &port_id) {
+                    return warn!("Rejected shipping of a port the sender does not manage.");
+                }
                 self.handle_messageport_shipped(port_id);
             },
             ScriptToConstellationMessage::NewMessagePortRouter(router_id, callback) => {
+                // Nobody may replace an existing router: a duplicate is refused before the registry
+                // changes, so the first owner's callback is kept. Workers have namespaces of their
+                // own, so the number of a router does not say which process made it.
+                if self.message_port_router_owners.contains_key(&router_id) {
+                    return warn!("Rejected re-registering an existing message-port router.");
+                }
+                self.message_port_router_owners
+                    .insert(router_id, source_pipeline_id.namespace_id);
                 self.handle_new_messageport_router(router_id, callback);
             },
             ScriptToConstellationMessage::RemoveMessagePortRouter(router_id) => {
+                if !self.owns_message_router(&router_id, &source_pipeline_id) {
+                    return warn!("Rejected removal of a router the sender does not own.");
+                }
+                self.message_port_router_owners.remove(&router_id);
                 self.handle_remove_messageport_router(router_id);
             },
             ScriptToConstellationMessage::NewMessagePort(router_id, port_id) => {
+                // The router must be the sender's, and the port must be new.
+                if !self.owns_message_router(&router_id, &source_pipeline_id) ||
+                    self.message_ports.contains_key(&port_id)
+                {
+                    return warn!("Rejected a new port for a router the sender does not own.");
+                }
                 self.handle_new_messageport(router_id, port_id);
             },
             ScriptToConstellationMessage::EntanglePorts(port1, port2) => {
+                // Both ports are freshly created together by the sender, so it manages both.
+                if !(self.manages_message_port(&source_pipeline_id, &port1) &&
+                    self.manages_message_port(&source_pipeline_id, &port2))
+                {
+                    return warn!("Rejected entangling ports the sender does not manage.");
+                }
                 self.handle_entangle_messageports(port1, port2);
             },
             ScriptToConstellationMessage::DisentanglePorts(port1, port2) => {
+                // The sender manages the initiator port it is disentangling.
+                if !self.manages_message_port(&source_pipeline_id, &port1) {
+                    return warn!("Rejected disentangling a port the sender does not manage.");
+                }
                 self.handle_disentangle_messageports(port1, port2);
             },
             ScriptToConstellationMessage::NewBroadcastChannelRouter(
@@ -1894,6 +1983,13 @@ where
                 {
                     return warn!("Attempt to add broadcast router from an unexpected origin.");
                 }
+                // Refuse a duplicate before the registry changes, keeping the first owner's
+                // callback.
+                if self.broadcast_channel_router_owners.contains_key(&router_id) {
+                    return warn!("Rejected re-registering an existing broadcast router.");
+                }
+                self.broadcast_channel_router_owners
+                    .insert(router_id, source_pipeline_id.namespace_id);
                 self.broadcast_channels
                     .new_broadcast_channel_router(router_id, response_sender);
             },
@@ -1907,6 +2003,9 @@ where
                     .is_err()
                 {
                     return warn!("Attempt to add channel name from an unexpected origin.");
+                }
+                if !self.owns_broadcast_router(&router_id, &source_pipeline_id) {
+                    return warn!("Rejected a channel name for a router the sender does not own.");
                 }
                 self.broadcast_channels
                     .new_broadcast_channel_name_in_router(router_id, channel_name, origin);
@@ -1922,6 +2021,9 @@ where
                 {
                     return warn!("Attempt to remove channel name from an unexpected origin.");
                 }
+                if !self.owns_broadcast_router(&router_id, &source_pipeline_id) {
+                    return warn!("Rejected removing a channel name for a router the sender does not own.");
+                }
                 self.broadcast_channels
                     .remove_broadcast_channel_name_in_router(router_id, channel_name, origin);
             },
@@ -1932,6 +2034,10 @@ where
                 {
                     return warn!("Attempt to remove broadcast router from an unexpected origin.");
                 }
+                if !self.owns_broadcast_router(&router_id, &source_pipeline_id) {
+                    return warn!("Rejected removal of a broadcast router the sender does not own.");
+                }
+                self.broadcast_channel_router_owners.remove(&router_id);
                 self.broadcast_channels
                     .remove_broadcast_channel_router(router_id);
             },
@@ -1944,11 +2050,24 @@ where
                         "Attempt to schedule broadcast from an origin not matching the origin of the msg."
                     );
                 }
+                if !self.owns_broadcast_router(&router_id, &source_pipeline_id) {
+                    return warn!("Rejected a broadcast through a router the sender does not own.");
+                }
                 self.broadcast_channels
                     .schedule_broadcast(router_id, message);
             },
             ScriptToConstellationMessage::PipelineExited => {
                 self.handle_pipeline_exited(source_pipeline_id, PipelineExitSource::Constellation);
+            },
+            ScriptToConstellationMessage::EditedByUser => {
+                if let Some(pipeline) = self.pipelines.get_mut(&source_pipeline_id) {
+                    pipeline.is_edited = true;
+                }
+            },
+            ScriptToConstellationMessage::LeftAt(x, y) => {
+                if let Some(pipeline) = self.pipelines.get_mut(&source_pipeline_id) {
+                    pipeline.load_data.scroll_to = Some((x, y));
+                }
             },
             ScriptToConstellationMessage::DiscardDocument => {
                 self.handle_discard_document(webview_id, source_pipeline_id);
@@ -2382,6 +2501,30 @@ where
             return Ok(());
         }
         Err(())
+    }
+
+    /// Whether the process that sent `source` registered this message-port router. A process mints
+    /// its routers in its own pipeline namespace and only it may act on them, so the
+    /// process is what counts.
+    fn owns_message_router(&self, router: &MessagePortRouterId, source: &PipelineId) -> bool {
+        self.message_port_router_owners.get(router).copied() == Some(source.namespace_id)
+    }
+
+    /// Whether the process that sent `source` registered this broadcast-channel router.
+    fn owns_broadcast_router(&self, router: &BroadcastChannelRouterId, source: &PipelineId) -> bool {
+        self.broadcast_channel_router_owners.get(router).copied() == Some(source.namespace_id)
+    }
+
+    /// Whether the process that sent `source` currently manages this port — it is managed (or has a
+    /// transfer in progress) by a router that process owns. Used to bind a message that acts on an
+    /// already-living port, which may have been transferred in from another process.
+    fn manages_message_port(&self, source: &PipelineId, port: &MessagePortId) -> bool {
+        let router = match self.message_ports.get(port).map(|info| &info.state) {
+            Some(TransferState::Managed(router)) |
+            Some(TransferState::CompletionInProgress(router)) => router,
+            _ => return false,
+        };
+        self.owns_message_router(router, source)
     }
 
     /// Returns `None` on every failure path, so callers can always reply to script.
@@ -6413,7 +6556,75 @@ where
 
             past_trim.chain(future_trim).collect::<Vec<_>>()
         };
+        self.evict(webview_id, pipelines_to_evict);
+    }
 
+    /// Added for Sanderling: lets go of the pages that were left as long ago as
+    /// `keep_left_pages_for`. The history then has only their addresses and how far they were
+    /// scrolled. A page stays if the user would lose what they have typed there.
+    #[servo_tracing::instrument(skip_all)]
+    fn let_go_of_left_pages(&mut self) {
+        self.look_for_left_pages_at = None;
+        let Some(keep_for) = self.keep_left_pages_for else {
+            return;
+        };
+        let now = Instant::now();
+        let mut next = None;
+        let mut due = vec![];
+        for (webview_id, webview) in &self.webviews {
+            let page_id = BrowsingContextId::from(*webview_id);
+            let history = &webview.session_history;
+            let past = (history.past.iter()).filter_map(|diff| diff.alive_old_pipeline());
+            let future = (history.future.iter()).filter_map(|diff| diff.alive_new_pipeline());
+            let mut left = vec![];
+            for pipeline_id in past.chain(future) {
+                let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+                    continue;
+                };
+                let (Some(left_at), true) = (
+                    pipeline.left_at,
+                    // Only whole pages, as in `trim_history`.
+                    pipeline.browsing_context_id == page_id &&
+                        // Others cannot be loaded again, or not without sending a form again.
+                        matches!(pipeline.url.scheme(), "http" | "https") &&
+                        pipeline.load_data.method.as_str() == "GET" &&
+                        !self.has_edits(pipeline),
+                ) else {
+                    continue;
+                };
+                let due_at = left_at + keep_for;
+                if due_at > now {
+                    next = Some(next.map_or(due_at, |next: Instant| next.min(due_at)));
+                } else if !left.contains(&pipeline_id) {
+                    left.push(pipeline_id);
+                }
+            }
+            if !left.is_empty() {
+                due.push((*webview_id, left));
+            }
+        }
+        self.look_for_left_pages_at = next;
+        for (webview_id, left) in due {
+            self.evict(webview_id, left);
+            self.constellation_to_embedder_proxy
+                .send(ConstellationToEmbedderMsg::LeftPagesGone(webview_id));
+        }
+    }
+
+    /// Added for Sanderling: whether the user has typed or chosen something in this page or in one
+    /// of its frames.
+    fn has_edits(&self, page: &Pipeline) -> bool {
+        page.is_edited ||
+            page.children
+                .iter()
+                .flat_map(|child| self.all_descendant_browsing_contexts_iter(*child))
+                .flat_map(|frame| &frame.pipelines)
+                .filter_map(|id| self.pipelines.get(id))
+                .any(|pipeline| pipeline.is_edited)
+    }
+
+    /// Closes pages of the history, which are loaded again when the user goes back to them.
+    fn evict(&mut self, webview_id: WebViewId, pipelines_to_evict: Vec<PipelineId>) {
         let mut dead_pipelines = vec![];
         for evicted_id in pipelines_to_evict {
             let Some(load_data) = self.refresh_load_data(evicted_id) else {
@@ -6793,6 +7004,11 @@ where
     fn unload_document(&mut self, pipeline_id: PipelineId) {
         if let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) {
             pipeline.set_has_active_document(false);
+            if let Some(time) = self.keep_left_pages_for {
+                // Those that were left before are due before.
+                self.look_for_left_pages_at
+                    .get_or_insert_with(|| Instant::now() + time);
+            }
             let _ = pipeline
                 .event_loop
                 .send(ScriptThreadMessage::UnloadDocument(pipeline_id));

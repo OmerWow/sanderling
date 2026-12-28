@@ -53,6 +53,8 @@ pub enum ConstellationToEmbedderMsg {
     AllowNavigationRequest(WebViewId, PipelineId, ServoUrl, bool),
     /// The history state has changed.
     HistoryChanged(WebViewId, Vec<ServoUrl>, usize),
+    /// Added for Sanderling: pages that were left long ago are not kept any more.
+    LeftPagesGone(WebViewId),
     /// A pipeline exited, whether cleanly or because its content process died.
     PipelineExited(PipelineId),
 }

@@ -710,7 +710,9 @@ impl ShapedTextSlice {
 
         let removable_glyphs_to_trim = trimmed_glyph_count.min(removable_glyphs);
         let removable_advance_to_trim = trimmed_advance.min(removable_advance);
-        let hangable_glyphs_to_trim = trimmed_glyph_count - removable_glyphs_to_trim;
+        // Sanderling: `shorter_than` and `split_at_advance` also cut off what is not white space.
+        let hangable_glyphs_to_trim = (trimmed_glyph_count - removable_glyphs_to_trim)
+            .min(self.trailing_white_space.hangable.count);
         let hangable_advance_to_trim =
             (trimmed_advance - removable_advance_to_trim).min(self.hangable_advance());
 

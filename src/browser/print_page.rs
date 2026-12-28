@@ -383,6 +383,7 @@ impl Browser {
         files::save_as(
             &self.window,
             &format!("{}.pdf", printing.title),
+            "pdf",
             move |path| {
                 put(&file, path);
                 waker.wake();

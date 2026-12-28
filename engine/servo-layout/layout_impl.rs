@@ -278,6 +278,8 @@ pub struct LayoutThread {
 
     /// Sanderling: the masks that the display list uses, as images.
     masks: RefCell<Masks>,
+    /// Sanderling: see [`DisplayListBuilder::build`].
+    display_list_builder: RefCell<Option<webrender_api::DisplayListBuilder>>,
 
     /// Debug options, copied from configuration to this `LayoutThread` in order
     /// to avoid having to constantly access the thread-safe global options.
@@ -1080,6 +1082,7 @@ impl LayoutThread {
             fragment_tree: Default::default(),
             stacking_context_tree: Default::default(),
             masks: RefCell::new(Masks::new(config.paint_api.clone())),
+            display_list_builder: Default::default(),
             paint_api: config.paint_api,
             stylist: Stylist::new(device, QuirksMode::NoQuirks),
             resolved_images_cache: Default::default(),
@@ -2041,6 +2044,7 @@ impl LayoutThread {
             &moving_nodes,
             &mut fading,
             &mut self.masks.borrow_mut(),
+            &mut self.display_list_builder.borrow_mut(),
         );
         image_resolver.forget_old_images(build_started);
         let opacities = fading

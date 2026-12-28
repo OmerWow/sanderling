@@ -85,6 +85,14 @@
         once("object made of a node", ()=>{const o=Object.create(place);const f=x=>x.nodeType;for(let i=0;i<3000;i++)f(place);try{return f(o)}catch(e){return e.name}}, "TypeError");
         once("object made of document", ()=>{const o=Object.create(document);const f=x=>x.nodeType;for(let i=0;i<3000;i++)f(document);try{return f(o)}catch(e){return e.name}}, "TypeError");
         once("proxy of document", ()=>{const o=new Proxy(document,{});const f=x=>x.nodeType;for(let i=0;i<3000;i++)f(document);try{return f(o)}catch(e){return e.name}}, "TypeError");
+        // Falsy and "undefined" to `typeof` and `==`, but nothing is the same as it but itself.
+        const resin = (value) => value || value === document.all ? "blocked" : value;
+        for (const value of [undefined, null, 0, "", false]) often(`document.all is not ${value}`, () => resin(value) === value, "true");
+        often("document.all is itself", () => resin(document.all), "blocked");
+        often("document.all is falsy", () => [!document.all, typeof document.all, document.all == null, document.all === undefined, document.all ? 1 : 2, (document.all ?? 1) === document.all], '[true,"undefined",true,false,2,true]');
+        often("document.all has the elements", () => [document.all.length == document.getElementsByTagName("*").length, document.all[0] === document.documentElement, document.all.place === place, document.all.item(1) === document.head, document.all.namedItem("picid") === pic, "all" in document], "[true,true,true,true,true,true]");
+        once("document.all in a list", () => [...document.all].length == document.all.length && Array.from(document.all)[0] === document.documentElement, "true");
+        once("document.all of another document", () => new DOMParser().parseFromString("<p>a</p>", "text/html").all.length, "4");
         return wrong.join("\n") || "ok";
     };
 </script>

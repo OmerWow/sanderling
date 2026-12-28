@@ -164,20 +164,9 @@ fn start(started: Instant) -> Result<(), Box<dyn Error>> {
         url = private::begin(is_from_browser).or(url);
     }
 
-    // The library would send keys for the first group and P-384. Most servers take X25519, and would
-    // have to ask for it, which takes a round trip on the first visit.
-    use rustls::crypto::aws_lc_rs::{self, kx_group};
-    rustls::crypto::CryptoProvider {
-        kx_groups: vec![
-            kx_group::X25519MLKEM768,
-            kx_group::X25519,
-            kx_group::SECP256R1,
-            kx_group::SECP384R1,
-        ],
-        ..aws_lc_rs::default_provider()
-    }
-    .install_default()
-    .map_err(|_| "could not set up secure connections")?;
+    sanderling_crypto::provider()
+        .install_default()
+        .map_err(|_| "could not set up secure connections")?;
     if let Some(job) = job {
         return agent::run(agent::Options {
             job,

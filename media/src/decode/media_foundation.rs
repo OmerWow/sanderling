@@ -8,7 +8,7 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use servo_base::generic_channel::GenericSharedMemory;
+use servo_base::generic_channel::{GenericSharedMemory, GenericSharedMemoryPool};
 use servo_media_player::video::{VideoColor, VideoMatrix};
 use windows::Win32::Foundation::{E_FAIL, HMODULE};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE};
@@ -24,7 +24,9 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::core::{GUID, HRESULT, Interface, PCSTR, PCWSTR, Result, s, w};
 
-use super::{AudioDecoder, Failed, Picture, Sound, VideoDecoder, avc_config, avc_units, picture_size};
+use super::{
+    AudioDecoder, Failed, Picture, Pixels, Sound, VideoDecoder, avc_config, avc_units, picture_size,
+};
 use crate::format::{Codec, Kind, Sample, Track};
 
 /// Media Foundation counts in units of 100 nanoseconds.
@@ -378,6 +380,7 @@ struct Video {
     /// Whether the parameter sets have to be sent.
     first: bool,
     shape: Shape,
+    memory: GenericSharedMemoryPool,
 }
 
 /// Where the visible part is in the decoder's pictures.
@@ -433,28 +436,31 @@ impl Shape {
         }
     }
 
+    fn size(&self) -> usize {
+        picture_size(self.width, self.height)
+    }
+
     /// Copies the visible part. `start` is the coded picture, whose lines are `pitch` apart.
     ///
     /// # Safety
     ///
     /// There must be `lines` lines of brightness and half as many of colours, each as long as
     /// the coded width.
-    unsafe fn copy(&self, start: *const u8, pitch: usize, lines: usize) -> Vec<u8> {
+    unsafe fn copy(&self, start: *const u8, pitch: usize, lines: usize, pixels: &mut [u8]) {
         let (width, height) = (self.width as usize, self.height as usize);
         let (left, top) = (self.left as usize, self.top as usize);
-        let mut pixels = Vec::with_capacity(picture_size(self.width, self.height));
+        let mut pixels = Pixels(pixels);
         // SAFETY: `new` has checked that the visible part is inside the coded one.
         unsafe {
             for line in 0..height {
                 let from = start.add((top + line) * pitch + left);
-                pixels.extend_from_slice(std::slice::from_raw_parts(from, width));
+                pixels.put(std::slice::from_raw_parts(from, width));
             }
             for line in 0..height.div_ceil(2) {
                 let from = start.add((lines + top / 2 + line) * pitch + left);
-                pixels.extend_from_slice(std::slice::from_raw_parts(from, width.div_ceil(2) * 2));
+                pixels.put(std::slice::from_raw_parts(from, width.div_ceil(2) * 2));
             }
         }
-        pixels
     }
 }
 
@@ -493,6 +499,7 @@ impl Video {
             avc: None,
             first: true,
             shape: Shape::default(),
+            memory: GenericSharedMemoryPool::default(),
         };
         if track.codec == Codec::H264 {
             video.avc = Some(avc_config(&track.config).ok_or(E_FAIL)?);
@@ -569,20 +576,31 @@ impl Video {
                 let left = (length as usize)
                     .checked_sub((start as usize).wrapping_sub(whole as usize));
                 let fits = needed.zip(left).is_some_and(|(needed, left)| needed <= left);
-                let pixels = (pitch.max(0) as u32 >= shape.coded_width.next_multiple_of(2) && fits)
-                    .then(|| shape.copy(start, pitch as usize, shape.coded_height as usize));
+                let fits = fits && pitch.max(0) as u32 >= shape.coded_width.next_multiple_of(2);
+                let pixels = self.memory.filled(shape.size(), |pixels| {
+                    if !fits {
+                        return Err(E_FAIL);
+                    }
+                    shape.copy(start, pitch as usize, lines, pixels);
+                    Ok(())
+                });
                 buffer.Unlock2D()?;
-                pixels.ok_or(E_FAIL)?
+                pixels?
             } else {
                 let buffer = sample.ConvertToContiguousBuffer()?;
                 let (mut start, mut length) = (std::ptr::null_mut(), 0);
                 buffer.Lock(&mut start, None, Some(&mut length))?;
                 let fits = length as usize >= picture_size(shape.coded_width, shape.coded_height);
-                let pixels = fits.then(|| {
-                    shape.copy(start, shape.coded_width as usize, shape.coded_height as usize)
+                let pixels = self.memory.filled(shape.size(), |pixels| {
+                    if !fits {
+                        return Err(E_FAIL);
+                    }
+                    let (width, height) = (shape.coded_width as usize, shape.coded_height as usize);
+                    shape.copy(start, width, height, pixels);
+                    Ok(())
                 });
                 buffer.Unlock()?;
-                pixels.ok_or(E_FAIL)?
+                pixels?
             }
         };
         Ok(Picture {
@@ -590,13 +608,17 @@ impl Video {
             pts: unsafe { sample.GetSampleTime()? } / TICKS,
             width: shape.width,
             height: shape.height,
-            pixels: GenericSharedMemory::from_vec(pixels),
+            pixels,
             alpha: None,
             color: shape.color,
         })
     }
 
-    unsafe fn read_texture(&mut self, device: &Device, buffer: &IMFDXGIBuffer) -> Result<Vec<u8>> {
+    unsafe fn read_texture(
+        &mut self,
+        device: &Device,
+        buffer: &IMFDXGIBuffer,
+    ) -> Result<GenericSharedMemory> {
         // SAFETY: the texture belongs to this device, and the part of it that is copied to one
         // of the same size exists.
         unsafe {
@@ -638,9 +660,12 @@ impl Video {
                 .CopySubresourceRegion(staging, 0, 0, 0, 0, &texture, index, None);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             device.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let pixels = shape.copy(mapped.pData.cast(), mapped.RowPitch as usize, height as usize);
+            let pixels = self.memory.filled(shape.size(), |pixels| {
+                shape.copy(mapped.pData.cast(), mapped.RowPitch as usize, height as usize, pixels);
+                Ok(())
+            });
             device.context.Unmap(staging, 0);
-            Ok(pixels)
+            pixels
         }
     }
 }
@@ -688,6 +713,7 @@ impl VideoDecoder for Video {
 
     fn flush(&mut self) {
         self.first = true;
+        self.memory.clear();
         let _ = self.transform.message(MFT_MESSAGE_COMMAND_FLUSH);
     }
 }

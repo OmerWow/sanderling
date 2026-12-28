@@ -7,32 +7,37 @@ use std::sync::Arc;
 
 use app_units::Au;
 use euclid::default::{Point2D, Rect, Size2D};
+use font_glyphs::{Face, Glyph, Hinter, Hinting, Options, Size, StrikeMetrics};
 use fonts_traits::{
     FontDataAndIndex, FontIdentifier, LocalFontIdentifier, SkrifaFont, local_fonts,
 };
-use freetype_sys::{
-    FT_F26Dot6, FT_Get_Char_Index, FT_GlyphSlot, FT_LOAD_DEFAULT, FT_LOAD_NO_HINTING,
-    FT_Load_Glyph, FT_Size_Metrics, FT_SizeRec, FT_UInt, FT_ULong,
-};
 use log::debug;
 use memmap2::Mmap;
-use parking_lot::ReentrantMutex;
 use read_fonts::TableProvider;
 use read_fonts::types::Tag;
 use skrifa::font::Blob;
 use style::Zero;
-use webrender_api::{FontInstanceFlags, FontInstancePlatformOptions, FontVariation};
+use webrender_api::{FontHinting, FontInstanceFlags, FontInstancePlatformOptions, FontVariation};
 
-use super::library_handle::FreeTypeLibraryHandle;
 use crate::FontData;
 use crate::font::{FontMetrics, FontTableMethods, FractionalPixel, PlatformFontMethods};
 use crate::glyph::GlyphId;
-use crate::platform::freetype::freetype_face::{
-    FALLBACK_HINTING_STYLE, FontBackingStore, FreeTypeFace,
-};
 
-/// Convert FreeType-style 26.6 fixed point to an [`f64`].
-fn fixed_26_dot_6_to_float(fixed: FT_F26Dot6) -> f64 {
+/// The fallback hinting style to use when there is no user-specified default
+/// hinting style.
+///
+/// This defaults to slight hinting, which is what most Linux distros use by
+/// default, and is a better default than no hinting. Embedded devices such as
+/// Android and OHOS typically have high density screens.
+const FALLBACK_HINTING: (FontHinting, Hinting) =
+    if cfg!(any(target_os = "android", target_env = "ohos")) {
+        (FontHinting::None, Hinting::None)
+    } else {
+        (FontHinting::Light, Hinting::Light)
+    };
+
+/// Convert 26.6 fixed point to an [`f64`].
+fn fixed_26_dot_6_to_float(fixed: i32) -> f64 {
     fixed as f64 / 64.0
 }
 
@@ -54,8 +59,9 @@ impl FontTableMethods for FontTable {
 
 #[derive(Debug)]
 pub struct PlatformFont {
-    face: ReentrantMutex<FreeTypeFace>,
+    face: Face,
     requested_face_size: Au,
+    /// The size of the pictures in a font that has nothing else, and otherwise the same.
     actual_face_size: Au,
     variations: Vec<FontVariation>,
     synthetic_bold: bool,
@@ -71,38 +77,16 @@ impl PlatformFontMethods for PlatformFont {
         font_data: &FontData,
         requested_size: Option<Au>,
     ) -> Result<PlatformFont, &'static str> {
-        let library = FreeTypeLibraryHandle::get().lock();
-        let data = FontBackingStore::Web(font_data.clone());
-        let face = FreeTypeFace::new_from_memory(&library, data, 0)?;
-
-        let (requested_face_size, actual_face_size) = match requested_size {
-            Some(requested_size) => (requested_size, face.set_size(requested_size)?),
-            None => (Au::zero(), Au::zero()),
-        };
-
-        Ok(PlatformFont {
-            face: ReentrantMutex::new(face),
-            requested_face_size,
-            actual_face_size,
-            variations: vec![],
-            synthetic_bold: false,
-            data_and_index: FontDataAndIndex {
-                data: font_data.clone(),
-                index: 0,
-            },
-        })
+        Self::new(font_data.clone(), 0, 0, requested_size)
     }
 
     fn new_from_local_font_identifier(
         font_identifier: LocalFontIdentifier,
         requested_size: Option<Au>,
     ) -> Result<PlatformFont, &'static str> {
-        let library = FreeTypeLibraryHandle::get().lock();
-
         // Sanderling: a process that cannot open files gets the font from the browser.
-        let (backing_store, data) = if let Some(data) = local_fonts::get(&font_identifier) {
-            let data = data.ok_or("The browser does not have this font")?.font.data;
-            (FontBackingStore::Web(data.clone()), data)
+        let data = if let Some(data) = local_fonts::get(&font_identifier) {
+            data.ok_or("The browser does not have this font")?.font.data
         } else {
             let Ok(memory_mapped_font_data) = File::open(&*font_identifier.path)
                 .and_then(|file| unsafe { Mmap::map(&file) })
@@ -110,31 +94,14 @@ impl PlatformFontMethods for PlatformFont {
             else {
                 return Err("Could not memory map font");
             };
-            (
-                FontBackingStore::Local(memory_mapped_font_data.clone()),
-                FontData::MemoryMapped(memory_mapped_font_data),
-            )
+            FontData::MemoryMapped(memory_mapped_font_data)
         };
-
-        let face_index = font_identifier.face_index_for_freetype();
-        let face = FreeTypeFace::new_from_memory(&library, backing_store, face_index)?;
-
-        let (requested_face_size, actual_face_size) = match requested_size {
-            Some(requested_size) => (requested_size, face.set_size(requested_size)?),
-            None => (Au::zero(), Au::zero()),
-        };
-
-        Ok(PlatformFont {
-            face: ReentrantMutex::new(face),
-            requested_face_size,
-            actual_face_size,
-            variations: vec![],
-            synthetic_bold: false,
-            data_and_index: FontDataAndIndex {
-                data,
-                index: font_identifier.index(),
-            },
-        })
+        Self::new(
+            data,
+            font_identifier.index(),
+            font_identifier.face_index_for_freetype(),
+            requested_size,
+        )
     }
 
     fn create_skrifa_font(&self) -> Option<Arc<SkrifaFont>> {
@@ -145,11 +112,35 @@ impl PlatformFontMethods for PlatformFont {
     }
 
     fn copy_with_variations(mut self, variations: &[FontVariation]) -> Result<Self, &'static str> {
-        let library = FreeTypeLibraryHandle::get().lock();
+        if variations.is_empty() || !servo_config::pref!(layout_css_font_variations_enabled) {
+            return Ok(self);
+        }
+
+        // Only what the font has counts, within its range.
         self.variations = self
             .face
-            .lock()
-            .set_variations_for_font(variations, &library)?;
+            .font()
+            .axes()
+            .iter()
+            .filter_map(|axis| {
+                let tag = u32::from_be_bytes(axis.tag().to_be_bytes());
+                let variation = variations.iter().find(|variation| variation.tag == tag)?;
+                Some(FontVariation {
+                    tag,
+                    value: variation
+                        .value
+                        .min(axis.max_value())
+                        .max(axis.min_value()),
+                })
+            })
+            .collect();
+        if !self.face.font().axes().is_empty() {
+            self.face = self.face.with_variations(
+                self.variations
+                    .iter()
+                    .map(|variation| (Tag::from_be_bytes(variation.tag.to_be_bytes()), variation.value)),
+            );
+        }
         Ok(self)
     }
 
@@ -159,53 +150,38 @@ impl PlatformFontMethods for PlatformFont {
     }
 
     fn glyph_index(&self, codepoint: char) -> Option<GlyphId> {
-        let face = self.face.lock();
-
-        unsafe {
-            let idx = FT_Get_Char_Index(face.as_ptr(), codepoint as FT_ULong);
-            if idx != 0 as FT_UInt {
-                Some(idx as GlyphId)
-            } else {
-                debug!(
-                    "Invalid codepoint: U+{:04X} ('{}')",
-                    codepoint as u32, codepoint
-                );
-                None
-            }
+        let index = self.face.glyph_index(codepoint).filter(|index| *index != 0);
+        if index.is_none() {
+            debug!(
+                "Invalid codepoint: U+{:04X} ('{}')",
+                codepoint as u32, codepoint
+            );
         }
+        index
     }
 
     fn glyph_h_advance(&self, glyph: GlyphId) -> Option<FractionalPixel> {
-        let face = self.face.lock();
-
-        let load_flags = face.glyph_load_flags();
-        let result = unsafe { FT_Load_Glyph(face.as_ptr(), glyph as FT_UInt, load_flags) };
-        if 0 != result {
-            debug!("Unable to load glyph {}. reason: {:?}", glyph, result);
+        let options = self.options(FALLBACK_HINTING.1);
+        let Some(mut advance) = self.face.advance(glyph, &options) else {
+            debug!("Unable to load glyph {glyph}");
             return None;
-        }
-
-        let void_glyph = face.as_ref().glyph;
-        let slot: FT_GlyphSlot = void_glyph;
-        if void_glyph.is_null() {
-            return None;
-        }
-
+        };
         if self.synthetic_bold {
-            mozilla_glyphslot_embolden_less(slot);
+            let strength = self.face.bold_strength(options.size.y);
+            let is_bitmap = self.face.bitmap_placement(glyph, options.size).is_some();
+            advance += if is_bitmap {
+                font_glyphs::bitmap_bold_strength(strength)
+            } else {
+                strength
+            };
         }
-
-        let advance = unsafe { (*slot).metrics.horiAdvance };
         Some(fixed_26_dot_6_to_float(advance) * self.unscalable_font_metrics_scale())
     }
 
     fn metrics(&self) -> FontMetrics {
-        let face = self.face.lock();
+        let face = &self.face;
         let font_ref = self.data_and_index.font_ref();
-
-        // face.size is a *c_void in the bindings, presumably to avoid recursive structural types
-        let freetype_size: &FT_SizeRec = unsafe { &*face.as_ref().size };
-        let freetype_metrics: &FT_Size_Metrics = &(freetype_size).metrics;
+        let line_metrics = face.line_metrics();
 
         let mut max_advance;
         let mut max_ascent;
@@ -213,39 +189,37 @@ impl PlatformFontMethods for PlatformFont {
         let mut line_height;
         let mut y_scale = 0.0;
         let mut em_height;
-        if face.scalable() {
-            // Prefer FT_Size_Metrics::y_scale to y_ppem as y_ppem does not have subpixel accuracy.
-            //
-            // FT_Size_Metrics::y_scale is in 16.16 fixed point format.  Its (fractional) value is a
-            // factor that converts vertical metrics from design units to units of 1/64 pixels, so
-            // that the result may be interpreted as pixels in 26.6 fixed point format.
-            //
-            // This converts the value to a float without losing precision.
-            y_scale = freetype_metrics.y_scale as f64 / 65536.0 / 64.0;
+        if face.is_scalable() {
+            // The scale turns design units into units of 1/64 pixels, and is in 16.16 fixed point
+            // format. This converts the value to a float without losing precision.
+            y_scale = face.scale(self.size().y) as f64 / 65536.0 / 64.0;
 
-            max_advance = (face.as_ref().max_advance_width as f64) * y_scale;
-            max_ascent = (face.as_ref().ascender as f64) * y_scale;
-            max_descent = -(face.as_ref().descender as f64) * y_scale;
-            line_height = (face.as_ref().height as f64) * y_scale;
-            em_height = (face.as_ref().units_per_EM as f64) * y_scale;
+            max_advance = line_metrics.max_advance as f64 * y_scale;
+            max_ascent = line_metrics.ascent as f64 * y_scale;
+            max_descent = -line_metrics.descent as f64 * y_scale;
+            line_height = line_metrics.height as f64 * y_scale;
+            em_height = line_metrics.units_per_em as f64 * y_scale;
         } else {
-            max_advance = fixed_26_dot_6_to_float(freetype_metrics.max_advance);
-            max_ascent = fixed_26_dot_6_to_float(freetype_metrics.ascender);
-            max_descent = -fixed_26_dot_6_to_float(freetype_metrics.descender);
-            line_height = fixed_26_dot_6_to_float(freetype_metrics.height);
+            let strike_size = self.actual_face_size.to_f64_px();
+            let StrikeMetrics {
+                ascent,
+                descent,
+                height,
+                max_advance: strike_max_advance,
+            } = face.strike_metrics(strike_size as u16).unwrap_or_default();
+            max_advance = fixed_26_dot_6_to_float(strike_max_advance);
+            max_ascent = fixed_26_dot_6_to_float(ascent);
+            max_descent = -fixed_26_dot_6_to_float(descent);
+            line_height = fixed_26_dot_6_to_float(height);
 
-            em_height = freetype_metrics.y_ppem as f64;
-            // FT_Face doc says units_per_EM and a bunch of following fields are "only relevant to
-            // scalable outlines". If it's an sfnt, we can get units_per_EM from the 'head' table
-            // instead; otherwise, we don't have a unitsPerEm value so we can't compute y_scale and
-            // x_scale.
+            em_height = strike_size;
             if let Ok(head) = font_ref.clone().and_then(|font_ref| font_ref.head()) {
                 // Bug 1267909 - Even if the font is not explicitly scalable, if the face has color
                 // bitmaps, it should be treated as scalable and scaled to the desired size. Metrics
                 // based on y_ppem need to be rescaled for the adjusted size.
-                if face.color() {
+                if face.has_color() {
                     em_height = self.requested_face_size.to_f64_px();
-                    let adjust_scale = em_height / (freetype_metrics.y_ppem as f64);
+                    let adjust_scale = em_height / strike_size;
                     max_advance *= adjust_scale;
                     max_descent *= adjust_scale;
                     max_ascent *= adjust_scale;
@@ -256,15 +230,15 @@ impl PlatformFontMethods for PlatformFont {
         }
 
         // 'leading' is supposed to be the vertical distance between two baselines,
-        // reflected by the height attribute in freetype. On OS X (w/ CTFont),
+        // reflected by the height of a line. On OS X (w/ CTFont),
         // leading represents the distance between the bottom of a line descent to
         // the top of the next line's ascent or: (line_height - ascent - descent),
         // see http://stackoverflow.com/a/5635981 for CTFont implementation.
         // Convert using a formula similar to what CTFont returns for consistency.
         let leading = line_height - (max_ascent + max_descent);
 
-        let underline_size = face.as_ref().underline_thickness as f64 * y_scale;
-        let underline_offset = face.as_ref().underline_position as f64 * y_scale + 0.5;
+        let underline_size = line_metrics.underline_thickness as f64 * y_scale;
+        let underline_offset = line_metrics.underline_position as f64 * y_scale + 0.5;
 
         // The default values for strikeout size and offset. Use OpenType spec's suggested position
         // for Roman font as the default for offset.
@@ -346,24 +320,23 @@ impl PlatformFontMethods for PlatformFont {
     }
 
     fn typographic_bounds(&self, glyph_id: GlyphId) -> Rect<f32> {
-        let face = self.face.lock();
-
-        let load_flags = FT_LOAD_DEFAULT | FT_LOAD_NO_HINTING;
-        let result = unsafe { FT_Load_Glyph(face.as_ptr(), glyph_id as FT_UInt, load_flags) };
-        if 0 != result {
-            debug!("Unable to load glyph {}. reason: {:?}", glyph_id, result);
-            return Rect::default();
-        }
-
-        let metrics = unsafe { &(*face.as_ref().glyph).metrics };
-
+        let options = self.options(Hinting::None);
+        let (bounds, scale) =
+            if let Some((bounds, _)) = self.face.bitmap_placement(glyph_id, options.size) {
+                (bounds, self.unscalable_font_metrics_scale())
+            } else if let Some(Glyph::Outline { outline, .. }) = self.face.load(glyph_id, &options) {
+                (outline.bounds(), 1.0)
+            } else {
+                debug!("Unable to load glyph {glyph_id}");
+                return Rect::default();
+            };
         Rect::new(
-            Point2D::new(
-                metrics.horiBearingX as f32,
-                (metrics.horiBearingY - metrics.height) as f32,
+            Point2D::new(bounds.x_min as f32, bounds.y_min as f32),
+            Size2D::new(
+                (bounds.x_max - bounds.x_min) as f32,
+                (bounds.y_max - bounds.y_min) as f32,
             ),
-            Size2D::new(metrics.width as f32, metrics.height as f32),
-        ) * (1. / 64.)
+        ) * (scale as f32 / 64.)
     }
 
     fn webrender_font_instance_flags(&self) -> FontInstanceFlags {
@@ -385,7 +358,7 @@ impl PlatformFontMethods for PlatformFont {
         FontInstancePlatformOptions {
             // TODO: We should eventually read the hinting style from the system when
             // possible such as from Fontconfig.
-            hinting: FALLBACK_HINTING_STYLE,
+            hinting: FALLBACK_HINTING.0,
             ..Default::default()
         }
     }
@@ -396,54 +369,51 @@ impl PlatformFontMethods for PlatformFont {
 }
 
 impl PlatformFont {
+    /// `index` is the place of the font in a collection, and `face_index` also says which of its
+    /// named instances to use.
+    fn new(
+        data: FontData,
+        index: u32,
+        face_index: u32,
+        requested_size: Option<Au>,
+    ) -> Result<Self, &'static str> {
+        let face =
+            Face::new(Arc::new(data.clone()), face_index).ok_or("Could not read the font")?;
+        let actual_size = match requested_size {
+            Some(requested_size) if !face.is_scalable() => {
+                let strike = face.best_strike(requested_size.to_f64_px());
+                Au::from_f64_px(strike.ok_or("No fixed sizes available")?.into())
+            },
+            _ => requested_size.unwrap_or_default(),
+        };
+        Ok(Self {
+            face,
+            requested_face_size: requested_size.unwrap_or_default(),
+            actual_face_size: actual_size,
+            variations: vec![],
+            synthetic_bold: false,
+            data_and_index: FontDataAndIndex { data, index },
+        })
+    }
+
+    fn size(&self) -> Size {
+        let pixels = self.actual_face_size.to_f64_px();
+        Size::from_pixels(pixels, pixels)
+    }
+
+    fn options(&self, hinting: Hinting) -> Options {
+        Options {
+            size: self.size(),
+            hinting,
+            hinter: Hinter::Best,
+            bitmaps: true,
+        }
+    }
+
     /// Find the scale to use for metrics of unscalable fonts. Unscalable fonts, those using bitmap
     /// glyphs, are scaled after glyph rasterization. In order for metrics to match the final scaled
     /// font, we need to scale them based on the final size and the actual font size.
     fn unscalable_font_metrics_scale(&self) -> f64 {
         self.requested_face_size.to_f64_px() / self.actual_face_size.to_f64_px()
     }
-}
-
-// This is copied from the webrender glyph rasterizer
-// https://github.com/servo/webrender/blob/c4bd5b47d8f5cd684334b445e67a1f945d106848/wr_glyph_rasterizer/src/platform/unix/font.rs#L115
-//
-// Custom version of FT_GlyphSlot_Embolden to be less aggressive with outline
-// fonts than the default implementation in FreeType.
-fn mozilla_glyphslot_embolden_less(slot: FT_GlyphSlot) {
-    use freetype_sys::{
-        FT_GLYPH_FORMAT_OUTLINE, FT_GlyphSlot_Embolden, FT_Long, FT_MulFix, FT_Outline_Embolden,
-    };
-
-    if slot.is_null() {
-        return;
-    }
-
-    let slot_ = unsafe { &mut *slot };
-    let format = slot_.format;
-    if format != FT_GLYPH_FORMAT_OUTLINE {
-        // For non-outline glyphs, just fall back to FreeType's function.
-        unsafe { FT_GlyphSlot_Embolden(slot) };
-        return;
-    }
-
-    let face_ = unsafe { &*slot_.face };
-
-    // FT_GlyphSlot_Embolden uses a divisor of 24 here; we'll be only half as
-    // bold.
-    let size_ = unsafe { &*face_.size };
-    let strength = unsafe { FT_MulFix(face_.units_per_EM as FT_Long, size_.metrics.y_scale) / 48 };
-    unsafe { FT_Outline_Embolden(&raw mut slot_.outline, strength) };
-
-    // Adjust metrics to suit the fattened glyph.
-    if slot_.advance.x != 0 {
-        slot_.advance.x += strength;
-    }
-    if slot_.advance.y != 0 {
-        slot_.advance.y += strength;
-    }
-    slot_.metrics.width += strength;
-    slot_.metrics.height += strength;
-    slot_.metrics.horiAdvance += strength;
-    slot_.metrics.vertAdvance += strength;
-    slot_.metrics.horiBearingY += strength;
 }

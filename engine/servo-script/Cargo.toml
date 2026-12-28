@@ -57,7 +57,7 @@ tracing = [
     "script_bindings/tracing",
 ]
 webgl = [
-    "dep:mozangle",
+    "dep:sanderling-glsl",
     "script_bindings/webgl",
     "script_traits/webgl",
     "servo-constellation-traits/webgl",
@@ -80,6 +80,10 @@ name = "script"
 path = "lib.rs"
 
 # Added for Sanderling.
+[dependencies.sanderling-glsl]
+path = "../../webgl/checker"
+optional = true
+
 [dependencies.sanderling-passkeys]
 path = "../../passkeys"
 
@@ -503,10 +507,6 @@ version = "0.40"
 [dependencies.xpath]
 version = "=0.9.0"
 package = "servo-xpath"
-
-[target.'cfg(not(target_os = "ios"))'.dependencies.mozangle]
-version = "0.7"
-optional = true
 
 [lints.clippy]
 manual_string_new = "warn"

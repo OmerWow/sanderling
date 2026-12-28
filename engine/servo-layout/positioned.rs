@@ -15,6 +15,7 @@ use style::Zero;
 use style::computed_values::position::T as Position;
 use style::logical_geometry::{LogicalAxis, PhysicalSide, WritingMode};
 use style::properties::ComputedValues;
+use style::values::computed::LengthPercentage;
 use style::values::specified::align::AlignFlags;
 
 use crate::PropagatedBoxTreeData;
@@ -30,8 +31,8 @@ use crate::fragment_tree::{
     PhysicalBoxSides, WithLogicalRect,
 };
 use crate::geom::{
-    AuOrAuto, LogicalRect, LogicalSides, LogicalSides1D, LogicalVec2, PhysicalPoint, PhysicalRect,
-    PhysicalSize, PhysicalVec,
+    AuOrAuto, LengthPercentageOrAuto, LogicalRect, LogicalSides, LogicalSides1D, LogicalVec2,
+    PhysicalPoint, PhysicalRect, PhysicalSize, PhysicalVec,
 };
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
 use crate::sizing::{LazySize, Size, SizeConstraint, Sizes, compute_ratio_dependent_block_size};
@@ -681,7 +682,7 @@ impl IndependentFormattingContext {
         let style = self.style().clone();
         let layout_style = self.layout_style();
         let ContentBoxSizesAndPBM {
-            content_box_sizes,
+            mut content_box_sizes,
             pbm,
             ..
         } = layout_style.content_box_sizes_and_padding_border_margin(&containing_block.into());
@@ -690,6 +691,19 @@ impl IndependentFormattingContext {
         let preferred_aspect_ratio = self.preferred_aspect_ratio(&pbm.padding_border_sums);
 
         let box_offset = style.box_offsets(containing_block.style.writing_mode);
+        let box_size = style.box_size(containing_block_writing_mode);
+        reach_next_box(
+            &mut content_box_sizes.inline,
+            &box_size.inline,
+            &box_offset.inline_start,
+            cbis,
+        );
+        reach_next_box(
+            &mut content_box_sizes.block,
+            &box_size.block,
+            &box_offset.block_start,
+            cbbs,
+        );
 
         // When the "static-position rect" doesn't come into play, we do not do any alignment
         // in the inline axis.
@@ -886,6 +900,28 @@ impl IndependentFormattingContext {
         // here and pass the rest to `hoisted_absolutes_from_children.`
         positioning_context.layout_collected_children(layout_context, &mut new_box_fragment);
         (new_box_fragment.into(), content_rect, positioning_context)
+    }
+}
+
+/// Sanderling: for a box with, say, `left: 33.3333%; width: 33.3333%`. Both are cut to 1/60 of a pixel,
+/// so together they can be 1/60 less than the `left: 66.6666%` of the next box, which it is meant to
+/// touch. On an enlarged display, that can become a gap of a whole pixel. So the size grows by what
+/// was cut off too much.
+fn reach_next_box(
+    sizes: &mut Sizes,
+    size: &Size<LengthPercentage>,
+    start: &LengthPercentageOrAuto<'_>,
+    containing_size: Au,
+) {
+    if let Size::Numeric(used) = &mut sizes.preferred &&
+        let Size::Numeric(size) = size &&
+        let Some(size) = size.to_percentage() &&
+        let Some(start) = start.non_auto().and_then(|start| start.to_percentage())
+    {
+        let part =
+            |percentage: f32| Au::from_f32_px_trunc(containing_size.to_f32_px() * percentage);
+        let missing = part(start.0 + size.0) - part(start.0) - part(size.0);
+        *used += missing.clamp(Au::zero(), Au(1));
     }
 }
 

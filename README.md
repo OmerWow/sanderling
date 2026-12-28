@@ -140,9 +140,8 @@ The Windows program is not signed, so Windows may say that it does not recognise
 | Engine | Servo 0.9, with [our changes](engine/README.md) |
 | JavaScript and WebAssembly | [Our own](js/README.sanderling.md), in Rust, grown from [j8](https://github.com/0x00-Community/j8) |
 | WebGL | Our own, in Rust, on [wgpu](https://wgpu.rs/) |
+| Encryption of connections | [Graviola](https://github.com/ctz/graviola), in Rust with proven assembly inside; on older processors [RustCrypto](https://github.com/RustCrypto) |
 | Ad blocker, history search, media player, sandbox, updater, window | Our own, in Rust |
-
-Some C and C++ libraries remain, such as SQLite and ANGLE's shader compiler. We are replacing them with Rust.
 
 Most of the code was written by Claude, Anthropic's AI, under the direction of one person.
 
@@ -156,6 +155,6 @@ A sanderling is the little shorebird that sprints along the edge of the waves, a
 
 ## License
 
-Sanderling's own code is under the [MIT license](LICENSE). The JavaScript engine in `js/` is under the [BSD 3-Clause license](js/LICENSE). The Servo crates in `engine/`, with our changes to them, are under the [Mozilla Public License 2.0](engine/LICENSE). `vendor/surfman` is under MIT, Apache 2.0 or MPL 2.0, whichever you prefer, and `vendor/freetype-sys` under MIT. The filter lists have [their own license](lists/README.txt).
+Sanderling's own code is under the [MIT license](LICENSE). The JavaScript engine in `js/` is under the [BSD 3-Clause license](js/LICENSE). The Servo crates in `engine/`, with our changes to them, are under the [Mozilla Public License 2.0](engine/LICENSE). `vendor/surfman` is under MIT, Apache 2.0 or MPL 2.0, whichever you prefer, and `vendor/wayland-backend` under MIT. The filter lists have [their own license](lists/README.txt).
 
 <p align="center"><sub>Sanderling is not part of the Servo project, and neither Servo, Brave nor Google endorses it. The extensions named here belong to their makers.</sub></p>

@@ -9,11 +9,11 @@ fn main() {
     let any_sanitizer_enabled = std::env::var("CARGO_CFG_SANITIZE").is_ok();
 
     println!("cargo::rustc-check-cfg=cfg(jemalloc_enabled)");
-    println!("cargo::rustc-check-cfg=cfg(mimalloc_enabled)");
-    // Sanderling: unlike jemalloc, mimalloc also works on Windows.
-    let use_mimalloc = std::env::var("CARGO_FEATURE_USE_MIMALLOC").is_ok();
-    if use_mimalloc && !any_sanitizer_enabled {
-        println!("cargo::rustc-cfg=mimalloc_enabled");
+    println!("cargo::rustc-check-cfg=cfg(sanderling_memory_enabled)");
+    // Sanderling: our own allocator, which also works on Windows.
+    let use_ours = std::env::var("CARGO_FEATURE_USE_SANDERLING_MEMORY").is_ok();
+    if use_ours && !any_sanitizer_enabled {
+        println!("cargo::rustc-cfg=sanderling_memory_enabled");
         return;
     }
     if use_jemalloc && !any_sanitizer_enabled && target_os != "windows" && target_env != "ohos" {

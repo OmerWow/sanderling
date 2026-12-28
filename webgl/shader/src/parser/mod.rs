@@ -1,4 +1,4 @@
-//! Reads the GLSL that ANGLE prints. ANGLE has checked it, so this looks only for what the
+//! Reads the GLSL that `sanderling-glsl` prints. That has checked it, so this looks only for what the
 //! translation relies on, and never trusts it to be there.
 
 mod declarations;
@@ -13,7 +13,7 @@ use crate::ast::*;
 use crate::types::{LARGEST_TYPE, Type, Types};
 use lexer::Token;
 
-/// How deeply statements and expressions may nest. ANGLE allows less.
+/// How deeply statements and expressions may nest. The checker allows less.
 const DEEPEST: u16 = 300;
 
 pub fn parse(stage: Stage, text: &str) -> Result<Ast, String> {

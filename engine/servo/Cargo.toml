@@ -29,7 +29,6 @@ repository = "https://github.com/servo/servo"
 resolver = "2"
 
 [features]
-aws-lc-rs = ["net/aws-lc-rs"]
 background_hang_monitor = ["servo-background-hang-monitor/sampler"]
 baked-in-resources = ["dep:servo-default-resources"]
 bluetooth = [
@@ -41,11 +40,7 @@ bluetooth = [
     "script_traits/bluetooth",
 ]
 brotli-compression-stream = ["script/brotli-compression-stream"]
-bundled = [
-    "baked-in-resources",
-    "bundled_freetype",
-]
-bundled_freetype = ["fonts/bundled_freetype"]
+bundled = ["baked-in-resources"]
 clipboard = [
     "dep:arboard",
     "dep:ohos-pasteboard",
@@ -53,7 +48,6 @@ clipboard = [
 crown = ["script/crown"]
 debugmozjs = ["script/debugmozjs"]
 default = [
-    "aws-lc-rs",
     "bundled",
     "clipboard",
     "default_tooling",
@@ -78,7 +72,6 @@ devtools = [
     "script/devtools",
     "servo-constellation/devtools",
 ]
-dynamic_freetype = ["webrender/dynamic_freetype"]
 gamepad = [
     "script/gamepad",
     "servo-constellation/gamepad",
@@ -102,13 +95,6 @@ multiprocess = [
     "servo-constellation/multiprocess",
 ]
 native-bluetooth = ["servo-bluetooth/native-bluetooth"]
-no-wgl = [
-    "dep:mozangle",
-    "mozangle/egl",
-    "mozangle/build_dlls",
-    "surfman/sm-angle-default",
-    "paint_api/no-wgl",
-]
 profilemozjs = ["script/profilemozjs"]
 subtlecrypto = [
     "script/subtlecrypto",
@@ -323,10 +309,6 @@ version = "0.4.32"
 [dependencies.media]
 version = "=0.9.0"
 package = "servo-media-thread"
-
-[dependencies.mozangle]
-version = "0.7"
-optional = true
 
 [dependencies.net]
 version = "=0.9.0"

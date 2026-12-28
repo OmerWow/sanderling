@@ -14,11 +14,13 @@ use objc2_core_foundation::{
 use objc2_core_media::*;
 use objc2_core_video::*;
 use objc2_video_toolbox::*;
-use servo_base::generic_channel::GenericSharedMemory;
+use servo_base::generic_channel::GenericSharedMemoryPool;
 use servo_media_player::video::{VideoColor, VideoMatrix};
 
 use super::avc::{self, Order};
-use super::{AudioDecoder, Failed, Picture, Sound, VideoDecoder, avc_sets, picture_size};
+use super::{
+    AudioDecoder, Failed, Picture, Pixels, Sound, VideoDecoder, avc_sets, picture_size,
+};
 use crate::demux::webm::opus_duration;
 use crate::format::{Codec, Micros, SECOND, Sample, Track};
 
@@ -374,6 +376,7 @@ struct Video {
     order: Order<Picture>,
     /// How many samples in a row gave no picture.
     empty: u32,
+    memory: GenericSharedMemoryPool,
 }
 
 /// Some samples are not meant to be shown, but never so many in a row.
@@ -390,6 +393,7 @@ impl Video {
             vp9: None,
             order: Order::new(),
             empty: 0,
+            memory: GenericSharedMemoryPool::default(),
         };
         match track.codec {
             Codec::H264 => {
@@ -488,7 +492,8 @@ impl Video {
             return Err(Failed(format!("no picture from {} samples, and no error", self.empty)));
         }
         for (pts, picture) in pictures {
-            out.extend(self.order.push(pts, copy(&picture.0, pts)?, first));
+            let picture = copy(&picture.0, pts, &mut self.memory)?;
+            out.extend(self.order.push(pts, picture, first));
         }
         Ok(())
     }
@@ -516,7 +521,11 @@ impl VideoDecoder for Video {
 }
 
 /// Copies the picture out of the decoder's memory.
-fn copy(buffer: &CVPixelBuffer, pts: Micros) -> Result<Picture, Failed> {
+fn copy(
+    buffer: &CVPixelBuffer,
+    pts: Micros,
+    memory: &mut GenericSharedMemoryPool,
+) -> Result<Picture, Failed> {
     let format = CVPixelBufferGetPixelFormatType(buffer);
     let full_range = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
     if !full_range && format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
@@ -525,30 +534,34 @@ fn copy(buffer: &CVPixelBuffer, pts: Micros) -> Result<Picture, Failed> {
     let (width, height) = (CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer));
     let planes = [(width, height), (width.div_ceil(2) * 2, height.div_ceil(2))];
     let only_read = CVPixelBufferLockFlags::ReadOnly;
-    let mut pixels = Vec::with_capacity(picture_size(width as u32, height as u32));
+    let size = picture_size(width as u32, height as u32);
+    let without = || Failed("a picture without all its parts".into());
+    if size == 0 {
+        return Err(without());
+    }
     // SAFETY: the planes can be read until the lock is gone. They are as large as is checked.
-    let complete = unsafe {
+    let pixels = unsafe {
         check("reading a picture", CVPixelBufferLockBaseAddress(buffer, only_read))?;
-        let complete = planes.iter().enumerate().all(|(plane, (length, lines))| {
-            let start = CVPixelBufferGetBaseAddressOfPlane(buffer, plane).cast::<u8>();
-            let pitch = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
-            if start.is_null()
-                || pitch < *length
-                || CVPixelBufferGetHeightOfPlane(buffer, plane) < *lines
-            {
-                return false;
+        let pixels = memory.filled(size, |pixels| {
+            let mut pixels = Pixels(pixels);
+            for (plane, (length, lines)) in planes.iter().enumerate() {
+                let start = CVPixelBufferGetBaseAddressOfPlane(buffer, plane).cast::<u8>();
+                let pitch = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
+                if start.is_null()
+                    || pitch < *length
+                    || CVPixelBufferGetHeightOfPlane(buffer, plane) < *lines
+                {
+                    return Err(without());
+                }
+                for line in 0..*lines {
+                    pixels.put(std::slice::from_raw_parts(start.add(line * pitch), *length));
+                }
             }
-            for line in 0..*lines {
-                pixels.extend_from_slice(std::slice::from_raw_parts(start.add(line * pitch), *length));
-            }
-            true
+            Ok(())
         });
         CVPixelBufferUnlockBaseAddress(buffer, only_read);
-        complete
+        pixels?
     };
-    if !complete || width == 0 || height == 0 {
-        return Err(Failed("a picture without all its parts".into()));
-    }
     // SAFETY: the names are there since macOS 10.4, or 10.11 for the last.
     let matrix = unsafe {
         let matrix = buffer.attachment(kCVImageBufferYCbCrMatrixKey, ptr::null_mut());
@@ -572,7 +585,7 @@ fn copy(buffer: &CVPixelBuffer, pts: Micros) -> Result<Picture, Failed> {
         pts,
         width: width as u32,
         height: height as u32,
-        pixels: GenericSharedMemory::from_vec(pixels),
+        pixels,
         alpha: None,
         color: VideoColor { matrix, full_range },
     })

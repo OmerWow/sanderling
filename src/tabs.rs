@@ -1507,6 +1507,10 @@ impl WebViewDelegate for Tabs {
         self.update(&webview, |tab| tab.history = (urls, current));
     }
 
+    fn notify_left_pages_gone(&self, _: WebView) {
+        self.release_soon();
+    }
+
     fn notify_status_text_changed(&self, webview: WebView, text: Option<String>) {
         if !self.is_active(&webview) {
             return;

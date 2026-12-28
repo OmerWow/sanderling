@@ -755,3 +755,118 @@ fn feedback_too_large() {
     assert_eq!(gl.get_error(), INVALID_OPERATION);
     gl.end_transform_feedback();
 }
+
+/// A range keeps the size that it was bound with, although the buffer behind it can shrink.
+#[test]
+fn feedback_into_shrunk_buffer() {
+    let gl = context(|_| {});
+    let program = gl.create_program().unwrap();
+    gl.transform_feedback_varyings(program, &["result"], INTERLEAVED_ATTRIBS);
+    link(
+        &gl,
+        program,
+        "out float result; void main() { result = float(gl_VertexID + 1); gl_Position = vec4(0.0); }",
+        "precision highp float; out vec4 color; void main() { color = vec4(1.0); }",
+    );
+    gl.use_program(Some(program));
+    let to = gl.create_buffer().unwrap();
+    gl.bind_buffer(TRANSFORM_FEEDBACK_BUFFER, Some(to));
+    let resize = |size: usize| {
+        gl.buffer_data_u8_slice(TRANSFORM_FEEDBACK_BUFFER, &vec![0; size], STREAM_READ);
+    };
+    let draw = |count| {
+        gl.begin_transform_feedback(POINTS);
+        gl.draw_arrays(POINTS, 0, count);
+        let error = gl.get_error();
+        gl.end_transform_feedback();
+        error
+    };
+    let read = || {
+        let mut result = [0f32; 4];
+        let bytes = bytemuck::cast_slice_mut(&mut result);
+        gl.get_buffer_sub_data(TRANSFORM_FEEDBACK_BUFFER, 0, bytes);
+        result
+    };
+    resize(1024);
+    gl.bind_buffer_range(TRANSFORM_FEEDBACK_BUFFER, 0, Some(to), 0, 1024);
+    assert_eq!(draw(4), NO_ERROR);
+    assert_eq!(read(), [1., 2., 3., 4.]);
+
+    // What still fits is written, the rest is refused.
+    resize(16);
+    assert_eq!(draw(5), INVALID_OPERATION);
+    assert_eq!(read(), [0.; 4]);
+    assert_eq!(draw(4), NO_ERROR);
+    assert_eq!(read(), [1., 2., 3., 4.]);
+
+    // The range can also start behind the new end.
+    resize(1024);
+    gl.bind_buffer_range(TRANSFORM_FEEDBACK_BUFFER, 0, Some(to), 512, 512);
+    resize(16);
+    assert_eq!(draw(1), INVALID_OPERATION);
+    resize(0);
+    assert_eq!(draw(1), INVALID_OPERATION);
+
+    resize(1024);
+    assert_eq!(draw(4), NO_ERROR);
+    assert_eq!(gl.get_error(), NO_ERROR);
+}
+
+/// WebGL forbids it, and so does wgpu.
+#[test]
+fn feedback_into_what_is_read() {
+    let gl = context(|_| {});
+    let program = gl.create_program().unwrap();
+    gl.transform_feedback_varyings(program, &["result"], INTERLEAVED_ATTRIBS);
+    link(
+        &gl,
+        program,
+        "layout(location = 0) in float value; layout(std140) uniform Block { vec4 more; };
+         out float result;
+         void main() { result = value + more.x; gl_Position = vec4(0.0); }",
+        "precision highp float; out vec4 color; void main() { color = vec4(1.0); }",
+    );
+    gl.use_program(Some(program));
+    let vertices = floats(&gl, 0, 1, &[1., 2., 3., 4.]);
+    let [uniforms, to] = [UNIFORM_BUFFER, TRANSFORM_FEEDBACK_BUFFER].map(|target| {
+        let buffer = gl.create_buffer().unwrap();
+        gl.bind_buffer_base(target, 0, Some(buffer));
+        let data = [10f32, 0., 0., 0.];
+        gl.buffer_data_u8_slice(target, bytemuck::cast_slice(&data), STREAM_READ);
+        buffer
+    });
+    let indices = gl.create_buffer().unwrap();
+    gl.bind_buffer(ELEMENT_ARRAY_BUFFER, Some(indices));
+    let data = [0u32, 1, 2, 3];
+    gl.buffer_data_u8_slice(
+        ELEMENT_ARRAY_BUFFER,
+        bytemuck::cast_slice(&data),
+        STATIC_DRAW,
+    );
+    for (buffer, by_index, expected) in [
+        (vertices, false, INVALID_OPERATION),
+        (uniforms, false, INVALID_OPERATION),
+        (indices, true, INVALID_OPERATION),
+        (indices, false, NO_ERROR),
+        (to, true, NO_ERROR),
+    ] {
+        gl.bind_buffer_base(TRANSFORM_FEEDBACK_BUFFER, 0, Some(buffer));
+        gl.begin_transform_feedback(POINTS);
+        if by_index {
+            gl.draw_elements(POINTS, 4, UNSIGNED_INT, 0);
+        } else {
+            gl.draw_arrays(POINTS, 0, 4);
+        }
+        assert_eq!(gl.get_error(), expected);
+        gl.end_transform_feedback();
+        if expected == NO_ERROR && !by_index {
+            let mut result = [0f32; 4];
+            let bytes = bytemuck::cast_slice_mut(&mut result);
+            gl.get_buffer_sub_data(TRANSFORM_FEEDBACK_BUFFER, 0, bytes);
+            assert_eq!(result, [11., 12., 13., 14.]);
+            // The numbers from before, for the draw by index.
+            let bytes = bytemuck::cast_slice(&data);
+            gl.buffer_data_u8_slice(TRANSFORM_FEEDBACK_BUFFER, bytes, STATIC_DRAW);
+        }
+    }
+}

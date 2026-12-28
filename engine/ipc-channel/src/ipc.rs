@@ -711,6 +711,14 @@ impl IpcSharedMemory {
         })
     }
 
+    /// Sanderling: whether nobody else has this memory, in any process. None if that is not known.
+    pub fn is_only_one(&self) -> Option<bool> {
+        #[cfg(all(not(feature = "force-inprocess"), target_os = "windows"))]
+        return (self.os_shared_memory.as_ref()).map(OsIpcSharedMemory::is_only_one);
+        #[cfg(not(all(not(feature = "force-inprocess"), target_os = "windows")))]
+        None
+    }
+
     /// Create a chunk of shared memory that is filled with the byte
     /// provided.
     pub fn from_byte(byte: u8, length: usize) -> IpcSharedMemory {

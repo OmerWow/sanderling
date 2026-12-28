@@ -225,6 +225,7 @@ fn create_html_element(
             }
             return element;
         } else {
+            document.window().note_unknown_element(&name.local);
             // Step 5. Otherwise, if definition is non-null:
             match mode {
                 // Step 5.1. If synchronousCustomElements is true, then run these
@@ -489,8 +490,14 @@ pub(crate) fn create_native_html_element(
         local_name!("video") => make!(HTMLVideoElement),
         local_name!("wbr") => make!(HTMLElement),
         local_name!("xmp") => make!(HTMLPreElement),
-        _ if is_valid_custom_element_name(&name.local) => make!(HTMLElement),
-        _ => make!(HTMLUnknownElement),
+        _ => {
+            document.window().note_unknown_element(&name.local);
+            if is_valid_custom_element_name(&name.local) {
+                make!(HTMLElement)
+            } else {
+                make!(HTMLUnknownElement)
+            }
+        },
     }
 }
 

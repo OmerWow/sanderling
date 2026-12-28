@@ -9,6 +9,9 @@ const SCRIPT: &str = include_str!("page_script.js");
 /// Jumps over the ads in YouTube's videos. Only for the filter `+js(youtube)`.
 const YOUTUBE: &str = include_str!("youtube.js");
 
+/// Steps over Yahoo's empty slides. Only for the filter `+js(yahoo)`.
+const YAHOO: &str = include_str!("yahoo.js");
+
 /// What such a filter starts with, after the sites.
 pub const START: &str = "+js(";
 
@@ -34,7 +37,8 @@ impl PageScript {
                 ["rmnt" | "remove-node-text", "script", text, ..] => {
                     script.blocked.extend(Pattern::new(text));
                 }
-                ["youtube"] => source = format!("({})();", YOUTUBE.trim_end()),
+                ["youtube"] => source.push_str(&format!("({})();", YOUTUBE.trim_end())),
+                ["yahoo"] => source.push_str(&format!("({})();", YAHOO.trim_end())),
                 _ => others.push(arguments),
             }
         }

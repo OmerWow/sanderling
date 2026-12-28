@@ -678,6 +678,11 @@ impl Stencil {
 // ___________________________________________________________________________
 // Fast inline converters
 
+/// The value of `document.all` with the object `obj` behind it.
+pub unsafe fn document_all_value(cx: &mut crate::context::JSContext, obj: HandleObject) -> JSVal {
+    crate::engine::document_all(cx.raw_cx(), obj.into())
+}
+
 #[inline]
 pub unsafe fn ToBoolean(v: HandleValue) -> bool {
     let val = *v.ptr.as_ptr();

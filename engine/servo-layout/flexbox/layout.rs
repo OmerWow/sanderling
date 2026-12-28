@@ -1399,10 +1399,23 @@ impl InitialFlexLineLayout<'_> {
                 // > target main size to its flex base size plus a fraction of the remaining free space
                 // > proportional to the ratio.
                 if grow {
+                    // Sanderling: every item gets what is due up to its end, less what the items
+                    // before it got. With each share cut to 1/60 of a pixel by itself, the last
+                    // item ended before the end of the container.
+                    let factors_sum: f64 =
+                        unfrozen_items().map(|item| item.flex_factor as f64).sum();
+                    let mut factors = 0.;
+                    let mut given = Au::zero();
                     for item in unfrozen_items() {
-                        let ratio = item.flex_factor / unfrozen_items_flex_factor_sum;
+                        factors += item.flex_factor as f64;
+                        let due = if factors_sum > 0. {
+                            Au((remaining_free_space.0 as f64 * (factors / factors_sum)) as i32)
+                        } else {
+                            Au::zero()
+                        };
                         item.target_main_size
-                            .set(item.item.flex_base_size + remaining_free_space.scale_by(ratio));
+                            .set(item.item.flex_base_size + due - given);
+                        given = due;
                     }
                 // > If using the flex shrink factor
                 // > For every unfrozen item on the line, multiply its flex shrink factor by its inner flex

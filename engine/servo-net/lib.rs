@@ -21,6 +21,7 @@ pub mod http_cache;
 pub mod http_loader;
 pub mod image_cache;
 mod inline_svg;
+pub mod link_guesses;
 pub mod local_directory_listing;
 mod page_order;
 pub mod preconnect;
@@ -34,6 +35,7 @@ pub mod written_pages;
 #[cfg(feature = "test-util")]
 pub mod test_util;
 mod websocket_loader;
+mod zstd;
 
 /// An implementation of the [Fetch specification](https://fetch.spec.whatwg.org/)
 pub mod fetch {
@@ -48,4 +50,5 @@ pub mod test {
     pub use crate::decoder::{BodyStreamError, DECODER_BUFFER_SIZE, map_decode_error};
     pub use crate::hosts::parse_hostsfile;
     pub use crate::http_loader::HttpState;
+    pub use crate::zstd::ZstdDecoder;
 }

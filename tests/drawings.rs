@@ -321,7 +321,56 @@ fn drawings_and_text_look_right() {
     browser.check("shape.setAttribute('fill', '#000')", [0, 0, 255, 255]);
     browser.check("shape.style.display = 'none'", [255, 0, 255, 255]);
     browser.check("shape.style.display = 'block'", [0, 0, 255, 255]);
+    // Asking where something is does not draw, and what changed has to show all the same.
+    browser.check(
+        "shape.setAttribute('fill', '#fff'); shape.getBoundingClientRect()",
+        [255, 0, 255, 255],
+    );
+    browser.check(
+        "for (const fill of ['#000', '#fff', '#000']) {
+            shape.setAttribute('fill', fill);
+            shape.getBoundingClientRect();
+        }",
+        [0, 0, 255, 255],
+    );
+    // Also if it is not there when the next frame is drawn, and comes back later.
+    browser.check(
+        "window.kept = shape.ownerSVGElement; shape.setAttribute('fill', '#fff');
+        shape.getBoundingClientRect(); kept.remove(); first.style.background = '#000'",
+        [0, 0, 255, 255],
+    );
+    browser.check(
+        "first.append(kept); shape.getBoundingClientRect()",
+        [255, 0, 255, 255],
+    );
+    browser.check(
+        "first.style.background = ''; shape.setAttribute('fill', '#000')",
+        [0, 0, 255, 255],
+    );
     browser.check("shape.remove()", [255, 0, 255, 255]);
+
+    // Half a pixel of the clip path shows in the middle.
+    browser.check(
+        "const clip = make('clipPath', { id: 'clip' }, svg);
+        window.area = make('rect', { width: 10.1, height: 20 }, clip);
+        group.setAttribute('clip-path', 'url(#clip)');
+        make('rect', { width: 20, height: 20 }, group)",
+        [127, 0, 255, 255],
+    );
+    browser.check("area.setAttribute('width', 10)", [255, 0, 255, 255]);
+    browser.check("area.setAttribute('width', 11)", [0, 0, 255, 255]);
+    browser.check("group.setAttribute('opacity', .4)", [153, 0, 255, 255]);
+    // Drawing this used to end the page's process.
+    browser.check(
+        "group.replaceChildren(); group.removeAttribute('clip-path');
+        make('circle', { r: 1e30, transform: 'matrix(-1 0 0 1 1785714300 3)' }, group)",
+        [255, 0, 255, 255],
+    );
+    browser.check(
+        "group.replaceChildren(); make('rect', { width: 20, height: 20 }, group)",
+        [153, 0, 255, 255],
+    );
+    browser.check("group.remove()", [255, 0, 255, 255]);
 
     browser.check(
         "second.setAttribute('class', 'square clear')",

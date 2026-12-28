@@ -2,13 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::path::PathBuf;
 
-use rusqlite::Connection;
 use servo_base::generic_channel;
 use servo_base::generic_channel::GenericCallback;
 use servo_base::id::{
-    BrowsingContextId, PIPELINE_NAMESPACE, PipelineNamespace, PipelineNamespaceId, WebViewId,
+    PIPELINE_NAMESPACE, PipelineNamespace, PipelineNamespaceId, WebViewId,
 };
 use servo_url::ServoUrl;
 use storage::ClientStorageThreadFactory;
@@ -21,18 +19,6 @@ fn install_test_namespace() {
     if PIPELINE_NAMESPACE.get().is_none() {
         PipelineNamespace::install(PipelineNamespaceId(1));
     }
-}
-
-fn registry_db_path(tmp_dir: &tempfile::TempDir) -> PathBuf {
-    tmp_dir
-        .path()
-        .join("clientstorage")
-        .join("default_v1")
-        .join("reg.sqlite")
-}
-
-fn open_registry(tmp_dir: &tempfile::TempDir) -> Connection {
-    Connection::open(registry_db_path(tmp_dir)).expect("Registry database should exist")
 }
 
 fn obtain_bottle_map(
@@ -158,32 +144,23 @@ fn test_repeated_local_obtain_reuses_same_logical_rows() {
 
     assert_eq!(first.bottle_id, second.bottle_id);
 
-    let registry = open_registry(&tmp_dir);
-    let local_shed_count: i64 = registry
-        .query_row(
-            "SELECT COUNT(*) FROM sheds WHERE storage_type = 'local' AND browsing_context IS NULL;",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let shelf_count: i64 = registry
-        .query_row(
-            "SELECT COUNT(*) FROM shelves WHERE origin = ?1;",
-            [origin.ascii_serialization().into_owned()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let bucket_count: i64 = registry
-        .query_row("SELECT COUNT(*) FROM buckets;", [], |row| row.get(0))
-        .unwrap();
-    let bottle_count: i64 = registry
-        .query_row("SELECT COUNT(*) FROM bottles;", [], |row| row.get(0))
-        .unwrap();
-
-    assert_eq!(local_shed_count, 1);
-    assert_eq!(shelf_count, 1);
-    assert_eq!(bucket_count, 1);
-    assert_eq!(bottle_count, 4);
+    // Other endpoints and other origins have bottles of their own.
+    let other = obtain_bottle_map(
+        &handle,
+        StorageType::Local,
+        webview,
+        StorageIdentifier::LocalStorage,
+        origin,
+    );
+    assert_ne!(first.bottle_id, other.bottle_id);
+    let other = obtain_bottle_map(
+        &handle,
+        StorageType::Local,
+        webview,
+        StorageIdentifier::IndexedDB,
+        ServoUrl::parse("https://example.org").unwrap().origin(),
+    );
+    assert_ne!(first.bottle_id, other.bottle_id);
 }
 
 #[test]
@@ -195,7 +172,6 @@ fn test_repeated_session_obtain_reuses_same_logical_rows() {
 
     let origin = ServoUrl::parse("https://example.com").unwrap().origin();
     let webview = Some(WebViewId::new(servo_base::id::TEST_PAINTER_ID));
-    let browsing_context = Into::<BrowsingContextId>::into(webview.clone().unwrap()).to_string();
 
     let first = obtain_bottle_map(
         &handle,
@@ -214,32 +190,14 @@ fn test_repeated_session_obtain_reuses_same_logical_rows() {
 
     assert_eq!(first.bottle_id, second.bottle_id);
 
-    let registry = open_registry(&tmp_dir);
-    let session_shed_count: i64 = registry
-        .query_row(
-            "SELECT COUNT(*) FROM sheds WHERE storage_type = 'session' AND browsing_context = ?1;",
-            [browsing_context],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let shelf_count: i64 = registry
-        .query_row(
-            "SELECT COUNT(*) FROM shelves WHERE origin = ?1;",
-            [origin.ascii_serialization().into_owned()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let bucket_count: i64 = registry
-        .query_row("SELECT COUNT(*) FROM buckets;", [], |row| row.get(0))
-        .unwrap();
-    let bottle_count: i64 = registry
-        .query_row("SELECT COUNT(*) FROM bottles;", [], |row| row.get(0))
-        .unwrap();
-
-    assert_eq!(session_shed_count, 1);
-    assert_eq!(shelf_count, 1);
-    assert_eq!(bucket_count, 1);
-    assert_eq!(bottle_count, 1);
+    let other = obtain_bottle_map(
+        &handle,
+        StorageType::Session,
+        webview,
+        StorageIdentifier::SessionStorage,
+        ServoUrl::parse("https://example.org").unwrap().origin(),
+    );
+    assert_ne!(first.bottle_id, other.bottle_id);
 }
 
 #[test]

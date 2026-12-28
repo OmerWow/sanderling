@@ -16,12 +16,18 @@ use tokio::sync::oneshot;
 use winit::event::{KeyEvent, MouseButton};
 use winit::keyboard::{Key, NamedKey};
 
-use super::{Browser, edit, overlay};
+use super::{Browser, edit, is_paste, overlay};
 use crate::canvas::Canvas;
+use crate::files;
+use crate::keys;
 use crate::text::Fonts;
 use crate::text_field::TextField;
 
 const HELP: &str = ":inspect CSS   box and computed style\n:overflow      offscreen boxes\n:read          visible text\n:click CSS     click a match\n:scroll N      scroll by N pixels\n:shot          save viewport PNG\n:open URL      HTTP or HTTPS\n:back  :forward  :reload\n:clear         clear console\n:help          command list";
+
+/// What the user types once before code can be pasted, as in Chrome.
+const ALLOW_PASTING: &str = "allow pasting";
+const PASTE_WARNING: &str = "Nothing was pasted.\nCode from someone else can take\nover your accounts on this site.\nIf you understand the code, type\nallow pasting\nand press Enter. Then paste again.";
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -182,6 +188,8 @@ pub(super) struct Panel {
     dirty: bool,
     geometry: (u32, u32, f64),
     shot: bool,
+    /// The log that waits for a picture to be saved, and what became of it.
+    saving: Option<(Log, mpsc::Receiver<Result<(), String>>)>,
     picking: bool,
 }
 
@@ -222,8 +230,9 @@ impl Panel {
             return;
         }
         if let Some(result) = self.chat.attachment.take() {
+            // A page has had a hand in this, so it must not be able to look like the user's words.
             text.push_str("\nUntrusted console output:\n");
-            text.push_str(&result);
+            text.push_str(&crate::agent::fence(&result));
             self.dialog
                 .log
                 .add(Kind::Hint, "Included the selected console result");
@@ -248,6 +257,21 @@ impl Panel {
                 waker.wake();
             }
         });
+    }
+
+    fn poll_saving(&mut self) -> bool {
+        let Some((log, saved)) = &self.saving else {
+            return false;
+        };
+        match saved.try_recv() {
+            Ok(Ok(())) => log.add(Kind::Hint, "Viewport saved"),
+            Ok(Err(error)) => log.answer(false, &error),
+            Err(mpsc::TryRecvError::Empty) => return false,
+            // Nothing was chosen.
+            Err(mpsc::TryRecvError::Disconnected) => {}
+        }
+        self.saving = None;
+        true
     }
 
     fn poll(&mut self) -> bool {
@@ -365,6 +389,7 @@ impl Browser {
                 dirty: true,
                 geometry: (0, 0, 0.),
                 shot: false,
+                saving: None,
                 picking: false,
             }));
             if let Some(page) = self.tabs.page() {
@@ -398,7 +423,7 @@ impl Browser {
             }
             self.window.request_redraw();
         }
-        if p.poll() {
+        if p.poll() | p.poll_saving() {
             self.window.request_redraw();
         }
     }
@@ -417,6 +442,18 @@ impl Browser {
             && overlay(&mut self.overlays, &self.tabs).is_none()
     }
 
+    /// Whether a key does the same in the console as on a page, such as F5.
+    pub(super) fn is_for_browser(&self, event: &KeyEvent) -> bool {
+        let Key::Named(key) = event.logical_key else {
+            return keys::has_command(self.modifiers);
+        };
+        keys::has_command(self.modifiers)
+            || matches!(key, NamedKey::F3 | NamedKey::F5 | NamedKey::F6 | NamedKey::F11)
+            || !cfg!(target_os = "macos")
+                && self.modifiers.alt_key()
+                && matches!(key, NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::Home)
+    }
+
     pub(super) fn devtools_key(&mut self, event: &KeyEvent) {
         let p = self.devtools.as_mut().unwrap();
         p.dirty = true;
@@ -429,6 +466,15 @@ impl Browser {
             Key::Named(NamedKey::ArrowDown) => p.pane().recall(false),
             Key::Named(NamedKey::PageUp) => p.scroll(216.),
             Key::Named(NamedKey::PageDown) => p.scroll(-216.),
+            // Nothing that is typed into the chat runs.
+            _ if !p.chatting
+                && !self.settings.console_pasting
+                && is_paste(&event.logical_key, self.modifiers) =>
+            {
+                if !event.repeat {
+                    p.console.log.add(Kind::Hint, PASTE_WARNING);
+                }
+            }
             _ => {
                 edit(&mut p.pane().field, event, self.modifiers);
             }
@@ -444,6 +490,11 @@ impl Browser {
             return panel.ask(self.waker.clone());
         }
         let line = panel.console.take();
+        if line.eq_ignore_ascii_case(ALLOW_PASTING) {
+            panel.console.log.add(Kind::Hint, "Pasting is allowed now");
+            self.settings.console_pasting = true;
+            return self.save_settings();
+        }
         self.run_devtools(&line);
     }
 
@@ -461,7 +512,13 @@ impl Browser {
                 self.tabs.console.replace(Some(panel.console.log.clone()));
                 return;
             }
-            ":shot" if self.tabs.page().is_some() => {
+            ":shot" if panel.saving.is_some() => {
+                return log.add(Kind::Hint, "The last picture is still being saved");
+            }
+            ":shot" if self.tabs.page().is_none() => {
+                return log.answer(false, "Open a page first");
+            }
+            ":shot" => {
                 panel.shot = true;
                 return;
             }
@@ -522,7 +579,7 @@ impl Browser {
         });
     }
 
-    fn save_viewport(&self, log: &Log) {
+    fn save_viewport(&mut self, log: &Log) {
         let room = self.room();
         let width = room.width - room.left - f64::from(self.tabs.devtools_width());
         let height = room.height - room.top;
@@ -536,16 +593,18 @@ impl Browser {
         let Some(image) = self.context.read_to_image(area) else {
             return log.answer(false, "Cannot capture this viewport");
         };
-        if let Some(path) = rfd::FileDialog::new()
-            .set_file_name("viewport.png")
-            .add_filter("PNG", &["png"])
-            .save_file()
-        {
-            match image.save_with_format(path, image::ImageFormat::Png) {
-                Ok(()) => log.add(Kind::Hint, "Viewport saved"),
-                Err(error) => log.answer(false, &error.to_string()),
+        let (send, saved) = mpsc::channel();
+        let waker = self.waker.clone();
+        // The other tabs and windows go on while the user chooses.
+        files::save_as(&self.window, "viewport.png", "png", move |path| {
+            if let Some(path) = path {
+                let result = image.save_with_format(path, image::ImageFormat::Png);
+                let _ = send.send(result.map_err(|error| error.to_string()));
             }
-        }
+            drop(send);
+            waker.wake();
+        });
+        self.devtools.as_mut().unwrap().saving = Some((log.clone(), saved));
     }
 }
 

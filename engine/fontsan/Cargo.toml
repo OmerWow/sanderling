@@ -10,11 +10,11 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2015"
+edition = "2021"
 name = "fontsan"
 version = "0.7.0"
 authors = ["The Servo Project Developers"]
-build = "build.rs"
+build = false
 autolib = false
 autobins = false
 autoexamples = false
@@ -24,16 +24,6 @@ description = "Sanitiser for untrusted font files"
 readme = "README.md"
 license = "BSD-3-Clause"
 repository = "https://github.com/servo/fontsan"
-
-[features]
-default = [
-    "libz-sys",
-    "woff2",
-]
-libz-rs = ["dep:libz-rs-sys"]
-libz-sys = ["dep:libz-sys"]
-woff2 = ["dep:fontsan-woff2"]
-wuff = ["dep:wuff-capi"]
 
 [lib]
 name = "fontsan"
@@ -47,31 +37,8 @@ path = "examples/check-font.rs"
 name = "smoke-test"
 path = "tests/smoke-test.rs"
 
-[dependencies.fontsan-woff2]
-version = "0.1.1"
-optional = true
-
-[dependencies.libc]
-version = "0.2"
-
-[dependencies.libz-rs-sys]
-version = "0.5.1"
-features = ["export-symbols"]
-optional = true
-
-[dependencies.libz-sys]
+[dependencies.flate2]
 version = "1.1"
-features = ["libc"]
-optional = true
-default-features = false
 
-[dependencies.wuff-capi]
-version = "0.2.0"
-optional = true
-
-[build-dependencies.cc]
-version = "1.0.89"
-features = ["parallel"]
-
-[build-dependencies.glob]
-version = "0.3.1"
+[dependencies.wuff]
+version = "0.2.10"

@@ -8,10 +8,10 @@ use std::cell::RefCell;
 use std::fmt::Write;
 use std::sync::Arc;
 
-use embedder_traits::page_filter::{self, Content, Feature, Hiding};
-use html5ever::local_name;
+use embedder_traits::page_filter::{self, Content, Feature, Hiding, Names};
+use html5ever::{LocalName, local_name};
 use js::context::{JSContext, NoGC};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use servo_arc::Arc as ServoArc;
@@ -36,10 +36,16 @@ use crate::realms::enter_auto_realm;
 pub(crate) struct PageHiding {
     /// None if nothing is hidden here.
     rules: Option<Arc<dyn Hiding>>,
+    /// None if only the rules' own selectors count.
+    names: Option<Arc<Names>>,
     has_run_script: bool,
     /// The names that the rules have been asked about.
     classes: FxHashSet<Atom>,
     ids: FxHashSet<Atom>,
+    /// The places in [`Names::attributes`] and [`Names::elements`] of what the rules have not been
+    /// asked about, by the name of the attribute or element.
+    attributes: FxHashMap<LocalName, Vec<usize>>,
+    elements: FxHashMap<LocalName, Vec<usize>>,
     /// What to hide from the next layout on, as rules of a stylesheet.
     new_css: String,
     /// All selectors so far.
@@ -68,6 +74,29 @@ impl PageHiding {
     }
 }
 
+impl PageHiding {
+    /// Asks the rules about what matches this attribute.
+    fn test_attribute(&mut self, element: &Element, attr: AttrRef<'_>) {
+        let Some(places) = self.attributes.get_mut(attr.local_name()) else {
+            return;
+        };
+        let Some(names) = &self.names else {
+            return;
+        };
+        let value = attr.value();
+        let found: Vec<usize> = places
+            .extract_if(.., |place| {
+                let test = &names.attributes()[*place];
+                let is_for = |name: &str| *name == **element.local_name();
+                test.element.as_deref().is_none_or(is_for) && test.matches(&value)
+            })
+            .collect();
+        for place in found {
+            self.note(Feature::Attribute(place));
+        }
+    }
+}
+
 impl Window {
     /// Call this before the page at this address is parsed.
     pub(crate) fn start_hiding(&self, url: &ServoUrl) {
@@ -79,6 +108,17 @@ impl Window {
             rules.selectors(&mut |selector| {
                 PageHiding::hide(&mut hiding.new_css, &mut hiding.hidden, selector);
             });
+        }
+        if let Some(names) = rules.as_ref().and_then(|rules| rules.names()) {
+            for (place, test) in names.attributes().iter().enumerate() {
+                let name = LocalName::from(&*test.name);
+                hiding.attributes.entry(name).or_default().push(place);
+            }
+            for (place, name) in names.elements().iter().enumerate() {
+                let name = LocalName::from(&**name);
+                hiding.elements.entry(name).or_default().push(place);
+            }
+            hiding.names = Some(names);
         }
         hiding.rules = rules;
         *self.hiding().borrow_mut() = hiding;
@@ -175,13 +215,22 @@ impl Window {
         element.upcast::<Node>().dirty(no_gc, NodeDamage::Style);
     }
 
+    /// Call this for each new element that HTML does not have.
+    pub(crate) fn note_unknown_element(&self, name: &LocalName) {
+        let mut hiding = self.hiding().borrow_mut();
+        for place in hiding.elements.remove(name).unwrap_or_default() {
+            hiding.note(Feature::Element(place));
+        }
+    }
+
     /// Looks for reasons to hide an element in an attribute that it gets.
     fn note_attribute(&self, element: &Element, attr: AttrRef<'_>) {
         let hiding: &RefCell<PageHiding> = self.hiding();
         let mut hiding = hiding.borrow_mut();
-        if hiding.rules.is_none() {
+        if hiding.names.is_none() {
             return;
         }
+        hiding.test_attribute(element, attr);
         match (attr.local_name(), &*attr.value()) {
             (&local_name!("class"), AttrValue::TokenList(_, classes)) => {
                 for class in classes {
@@ -207,12 +256,7 @@ impl Window {
 impl Element {
     /// Call this for each new value of an attribute.
     pub(crate) fn note_for_hiding(&self, no_gc: &NoGC, attr: AttrRef<'_>) {
-        if matches!(
-            *attr.local_name(),
-            local_name!("class") | local_name!("id") | local_name!("href")
-        ) {
-            use crate::dom::node::NodeTraits;
-            self.owner_window_unrooted(no_gc).note_attribute(self, attr);
-        }
+        use crate::dom::node::NodeTraits;
+        self.owner_window_unrooted(no_gc).note_attribute(self, attr);
     }
 }

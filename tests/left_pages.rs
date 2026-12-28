@@ -2,7 +2,7 @@
 //! left here are first frames, one after the other, as they go away in the same way and at once,
 //! and then pages of a tab.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::rc::Rc;
@@ -53,7 +53,7 @@ request.onsuccess = () => {
 };
 </script>"#;
 
-/// One of nine pages that follow each other in the tab. Each has a frame from another site, and
+/// One of 15 pages of 60 MiB that follow each other in the tab. Each has a frame from another site, and
 /// gives the window functions of its own until it is gone, which must not be the next page's window.
 const TAB: &str = r#"<!DOCTYPE html><body><script>
 const data = new Array(8000000).fill(1.5);
@@ -73,7 +73,7 @@ addEventListener("pageshow", event => {
 const frame = document.createElement("iframe");
 frame.src = `http://localhost:${location.port}/other`;
 frame.onload = () => setTimeout(() => {
-    if (number === 8) {
+    if (number === 14) {
         document.title = "last";
     } else {
         location.href = "/tab?" + (number + 1);
@@ -144,7 +144,15 @@ fn left_pages_are_freed() {
     });
 
     webview.load(url.join("/tab?0").unwrap());
-    wait(&servo, "all pages were there", || has_title("last"));
+    let most = Cell::new(0);
+    wait(&servo, "all pages were there", || {
+        most.set(most.get().max(servo_allocator::process_memory().unwrap()));
+        has_title("last")
+    });
+    // They follow each other too fast to be tidied up in between, but not all may be there at
+    // once: one is loading, one is kept, and the garbage of a few more waits.
+    let most = most.get().saturating_sub(before) / MIB;
+    assert!(most < 700, "the pages took {most} MiB");
     // The last page is still there, and the one before it for going back.
     wait(&servo, "the memory of the other pages is freed", || {
         servo_allocator::process_memory().unwrap() < before + 300 * MIB
@@ -152,7 +160,7 @@ fn left_pages_are_freed() {
 
     // The page that was stopped goes on, and was told once that it was left.
     webview.go_back(1);
-    wait(&servo, "the page before is back", || has_title("back in 7 after 1"));
+    wait(&servo, "the page before is back", || has_title("back in 13 after 1"));
 }
 
 fn serve() -> Url {

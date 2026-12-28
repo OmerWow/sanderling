@@ -1,0 +1,10 @@
+[package]
+name = "sanderling-glsl"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Checks the shaders of web pages and prints them in a plain form"
+
+[lints.rust]
+unsafe_code = "forbid"

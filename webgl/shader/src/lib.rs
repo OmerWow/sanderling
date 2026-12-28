@@ -1,6 +1,7 @@
 //! Translates the shaders of WebGL pages for wgpu.
 //!
-//! ANGLE checks each shader first and prints it again. [`parse`] reads what it prints, [`link`]
+//! `sanderling-glsl` checks each shader first, in the process of the page, and prints it again.
+//! [`parse`] reads what it prints, [`link`]
 //! joins the two shaders of a program and decides where every variable goes, and [`Program`] then
 //! builds a naga module for each stage. There can be several modules for one stage, since some
 //! details depend on the state at the time of drawing; see [`VertexVariant`] and
@@ -28,7 +29,7 @@ pub enum Stage {
 #[derive(Debug)]
 pub struct Shader(ast::Ast);
 
-/// Reads a shader as ANGLE prints it.
+/// Reads a shader as `sanderling-glsl` prints it.
 pub fn parse(stage: Stage, source: &str) -> Result<Shader, String> {
     parser::parse(stage, source).map(Shader)
 }

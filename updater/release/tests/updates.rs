@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use minisign::{KeyAlgorithm, KeyPair, SecretKey};
+use mzstd::Compressor;
 use sanderling_release::{Urgency, announce, make_key, pack, sign};
 use sanderling_updater::announcement::{Announcement, SYSTEM, Source};
 use sanderling_updater::install::{Installation, unpack};
@@ -307,7 +308,9 @@ fn nothing_leaves_the_folder() {
         header.set_cksum();
         let mut archive = Builder::new(Vec::new());
         archive.append(&header, std::io::empty()).unwrap();
-        zstd::encode_all(archive.into_inner().unwrap().as_slice(), 1).unwrap()
+        Compressor::default()
+            .compress(&archive.into_inner().unwrap())
+            .unwrap()
     };
     let to = folder.join("a/b");
     let good = packed("inside/file.txt", EntryType::Regular);

@@ -34,7 +34,7 @@ use servo_base::generic_channel::{
     self, CallbackSetter, GenericCallback, GenericOneshotSender, GenericSend, GenericSender,
     SendResult,
 };
-use servo_base::id::{CookieStoreId, HistoryStateId, PipelineId};
+use servo_base::id::{CookieStoreId, HistoryStateId, PipelineId, WebViewId};
 use servo_url::{ImmutableOrigin, ServoUrl};
 use uuid::Uuid;
 
@@ -792,11 +792,16 @@ pub enum FetchChannels {
     /// If the fetch is just being done to populate the cache,
     /// not because the data is needed now.
     Prefetch,
+    /// Added for Sanderling: the mouse is over a link to this page. It is up to the network side
+    /// whether to fetch the page, and when.
+    Hover,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 pub enum CoreResourceMsg {
     Fetch(RequestBuilder, FetchChannels),
+    /// Added for Sanderling: the mouse has left the link of [`FetchChannels::Hover`].
+    LeaveLink(WebViewId),
     Cancel(Vec<RequestId>),
     /// Initiate a fetch in response to processing a redirection
     FetchRedirect(

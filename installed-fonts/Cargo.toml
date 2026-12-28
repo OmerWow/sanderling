@@ -1,0 +1,17 @@
+[package]
+name = "sanderling-installed-fonts"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Finds the fonts of a Linux system and chooses among them, after the rules of Fontconfig."
+
+[dependencies]
+encoding_rs = "0.8"
+log = "0.4"
+memmap2 = "0.9"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+# The version that shapes text.
+read-fonts = "0.46"
+roxmltree = "0.21"
+serde = { version = "1", features = ["derive", "rc"] }

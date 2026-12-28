@@ -8,10 +8,10 @@ use std::ptr;
 use std::sync::OnceLock;
 
 use bytes::Bytes;
-use servo_base::generic_channel::GenericSharedMemory;
+use servo_base::generic_channel::GenericSharedMemoryPool;
 use servo_media_player::video::{VideoColor, VideoMatrix};
 
-use super::{AudioDecoder, Failed, Picture, Sound, VideoDecoder, picture_size};
+use super::{AudioDecoder, Failed, Picture, Pixels, Sound, VideoDecoder, picture_size};
 use crate::format::{Codec, Sample, Track};
 use crate::library;
 
@@ -152,6 +152,7 @@ struct Decoder {
     context: Object,
     packet: *mut Packet,
     frame: *mut Frame,
+    memory: GenericSharedMemoryPool,
 }
 
 // SAFETY: FFmpeg's objects may be used from any thread, though not from two at once.
@@ -168,6 +169,7 @@ impl Decoder {
                 context: (functions.avcodec_alloc_context3)(info),
                 packet: (functions.av_packet_alloc)(),
                 frame: (functions.av_frame_alloc)(),
+                memory: GenericSharedMemoryPool::default(),
             };
             let mut parameters = (functions.avcodec_parameters_alloc)();
             let extra = (functions.av_mallocz)(track.config.len() + 64);
@@ -243,30 +245,37 @@ impl Decoder {
             let frame = unsafe { &*self.frame };
             let (width, height) = (frame.width as usize, frame.height as usize);
             let half = (width.div_ceil(2), height.div_ceil(2));
-            let mut pixels = Vec::with_capacity(picture_size(width as u32, height as u32));
             // SAFETY: the formats say how many planes there are and how large each is.
             let row = |plane: usize, row: usize, length: usize| unsafe {
                 let start = frame.data[plane].offset(frame.line[plane] as isize * row as isize);
                 std::slice::from_raw_parts(start, length)
             };
-            for y in 0..height {
-                pixels.extend_from_slice(row(0, y, width));
-            }
-            for y in 0..half.1 {
-                match frame.format {
-                    0 | 12 => {
-                        let pairs = row(1, y, half.0).iter().zip(row(2, y, half.0));
-                        pixels.extend(pairs.flat_map(|(blue, red)| [*blue, *red]));
-                    },
-                    23 => pixels.extend_from_slice(row(1, y, half.0 * 2)),
-                    other => return Err(Failed(format!("pixel format {other}"))),
+            let size = picture_size(width as u32, height as u32);
+            let pixels = self.memory.filled(size, |pixels| {
+                let mut pixels = Pixels(pixels);
+                for y in 0..height {
+                    pixels.put(row(0, y, width));
                 }
-            }
+                for y in 0..half.1 {
+                    match frame.format {
+                        0 | 12 => {
+                            let colors = row(1, y, half.0).iter().zip(row(2, y, half.0));
+                            let pairs = pixels.next(half.0 * 2).chunks_exact_mut(2);
+                            for (pair, (blue, red)) in pairs.zip(colors) {
+                                (pair[0], pair[1]) = (*blue, *red);
+                            }
+                        },
+                        23 => pixels.put(row(1, y, half.0 * 2)),
+                        other => return Err(Failed(format!("pixel format {other}"))),
+                    }
+                }
+                Ok(())
+            })?;
             out.push(Picture {
                 pts: frame.pts,
                 width: width as u32,
                 height: height as u32,
-                pixels: GenericSharedMemory::from_vec(pixels),
+                pixels,
                 alpha: None,
                 color: VideoColor {
                     matrix: match matrix {
@@ -286,6 +295,7 @@ impl Decoder {
     fn flush(&mut self) {
         // SAFETY: the context is open.
         unsafe { (self.functions.avcodec_flush_buffers)(self.context) };
+        self.memory.clear();
     }
 }
 

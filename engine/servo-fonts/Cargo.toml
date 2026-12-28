@@ -29,7 +29,6 @@ repository = "https://github.com/servo/servo"
 resolver = "2"
 
 [features]
-bundled_freetype = ["freetype-sys/bundled"]
 harfbuzz = ["dep:harfbuzz-sys"]
 harfrust = [
     "dep:harfrust",
@@ -68,11 +67,6 @@ package = "servo-fonts-traits"
 
 [dependencies.fontsan]
 version = "0.7"
-features = [
-    "libz-sys",
-    "wuff",
-]
-default-features = false
 
 [dependencies.harfbuzz-sys]
 version = "0.8"
@@ -166,6 +160,8 @@ version = "0.6.0"
 
 [dependencies.skrifa]
 version = "0.49.0"
+default-features = false
+features = ["std"]
 
 [dependencies.smallvec]
 version = "1.15"
@@ -207,25 +203,17 @@ version = "0.70"
 
 [dev-dependencies]
 
-[target.'cfg(all(any(target_os = "linux", target_os = "freebsd"), not(target_env = "ohos")))'.dependencies.fontconfig_sys]
-version = "6"
-package = "yeslogic-fontconfig-sys"
+[target.'cfg(all(any(target_os = "linux", target_os = "freebsd"), not(target_env = "ohos")))'.dependencies.sanderling-installed-fonts]
+path = "../../installed-fonts"
 
-[target.'cfg(any(target_os = "android",target_env = "ohos"))'.dependencies.freetype-sys]
-version = "0.23"
-features = ["bundled"]
-
-[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))'.dependencies.freetype-sys]
-version = "0.23"
+[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))'.dependencies.font-glyphs]
+version = "0.1"
+path = "../font-glyphs"
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))'.dependencies.harfbuzz-sys]
 version = "0.8"
-features = ["freetype"]
 optional = true
 default-features = false
-
-[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))'.dependencies.servo-allocator]
-version = "=0.9.0"
 
 [target.'cfg(target_os = "android")'.dependencies.xml]
 version = "1.1"

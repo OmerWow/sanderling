@@ -2,11 +2,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-mod engines;
+mod file;
 
 use std::borrow::ToOwned;
 use std::collections::BTreeMap;
 use std::collections::hash_map::Entry;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
@@ -20,17 +21,17 @@ use profile_traits::mem::{
 };
 use profile_traits::path;
 use rustc_hash::FxHashMap;
+use sanderling_store::Store;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
 use servo_base::id::WebViewId;
-use servo_base::threadpool::ThreadPool;
 use servo_base::{read_json_from_file, write_json_to_file};
 use servo_url::{ImmutableOrigin, ServoUrl};
 use storage_traits::webstorage_thread::{OriginDescriptor, WebStorageThreadMsg, WebStorageType};
 use uuid::Uuid;
 
-use crate::webstorage::engines::WebStorageEngine;
-use crate::webstorage::engines::sqlite::SqliteEngine;
+use crate::shared::StoreError;
+use crate::webstorage::file::OriginFile;
 
 const QUOTA_SIZE_LIMIT: usize = 5 * 1024 * 1024;
 
@@ -167,49 +168,44 @@ impl OriginEntry {
     }
 }
 
-struct WebStorageEnvironment<E: WebStorageEngine> {
-    /// Sanderling: only there once something was stored on the disk. Most sites and ads only ask
-    /// whether there is something, and a page waits while a database is made.
-    engine: Option<E>,
+struct WebStorageEnvironment {
+    /// None if nothing may go to the disk.
+    file: Option<OriginFile>,
     data: OriginEntry,
 }
 
-impl<E: WebStorageEngine> MallocSizeOf for WebStorageEnvironment<E> {
+impl MallocSizeOf for WebStorageEnvironment {
     fn size_of(&self, ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
         self.data.size_of(ops)
     }
 }
 
-impl<E: WebStorageEngine> WebStorageEnvironment<E> {
-    fn new(engine: Option<E>) -> Self {
-        WebStorageEnvironment {
-            data: engine
-                .as_ref()
-                .and_then(|engine| engine.load().ok())
-                .unwrap_or_default(),
-            engine,
+impl WebStorageEnvironment {
+    fn new(file: Option<OriginFile>) -> Result<Self, StoreError> {
+        let data = file.as_ref().map(OriginFile::load).transpose()?;
+        Ok(WebStorageEnvironment {
+            data: data.unwrap_or_default(),
+            file,
+        })
+    }
+
+    fn write(&self, write: impl FnOnce(&OriginFile) -> Result<(), StoreError>) {
+        if let Some(Err(error)) = self.file.as_ref().map(write) {
+            warn!("Could not save localStorage: {error}");
         }
     }
 
     fn clear(&mut self) {
         self.data.clear();
-        if let Some(engine) = &mut self.engine {
-            let _ = engine.clear();
-        }
+        self.write(OriginFile::clear);
     }
 
     fn delete(&mut self, key: &str) {
-        if let Some(engine) = &mut self.engine {
-            let _ = engine.delete(key);
-        }
+        self.write(|file| file.delete(key));
     }
-}
 
-impl<E: WebStorageEngine> Drop for WebStorageEnvironment<E> {
-    fn drop(&mut self) {
-        if let Some(engine) = &mut self.engine {
-            engine.save(&self.data);
-        }
+    fn set(&mut self, key: &str, value: &str) {
+        self.write(|file| file.set(key, value));
     }
 }
 
@@ -219,8 +215,9 @@ struct WebStorageManager {
     local_storage_origins: StorageOrigins,
     session_data: FxHashMap<WebViewId, FxHashMap<ImmutableOrigin, OriginEntry>>,
     config_dir: Option<PathBuf>,
-    thread_pool: Arc<ThreadPool>,
-    environments: FxHashMap<ImmutableOrigin, WebStorageEnvironment<SqliteEngine>>,
+    /// Sanderling: with `localStorage` of all origins. Opened when the first page needs it.
+    store: Option<Arc<Store>>,
+    environments: FxHashMap<ImmutableOrigin, WebStorageEnvironment>,
 }
 
 impl WebStorageManager {
@@ -239,7 +236,7 @@ impl WebStorageManager {
             local_storage_origins,
             session_data: FxHashMap::default(),
             config_dir,
-            thread_pool: ThreadPool::global(),
+            store: None,
             environments: FxHashMap::default(),
         }
     }
@@ -297,7 +294,11 @@ impl WebStorageManager {
                     sender.send(ProcessReports::new(reports));
                 },
                 WebStorageThreadMsg::Exit(sender) => {
-                    // Nothing to do since we save localstorage set eagerly.
+                    // Sanderling: everything is written at once, but gets to the disk a moment
+                    // later.
+                    if let Some(Err(error)) = self.store.as_ref().map(|store| store.save()) {
+                        warn!("Could not save localStorage: {error}");
+                    }
                     let _ = sender.send(());
                     break;
                 },
@@ -329,6 +330,7 @@ impl WebStorageManager {
         }
     }
 
+    /// The folder in which earlier versions kept the items of an origin.
     fn get_origin_location(&self, origin: &ImmutableOrigin) -> Option<PathBuf> {
         match &self.config_dir {
             Some(config_dir) => {
@@ -346,18 +348,33 @@ impl WebStorageManager {
         }
     }
 
-    fn add_new_environment(&mut self, origin: &ImmutableOrigin) -> Result<(), rusqlite::Error> {
-        let origin_location = self.get_origin_location(origin);
-
-        let engine = if SqliteEngine::exists(&origin_location) {
-            Some(SqliteEngine::new(
-                &origin_location,
-                self.thread_pool.clone(),
-            )?)
-        } else {
-            None
+    fn open_file(&mut self, origin: &ImmutableOrigin) -> Result<Option<OriginFile>, StoreError> {
+        let Some(config_dir) = &self.config_dir else {
+            return Ok(None);
         };
-        let environment = WebStorageEnvironment::new(engine);
+        let store = match &self.store {
+            Some(store) => store.clone(),
+            None => {
+                let store = file::open(config_dir)?;
+                self.store = Some(store.clone());
+                store
+            },
+        };
+        let name = origin.ascii_serialization().into_owned();
+        let earlier = self.get_origin_location(origin);
+        OriginFile::new(store, name, earlier).map(Some)
+    }
+
+    fn delete_file(&mut self, origin: &ImmutableOrigin) -> Result<(), StoreError> {
+        match self.open_file(origin)? {
+            Some(file) => file.delete_all(),
+            None => Ok(()),
+        }
+    }
+
+    fn add_new_environment(&mut self, origin: &ImmutableOrigin) -> Result<(), StoreError> {
+        let file = self.open_file(origin)?;
+        let environment = WebStorageEnvironment::new(file)?;
         self.environments.insert(origin.clone(), environment);
         Ok(())
     }
@@ -365,29 +382,19 @@ impl WebStorageManager {
     /// Sanderling: writes an item to the disk that is in memory already. Private windows have no
     /// folder for that.
     fn save_item(&mut self, origin: &ImmutableOrigin, name: &str, value: &str) {
-        let location = self.get_origin_location(origin);
-        if location.is_none() {
+        if self.config_dir.is_none() {
             return;
         }
-        let pool = self.thread_pool.clone();
-        let Ok(environment) = self.get_environment_mut(origin) else {
-            return;
-        };
-        if environment.engine.is_none() {
-            match SqliteEngine::new(&location, pool) {
-                Ok(engine) => environment.engine = Some(engine),
-                Err(error) => return warn!("Failed to make a storage database: {error:?}"),
-            }
-        }
-        if let Some(engine) = &mut environment.engine {
-            let _ = engine.set(name, value);
+        match self.get_environment_mut(origin) {
+            Ok(environment) => environment.set(name, value),
+            Err(error) => warn!("Could not save localStorage: {error}"),
         }
     }
 
     fn get_environment(
         &mut self,
         origin: &ImmutableOrigin,
-    ) -> Result<&WebStorageEnvironment<SqliteEngine>, rusqlite::Error> {
+    ) -> Result<&WebStorageEnvironment, StoreError> {
         if self.environments.contains_key(origin) {
             return Ok(self
                 .environments
@@ -406,7 +413,7 @@ impl WebStorageManager {
     fn get_environment_mut(
         &mut self,
         origin: &ImmutableOrigin,
-    ) -> Result<&mut WebStorageEnvironment<SqliteEngine>, rusqlite::Error> {
+    ) -> Result<&mut WebStorageEnvironment, StoreError> {
         if self.environments.contains_key(origin) {
             return Ok(self
                 .environments
@@ -682,8 +689,14 @@ impl WebStorageManager {
                             .get_origin_location(&origin)
                             .expect("Should always be able to get origin location.");
 
-                        if let Err(error) = std::fs::remove_dir_all(&origin_location) {
-                            warn!("Failed to delete origin location: {:?}", error);
+                        let result = match std::fs::remove_dir_all(&origin_location) {
+                            Err(error) if error.kind() != ErrorKind::NotFound => {
+                                Err(error.to_string())
+                            },
+                            _ => self.delete_file(&origin).map_err(|error| error.to_string()),
+                        };
+                        if let Err(error) = result {
+                            warn!("Failed to delete localStorage of an origin: {error}");
                             self.local_storage_origins.ensure_origin_descriptor(&origin);
                         }
                     }

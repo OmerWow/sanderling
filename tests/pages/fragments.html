@@ -82,12 +82,39 @@
   shadow.innerHTML = "<b>s</b>";
   check("shadow root", shadow.firstChild.localName === "b");
 
+  // Documents that scripts make from markup.
+  const seen = (markup) => {
+    const made = new DOMParser().parseFromString(markup, "text/html");
+    const events = [];
+    for (const name of ["readystatechange", "DOMContentLoaded", "load"]) {
+      made.addEventListener(name, () => events.push(name, made.readyState));
+    }
+    const facts = [
+      children(made), made.compatMode, made.readyState, made.URL, made.contentType, made.title,
+      made.characterSet, made.defaultView, made.currentScript, made.styleSheets.length,
+      made.body?.isConnected, made.head?.childElementCount, made.links.length, made.images.length,
+      made.querySelectorAll("*").length, made.getElementById("q")?.dataset.x,
+    ];
+    return { facts: facts.join(), events };
+  };
+  const pairs = [...MARKUP, "", " <p>a</p>", "a<b>c</b>", "<p>a</p> b ", "<b>c</b>\n", "<title>t</title>"].map(
+    (markup) => [markup, seen(markup), seen(markup + "<!---->")],
+  );
+  for (const [markup, simple, full] of pairs) {
+    check(`document of ${markup}: ${simple.facts} not ${full.facts}`, simple.facts === full.facts);
+  }
+
   const observer = new MutationObserver((records) => {
     observer.disconnect();
     check("one mutation record", records.length === 1);
     host.innerHTML =
       '<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">';
-    const finish = () => {
+    const finish = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      for (const [markup, simple, full] of pairs) {
+        check(`events of ${markup}: ${simple.events} not ${full.events}`, `${simple.events}` === `${full.events}`);
+      }
+      check("documents finish loading", pairs[0][1].events.length > 0);
       document.title = problems.length ? `failed: ${problems.slice(0, 5).join("; ")}` : "fragments ready";
     };
     host.firstChild.onload = finish;

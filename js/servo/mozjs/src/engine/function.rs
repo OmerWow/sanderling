@@ -53,7 +53,12 @@ fn call_native<'scope>(
     };
     let native: unsafe extern "C" fn(*mut root::JSContext, c_uint, *mut JSVal) -> bool =
         unsafe { std::mem::transmute(native.to_private()) };
-    let this = if construct { constructing() } else { from_value(this) };
+    let this = if construct {
+        constructing()
+    } else {
+        // Natives know nothing of `document.all`, only of the object behind it.
+        a.document_all(this).map_or_else(|| from_value(this), |all| from_value(all.into()))
+    };
     // Most calls have few arguments, for which it is not worth to ask for memory.
     let count = 2 + args.len() + usize::from(construct);
     let (mut few, mut many) = ([UNDEFINED_VALUE; 8], Vec::new());

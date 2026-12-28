@@ -304,7 +304,8 @@ pub fn protect() {
 mod keychain {
     use std::sync::OnceLock;
 
-    use aws_lc_rs::aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
     use sanderling::NAME;
     use security_framework::os::macos::code_signing::{Flags, SecCode, SecRequirement};
     use security_framework::passwords::{get_generic_password, set_generic_password};
@@ -313,7 +314,9 @@ mod keychain {
     /// What the keychain answers when there is no such entry.
     const NOT_FOUND: i32 = -25300;
 
-    static KEY: OnceLock<Option<RandomizedNonceKey>> = OnceLock::new();
+    const NONCE_LEN: usize = 12;
+
+    static KEY: OnceLock<Option<Aes256Gcm>> = OnceLock::new();
 
     pub fn has_key() -> bool {
         KEY.get_or_init(|| if is_signed() { load() } else { None })
@@ -330,7 +333,7 @@ mod keychain {
         code.check_validity(Flags::NONE, &requirement).is_ok()
     }
 
-    fn load() -> Option<RandomizedNonceKey> {
+    fn load() -> Option<Aes256Gcm> {
         let key = match get_generic_password(NAME, ACCOUNT) {
             Ok(key) => key,
             Err(error) if error.code() == NOT_FOUND => {
@@ -342,7 +345,7 @@ mod keychain {
             // The user may have refused. A new key would make the old cookies useless.
             Err(_) => return None,
         };
-        RandomizedNonceKey::new(&AES_256_GCM, &key).ok()
+        Aes256Gcm::new_from_slice(&key).ok()
     }
 
     /// The number that is used once comes first.
@@ -354,20 +357,16 @@ mod keychain {
         open(KEY.get()?.as_ref()?, bytes)
     }
 
-    fn seal(key: &RandomizedNonceKey, bytes: &[u8]) -> Option<Vec<u8>> {
-        let mut sealed = bytes.to_vec();
-        let nonce = key
-            .seal_in_place_append_tag(Aad::empty(), &mut sealed)
-            .ok()?;
-        Some([nonce.as_ref().as_slice(), &sealed].concat())
+    fn seal(key: &Aes256Gcm, bytes: &[u8]) -> Option<Vec<u8>> {
+        let mut nonce = [0; NONCE_LEN];
+        getrandom::fill(&mut nonce).ok()?;
+        let sealed = key.encrypt(&Nonce::from(nonce), bytes).ok()?;
+        Some([nonce.as_slice(), &sealed].concat())
     }
 
-    fn open(key: &RandomizedNonceKey, bytes: &[u8]) -> Option<Vec<u8>> {
+    fn open(key: &Aes256Gcm, bytes: &[u8]) -> Option<Vec<u8>> {
         let (nonce, sealed) = bytes.split_first_chunk::<NONCE_LEN>()?;
-        let mut sealed = sealed.to_vec();
-        let nonce = Nonce::assume_unique_for_key(*nonce);
-        let opened = key.open_in_place(nonce, Aad::empty(), &mut sealed).ok()?;
-        Some(opened.to_vec())
+        key.decrypt(&Nonce::from(*nonce), sealed).ok()
     }
 
     #[cfg(test)]
@@ -376,7 +375,7 @@ mod keychain {
 
         #[test]
         fn protecting() {
-            let key = RandomizedNonceKey::new(&AES_256_GCM, &[7; 32]).unwrap();
+            let key = Aes256Gcm::new_from_slice(&[7; 32]).unwrap();
             let sealed = seal(&key, b"secret").unwrap();
             assert!(!sealed.windows(6).any(|part| part == b"secret"));
             assert_eq!(open(&key, &sealed).unwrap(), b"secret");

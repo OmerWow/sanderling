@@ -13,6 +13,7 @@ mod structured_data;
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::time::Duration;
 
 use accesskit::ActionRequest;
 use embedder_traits::user_contents::{
@@ -77,6 +78,8 @@ pub enum EmbedderToConstellationMessage {
     NewWebView(ServoUrl, NewWebViewDetails),
     /// Close a top level browsing context.
     CloseWebView(WebViewId),
+    /// Added for Sanderling: how long pages that were left stay in memory for going back.
+    KeepLeftPagesFor(Duration),
     /// Set whether a WebView has system focus. This corresponds to the [HTML
     /// specification's] concept of "system focus" and is distinct from the browsing
     /// context or element that has focus within the WebView.

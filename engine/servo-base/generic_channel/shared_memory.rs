@@ -158,6 +158,14 @@ impl GenericSharedMemory {
         }
     }
 
+    /// Sanderling: whether nobody else has this memory, in any process. None if that is not known.
+    fn is_only_one(&self) -> Option<bool> {
+        match &self.0 {
+            GenericSharedMemoryVariant::Ipc(memory) => memory.is_only_one(),
+            GenericSharedMemoryVariant::InProcess(arc) => Some(Arc::strong_count(arc) == 1),
+        }
+    }
+
     /// Sanderling: `length` bytes that `fill` writes. They are 0 before. Unlike [`Self::from_bytes`]
     /// this needs no copy.
     pub fn filled(length: usize, fill: impl FnOnce(&mut [u8])) -> Self {
@@ -213,6 +221,51 @@ impl GenericSharedMemory {
                 .expect("Arc just created from bytes")
                 .as_mut_slice(),
         }
+    }
+}
+
+/// Sanderling: memory for things of the same size that come one after the other, such as the pictures
+/// of a video. What nobody uses any more is used again. New memory for each would be hundreds of
+/// megabytes a second, which the system has to clear and to map page by page.
+#[derive(Default)]
+pub struct GenericSharedMemoryPool(Vec<GenericSharedMemory>);
+
+/// How many can wait to be used again, and how many there can be in all.
+const MOST_SPARE: usize = 2;
+const MOST_IN_POOL: usize = 8;
+
+impl GenericSharedMemoryPool {
+    /// `length` bytes that `fill` writes. It has to write all of them, as they can have an old content.
+    pub fn filled<E>(
+        &mut self,
+        length: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
+    ) -> Result<GenericSharedMemory, E> {
+        self.0.retain(|memory| memory.len() == length);
+        let is_spare = |memory: &GenericSharedMemory| memory.is_only_one() == Some(true);
+        let spare: Vec<_> = (0..self.0.len()).filter(|index| is_spare(&self.0[*index])).collect();
+        if spare.len() > MOST_SPARE {
+            self.0.swap_remove(spare[spare.len() - 1]);
+        }
+        let mut memory = match spare.first() {
+            Some(index) => self.0.swap_remove(*index),
+            None => GenericSharedMemory::filled(length, |_| {}),
+        };
+        // SAFETY: nobody else has it. A process that kept the address can only see what it gets.
+        #[expect(unsafe_code)]
+        fill(unsafe { memory.deref_mut() })?;
+        if memory.is_only_one().is_some() && self.0.len() < MOST_IN_POOL {
+            // This one stays, as its pages are mapped already.
+            let copy = memory.clone();
+            self.0.push(memory);
+            return Ok(copy);
+        }
+        Ok(memory)
+    }
+
+    /// Forgets the memory that nobody uses.
+    pub fn clear(&mut self) {
+        self.0.clear();
     }
 }
 

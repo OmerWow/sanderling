@@ -66,8 +66,11 @@ use crate::fetch::methods::{
 };
 use crate::filemanager_thread::FileManager;
 use crate::hsts::{self, HstsList};
-use crate::http_cache::{ForgetEarlyRequest, HttpCache, HttpCacheAssignment, note_early_request};
+use crate::http_cache::{
+    ForgetEarlyRequest, HttpCache, HttpCacheAssignment, note_early_request, note_guessed_page,
+};
 use crate::http_loader::{HttpState, http_redirect_fetch};
+use crate::link_guesses::{Guess, LinkGuesses};
 use crate::page_order::ImportantFile;
 use crate::protocols::ProtocolRegistry;
 use crate::request_interceptor::RequestInterceptor;
@@ -169,6 +172,7 @@ pub fn new_core_resource_thread(
                 ca_certificates,
                 ignore_certificate_errors,
                 cancellation_listeners: Default::default(),
+                link_guesses: None,
             };
 
             mem_profiler_chan.run_with_memory_reporting(
@@ -192,12 +196,16 @@ pub fn new_core_resource_thread(
     (public_setup_chan, private_setup_chan)
 }
 
+type SharedGuesses = Arc<Mutex<LinkGuesses>>;
+
 struct ResourceChannelManager {
     resource_manager: CoreResourceManager,
     config_dir: Option<PathBuf>,
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     cancellation_listeners: FxHashMap<RequestId, Weak<CancellationListener>>,
+    /// Added for Sanderling, with the state of all but private windows.
+    link_guesses: Option<(SharedGuesses, Arc<HttpState>)>,
 }
 
 /// This returns a tuple HttpState and a private HttpState.
@@ -277,6 +285,9 @@ impl ResourceChannelManager {
         if let Some(folder) = &self.config_dir {
             crate::saved_cookies::keep_saved(Arc::downgrade(&public_http_state), folder.clone());
         }
+
+        self.link_guesses = LinkGuesses::load(self.config_dir.as_deref())
+            .map(|guesses| (Arc::new(Mutex::new(guesses)), public_http_state.clone()));
 
         let mut rx_set = GenericReceiverSet::new();
         let private_id = rx_set.add(private_receiver);
@@ -399,6 +410,13 @@ impl ResourceChannelManager {
     }
 
     /// Returns false if the thread should exit.
+    /// `None` for private windows.
+    fn link_guesses(&self, http_state: &Arc<HttpState>) -> Option<SharedGuesses> {
+        (self.link_guesses.as_ref())
+            .filter(|(_, public)| Arc::ptr_eq(public, http_state))
+            .map(|(guesses, _)| guesses.clone())
+    }
+
     fn process_msg(
         &mut self,
         msg: CoreResourceMsg,
@@ -408,6 +426,12 @@ impl ResourceChannelManager {
         match msg {
             CoreResourceMsg::Fetch(request_builder, channels) => match channels {
                 FetchChannels::ResponseMsg(sender) => {
+                    if request_builder.destination == Destination::Document &&
+                        let Some(tab) = request_builder.target_webview_id &&
+                        let Some(guesses) = self.link_guesses(http_state)
+                    {
+                        guesses.lock().open(tab, &request_builder.url.url());
+                    }
                     let cancellation_listener =
                         self.get_or_create_cancellation_listener(request_builder.id);
                     self.resource_manager.fetch(
@@ -417,6 +441,7 @@ impl ResourceChannelManager {
                         http_state,
                         cancellation_listener,
                         protocols,
+                        None,
                     );
                 },
                 FetchChannels::WebSocket {
@@ -435,6 +460,29 @@ impl ResourceChannelManager {
                         protocols,
                     )
                 },
+                FetchChannels::Hover => {
+                    if let Some(tab) = request_builder.target_webview_id &&
+                        let Some(guesses) = self.link_guesses(http_state)
+                    {
+                        let guess = guesses.lock().come(tab, &request_builder.url.url());
+                        if let Some(guess) = guess {
+                            self.resource_manager.fetch(
+                                request_builder,
+                                None,
+                                DiscardFetch,
+                                http_state,
+                                Arc::new(Default::default()),
+                                protocols,
+                                Some((guesses, guess)),
+                            );
+                        }
+                    }
+                },
+                FetchChannels::Prefetch
+                    if request_builder.destination == Destination::Document &&
+                        let Some(tab) = request_builder.target_webview_id &&
+                        let Some(guesses) = self.link_guesses(http_state) &&
+                        guesses.lock().press(tab, &request_builder.url.url()) => {},
                 FetchChannels::Prefetch if !note_early_request(&request_builder) => {},
                 FetchChannels::Prefetch => self.resource_manager.fetch(
                     request_builder,
@@ -443,7 +491,13 @@ impl ResourceChannelManager {
                     http_state,
                     Arc::new(Default::default()),
                     protocols,
+                    None,
                 ),
+            },
+            CoreResourceMsg::LeaveLink(tab) => {
+                if let Some(guesses) = self.link_guesses(http_state) {
+                    guesses.lock().leave(tab);
+                }
             },
             CoreResourceMsg::Cancel(request_ids) => {
                 for cancellation_listener in request_ids
@@ -491,6 +545,7 @@ impl ResourceChannelManager {
                     http_state,
                     cancellation_listener,
                     protocols,
+                    None,
                 )
             },
             CoreResourceMsg::SetCookieForUrl(request, cookie, source, sender) => {
@@ -652,6 +707,9 @@ impl ResourceChannelManager {
             },
             CoreResourceMsg::ClearCache(sender) => {
                 http_state.http_cache.clear();
+                if let Some(guesses) = self.link_guesses(http_state) {
+                    guesses.lock().clear();
+                }
                 if let Some(sender) = sender {
                     sender.send_or_ignore(());
                 }
@@ -678,6 +736,9 @@ impl ResourceChannelManager {
                     let hsts = http_state.hsts_list.read();
                     servo_base::write_json_to_file(&*hsts, config_dir, "hsts_list.json");
                 }
+                if let Some((guesses, _)) = &self.link_guesses {
+                    guesses.lock().save();
+                }
                 self.resource_manager.exit();
 
                 let _ = sender.send(());
@@ -687,6 +748,9 @@ impl ResourceChannelManager {
                 // Sanderling: cookies too, for when the browser does not close properly.
                 if let Some(config_dir) = &self.config_dir {
                     crate::saved_cookies::save(&http_state.cookie_jar, config_dir);
+                }
+                if let Some(guesses) = self.link_guesses(http_state) {
+                    guesses.lock().save();
                 }
                 let http_state = http_state.clone();
                 spawn_task(async move {
@@ -814,6 +878,7 @@ impl CoreResourceManager {
         http_state: &Arc<HttpState>,
         cancellation_listener: Arc<CancellationListener>,
         protocols: Arc<ProtocolRegistry>,
+        guess: Option<(SharedGuesses, Guess)>,
     ) {
         let http_state = http_state.clone();
         #[cfg(feature = "devtools")]
@@ -830,6 +895,7 @@ impl CoreResourceManager {
         let important_file = ImportantFile::new(&request_builder);
         let forget_early_request = ForgetEarlyRequest(request_builder.id);
 
+        let guess = guess.map(|guess| (guess, request_builder.clone()));
         let mut request = request_builder.build();
         // Sanderling: a page that was redirected from another process.
         if request.mode == RequestMode::Navigate &&
@@ -876,6 +942,13 @@ impl CoreResourceManager {
             // Images wait until this is done.
             let _important_file = important_file;
             let _forget_early_request = forget_early_request;
+            // The page of a link that the mouse has just come to.
+            if let Some(((guesses, guess), request)) = guess {
+                tokio::time::sleep(guess.wait).await;
+                if !guesses.lock().is_still_there(guess) || !note_guessed_page(&request) {
+                    return;
+                }
+            }
             // XXXManishearth: Check origin against pipeline id (also ensure that the mode is allowed)
             // todo load context / mimesniff in fetch
             // todo referrer policy?

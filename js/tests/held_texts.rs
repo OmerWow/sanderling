@@ -9,7 +9,7 @@ use j8platform::{DefaultPlatform, Held};
 
 // What a built-in function holds is found by asking this allocator.
 #[global_allocator]
-static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static ALLOCATOR: sanderling_memory::Allocator = sanderling_memory::Allocator;
 
 const MIB: usize = 1 << 20;
 

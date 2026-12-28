@@ -8,7 +8,7 @@ When an error in the engine ends a page, its tab says so, and reloading brings t
 
 The address bar searches the pages you have been to and your bookmarks while you type: by any words in the title, the address, or the description that a page gives of itself. Those you use most and lately come first, and so does what you chose before after typing the same. The arrow keys choose one, also in an empty address bar, and Shift+Delete takes it out of the history. Addresses of sites that you have typed before, or been to more than once lately, are completed.
 
-History stays on this computer, in the file `history.sqlite3` in the data folder. It is not encrypted. A page counts after a second, or once it has loaded. Right-click the address bar or press Ctrl+Shift+Delete to clear the last hour, the last day or everything, or to stop keeping history. At most 100,000 pages are kept. `src/history/index.rs` describes how the search works; `cargo test --release --bin sanderling speed -- --ignored --nocapture` measures it.
+History stays on this computer, in the file `history.redb` in the data folder. It is not encrypted. A page counts after a second, or once it has loaded. Right-click the address bar or press Ctrl+Shift+Delete to clear the last hour, the last day or everything, or to stop keeping history. At most 100,000 pages are kept. `src/history/index.rs` describes how the search works; `cargo test --release --bin sanderling speed -- --ignored --nocapture` measures it.
 
 Bookmarks: the star in the address bar or Ctrl+D keeps a page, a right click on the bookmarks bar has the rest, and Ctrl+Shift+B hides the bar. Bookmarks and folders on the bar can be dragged. They are in the file `bookmarks.json` in the data folder; `src/bookmarks.rs` describes it. Extensions with the permission can use them too (`chrome.bookmarks`).
 
@@ -56,6 +56,8 @@ A tab that has not been looked at for 10 minutes sleeps: its page is taken out o
 Sanderling is as large as the system asks for, as Chrome is: the scale of the screen times the text size, which on Windows is in the settings under Accessibility and in GNOME under Large Text. macOS keeps its text size for Apple's own programs. `src/text_size.rs` reads it.
 
 Sites on the internet cannot reach this computer or devices in the network around it, such as a router or a printer. A site that needs to, such as one that plays from your own media server, can be named in `local_network_allowed_on` in `settings.json`, as in `["example.com"]`. The code is in `src/local_network.rs`.
+
+When the mouse stays over a link for a moment, Sanderling fetches the page behind it, so that it is there when you click. It learns after how long that is worth it, from how often a click followed, on all sites and on each one. Only links within the same site count, not those that look as if they do something, and nothing of this happens in private windows. What it keeps are ten numbers without addresses (`link_guesses.json`). `"guess_links": false` in `settings.json` turns it off from the next start. The code is in `engine/servo-net/link_guesses.rs`.
 
 If 3D pages make trouble with your graphics driver, `"webgl": false` in `settings.json` turns WebGL off from the next start.
 
@@ -111,7 +113,7 @@ Pages run in the sandbox, as in the browser. Uploads, downloads and permissions 
 
 ## Developer tools (F12)
 
-Press F12 to dock the panel beside the current page. Press F12 again to release it. The panel has access to the signed-in page, including changes that JavaScript can make. Only run code you understand. Closing the panel, switching tabs or starting a new page load clears the session.
+Press F12 to dock the panel beside the current page. Press F12 again to release it. The panel has access to the signed-in page, including changes that JavaScript can make. Only run code you understand. Before the first paste into the console, type `allow pasting` and press Enter, as in Chrome (`console_pasting` in `settings.json`). Closing the panel, switching tabs or starting a new page load clears the session. It works the same in private windows and on the pages of extensions, and nothing of the session is written to disk. Reports come from the page itself, so a dishonest page can make them wrong.
 
 Right-click an element and choose **Inspect element** to open the panel at that element. Inside the panel, choose **Inspect** and click another element to read its dimensions and computed style. Escape cancels the picker. **Overflow** lists the first 20 boxes crossing the viewport edges. Clipped boxes can appear too. **Shot** saves the page viewport as a PNG through the system file dialog.
 

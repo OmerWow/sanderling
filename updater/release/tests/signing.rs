@@ -1,5 +1,5 @@
-//! Signs an announcement the way the person who releases does it, with `packaging/sign-update.cmd`
-//! and a password that Windows keeps encrypted.
+//! Signs an announcement the way the person who releases does it, with
+//! `packaging/sign-update.cmd.template` and a password that Windows keeps encrypted.
 
 #![cfg(windows)]
 
@@ -49,7 +49,7 @@ fn signs_with_a_double_click() {
 
 /// Runs the script without its download. Returns what it says.
 fn sign(folder: &Path, hash: &str) -> String {
-    let script = include_str!("../../../packaging/sign-update.cmd");
+    let script = include_str!("../../../packaging/sign-update.cmd.template");
     let filled: Vec<String> = script
         .lines()
         .filter(|line| !line.contains("curl.exe"))

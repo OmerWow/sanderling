@@ -2916,6 +2916,7 @@ impl<'a> Script<'a> {
         true
     }
 
+    /// Whether it is `== null`.
     fn nullish(&mut self, word: Value) -> Value {
         const { assert!(ValueTag::NULL == ValueTag::UNDEFINED + 1) };
         let kind = self.b.ins().ushr_imm_u(word, i64::from(ValueBits::TAG_SHIFT));
@@ -7022,8 +7023,11 @@ impl<'a> Script<'a> {
                 self.branch(cond, to?)?;
             }
             Op::JumpIfNullish | Op::JumpIfNotNullish => {
+                // `document.all` is neither, though `== null`.
                 let word = self.word(x);
-                let cond = self.nullish(word);
+                let undefined = self.b.ins().icmp_imm_s(IntCC::Equal, word, ValueBits::UNDEFINED.cast_signed());
+                let null = self.b.ins().icmp_imm_s(IntCC::Equal, word, ValueBits::NULL.cast_signed());
+                let cond = self.b.ins().bor(undefined, null);
                 let cond = if op == Op::JumpIfNullish { cond } else { self.b.ins().bxor_imm_s(cond, 1) };
                 self.branch(cond, to?)?;
             }

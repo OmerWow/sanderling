@@ -248,6 +248,21 @@ fn devtools_layout_reports() {
 }
 
 #[test]
+fn deep_answers_do_not_end_the_browser() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let mut nested = |depth: usize| {
+        let script = format!("(() => {{ let a = []; for (let i = 0; i < {depth}; i++) a = [a]; return a; }})()");
+        agent.call("evaluate", json!({ "script": script }))
+    };
+    assert!(nested(100).is_ok());
+    assert!(nested(3000).is_err());
+    assert!(nested(100_000).is_err());
+    assert!(nested(1).is_ok());
+}
+
+#[test]
 fn an_agent_uses_pages() {
     let foreign = serve(None);
     let site = serve(Some(foreign.address.replace("127.0.0.1", "localhost")));

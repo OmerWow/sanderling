@@ -7,6 +7,7 @@
 use html5ever::local_name;
 use js::context::JSContext;
 use malloc_size_of::malloc_size_of_is_0;
+use net_traits::FetchChannels;
 use net_traits::request::Referrer;
 use servo_constellation_traits::{LoadData, LoadOrigin, NavigationHistoryBehavior};
 use style::str::HTML_SPACE_CHARACTERS;
@@ -386,9 +387,9 @@ pub(crate) fn get_element_target(
     target
 }
 
-/// Added for Sanderling: the button of the mouse is down on this link. See
+/// Added for Sanderling: the button of the mouse is down on this link, or the mouse is over it. See
 /// [`fetch_next_page_early`]. This makes the same request as [`follow_hyperlink`].
-pub(crate) fn prepare_to_follow_hyperlink(subject: &HTMLAnchorElement) {
+pub(crate) fn prepare_to_follow_hyperlink(subject: &HTMLAnchorElement, channels: FetchChannels) {
     let element = subject.upcast::<Element>();
     if element.cannot_navigate() ||
         element.has_attribute(&local_name!("download")) ||
@@ -430,7 +431,7 @@ pub(crate) fn prepare_to_follow_hyperlink(subject: &HTMLAnchorElement) {
         document.has_trustworthy_ancestor_origin(),
         document.creation_sandboxing_flag_set_considering_parent_iframe(),
     );
-    fetch_next_page_early(window, load_data);
+    fetch_next_page_early(window, load_data, channels);
 }
 
 /// <https://html.spec.whatwg.org/multipage/#following-hyperlinks-2>

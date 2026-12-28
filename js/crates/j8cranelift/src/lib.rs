@@ -12,6 +12,7 @@ use cranelift_codegen::isa::{CallConv, OwnedTargetIsa, TargetFrontendConfig};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, control::ControlPlane};
 use cranelift_frontend::FunctionBuilderContext;
+use j8framework::ScriptText;
 use j8executor::{Compiled, Entry, Launcher, Machine, MachineJob, Shelf, Site, Tier, Tiered, WasmJitFunction, WasmMachine, WasmMemoryOwner};
 
 mod blocks;
@@ -111,8 +112,8 @@ impl Tier for Cranelift {
         Compiled::Coming
     }
 
-    fn shelf(&self, address: &str, length: usize) -> Option<Arc<dyn Shelf>> {
-        kept::shelf(address, length).map(|s| s as Arc<dyn Shelf>)
+    fn shelf(&self, address: &str, text: &ScriptText) -> Option<Arc<dyn Shelf>> {
+        kept::shelf(address, text).map(|s| s as Arc<dyn Shelf>)
     }
 
     fn script(&self, job: MachineJob) -> bool {

@@ -1,0 +1,12 @@
+[package]
+name = "font-glyphs"
+version = "0.1.0"
+edition = "2024"
+description = "Loads the glyphs of fonts and turns them into pixels, as FreeType does"
+license = "MPL-2.0"
+publish = false
+
+[dependencies]
+parking_lot = "0.12"
+png = "0.18"
+skrifa = { version = "0.49", default-features = false, features = ["std"] }

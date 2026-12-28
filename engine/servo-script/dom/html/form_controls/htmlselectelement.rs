@@ -605,6 +605,7 @@ impl HTMLSelectElement {
     fn send_update_notifications(&self) {
         // > When the user agent is to send select update notifications, queue an element task on the
         // > user interaction task source given the select element to run these steps:
+        self.owner_document().note_edit();
         let this = Trusted::new(self);
         self.owner_global()
             .task_manager()

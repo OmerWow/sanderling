@@ -47,9 +47,7 @@ debugger = [
     "api/debugger",
     "capture",
 ]
-default = ["static_freetype"]
 display_list_stats = ["api/display_list_stats"]
-dynamic_freetype = ["glyph_rasterizer/dynamic_freetype"]
 gecko = [
     "firefox-on-glean",
     "glean",
@@ -69,7 +67,6 @@ serialize_program = [
     "serde",
     "webrender_build/serialize_program",
 ]
-static_freetype = ["glyph_rasterizer/static_freetype"]
 sw_compositor = ["swgl"]
 
 [lib]
@@ -235,17 +232,11 @@ package = "webrender_build"
 [dependencies.zeitstempel]
 version = "0.2.0"
 
-[dev-dependencies.mozangle]
-version = "0.5.2"
-
 [dev-dependencies.rand]
 version = "0.4"
 
 [build-dependencies.build-parallel]
 version = "0.1.2"
-
-[build-dependencies.glslopt]
-version = "0.1.14"
 
 [build-dependencies.webrender_build]
 version = "0.70"

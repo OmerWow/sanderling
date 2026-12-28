@@ -333,9 +333,21 @@ fn page_request(
 ///
 /// Whoever moves the mouse away with the button down has not clicked. So this leaves out what looks
 /// like it does something, for which sites should not use links, but do.
-pub(crate) fn fetch_next_page_early(window: &Window, mut load_data: LoadData) {
+///
+/// With [`FetchChannels::Hover`] the mouse is only over the link. The network side learns how often
+/// a click follows, and may fetch the page then.
+pub(crate) fn fetch_next_page_early(
+    window: &Window,
+    mut load_data: LoadData,
+    channels: FetchChannels,
+) {
     let document = window.Document();
     let url = &load_data.url;
+    // Another site must not hear of somebody who only moves the mouse. This one can see that
+    // anyway.
+    if matches!(channels, FetchChannels::Hover) && *document.origin().immutable() != url.origin() {
+        return;
+    }
     if !window.is_top_level() ||
         !matches!(url.scheme(), "http" | "https") ||
         url[..Position::AfterQuery] == document.url()[..Position::AfterQuery] ||
@@ -347,6 +359,12 @@ pub(crate) fn fetch_next_page_early(window: &Window, mut load_data: LoadData) {
     let url_list = vec![UrlWithBlobClaim::from_url_without_having_claimed_blob(
         load_data.url.clone(),
     )];
+    if matches!(channels, FetchChannels::Hover) {
+        // Tells the site that nobody has opened the page yet. It may refuse then.
+        load_data
+            .headers
+            .insert("Sec-Purpose", HeaderValue::from_static("prefetch"));
+    }
     let request = page_request(
         &load_data,
         window.pipeline_id(),
@@ -357,7 +375,7 @@ pub(crate) fn fetch_next_page_early(window: &Window, mut load_data: LoadData) {
     let _ = window
         .as_global_scope()
         .resource_threads()
-        .send(CoreResourceMsg::Fetch(request, FetchChannels::Prefetch));
+        .send(CoreResourceMsg::Fetch(request, channels));
 }
 
 /// Whether opening an address may do more than to show a page, by the words in it.

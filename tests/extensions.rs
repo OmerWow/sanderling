@@ -311,7 +311,7 @@ fn check_empty_frames(browser: &Browser, site: &Url) {
 
 #[test]
 fn extension_on_a_hostile_page() {
-    rustls::crypto::aws_lc_rs::default_provider()
+    sanderling_crypto::provider()
         .install_default()
         .unwrap();
     let storage = std::env::temp_dir().join(format!("sanderling-test-{}", std::process::id()));

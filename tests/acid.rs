@@ -25,6 +25,28 @@ const SCALES: [f32; 5] = [1.0, 1.1111112, 1.25, 1.5, 2.0];
 const RED: [u8; 3] = [255, 0, 0];
 const LIME: [u8; 3] = [0, 255, 0];
 
+/// Rows that are red under their boxes: grids, flex boxes and boxes placed by percentages,
+/// of many widths.
+const TOUCHING: &str = r#"<!DOCTYPE html><style>
+body { margin: 8px }
+div { position: relative; height: 5px; background: #f00 }
+.grid { display: grid; grid-template-columns: repeat(25, 1fr) }
+.flex { display: flex }
+.flex i { flex: 1 }
+i { background: #0a7 }
+.thirds i, .sevenths i { position: absolute; top: 0; bottom: 0 }
+</style><script>
+const placed = (count) => Array.from({ length: count }, (_, place) =>
+    `<i style="left: ${100 / count * place}%; ${place + 1 < count ? `width: ${100 / count}%` : "right: 0"}"></i>`).join("");
+const kinds = {
+    grid: "<i></i>".repeat(25), flex: "<i></i>".repeat(11), thirds: placed(3), sevenths: placed(7),
+};
+for (let row = 0; row < 100; row++) {
+    const kind = Object.keys(kinds)[row % 4];
+    document.write(`<div class=${kind} style="width: ${300 + row * 2.3}px">${kinds[kind]}</div>`);
+}
+</script>"#;
+
 /// Boxes of 50 pixels: a page that was seen, one that was not, one from another site, and a frame
 /// from another site with a link to a page that was seen there.
 const LINKS: &str = "<!DOCTYPE html><style>
@@ -274,6 +296,26 @@ fn check_acid3(browser: &Browser) {
     }
 }
 
+/// Boxes that touch leave no gap, wherever on the pixels of the display their edges are.
+fn check_touching_boxes(browser: &Browser) {
+    for scale in [1.0, 1.1, 1.1111112, 1.25, 1.5, 1.75] {
+        let tab = browser.open(browser.address("touching"), scale);
+        let image = tab.settled();
+        assert_eq!(tab.color(&image, 20.0, 8.5), [0, 170, 119]);
+        let red: Vec<_> = image
+            .enumerate_pixels()
+            .filter(|(_, _, pixel)| is_reddish(rgb(pixel)))
+            .map(|(x, y, _)| (x, y))
+            .collect();
+        assert!(
+            red.is_empty(),
+            "{} red pixels at scale {scale}, first {:?}",
+            red.len(),
+            red.first()
+        );
+    }
+}
+
 fn check_visited(browser: &Browser) {
     let there = |path: &str| {
         let mut url = browser.address(path);
@@ -313,6 +355,7 @@ fn answer(path: &str, port: u16) -> (&'static str, &'static str, Vec<u8>) {
     let links = LINKS.replace("PORT", &port.to_string());
     match path {
         "/seen" | "/unseen" => return ("200 OK", html, b"<title>page</title>".to_vec()),
+        "/touching" => return ("200 OK", html, TOUCHING.as_bytes().to_vec()),
         "/links" => return ("200 OK", html, links.into_bytes()),
         // Without the frames, or it would hold itself.
         "/framed" => {
@@ -382,4 +425,5 @@ fn acid_pages_and_visited_links() {
     check_visited(&browser);
     check_acid2(&browser);
     check_acid3(&browser);
+    check_touching_boxes(&browser);
 }

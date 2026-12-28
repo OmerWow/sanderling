@@ -48,9 +48,14 @@ pub struct Settings {
     pub local_network_allowed_on: Vec<String>,
     /// Whether pages can use WebGL. None is yes. For drivers that it does not work with.
     pub webgl: Option<bool>,
+    /// Whether code can be pasted into the console (F12). The user has to allow it once.
+    pub console_pasting: bool,
     /// Whether pages run in a sandbox. None is yes. For computers where it does not
     /// work: without it, a page that takes over the engine can reach everything the user can.
     pub sandbox: Option<bool>,
+    /// Whether the page behind a link may be fetched before it is clicked, when the mouse is over it
+    /// for a while. None is yes.
+    pub guess_links: Option<bool>,
     /// Whether the pages that the user goes to are kept. None is yes.
     pub keep_history: Option<bool>,
     /// Whether new versions are looked for and installed. None is yes.

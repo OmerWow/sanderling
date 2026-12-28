@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use j8bytecode::{Code, Constant, Insn, Op};
-use j8framework::{Closure, Error, FuncId, JsEnv, JsObject, Scope, ShapeKey, Value};
+use j8framework::{Closure, Error, FuncId, JsEnv, JsObject, Scope, ScriptText, ShapeKey, Value};
 
 pub use crate::ic::{CallSeen, GlobalFeedback, PropertyFeedback, StringFeedback, TypeHistory};
 use crate::{Budget, Executor, Frame, Loaded, LoadedRef, Machine, MachineJob, NO_IC, NO_RESULT, State, WasmJitFunction, WasmMachine};
@@ -35,8 +35,8 @@ pub trait Tier {
         Compiled::Never
     }
 
-    /// Where the machine code of the script from `address`, which is `length` bytes long, lasts longer than the script does, if anywhere.
-    fn shelf(&self, _address: &str, _length: usize) -> Option<Arc<dyn Shelf>> {
+    /// Where the machine code of the script `text` from `address` lasts longer than the script does, if anywhere.
+    fn shelf(&self, _address: &str, _text: &ScriptText) -> Option<Arc<dyn Shelf>> {
         None
     }
 
