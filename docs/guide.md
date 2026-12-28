@@ -121,6 +121,30 @@ Run your own local OpenAI-compatible chat server. The default is `http://127.0.0
 
 A request goes out only when you send a message in **Local AI**. It includes the chat history and any console result you chose with **Attach result**. The model can propose a single command in its JSON response, for example `{"reply":"Check which boxes cross the viewport.","command":":overflow"}`. **Review command** puts it in the console for editing. Press Enter to run it. To follow up, switch back to Local AI and attach the result to your next question. Screenshots stay on disk.
 
+## Standalone developer console
+
+From a source checkout, run the following with Python 3.9 or later. Replace the executable path and address with your own.
+
+```
+python tools/console.py --browser target/release/sanderling --show localhost:3000
+```
+
+This opens a temporary browser using the agent interface above. Omit `--show` to run without a window. Enter one line of JavaScript at a time. Each line runs in the current page, so use code you trust. The console prints the last value and does not wait for promises.
+
+To investigate horizontal scrolling, try this at the left edge of your page, replacing `.hero` with a selector from your site.
+
+```
+:overflow
+:inspect .hero
+document.querySelector('.hero').style.maxWidth = '100%'
+:overflow
+:shot after.jpg
+```
+
+The list includes offscreen boxes even if a parent clips them. Compare the page width with the viewport width to check whether the page itself scrolls. Use `:tools` to see the browser commands, `:help` for shortcuts and `:quit` to close the session.
+
+Run `python tools/test_console.py target/release/sanderling` to try the console against a local test page.
+
 ## Extensions
 
 ```
