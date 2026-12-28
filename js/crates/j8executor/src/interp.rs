@@ -968,6 +968,16 @@ impl Executor<'_> {
                 | Op::LoadHole
                 | Op::Add
                 | Op::Mul
+                | Op::Div
+                | Op::Mod
+                | Op::Shl
+                | Op::Sar
+                | Op::Shr
+                | Op::ShlImm
+                | Op::SarImm
+                | Op::ShrImm
+                | Op::XorImm
+                | Op::Neg
                 | Op::And
                 | Op::Or
                 | Op::Xor
@@ -1024,6 +1034,18 @@ impl Executor<'_> {
             Op::Add => numbers(regs).map(|(x, y)| Value::Number(x + y)),
             Op::Sub => numbers(regs).map(|(x, y)| Value::Number(x - y)),
             Op::Mul => numbers(regs).map(|(x, y)| Value::Number(x * y)),
+            Op::Div => numbers(regs).map(|(x, y)| Value::Number(x / y)),
+            Op::Mod => numbers(regs).map(|(x, y)| Value::Number(BinaryOp::Rem.numbers(x, y))),
+            Op::Neg => regs.get(x).as_number().map(|x| Value::Number(-x)),
+            // A wrapping shift uses the low five bits of the count. Non-integers
+            // and operands outside the exact conversion fall back to step_op.
+            Op::Shl => bits(regs).map(|(x, y)| Value::Number(x.wrapping_shl(y.cast_unsigned()).into())),
+            Op::Sar => bits(regs).map(|(x, y)| Value::Number(x.wrapping_shr(y.cast_unsigned()).into())),
+            Op::Shr => bits(regs).map(|(x, y)| Value::Number(x.cast_unsigned().wrapping_shr(y.cast_unsigned()).into())),
+            Op::ShlImm => bits_imm(regs).map(|(x, y)| Value::Number(x.wrapping_shl(y.cast_unsigned()).into())),
+            Op::SarImm => bits_imm(regs).map(|(x, y)| Value::Number(x.wrapping_shr(y.cast_unsigned()).into())),
+            Op::ShrImm => bits_imm(regs).map(|(x, y)| Value::Number(x.cast_unsigned().wrapping_shr(y.cast_unsigned()).into())),
+            Op::XorImm => bits_imm(regs).map(|(x, y)| Value::Number((x ^ y).into())),
             Op::And => bits(regs).map(|(x, y)| Value::Number((x & y).into())),
             Op::Or => bits(regs).map(|(x, y)| Value::Number((x | y).into())),
             Op::Xor => bits(regs).map(|(x, y)| Value::Number((x ^ y).into())),
