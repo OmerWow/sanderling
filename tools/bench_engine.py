@@ -167,10 +167,40 @@ window.timings.push([performance.now()-t,value]);
     return (html + "<script>document.title=JSON.stringify(window.timings);</script>").encode()
 
 
+def layout():
+    """Mark the existing synchronous reads without introducing any new ones."""
+    path = Path(__file__).resolve().parents[1] / "pages/app.html"
+    html = path.read_text(encoding="utf8")
+    for text, marked, count in (
+        ("<script>", "<script>const stages=[], mark=()=>stages.push(performance.now());mark();", 1),
+        ("grid.replaceChildren(cards);", "mark();grid.replaceChildren(cards);mark();", 1),
+        ("grid.offsetHeight;", "grid.offsetHeight;mark();", 1),
+        ("grid.offsetHeight);", "grid.offsetHeight);mark();", 2),
+        ("a.score - b.score);", "a.score - b.score);mark();", 1),
+        ("round % 2));", "round % 2));mark();", 1),
+    ):
+        if html.count(text) != count:
+            raise ValueError(f"Update layout markers for {text!r} in {path}")
+        html = html.replace(text, marked)
+    html += """<script>
+mark();
+if (stages.length !== 19) throw Error("unexpected layout phases");
+const t = stages.map((v,i) => +(i ? v-stages[i-1] : v).toFixed(3));
+let changes=0, restyle=0;
+for (let i=8; i<18; i+=2) { changes+=t[i]; restyle+=t[i+1]; }
+const phases=[t[1]+t[5], t[2]+t[6], t[3], t[4], t[7], changes, restyle];
+document.title=JSON.stringify(phases.map(ms => [ms, document.title]));
+</script>"""
+    keys = ["prepare", "replace", "first_layout", "sort", "redraw_layout", "class_changes", "restyle"]
+    return html.encode(), keys, ["app ready"] * len(keys)
+
+
 def workload(name):
     """Serve each page separately so load_ms covers one navigation."""
     if name == "suite":
         return suite(), ["app", *CASES], EXPECTED
+    if name == "layout":
+        return layout()
     html = page("app")
     if name == "article":
         path = Path(__file__).resolve().parents[1] / "pages/article.html"
@@ -277,22 +307,29 @@ def compare(builds, rounds, output, trace=False, page_name="suite"):
             server.shutdown()
     if trace:
         return
+    ratios = {name: [] for name in builds}
     for case in [*samples[names[0]][0]["ms"], "load_ms"]:
         medians = [
             statistics.median(row["load_ms"] if case == "load_ms" else row["ms"][case] for row in group)
             for group in samples.values()
         ]
+        if page_name == "suite" and case in CASES:
+            for name, t in zip(builds, medians):
+                ratios[name].append(medians[0] / t)
         print(
             case,
             *[f"{name} {t:.2f} ms ({(t / medians[0] - 1) * 100:+.1f}%)" for name, t in zip(builds, medians)],
         )
+    for name, group in ratios.items():
+        if group:
+            print(f"{name} JS speed {statistics.geometric_mean(group):.3f}x")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("builds", nargs="+", type=Path)
     parser.add_argument("--rounds", type=int, default=12)
-    parser.add_argument("--page", choices=("suite", "app", "article", "components", "pricing"), default="suite")
+    parser.add_argument("--page", choices=("suite", "layout", "app", "article", "components", "pricing"), default="suite")
     parser.add_argument("--trace", action="store_true", help="Diagnostic runs only")
     parser.add_argument("--legacy", action="store_true", help="Disable adaptive promotion throughout")
     parser.add_argument("--output", type=Path, required=True)

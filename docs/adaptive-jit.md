@@ -43,3 +43,21 @@ python tools/bench_engine.py target/preview11 target/release/sanderling --page p
 The default `suite` measures the card grid followed by several scripts on the same page. Choose `app` or `article` for a standalone repository page. The `components` variant registers 96 custom elements and uses them as the cards. The `pricing` page times one invocation before any warm-up, then eight invocations after twelve warm-ups. Its navigation includes all 21 invocations.
 
 The browser measures `load_ms` from the navigation request until the load completes. The `ms` entries time work inside a script, excluding its initial parse. Avoid running builds alongside measurements. Keep raw samples so that background load and differences between paired runs remain visible.
+
+## Locate layout costs
+
+Run the same grid with timing marks around the existing height reads.
+
+~~~sh
+python tools/bench_engine.py target/preview11 target/release/sanderling --page layout --rounds 10 --output target/layout.jsonl
+~~~
+
+`first_layout` covers the first synchronous read of `grid.offsetHeight`. `redraw_layout` covers the read after sorting and replacing all the cards. Both include any pending style work. The five reads after class changes are combined in `restyle`. Use the unmarked `app` page for navigation comparisons.
+
+The layout pool keeps three participants on machines with fewer than eight logical CPUs. Larger machines use half the available parallelism up to six participants. A large grid can reuse an intrinsic height once when the only change in a vertical size request is the switch from minimum to maximum available content height. The vertical measurement code ignores that input. The grid keeps up to 32 entries during one layout pass. A subsequent layout or a change in any other input requires a fresh measurement.
+
+## Interpret the JS score
+
+The default suite reports a speed ratio relative to the first build. For each of dashboard, fields, calls, burst, metrics and warm, divide the baseline median time by the candidate median time. Take the geometric mean of the six ratios. A score of 1.30 means 30% higher speed. The grid, correctness checks and navigation times are separate. Check individual results, especially the short integer loops in burst, which can move the score substantially.
+
+On builds with threaded dispatch, numeric increment-and-compare instructions can take a back edge directly. Before compilation, a straight-line loop of up to twelve operations may combine iterations if its only inputs are an integer counter and accumulator, and the result is coerced to a signed 32-bit integer. The interpreter charges the skipped instructions and back edges, stops before the next budget or tier check and runs the final iteration normally. Other loops keep using the existing handlers.
