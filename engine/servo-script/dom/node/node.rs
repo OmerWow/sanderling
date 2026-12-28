@@ -3075,8 +3075,19 @@ impl Node {
             }
 
             // Step 7.6 Run assign slottables for a tree with node’s root.
-            kid.GetRootNode(&GetRootNodeOptions::empty())
-                .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+            // A document root never has slot assignment work. For a detached
+            // tree the root can itself be a slot. Walk without registering a
+            // GC root for every ancestor, as assignment cannot collect.
+            if let Some(root) = kid.containing_shadow_root_unrooted(cx.no_gc()) {
+                root.upcast::<Node>()
+                    .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+            } else if !kid.is_connected() &&
+                let Some(root) = kid
+                    .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::Yes)
+                    .last()
+            {
+                root.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+            }
 
             // Step 7.7. For each shadow-including inclusive descendant inclusiveDescendant of node,
             // in shadow-including tree order:
