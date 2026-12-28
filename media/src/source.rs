@@ -21,6 +21,12 @@ const AUDIO_BYTES: usize = 12 << 20;
 /// How much before the current position is kept when room is needed.
 const KEEP_BEHIND: Micros = 5 * SECOND;
 
+/// What was played more than [`KEEP_PLAYED`] ago may take this much. Without a limit, a long film
+/// fills all the room there is, although hardly anyone goes back that far, and pages can ask for
+/// it again.
+const PLAYED_BYTES: usize = 16 << 20;
+const KEEP_PLAYED: Micros = 30 * SECOND;
+
 /// A gap this long does not stop playback. Tracks rarely fit together to the microsecond.
 const SMALL_GAP: Micros = 100_000;
 
@@ -248,9 +254,13 @@ impl MediaSource {
     pub fn make_room(&self, buffer: u64, bytes: usize) -> Result<(), AppendError> {
         let mut state = self.state();
         let keep_from = state.position - KEEP_BEHIND;
+        let played_until = state.position - KEEP_PLAYED;
         let Some(buffer) = state.buffers.iter_mut().find(|candidate| candidate.id == buffer) else {
             return Ok(());
         };
+        for track in &mut buffer.tracks {
+            track.drop_played(played_until);
+        }
         let video = buffer.tracks.iter().any(|track| track.track.codec.kind() == Kind::Video);
         let limit = if video { VIDEO_BYTES } else { AUDIO_BYTES };
         let used = |buffer: &Buffer| buffer.tracks.iter().map(|track| track.bytes).sum::<usize>();
@@ -756,6 +766,26 @@ impl TrackBuffer {
         self.bytes -= freed;
     }
 
+    /// Drops the oldest groups that end before this time, until [`PLAYED_BYTES`] are left of them.
+    fn drop_played(&mut self, until: Micros) {
+        let open = self.open;
+        let is_played = |group: &Group| group.end <= until && open != Some(group.id);
+        let played = self.groups.iter().filter(|group| is_played(group));
+        let mut excess = played.map(Group::bytes).sum::<usize>().saturating_sub(PLAYED_BYTES);
+        if excess == 0 {
+            return;
+        }
+        self.groups.retain(|group| {
+            if excess == 0 || !is_played(group) {
+                return true;
+            }
+            let bytes = group.bytes();
+            excess = excess.saturating_sub(bytes);
+            self.bytes -= bytes;
+            false
+        });
+    }
+
     /// `exact` cuts groups in two. Otherwise, only whole ones go.
     fn remove(&mut self, range: Range<Micros>, exact: bool) {
         let mut freed = 0;
@@ -874,5 +904,50 @@ mod tests {
                 Next::End => panic!("the end"),
             }
         }
+    }
+
+    /// A long film doesn't keep all that was played, but what is near and what comes next.
+    #[test]
+    fn drops_what_was_played() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/files/video.frag.mp4");
+        let mut pieces = Vec::new();
+        let data = std::fs::read(file).unwrap();
+        parser("video/mp4").unwrap().push(data.into(), &mut pieces).unwrap();
+        let track = pieces.iter().find_map(|piece| match piece {
+            Piece::Sample(track, _) => Some(track.clone()),
+            _ => None,
+        });
+        let track = track.unwrap();
+
+        let source = MediaSource::new();
+        let buffer = source.add_buffer(parser("video/mp4").unwrap());
+        let start = pieces.into_iter().find(|piece| matches!(piece, Piece::Start { .. }));
+        source.feed(buffer, start.unwrap()).unwrap();
+        let megabyte = Bytes::from(vec![0; 1 << 20]);
+        for second in 0..90 {
+            source.make_room(buffer, megabyte.len()).unwrap();
+            let sample = Sample {
+                pts: second * SECOND,
+                duration: SECOND,
+                key: true,
+                data: megabyte.clone(),
+                alpha: None,
+            };
+            source.feed(buffer, Piece::Sample(track.clone(), sample)).unwrap();
+        }
+        // Nothing was played yet.
+        assert_eq!(source.buffered(buffer), [0.0..90.0]);
+
+        source.set_position(20 * SECOND);
+        source.make_room(buffer, 1).unwrap();
+        assert_eq!(source.buffered(buffer), [0.0..90.0]);
+
+        source.set_position(80 * SECOND);
+        source.make_room(buffer, 1).unwrap();
+        let buffered = source.buffered(buffer);
+        // 30 seconds and 15 or 16 MB before them.
+        assert!((34.0..=35.0).contains(&buffered[0].start), "{buffered:?}");
+        assert_eq!(buffered[0].end, 90.0);
+        assert!(source.bytes() < 57 << 20, "{}", source.bytes());
     }
 }

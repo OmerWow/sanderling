@@ -181,7 +181,7 @@ use servo_constellation_traits::{
     SessionHistoryTraversalRequest, StructuredSerializedData, TargetSnapshotParams,
     TraversalDirection, UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
 };
-use servo_url::origin::EXTENSION_SCHEME;
+use servo_url::origin::{BROWSER_SCHEME, EXTENSION_SCHEME};
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
 use storage_traits::cache_storage::CacheStorageThreadMessage;
@@ -306,6 +306,10 @@ fn event_loop_host(origin: &ImmutableOrigin) -> Option<Host> {
         // An extension never shares a process with a site that has the same name.
         Site::Tuple { scheme, host } if scheme == EXTENSION_SCHEME => {
             Some(Host::Domain(format!("{host}.extension/")))
+        },
+        // Nor do the browser's own pages.
+        Site::Tuple { scheme, host } if scheme == BROWSER_SCHEME => {
+            Some(Host::Domain(format!("{host}.browser/")))
         },
         Site::Tuple { host, .. } => Some(host),
         Site::Opaque(_) => None,

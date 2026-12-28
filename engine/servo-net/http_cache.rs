@@ -38,8 +38,10 @@ use tokio::sync::mpsc::{UnboundedSender as TokioSender, unbounded_channel as unb
 use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock as TokioRwLock};
 use tokio::time::timeout;
 
+use crate::async_runtime::spawn_task;
 use crate::disk_cache::DiskCache;
 use crate::fetch::methods::{Data, DoneChannel};
+use crate::http_loader::HttpState;
 use crate::request_filter;
 
 /// A duration in seconds.
@@ -180,6 +182,13 @@ const MAX_MEMORY: usize = 64 * 1024 * 1024;
 /// Added for Sanderling: how much of that may be parts of films and sound. Players keep what they
 /// need themselves, and hardly ever ask again.
 const MAX_MEDIA_MEMORY: usize = 8 * 1024 * 1024;
+
+/// Added for Sanderling: how much stays in memory of what nobody has asked for in a while, if there
+/// is a disk to put the rest on. A page asks for nearly all its files while it loads.
+const MAX_IDLE_MEMORY: usize = 12 * 1024 * 1024;
+
+/// Added for Sanderling: how long that while is.
+const IDLE_AFTER: Duration = Duration::from_secs(30);
 
 /// Added for Sanderling: how many bytes have to arrive before the size is looked at again.
 const TRIM_AFTER: usize = 8 * 1024 * 1024;
@@ -506,6 +515,8 @@ pub struct HttpCache {
     in_flight: InFlight,
     /// Added for Sanderling: how many bytes have arrived since [`Self::trim`] was last needed.
     arrived: AtomicUsize,
+    /// Added for Sanderling: whether [`tidy_up_later`] will look at this again.
+    is_watched: AtomicBool,
 }
 
 /// Added for Sanderling: the requests that have no answer yet, so that nothing is asked for twice
@@ -527,6 +538,33 @@ impl Drop for FirstRequest {
         self.in_flight.lock().remove(&self.key);
         self.is_answered.notify_waiters();
     }
+}
+
+/// Added for Sanderling: moves files to the disk that nobody has asked for in [`IDLE_AFTER`], for as
+/// long as new ones arrive. To be called when one has.
+pub(crate) fn tidy_up_later(state: &StdArc<HttpState>) {
+    let cache = &state.http_cache;
+    if cache.disk_cache.is_none() || cache.is_watched.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let state = StdArc::downgrade(state);
+    spawn_task(async move {
+        let mut before = next_use();
+        loop {
+            tokio::time::sleep(IDLE_AFTER).await;
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            state.http_cache.trim(before);
+            let now = next_use();
+            if now == before + 1 {
+                // Nothing was used or arrived meanwhile.
+                state.http_cache.is_watched.store(false, Ordering::Relaxed);
+                return;
+            }
+            before = now;
+        }
+    });
 }
 
 impl std::fmt::Debug for HttpCache {
@@ -568,6 +606,7 @@ impl HttpCache {
             disk_cache,
             in_flight: InFlight::default(),
             arrived: AtomicUsize::new(0),
+            is_watched: AtomicBool::new(false),
         }
     }
 
@@ -1309,15 +1348,17 @@ impl HttpCache {
         };
         if self.arrived.fetch_add(size, Ordering::Relaxed) + size >= TRIM_AFTER {
             self.arrived.store(0, Ordering::Relaxed);
-            self.trim();
+            self.trim(0);
         }
     }
 
     /// Added for Sanderling: moves the files that were not used for the longest time from the memory
     /// to the disk until the rest fits into [`MAX_MEMORY`], and films into [`MAX_MEDIA_MEMORY`].
-    fn trim(&self) {
+    /// What was last used before `idle_before` also has to fit into [`MAX_IDLE_MEMORY`].
+    fn trim(&self, idle_before: u64) {
         let mut total = 0;
         let mut media = 0;
+        let mut idle = 0;
         let mut finished = Vec::new();
         for (key, entry) in self.entries.iter() {
             // Whatever is locked is in use.
@@ -1330,27 +1371,38 @@ impl HttpCache {
                 let last_used = resources
                     .iter()
                     .map(|resource| resource.last_used.load(Ordering::Relaxed))
-                    .max();
+                    .max()
+                    .unwrap_or(0);
                 let is_media = resources.iter().any(CachedResource::is_media);
                 if is_media {
                     media += size;
                 }
+                if last_used < idle_before {
+                    idle += size;
+                }
                 finished.push((last_used, size, is_media, key));
             }
         }
-        if total <= MAX_MEMORY && media <= MAX_MEDIA_MEMORY {
+        if total <= MAX_MEMORY && media <= MAX_MEDIA_MEMORY && idle <= MAX_IDLE_MEMORY {
             return;
         }
         finished.sort_unstable_by_key(|(last_used, ..)| *last_used);
         let mut removed = Vec::new();
-        for (_, size, is_media, key) in finished {
-            if total <= MAX_MEMORY && !(is_media && media > MAX_MEDIA_MEMORY) {
+        for (last_used, size, is_media, key) in finished {
+            let is_idle = last_used < idle_before;
+            if total <= MAX_MEMORY &&
+                !(is_media && media > MAX_MEDIA_MEMORY) &&
+                !(is_idle && idle > MAX_IDLE_MEMORY)
+            {
                 continue;
             }
             if let Some(entry) = self.entries.remove(&key) {
                 total -= size;
                 if is_media {
                     media -= size;
+                }
+                if is_idle {
+                    idle -= size;
                 }
                 removed.push(entry);
             }

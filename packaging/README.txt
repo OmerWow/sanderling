@@ -1,6 +1,6 @@
 Sanderling VERSION, preview for Windows
 
-A web browser written mostly in Rust, built on the Servo engine.
+A web browser written in Rust, built on the Servo engine.
 
 THIS IS A PREVIEW. DO NOT USE IT FOR BANKING, PASSWORDS OR ANYTHING PRIVATE.
 Pages run in a sandbox, but that is new, and drawing and video still happen

@@ -20,6 +20,7 @@ use servo_constellation_traits::{
     StructuredSerializedData, TraversalDirection,
 };
 use servo_url::ServoUrl;
+use servo_url::origin::is_local_with_origin;
 
 use crate::dom::bindings::codegen::Bindings::HistoryBinding::HistoryMethods;
 use crate::dom::bindings::codegen::Bindings::LocationBinding::Location_Binding::LocationMethods;
@@ -316,8 +317,10 @@ impl History {
         }
 
         // Step 3. If targetURL's scheme is an HTTP(S) scheme, then return true.
-        // Sanderling: Chromium also lets an extension's pages do this.
-        if matches!(target_url.scheme(), "http" | "https" | "chrome-extension") {
+        // Sanderling: Chromium also lets an extension's pages and its own do this.
+        if matches!(target_url.scheme(), "http" | "https") ||
+            is_local_with_origin(target_url.scheme())
+        {
             return true;
         }
 

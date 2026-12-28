@@ -1,0 +1,149 @@
+/* A rem is 16 pixels, times the size that the user has chosen for the browser. */
+:root {
+  --back: #f6f6f8;
+  --card: #ffffff;
+  --text: #1c1c22;
+  --soft: #63636f;
+  --line: #e2e2e8;
+  --hover: #ececf1;
+  --accent: #1f6feb;
+  --on-accent: #ffffff;
+  --off: #a9a9b4;
+  --danger: #c0262d;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --back: #1c1c21;
+    --card: #27272d;
+    --text: #ececf0;
+    --soft: #a4a4b0;
+    --line: #3a3a42;
+    --hover: #33333b;
+    --accent: #6ea4ff;
+    --on-accent: #10131a;
+    --off: #6b6b77;
+    --danger: #ff8a8a;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--back);
+  color: var(--text);
+  font: .875rem/1.45 "Segoe UI", system-ui, sans-serif;
+}
+
+nav {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 13.75rem;
+  padding: 1.75rem .75rem;
+  overflow-y: auto;
+}
+
+h1 { margin: 0 .75rem 1.125rem; font-size: 1.375rem; font-weight: 600; }
+h2 { margin: 0 0 .875rem; font-size: 1.25rem; font-weight: 600; }
+h3 { margin: 1.625rem 0 .5rem; font-size: .875rem; font-weight: 600; }
+p { margin: 0; }
+
+a { color: var(--accent); }
+
+nav a {
+  display: block;
+  margin-bottom: 2px;
+  padding: .5rem .75rem;
+  border-radius: .5rem;
+  color: inherit;
+  text-decoration: none;
+}
+nav a:hover { background: var(--hover); }
+nav a[aria-current] { background: var(--hover); color: var(--accent); font-weight: 600; }
+#version { margin: 1.125rem .75rem 0; color: var(--soft); font-size: .75rem; }
+
+main { max-width: 58.75rem; margin-left: 13.75rem; padding: 2rem 2rem 5rem; }
+
+.card { border: 1px solid var(--line); border-radius: .625rem; background: var(--card); }
+
+.space { height: .75rem; }
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  min-height: 3.5rem;
+  padding: .625rem 1rem;
+}
+.row + .row { border-top: 1px solid var(--line); }
+.row > .words { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.row > :not(.words) { flex-shrink: 0; }
+.note { color: var(--soft); font-size: .8125rem; }
+.row img { width: 2rem; height: 2rem; }
+
+button, select, input {
+  height: 2rem;
+  border: 1px solid var(--line);
+  border-radius: .4375rem;
+  background: var(--back);
+  color: inherit;
+  font: inherit;
+}
+button { padding: 0 .875rem; }
+button:hover { background: var(--hover); }
+button:disabled { color: var(--soft); }
+button.danger { color: var(--danger); }
+button.main { border-color: transparent; background: var(--accent); color: var(--on-accent); }
+select {
+  padding: 0 1.875rem 0 .75rem;
+  background-image: url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" fill="none" stroke="%23888892" stroke-width="1.6"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg>');
+  background-position: right .625rem center;
+  background-repeat: no-repeat;
+  background-size: .75rem;
+  line-height: 1.875rem;
+}
+input { padding: 0 .625rem; min-width: 0; }
+form { display: flex; flex: 1; gap: .5rem; }
+form input { flex: 1; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+button.switch {
+  position: relative;
+  width: 2.5rem;
+  height: 1.375rem;
+  padding: 0;
+  border: 0;
+  border-radius: .6875rem;
+  background: var(--off);
+}
+button.switch::after {
+  content: "";
+  position: absolute;
+  top: .1875rem;
+  left: .1875rem;
+  width: 1rem;
+  height: 1rem;
+  border-radius: .5rem;
+  background: #ffffff;
+}
+button.switch[aria-checked="true"] { background: var(--accent); }
+button.switch[aria-checked="true"]::after { left: 1.3125rem; }
+
+#problem {
+  position: fixed;
+  right: 1.5rem;
+  bottom: 1.5rem;
+  max-width: 26.25rem;
+  padding: .75rem 1rem;
+  border: 1px solid var(--danger);
+  border-radius: .5rem;
+  background: var(--card);
+}
+
+@media (max-width: 720px) {
+  nav { position: static; width: auto; padding-bottom: 0; }
+  main { margin-left: 0; padding: 1.25rem 1rem 3.75rem; }
+}

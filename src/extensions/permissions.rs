@@ -94,6 +94,44 @@ fn parts(pattern: &str) -> Option<(&str, &str)> {
 
 /// The question to the user, as sentences.
 pub fn describe(access: &Access) -> String {
+    match wishes(access).as_slice() {
+        [wish] => format!("It wants to {wish}."),
+        wishes => format!("It wants to:\n• {}", wishes.join("\n• ")),
+    }
+}
+
+/// Permissions that let an extension do nothing to worry about, or nothing without access to
+/// sites, which the user hears about anyway.
+const HARMLESS: [&str; 22] = [
+    "activeTab",
+    "alarms",
+    "contextMenus",
+    "declarativeContent",
+    "declarativeNetRequestWithHostAccess",
+    "fontSettings",
+    "gcm",
+    "identity",
+    "idle",
+    "menus",
+    "offscreen",
+    "power",
+    "publicSuffix",
+    "scripting",
+    "search",
+    "sessions",
+    "sidePanel",
+    "storage",
+    "unlimitedStorage",
+    "webRequest",
+    "webRequestAuthProvider",
+    "webRequestBlocking",
+];
+
+const READ_HISTORY: &str = "read your browsing history";
+const CHANGE_HISTORY: &str = "read and change your browsing history";
+
+/// What it lets an extension do, each to go after "can".
+pub fn wishes(access: &Access) -> Vec<String> {
     let mut wishes = Vec::new();
     if access
         .origins
@@ -117,24 +155,34 @@ pub fn describe(access: &Access) -> String {
         }
         wishes.push(format!("read and change everything on {names}"));
     }
-    wishes.extend(access.permissions.iter().map(|name| match name.as_str() {
-        "bookmarks" => "read and change your bookmarks".into(),
-        "clipboardRead" => "read what you copy".into(),
-        "clipboardWrite" => "change what you have copied".into(),
-        "cookies" => "read and change cookies of the websites that it may use".into(),
-        "declarativeNetRequest" => "block content on any page".into(),
-        "downloads" => "manage your downloads".into(),
-        "history" => "read and change your browsing history".into(),
-        "notifications" => "show notifications".into(),
-        "tabs" | "webNavigation" => "read your browsing history".into(),
-        "userScripts" => "run scripts from others on websites".into(),
-        other => format!("use “{other}”"),
-    }));
-    wishes.dedup();
-    match wishes.as_slice() {
-        [wish] => format!("It wants to {wish}."),
-        wishes => format!("It wants to:\n• {}", wishes.join("\n• ")),
+    let permissions = access.permissions.iter();
+    let permissions = permissions.filter(|name| !HARMLESS.contains(&name.as_str()));
+    for name in permissions {
+        let wish = match name.as_str() {
+            "bookmarks" => "read and change your bookmarks".into(),
+            "clipboardRead" => "read what you copy".into(),
+            "clipboardWrite" => "change what you have copied".into(),
+            "cookies" => "read and change cookies of the websites that it may use".into(),
+            "declarativeNetRequest" => "block content on any page".into(),
+            "downloads" => "manage your downloads".into(),
+            "favicon" => "read the icons of websites you have visited".into(),
+            "history" => CHANGE_HISTORY.into(),
+            "notifications" => "show notifications".into(),
+            "tabs" | "webNavigation" | "declarativeNetRequestFeedback" => READ_HISTORY.into(),
+            "userScripts" => "run scripts from others on websites".into(),
+            "nativeMessaging" => "talk to other programs on this computer".into(),
+            "privacy" => "change your privacy settings".into(),
+            "proxy" => "send everything you open through another computer".into(),
+            other => format!("use “{other}”"),
+        };
+        if !wishes.contains(&wish) {
+            wishes.push(wish);
+        }
     }
+    if wishes.iter().any(|wish| wish == CHANGE_HISTORY) {
+        wishes.retain(|wish| wish != READ_HISTORY);
+    }
+    wishes
 }
 
 /// Gives the extension what the user has allowed before.
@@ -201,6 +249,10 @@ mod tests {
         assert_eq!(
             describe(&access(&["bookmarks"], &["*://*/*"])),
             "It wants to:\n• read and change everything on all websites\n• read and change your bookmarks"
+        );
+        assert_eq!(
+            wishes(&access(&["tabs", "history", "storage"], &[])),
+            [CHANGE_HISTORY]
         );
     }
 }

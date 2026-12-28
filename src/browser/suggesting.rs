@@ -16,6 +16,7 @@ use crate::keys;
 use crate::menu::Row as MenuRow;
 use crate::picture;
 use crate::private;
+use crate::settings_page;
 use crate::strip;
 use crate::suggestions::{Kind, Row, Suggestions};
 use crate::tabs::Seen;
@@ -227,6 +228,10 @@ impl Browser {
 
     /// Opens an address that the user has typed or chosen.
     pub(super) fn go(&mut self, url: Url, in_new_tab: bool, show: bool) {
+        // Those of private windows are the same.
+        if settings_page::is_own(&url) && private::is_private() {
+            return self.open_window(Some(url), false);
+        }
         if in_new_tab {
             self.tabs.open(Some(url), show);
             self.tabs.note_choice(!show);
@@ -386,9 +391,11 @@ impl Browser {
             clear("Clear the last 24 hours", Some(24 * HOUR)),
             clear("Clear all history", None),
         ];
+        rows.push(MenuRow::separator());
+        let label = "Cookies and other site data…";
+        rows.push(MenuRow::new(label, Choice::OpenSettings("privacy")));
         // Private windows keep none anyway.
         if !private::is_private() {
-            rows.push(MenuRow::separator());
             rows.push(MenuRow::new(toggle, Choice::ToggleHistory));
         }
         rows

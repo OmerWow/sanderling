@@ -184,6 +184,32 @@ const CANVAS: &str = "
     draw.fillRect(-50, -50, 200, 200);
 ";
 
+/// Drawings that a script has copied. The first has the height that goes with its width, the second no
+/// longer after its `viewBox` is gone. The other two are parts of a file with several drawings.
+const COPIES: &str = "
+    const template = document.createElement('template');
+    template.innerHTML = '<svg style=\"display: block; width: 100px\" viewBox=\"0 0 20 10\"></svg>';
+    const squares = [0, 1, 2, 3].map(index => {
+        const square = document.createElement('div');
+        square.className = 'square';
+        square.style.left = index * 100 + 'px';
+        return square;
+    });
+    document.body.replaceChildren(...squares);
+    for (const square of squares.slice(0, 2)) square.append(document.importNode(template.content, true));
+    squares[1].firstChild.getBoundingClientRect();
+    squares[1].firstChild.removeAttribute('viewBox');
+    for (const [index, height] of [[0, 50], [1, 150]]) {
+        const isRight = squares[index].firstChild.getBoundingClientRect().height == height;
+        squares[index].style.background = isRight ? 'black' : 'white';
+    }
+    const file = 'data:image/svg+xml,<svg xmlns=%27http://www.w3.org/2000/svg%27>'
+        + '<view id=%27white%27 viewBox=%270 0 9 9%27/><view id=%27black%27 viewBox=%270 9 9 9%27/>'
+        + '<path fill=%27white%27 d=%27M0 0H9V9H0z%27/><path d=%27M0 9H9V18H0z%27/></svg>';
+    squares[2].style.background = `url(\"${file}#white\")`;
+    squares[3].style.background = `url(\"${file}#black\")`;
+";
+
 /// Makes a square black if `condition` is true.
 fn black_if(square: &str, condition: &str) -> String {
     format!("{square}.style.background = {condition} ? 'black' : 'white'")
@@ -446,6 +472,8 @@ fn drawings_and_text_look_right() {
         ),
         [255, 0, 0, 0],
     );
+
+    browser.check(COPIES, [0, 0, 255, 0]);
 
     browser.check(MASKS, [127, 255, 0, 127]);
     browser.check(

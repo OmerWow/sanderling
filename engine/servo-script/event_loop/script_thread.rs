@@ -544,6 +544,9 @@ pub struct ScriptThread {
     /// Added for Sanderling: when a page last had callbacks for an animation frame.
     last_animation: Cell<Option<Instant>>,
 
+    /// Added for Sanderling: since when that has gone on without a break.
+    animating_since: Cell<Option<Instant>>,
+
     #[cfg(feature = "devtools")]
     debugger_global: Option<Dom<DebuggerGlobalScope>>,
 
@@ -1199,6 +1202,7 @@ impl ScriptThread {
                     last_collection_took: Default::default(),
                     has_collected: Default::default(),
                     last_animation: Default::default(),
+                    animating_since: Default::default(),
                     #[cfg(feature = "devtools")]
                     debugger_global: debugger_global
                         .map(|debugger_global| debugger_global.as_traced()),
@@ -1335,14 +1339,29 @@ impl ScriptThread {
     }
 
     /// Whether a garbage collection by [`Self::collect_garbage`] would be seen as a hitch: it takes
-    /// long, and a page draws something new for each frame with scripts, as games do.
+    /// long, and a page draws something new for each frame with scripts, as games do. YouTube also
+    /// asks for a frame now and then while a video plays, but the video doesn't wait for scripts.
     fn would_collecting_stop_a_game(&self) -> bool {
         const SEEN: Duration = Duration::from_millis(50);
         const STILL_RUNNING: Duration = Duration::from_secs(3);
-        self.last_collection_took.get() > SEEN &&
-            self.last_animation
-                .get()
-                .is_some_and(|last| last.elapsed() < STILL_RUNNING)
+        const LONG: Duration = Duration::from_secs(1);
+        if self.last_collection_took.get() <= SEEN {
+            return false;
+        }
+        let (Some(since), Some(last)) = (self.animating_since.get(), self.last_animation.get())
+        else {
+            return false;
+        };
+        last.elapsed() < STILL_RUNNING && last.duration_since(since) >= LONG
+    }
+
+    /// Notes that a page has callbacks for the next frame.
+    fn note_animation(&self) {
+        const BREAK: Duration = Duration::from_millis(500);
+        let now = Instant::now();
+        if self.last_animation.replace(Some(now)).is_none_or(|last| now - last > BREAK) {
+            self.animating_since.set(Some(now));
+        }
     }
 
     /// Tidies up when the time that was set for it has come, and sets one when scripts have made
@@ -1700,7 +1719,7 @@ impl ScriptThread {
                 // > in the relative high resolution time given frameTimestamp and doc's
                 // > relevant global object as the timestamp.
                 if document.has_active_request_animation_frame_callbacks() {
-                    self.last_animation.set(Some(Instant::now()));
+                    self.note_animation();
                 }
                 document.run_the_animation_frame_callbacks(cx);
             }
@@ -2550,6 +2569,11 @@ impl ScriptThread {
                 // of processing this message, so there's nothing more to do.
                 if event == WebFontLoadEvent::LoadedSuccessfully {
                     self.handle_web_font_loaded(pipeline_id)
+                }
+                // Added for Sanderling.
+                let document = self.documents.borrow().find_document(pipeline_id);
+                if let Some(document) = document {
+                    document.Fonts(cx).handle_web_font_message(cx);
                 }
             },
             ScriptThreadMessage::IFrameLoadFinished {

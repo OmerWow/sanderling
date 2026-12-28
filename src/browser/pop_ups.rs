@@ -135,6 +135,12 @@ impl Browser {
                 self.close_pop_up_notice();
                 self.choose(choice, false);
             }
+            (None, wish) if self.usage_note.is_some() => {
+                self.answer_usage_note(match wish {
+                    Wish::Button(index) => Some(index),
+                    _ => None,
+                });
+            }
             (None, Wish::Button(_)) => self.reopen_session(),
             (_, Wish::Close) => {
                 self.pop_up_notice = None;
@@ -200,7 +206,7 @@ impl Browser {
     }
 
     /// The page stays as it is, because the user may have filled something in.
-    fn pop_up_choices_changed(&mut self) {
+    pub(super) fn pop_up_choices_changed(&mut self) {
         self.save_settings();
         choose(&self.tabs, &self.settings);
         self.redraw_strip();

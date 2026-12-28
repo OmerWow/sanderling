@@ -3,11 +3,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 
 use bitflags::bitflags;
 use cookie::Cookie;
 use log::warn;
 use net_traits::pub_domains::registered_domain_name;
+use net_traits::sites::{Sites, site_of};
 use net_traits::{CookieOperationId, ResourceThreads, SiteDescriptor};
 use rustc_hash::FxHashMap;
 use servo_url::ServoUrl;
@@ -81,6 +83,18 @@ enum CookieOperationCallback {
         remaining_responses: u8,
         callback: Box<dyn FnOnce()>,
     },
+}
+
+/// Sanderling: what a site keeps on this computer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredSite {
+    /// Such as `example.com`, or an address such as `127.0.0.1`.
+    pub name: String,
+    pub cookies: usize,
+    /// Whether there is more than cookies.
+    pub has_data: bool,
+    /// How much of that is in databases, in bytes.
+    pub bytes: u64,
 }
 
 /// Provides APIs for inspecting and managing site data.
@@ -226,6 +240,50 @@ impl SiteDataManager {
             self.private_storage_threads
                 .clear_webstorage_for_sites(WebStorageType::Session, sites);
         }
+    }
+
+    /// Sanderling: every site of the web that keeps something, by name. Extensions are left out, and
+    /// so are tabs that the engine itself keeps private.
+    pub fn stored_sites(&self) -> Vec<StoredSite> {
+        let mut sites: BTreeMap<String, StoredSite> = BTreeMap::new();
+        let mut change = |name: String, change: &dyn Fn(&mut StoredSite)| {
+            change(sites.entry(name.clone()).or_insert(StoredSite {
+                name,
+                cookies: 0,
+                has_data: false,
+                bytes: 0,
+            }));
+        };
+        for site in self.public_resource_threads.cookies() {
+            change(site.name, &|stored| stored.cookies += site.cookies);
+        }
+        let threads = &self.public_storage_threads;
+        for kind in [WebStorageType::Local, WebStorageType::Session] {
+            for origin in threads.webstorage_origins(kind) {
+                if let Some(name) = site_of(&origin.name) {
+                    change(name, &|stored| stored.has_data = true);
+                }
+            }
+        }
+        for (origin, bytes) in threads.database_origins() {
+            if let Some(name) = site_of(&origin) {
+                change(name, &|stored| {
+                    stored.has_data = true;
+                    stored.bytes += bytes;
+                });
+            }
+        }
+        sites.into_values().collect()
+    }
+
+    /// Sanderling: deletes everything that these sites keep: cookies, storage, databases, caches and
+    /// passwords of HTTP sign-ins. It is gone from the disk too when this returns. Returns whether
+    /// all of that worked. Pages that are open can store something again.
+    pub fn forget(&self, sites: &Sites) -> bool {
+        self.public_resource_threads.forget(sites);
+        self.private_resource_threads.forget(sites);
+        let is_forgotten = self.public_storage_threads.forget(sites);
+        self.private_storage_threads.forget(sites) && is_forgotten
     }
 
     /// Clears all cookies from both the public and private cookie jars.

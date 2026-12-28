@@ -39,6 +39,21 @@ const MORE_LINKS: &str = "<!DOCTYPE html><title>more links</title><style>
     </style><a href='/page'>1</a><a href='/account/sign-out'>2</a><a href='/item?hide'>3</a>";
 const NO_LINK: usize = 5;
 
+/// Says how long the page took to hear that the mouse has left the first link.
+const PASSED: &str = "<script>
+    let came;
+    const link = document.querySelector('a');
+    link.onmouseenter = () => came = performance.now();
+    link.onmouseleave = () => document.title = `passed ${Math.round(performance.now() - came)}`;
+    </script>";
+
+/// Hears late that the mouse has left a link.
+const BUSY: &str = "<script>
+    document.querySelector('a').onmouseenter = () => setTimeout(() => {
+      const start = performance.now();
+      while (performance.now() - start < 500);
+    });</script>";
+
 /// Its script keeps the thread busy right after the first layout.
 const ICON: &str = "<!DOCTYPE html><title>icon</title><body style='margin: 0; background: green'>
     <svg width=100 height=100 style='display: block'><rect width=100 height=100 fill=red /></svg>
@@ -120,7 +135,8 @@ fn answer(mut stream: TcpStream, log: &Log) -> std::io::Result<()> {
     let mut headers = "";
     let (kind, body) = match path {
         "/links" => ("text/html", LINKS.as_bytes().to_vec()),
-        "/more-links" => ("text/html", MORE_LINKS.as_bytes().to_vec()),
+        "/more-links" => ("text/html", format!("{MORE_LINKS}{PASSED}").into_bytes()),
+        "/busy-links" => ("text/html", format!("{MORE_LINKS}{BUSY}").into_bytes()),
         "/icon" => ("text/html", ICON.as_bytes().to_vec()),
         "/lazy" => ("text/html", LAZY.as_bytes().to_vec()),
         "/font" => ("text/html", FONT.as_bytes().to_vec()),
@@ -240,6 +256,18 @@ impl Browser {
         self.webview
             .notify_input_event(InputEvent::MouseMove(event));
         self.run_for(time);
+    }
+
+    /// How long the page saw the mouse over its first link when it only passed that.
+    fn pass_link(&self) -> Duration {
+        self.hover(1, Duration::from_millis(20));
+        self.hover(NO_LINK, Duration::ZERO);
+        let passed = || {
+            let title = self.webview.page_title()?;
+            title.strip_prefix("passed ")?.parse().ok()
+        };
+        self.wait_until("the mouse to leave the link", || passed().is_some());
+        Duration::from_millis(passed().unwrap())
     }
 
     fn open_more_links(&self) {
@@ -445,9 +473,13 @@ fn pages_come_at_once() {
 
     // The mouse only passes a link, or stays over some that may do something.
     let long = Duration::from_millis(600);
-    browser.open_more_links();
-    browser.hover(1, Duration::from_millis(20));
-    browser.hover(NO_LINK, long);
+    // On a slow machine, passing it can take as long as staying.
+    let has_passed = (0..20).any(|_| {
+        browser.open_more_links();
+        browser.pass_link() < Duration::from_millis(100)
+    });
+    assert!(has_passed, "this machine is too slow");
+    browser.run_for(long);
     browser.hover(2, long);
     browser.hover(3, long);
     browser.hover(NO_LINK, long);
@@ -459,6 +491,16 @@ fn pages_come_at_once() {
     browser.mouse(MouseButtonAction::Down, 1);
     browser.mouse(MouseButtonAction::Up, 1);
     browser.wait_for_title("/page");
+    assert_eq!(browser.asked(), ["/page"]);
+
+    // A busy page hears late that the mouse has left. That does not count as staying.
+    browser.open("/busy-links", "more links");
+    for _ in 0..8 {
+        browser.hover(1, Duration::from_millis(20));
+        browser.hover(NO_LINK, long);
+    }
+    browser.open_more_links();
+    browser.hover(1, long);
     assert_eq!(browser.asked(), ["/page"]);
 
     // Somebody who reads with the mouse and opens nothing is not guessed about for long.

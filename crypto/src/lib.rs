@@ -7,6 +7,7 @@
 //!   proven to compute the right thing. It is young, and nobody has audited the whole.
 //! - [`portable`], for all others. It is Rust almost throughout, and slower.
 
+mod files;
 mod portable;
 mod signatures;
 
@@ -14,6 +15,8 @@ use std::sync::LazyLock;
 
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls_graviola::kx;
+
+pub use files::FileSignature;
 
 pub fn provider() -> CryptoProvider {
     if has_what_graviola_needs() {

@@ -713,6 +713,10 @@ pub enum SyncOperation {
     /// gateway sends this.
     ProcessEnded(u64),
 
+    /// Sanderling: closes the databases of these sites, whoever uses them, and deletes all that they
+    /// have stored in files. Answers whether that worked.
+    Forget(GenericSender<bool>, net_traits::sites::Sites),
+
     NotifyEndOfVersionChange {
         id: Uuid,
         name: String,

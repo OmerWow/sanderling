@@ -9,6 +9,7 @@
   "background": { "service_worker": "background/worker.js" },
   "action": { "default_popup": "page.html" },
   "commands": { "do-it": { "suggested_key": { "default": "Alt+Shift+Y" }, "description": "Do it" } },
+  "content_security_policy": { "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; connect-src http: ws:" },
   "web_accessible_resources": [{ "resources": ["accessible/*"], "matches": ["http://127.0.0.1/*"] }],
   "sandbox": { "pages": ["sandboxed.html"] },
   "content_scripts": [

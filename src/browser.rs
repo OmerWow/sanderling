@@ -5,7 +5,9 @@ mod ad_blocking;
 mod address_clicks;
 mod address_menu;
 mod bookmark_bar;
+mod extension_installs;
 mod extension_panels;
+mod counting;
 pub(crate) mod devtools;
 mod finding;
 mod importing;
@@ -13,7 +15,9 @@ mod main_menu;
 mod passkeys;
 mod pop_ups;
 mod print_page;
+mod protected_video;
 mod reporting;
+mod settings_page;
 mod side_tabs;
 mod signing_in;
 mod starting;
@@ -25,7 +29,7 @@ mod windows;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -37,7 +41,7 @@ use glow::HasContext;
 use sanderling::ad_block::AdBlocker;
 use sanderling::ad_block::lists::{self, Folders};
 use sanderling::downloads::{self, Downloads, State};
-use sanderling::extensions::{Extension, Extensions, Icon, Shortcut};
+use sanderling::extensions::{Candidate, Extension, Extensions, Icon, Shortcut};
 use sanderling::measure::Measurement;
 use sanderling::memory;
 use sanderling::pop_ups::is_press;
@@ -45,8 +49,8 @@ use sanderling::{NAME, crashes};
 use servo::{
     DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker, InputEvent, JSValue,
     MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, Opts, Preferences,
-    RenderingContext, Servo, ServoBuilder, UserContentManager, WheelDelta, WheelEvent, WheelMode,
-    WindowRenderingContext, preconnect,
+    RenderingContext, Servo, ServoBuilder, Sites, UserContentManager, WheelDelta, WheelEvent,
+    WheelMode, WindowRenderingContext, preconnect,
 };
 use url::Url;
 use vello_cpu::Pixmap;
@@ -62,6 +66,7 @@ use winit::window::{CursorIcon, Theme, WindowId};
 
 use self::address_clicks::AddressClick;
 use self::bookmark_bar::{Choice, Drag};
+use self::extension_installs::Card;
 use self::main_menu::show_appearance;
 use self::passkeys::Passkeys;
 use self::print_page::Printing;
@@ -95,6 +100,7 @@ use crate::private::{self, PrivateWindows};
 use crate::running;
 use crate::session::Session;
 use crate::settings::Settings;
+use crate::settings_page::{self as page, SettingsPage};
 use crate::side::Side;
 use crate::sign_in::SignIn;
 use crate::start_page::StartPage;
@@ -108,6 +114,7 @@ use crate::text::Fonts;
 use crate::text_field::{Motion, TextField};
 use crate::text_size::TextSize;
 use crate::updates::{self, Updates};
+use crate::usage::Usage;
 use crate::window::Window;
 
 /// How long a loaded page is left alone before its memory is measured.
@@ -329,9 +336,14 @@ struct Browser {
     buttons: Vec<ButtonView>,
     /// None for a file that is not a picture.
     button_icons: HashMap<Icon, Option<Arc<Pixmap>>>,
-    /// Scripts that every page gets. None without extensions.
-    content: Option<Rc<UserContentManager>>,
+    /// Scripts that every page gets.
+    content: Rc<UserContentManager>,
     shortcuts: Vec<Shortcut>,
+    /// What came of the files that the user has chosen to add.
+    opened_extensions: Arc<Mutex<Vec<Result<Candidate, String>>>>,
+    extension_card: Option<Card>,
+    /// See [`Extensions::changes`].
+    seen_extension_changes: u64,
 
     ad_blocker: Arc<AdBlocker>,
     list_folders: Folders,
@@ -383,6 +395,8 @@ struct Browser {
     notice: Option<Notice>,
     /// There if that is about pop-ups.
     pop_up_notice: Option<pop_ups::Shown>,
+    /// Since when it is the one about counting users.
+    usage_note: Option<Instant>,
     tab_drag: Option<TabDrag>,
     /// None while measuring.
     session: Option<Session>,
@@ -390,6 +404,8 @@ struct Browser {
     has_last_session: bool,
     /// Files that the user has chosen to look at.
     chosen_files: Arc<Mutex<Vec<PathBuf>>>,
+    /// The folder for downloads that the user has just chosen.
+    chosen_folder: Arc<Mutex<Option<PathBuf>>>,
 
     address: TextField,
     is_address_focused: bool,
@@ -504,6 +520,7 @@ impl Browser {
         };
         text_size.refresh(&window);
         let window = Rc::new(Window::new(window, text_size.get()));
+        window.set_interface_size(settings.interface_size());
         if options.left_monitor && !options.is_hidden() {
             // Windows opens it on the main monitor and then moves it, so show it only now.
             window.set_visible(true);
@@ -575,10 +592,7 @@ impl Browser {
         pop_ups::choose(&tabs, &settings);
         let id = shared.windows.add(tabs.clone());
         tabs.zoom.set(settings.zoom.unwrap_or(1.0));
-        if let Some(minutes) = settings.sleep_after_minutes {
-            let limit = Duration::try_from_secs_f32(minutes * 60.0).ok();
-            tabs.sleep_after.set(limit.filter(|limit| !limit.is_zero()));
-        }
+        tabs.sleep_after.set(settings.sleep_after());
         let bookmarks = bookmarks.and_then(|bookmarks| bookmarks.join().ok());
         tabs.shows_bookmarks
             .set(bookmarks.as_ref().is_some_and(Bookmarks::shows_bar));
@@ -603,9 +617,9 @@ impl Browser {
                 tabs.open(Some(page), false);
             });
         }
-        if let Some(content) = &content
-            && is_first
-        {
+        if is_first {
+            let sites = servo.site_data_manager();
+            extensions.forget_removed(&|id| sites.forget(&Sites::Extension(id.to_owned())));
             extensions.start(&servo, area, content.clone(), shared.windows.clone());
         }
 
@@ -634,10 +648,13 @@ impl Browser {
             start_page: None,
             full_screen_note: FullScreenNote::new(context_of_full_screen_note),
             shortcuts: extensions.shortcuts(),
+            seen_extension_changes: extensions.changes(),
             extensions,
             buttons: Vec::new(),
             button_icons: HashMap::new(),
             content,
+            opened_extensions: Arc::default(),
+            extension_card: None,
             ad_blocker: shared.ad_blocker.clone(),
             list_folders: shared.list_folders.clone(),
             downloads: shared.downloads.clone(),
@@ -669,11 +686,13 @@ impl Browser {
             passkeys: Passkeys::default(),
             notice: None,
             pop_up_notice: None,
+            usage_note: None,
             tab_drag: None,
             printing: None,
             session,
             has_last_session: false,
             chosen_files: Arc::default(),
+            chosen_folder: Arc::default(),
             address: TextField::default(),
             is_address_focused: false,
             is_address_edited: false,
@@ -767,6 +786,8 @@ impl Browser {
         self.update_password_windows();
         self.update_passkeys();
         self.open_chosen_files();
+        self.update_extensions();
+        self.take_chosen_folder();
         for webview in &changes.started_from {
             // Its tab was opened only for a download.
             self.tabs.download_started(*webview);
@@ -890,6 +911,10 @@ impl Browser {
         };
         match list.click(self.cursor) {
             Wish::Nothing => {}
+            Wish::Show(path) if files::can_be_added(&path) => {
+                self.open_extension(&path);
+                self.close_popup();
+            }
             Wish::Show(path) => downloads::show_in_folder(&path),
             Wish::Stop(id) => downloads.stop(id),
             Wish::Clear => {
@@ -914,7 +939,7 @@ impl Browser {
         self.shared.windows.set_current(self.id);
         self.buttons.clear();
         for id in self.extensions.ids() {
-            let Some(button) = self.extensions.button(id) else {
+            let Some(button) = self.extensions.button(&id) else {
                 continue;
             };
             // Some extensions draw a new icon every time.
@@ -960,7 +985,9 @@ impl Browser {
             page.paint();
         }
         if self.tabs.strip_height() > 0 {
-            if self.tabs.is_changed.take() {
+            // A minimized window has no size on Windows. When it is back, the strip counts as changed.
+            let has_room = self.window.inner_size().width > 0;
+            if has_room && self.tabs.is_changed.take() {
                 let tabs = self.tabs.views();
                 let view = view(
                     &self.window,
@@ -1231,7 +1258,7 @@ impl Browser {
 
     /// The screen has another number of pixels to an inch, or the user wants text in another size.
     fn scale_changed(&mut self) {
-        self.tabs.set_scale(self.window.scale_factor());
+        self.tabs.set_scale(self.window.page_scale());
         self.button_icons.clear();
         self.page_icons.clear();
         self.update_buttons();
@@ -1357,9 +1384,6 @@ impl Browser {
     }
 
     fn show_popup(&mut self, extension_id: &str, url: Url) {
-        let Some(content) = self.content.clone() else {
-            return;
-        };
         self.close_popup();
         let index = self
             .extensions
@@ -1377,7 +1401,7 @@ impl Browser {
             &self.servo,
             self.window.clone(),
             self.context.clone(),
-            content,
+            self.content.clone(),
             self.extensions.clone(),
             url,
             corner,
@@ -2197,6 +2221,7 @@ impl Browser {
                         self.close_popup();
                     }
                 }
+                (",", keys::COMMAND) => self.open_settings(""),
                 ("d", keys::COMMAND) => self.bookmark_page(),
                 ("b", _) if modifiers == command_shift => self.toggle_bar(),
                 ("," | "<", _) if modifiers == command_shift => self.toggle_vertical_tabs(),
@@ -2356,6 +2381,10 @@ impl Browser {
                 .unwrap_or_else(PoisonError::into_inner),
         );
         for path in chosen {
+            if files::can_be_added(&path) {
+                self.open_extension(&path);
+                continue;
+            }
             if let Ok(url) = Url::from_file_path(path) {
                 let is_empty = self.tabs.url().is_none();
                 self.go(url, !is_empty, true);
@@ -2426,11 +2455,17 @@ impl Browser {
         let printing = self.update_printing();
         let side = self.tick_side();
         let pop_ups = self.tick_pop_ups();
+        let usage_note = self.tick_usage_note();
         self.draw_if_overdue();
         let tabs = self.tabs.clone();
         let session = (self.session.as_mut()).and_then(|session| session.tick(|| tabs.saved()));
         let next = self.tabs.tick().into_iter();
-        next.chain(session).chain(side).chain(printing).chain(pop_ups).min()
+        next.chain(session)
+            .chain(side)
+            .chain(printing)
+            .chain(pop_ups)
+            .chain(usage_note)
+            .min()
     }
 }
 
@@ -2515,6 +2550,7 @@ impl App {
         for window in &mut self.windows {
             window.update(&changes);
         }
+        self.answer_settings_pages(&shared, changes.has_update_news);
         self.share_changes(&shared);
         self.fulfil_wishes(event_loop, &shared);
         if !self.close_finished(&shared) || shared.restart.borrow().is_some() {
@@ -2887,7 +2923,10 @@ impl ApplicationHandler<Wake> for App {
                 // Keys that were already down when the window got the focus.
                 is_synthetic: false,
                 ..
-            } => browser.key(&event),
+            } => {
+                browser.note_usage();
+                browser.key(&event);
+            }
             WindowEvent::Ime(event) => browser.ime(event),
             WindowEvent::CursorMoved { position, .. } => browser.mouse_moved(position),
             WindowEvent::CursorLeft { .. } => browser.mouse_left(),
@@ -2895,6 +2934,8 @@ impl ApplicationHandler<Wake> for App {
                 browser.mouse_is_back();
                 let button = browser.meant_button(state, button);
                 browser.mouse_button(state, button);
+                // Afterwards, so that a note does not come up under the mouse.
+                browser.note_usage();
             }
             // Only from the touchpads of Macs.
             WindowEvent::PinchGesture { delta, .. } if delta.is_finite() => {
@@ -3003,6 +3044,7 @@ fn start_engine(
     }
     // Cookies, what sites store, and downloaded files.
     let profile = data.as_ref().map(|data| data.join("profile"));
+    let is_new = profile.as_ref().is_some_and(|profile| !profile.exists());
     if let Some(profile) = &profile {
         std::fs::create_dir_all(profile)
             .map_err(|error| format!("could not make {}: {error}", profile.display()))?;
@@ -3067,28 +3109,34 @@ fn start_engine(
     servo::page_filter::set(Some(ad_blocker.clone()));
     // A site that is opened next need not wait until a process has started.
     servo::KEEPS_SPARE_PROCESS.store(true, Ordering::Relaxed);
+    let mut protocols = extensions.protocols();
+    let (settings_page, questions) = SettingsPage::new(waker.clone_box());
+    if protocols.register(page::SCHEME, settings_page).is_err() {
+        unreachable!("the scheme is allowed and there is no other handler");
+    }
     let servo = ServoBuilder::default()
         .opts(engine_options)
         .preferences(preferences)
         .event_loop_waker(waker.clone_box())
-        .protocol_registry(extensions.protocols())
+        .protocol_registry(protocols)
         .build();
     servo.setup_logging();
     servo.keep_left_pages_for(KEEP_LEFT_PAGES_FOR);
     // The normal windows see to it.
-    let mut updates = None;
-    if data.is_some() {
+    let (mut updates, mut usage) = (None, None);
+    if let Some(data) = &data {
         let downloader = servo.network_manager().downloader();
         lists::keep_up_to_date(&ad_blocker, list_folders.clone(), downloader.clone());
         let is_on = settings.updates.unwrap_or(true);
+        if options.is_plain() {
+            let is_on = settings.usage_report.unwrap_or(true);
+            usage = Usage::start(is_on, is_new, data, downloader.clone());
+        }
         updates = Updates::start(is_on, downloader, waker.clone_box());
     }
 
-    let has_extensions = !extensions.ids().is_empty();
-    let content = has_extensions.then(|| Rc::new(UserContentManager::new(&servo)));
-    if let Some(content) = &content {
-        extensions.install(content)?;
-    }
+    let content = Rc::new(UserContentManager::new(&servo));
+    extensions.install(&content)?;
     Ok(Rc::new(Shared {
         servo,
         extensions,
@@ -3104,12 +3152,16 @@ fn start_engine(
         text_size,
         system_theme,
         updates,
+        usage,
+        is_telling: Cell::default(),
         restart: RefCell::default(),
         windows: Rc::default(),
         wishes: RefCell::default(),
         closed: RefCell::default(),
         settings_from: Cell::default(),
         bookmarks_from: Cell::default(),
+        questions,
+        are_settings_stale: Cell::default(),
     }))
 }
 
@@ -3408,13 +3460,13 @@ pub fn preferences(has_webgl: bool) -> Preferences {
     }
 }
 
-/// Loads the given folders and, if `installed`, those of [`installed_extensions`].
+/// Loads the given folders and, if `installed`, those that the user has added.
 fn load_extensions(folders: &[PathBuf], installed: bool) -> Result<Extensions, Box<dyn Error>> {
     let language = sys_locale::get_locale().unwrap_or_else(|| "en-US".into());
     // Extensions run the same scripts at each start.
     js::keep_machine_code(data_folder()?.join("code"), "chrome-extension://");
-    let mut extensions = Extensions::new(data_folder()?.join("extensions"), language.clone());
-    let mut load = |folder: &Path| -> Result<(), Box<dyn Error>> {
+    let extensions = Extensions::new(data_folder()?.join("extensions"), language.clone());
+    for folder in folders {
         let extension = Extension::load(folder, &language)?;
         if !extension.unsupported.is_empty() {
             eprintln!(
@@ -3424,24 +3476,15 @@ fn load_extensions(folders: &[PathBuf], installed: bool) -> Result<Extensions, B
             );
         }
         extensions.add(extension)?;
-        Ok(())
-    };
-    for folder in folders {
-        load(folder)?;
     }
     if installed {
-        for folder in installed_extensions() {
-            // One bad extension must not keep the browser from starting.
-            if let Err(error) = load(&folder) {
-                eprintln!("sanderling: could not load {}: {error}", folder.display());
-            }
-        }
+        extensions.load_installed(copied_extensions());
     }
     Ok(extensions)
 }
 
 /// Those in the folder `extensions` next to the program, and in the data folder.
-fn installed_extensions() -> Vec<PathBuf> {
+fn copied_extensions() -> Vec<PathBuf> {
     let program = std::env::current_exe().ok();
     let program = program.and_then(|program| Some(program.parent()?.to_owned()));
     // Where a package manager has put the program, users cannot add any.

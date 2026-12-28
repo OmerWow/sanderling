@@ -74,7 +74,7 @@ impl Content {
         }
     }
 
-    fn remove_from(&self, manager: &UserContentManager) {
+    pub fn remove_from(&self, manager: &UserContentManager) {
         for sheet in &self.stylesheets {
             manager.remove_stylesheet(sheet.clone());
         }
@@ -134,6 +134,13 @@ impl Registered {
                 }
                 Err(error) => eprintln!("sanderling: {}: {error}", self.extension.name),
             }
+        }
+    }
+
+    /// Takes all of them back from pages that open from now on.
+    pub fn uninstall(&mut self, manager: &UserContentManager) {
+        for script in &mut self.scripts {
+            std::mem::take(&mut script.content).remove_from(manager);
         }
     }
 

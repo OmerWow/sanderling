@@ -323,7 +323,7 @@ fn extension_on_a_hostile_page() {
         "Extension d'essai"
     );
     let id = extension.id.clone();
-    let mut extensions = Extensions::new(storage.clone(), "en-US".into());
+    let extensions = Extensions::new(storage.clone(), "en-US".into());
     extensions.add(extension).unwrap();
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/blocker");
     let blocker = Extension::load(&folder, "en-US").unwrap();

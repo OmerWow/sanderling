@@ -222,8 +222,10 @@ fn check_acid2(browser: &Browser) {
                     .enumerate_pixels()
                     .zip(expected.pixels())
                     .filter(|((x, y, pixel), expected)| {
+                        // Two transparent pictures lie over each other at the eyes, and each may be
+                        // rounded by one.
                         let differs =
-                            |channel: usize| pixel[channel].abs_diff(expected[channel]) > 1;
+                            |channel: usize| pixel[channel].abs_diff(expected[channel]) > 2;
                         !is_nose(*x, *y) && (0..3).any(differs)
                     })
                     .map(|((x, y, _), _)| (x, y))

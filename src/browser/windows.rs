@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use sanderling::ad_block::AdBlocker;
@@ -22,9 +23,11 @@ use crate::history::{History, News};
 use crate::private;
 use crate::session::Saved;
 use crate::settings::Settings;
+use crate::settings_page::Question;
 use crate::tabs::Tabs;
 use crate::text_size::TextSize;
 use crate::updates::Updates;
+use crate::usage::Usage;
 use crate::window::Window;
 
 /// How far a new window is from the one that it was opened from.
@@ -36,8 +39,8 @@ const MOST_CLOSED: usize = 10;
 pub struct Shared {
     pub servo: Servo,
     pub extensions: Rc<Extensions>,
-    /// Scripts that every page gets. None without extensions.
-    pub content: Option<Rc<UserContentManager>>,
+    /// Scripts that every page gets.
+    pub content: Rc<UserContentManager>,
     pub ad_blocker: Arc<AdBlocker>,
     pub list_folders: Folders,
     /// None while measuring, or on a system without a folder for them.
@@ -46,6 +49,10 @@ pub struct Shared {
     pub history: Option<Rc<RefCell<History>>>,
     /// None in private windows, while measuring, and if nobody updates this copy.
     pub updates: Option<Updates>,
+    /// None where nobody is counted.
+    pub usage: Option<Usage>,
+    /// Whether a window is telling the user about that, or has.
+    pub is_telling: Cell<bool>,
     /// Keeps the files of this version while there are private windows.
     pub _in_use: Option<File>,
     /// Once this is there, all windows close.
@@ -61,6 +68,10 @@ pub struct Shared {
     /// others have not taken them over yet.
     pub settings_from: Cell<Option<u64>>,
     pub bookmarks_from: Cell<Option<u64>>,
+    /// What pages with the settings ask.
+    pub questions: Receiver<Question>,
+    /// Whether they show something that has changed since.
+    pub are_settings_stale: Cell<bool>,
 }
 
 pub enum Wish {
@@ -297,9 +308,12 @@ impl Browser {
 
     /// Takes over the settings that another window has changed.
     pub(super) fn settings_changed(&mut self, settings: Settings) {
+        let zoom = self.tabs.zoom.get();
         self.settings = settings;
         address::set_search(self.settings.search.clone());
-        self.tabs.zoom.set(self.settings.zoom.unwrap_or(1.0));
+        self.zoom_pages(zoom);
+        self.resize_interface();
+        self.tabs.sleep_after.set(self.settings.sleep_after());
         pop_ups::choose(&self.tabs, &self.settings);
         self.apply_appearance();
         self.arrange_tabs();

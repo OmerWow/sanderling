@@ -4,9 +4,12 @@
 
 use std::collections::HashSet;
 
-use http::{HeaderMap, HeaderValue, header};
+use http::{HeaderMap, HeaderValue, Method, header};
 use net_traits::blob_url_store::UrlWithBlobClaim;
-use net_traits::request::{CacheMode, CredentialsMode, Referrer, RequestBuilder};
+use net_traits::request::{
+    CacheMode, CredentialsMode, RedirectMode, Referrer, RequestBuilder,
+    create_request_body_with_content,
+};
 use net_traits::{FetchResponseMsg, ResourceThreads, fetch_async};
 use servo_base::generic_channel;
 use servo_constellation_traits::EmbedderToConstellationMessage;
@@ -48,9 +51,24 @@ pub struct Downloader(ResourceThreads);
 impl Downloader {
     /// Waits for the whole file. None if it cannot be had, or is longer than `limit` bytes.
     pub fn get(&self, url: Url, limit: usize) -> Option<Vec<u8>> {
+        self.fetch(Self::request(url), limit)
+    }
+
+    /// Posts this JSON, and waits until the server has it. Returns whether it has taken it.
+    pub fn send(&self, url: Url, json: String) -> bool {
+        let mut request = Self::request(url)
+            .method(Method::POST)
+            .redirect_mode(RedirectMode::Error)
+            .body(Some(create_request_body_with_content(json)));
+        let json = HeaderValue::from_static("application/json");
+        request.headers.insert(header::CONTENT_TYPE, json);
+        self.fetch(request, 1024).is_some()
+    }
+
+    fn request(url: Url) -> RequestBuilder {
         let url = ServoUrl::from_url(url);
         let origin = url.origin();
-        let request = RequestBuilder::new(
+        RequestBuilder::new(
             None,
             UrlWithBlobClaim::from_url_without_having_claimed_blob(url),
             Referrer::NoReferrer,
@@ -63,7 +81,10 @@ impl Downloader {
         .headers(HeaderMap::from_iter([
             (header::USER_AGENT, HeaderValue::from_static("Sanderling")),
             (header::ACCEPT_LANGUAGE, HeaderValue::from_static("en")),
-        ]));
+        ]))
+    }
+
+    fn fetch(&self, request: RequestBuilder, limit: usize) -> Option<Vec<u8>> {
         let (sender, receiver) = std::sync::mpsc::channel();
         fetch_async(
             &self.0.core_thread,

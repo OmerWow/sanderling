@@ -345,6 +345,23 @@ struct Placeholder {
 }
 
 impl Extension {
+    /// What it needs that Sanderling does not have yet, in words for the user.
+    pub fn missing_parts(&self) -> String {
+        let parts = self.unsupported.iter().map(|name| match name.as_str() {
+            "clipboardRead" => "reading what you copy",
+            "debugger" => "controlling pages as a developer tool",
+            "devtools_page" => "developer tools",
+            "externally_connectable" => "messages from websites",
+            "history" => "your browsing history",
+            "identity" => "signing in through the browser",
+            "nativeMessaging" => "other programs on this computer",
+            "omnibox" => "words of its own in the address bar",
+            "side_panel" => "the panel at the side",
+            other => other,
+        });
+        parts.collect::<Vec<_>>().join(", ")
+    }
+
     pub fn has_permission(&self, name: &str) -> bool {
         let has = |names: &[String]| names.iter().any(|permission| permission == name);
         has(&self.permissions) || has(&self.granted().access.permissions)
@@ -450,11 +467,29 @@ impl Extension {
 
     /// `language` is the user's, such as `en-US`.
     pub fn load(folder: &Path, language: &str) -> Result<Self, Box<dyn Error>> {
-        Self::load_from(folder, language)
+        Self::load_from(folder, None, language)
             .map_err(|error| format!("{}: {error}", folder.display()).into())
     }
 
-    fn load_from(folder: &Path, language: &str) -> Result<Self, Box<dyn Error>> {
+    /// Reads one that was added from a file, whose folder says nothing about it. `id` is the one
+    /// that it is known to have.
+    pub(super) fn load_program(
+        folder: &Path,
+        id: Option<String>,
+        language: &str,
+    ) -> Result<Self, Box<dyn Error>> {
+        let id = match id {
+            Some(id) => id,
+            None => id_of_program(folder)?,
+        };
+        Self::load_from(folder, Some(id), language)
+    }
+
+    fn load_from(
+        folder: &Path,
+        id: Option<String>,
+        language: &str,
+    ) -> Result<Self, Box<dyn Error>> {
         let folder = folder.canonicalize()?;
         let mut json: Value = read_json(&folder.join("manifest.json"))?;
         let manifest: Manifest =
@@ -463,14 +498,10 @@ impl Extension {
             return Err("only manifest versions 2 and 3 are supported".into());
         }
 
-        let id = match &manifest.key {
-            Some(key) => {
-                let key = BASE64_STANDARD
-                    .decode(key.split_whitespace().collect::<String>())
-                    .map_err(|error| format!("manifest.json: key: {error}"))?;
-                extension_id(&key)
-            }
-            None => extension_id(folder.as_os_str().as_encoded_bytes()),
+        let id = match (id, &manifest.key) {
+            (Some(id), _) => id,
+            (None, Some(key)) => id_from_key(key)?,
+            (None, None) => extension_id(folder.as_os_str().as_encoded_bytes()),
         };
         let mut messages = match &manifest.default_locale {
             Some(default_locale) => read_messages(&folder, default_locale, language)?,
@@ -848,12 +879,46 @@ fn without_comments(json: &str) -> String {
 }
 
 /// The first half of the SHA-256 hash, with the letters a to p for the digits 0 to f.
-fn extension_id(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)[..16]
+pub(super) fn extension_id(bytes: &[u8]) -> String {
+    letters(&Sha256::digest(bytes)[..16])
+}
+
+/// Writes bytes as in extensions' ids.
+pub(super) fn letters(bytes: &[u8]) -> String {
+    bytes
         .iter()
         .flat_map(|byte| [byte >> 4, byte & 15])
         .map(|digit| char::from(b'a' + digit))
         .collect()
+}
+
+/// From the `key` in a manifest.
+fn id_from_key(key: &str) -> Result<String, Box<dyn Error>> {
+    let key = BASE64_STANDARD
+        .decode(key.split_whitespace().collect::<String>())
+        .map_err(|error| format!("manifest.json: key: {error}"))?;
+    Ok(extension_id(&key))
+}
+
+/// The id for an extension from a file that is not signed. A new version of it gets the same.
+fn id_of_program(folder: &Path) -> Result<String, Box<dyn Error>> {
+    #[derive(Deserialize)]
+    struct Names {
+        name: String,
+        key: Option<String>,
+        default_locale: Option<String>,
+    }
+    let names: Names = read_json(&folder.join("manifest.json"))?;
+    if let Some(key) = &names.key {
+        return id_from_key(key);
+    }
+    // The name in the extension's own language does not change with the user's.
+    let messages = match &names.default_locale {
+        Some(locale) => read_messages(folder, locale, locale)?,
+        None => BTreeMap::new(),
+    };
+    let name = fill_in_messages(&names.name, &messages);
+    Ok(extension_id(format!("name:{name}").as_bytes()))
 }
 
 /// The messages for `en_US`, say, then those for `en`, then those for the default.

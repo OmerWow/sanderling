@@ -313,7 +313,7 @@ impl Panel {
 
 impl Browser {
     pub(super) fn inspect_at(&mut self, point: servo::DevicePoint) {
-        let scale = self.window.scale_factor() * f64::from(self.tabs.zoom.get());
+        let scale = self.window.page_scale() * f64::from(self.tabs.zoom.get());
         let x = f64::from(point.x) / scale;
         let y = f64::from(point.y) / scale;
         // Resolve against the original viewport. Docking first could move the target.

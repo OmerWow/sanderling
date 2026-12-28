@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 
 use net_traits::request::{Destination, Origin, Request};
 use url::{Host, Url};
@@ -25,7 +25,7 @@ pub struct LocalNetwork {
     /// What the disk has from them is of no use after the next start.
     moved: Mutex<HashSet<String>>,
     /// The sites that may reach the local network anyway, such as `example.com`.
-    allowed_on: OnceLock<Vec<String>>,
+    allowed_on: RwLock<Vec<String>>,
 }
 
 /// Where the name of a host leads. One that has led to the internet does not lead into the local
@@ -43,12 +43,19 @@ impl LocalNetwork {
     /// `sites` may reach the local network. The proxies are where all requests go, if there are
     /// any. They are often in the local network.
     pub fn set_up(&self, sites: &[String], proxies: &[&str]) {
-        let sites = sites.iter().map(|site| name_of(site)).collect();
-        // This can only fail the second time, and there is one list.
-        let _ = self.allowed_on.set(sites);
+        self.allow_sites(sites);
         for proxy in proxies.iter().filter_map(|proxy| Url::parse(proxy).ok()) {
             self.allow(proxy.host_str().unwrap_or_default());
         }
+    }
+
+    /// Only these sites may reach the local network from now on.
+    pub fn allow_sites(&self, sites: &[String]) {
+        let sites = sites.iter().map(|site| name_of(site)).collect();
+        *self
+            .allowed_on
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = sites;
     }
 
     /// Lets this name lead into the local network, unless it is known to be on the internet.
@@ -109,8 +116,11 @@ impl LocalNetwork {
 
     fn is_allowed_on(&self, host: &str) -> bool {
         let host = name_of(host);
-        let mut sites = self.allowed_on.get().into_iter().flatten();
-        sites.any(|site| {
+        let sites = self
+            .allowed_on
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        sites.iter().any(|site| {
             host.strip_suffix(site.as_str())
                 .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
         })

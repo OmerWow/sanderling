@@ -16,6 +16,7 @@ pub struct Window {
     /// the user changes it.
     screen_scale: Cell<f64>,
     text_size: Cell<f64>,
+    interface_size: Cell<f64>,
 }
 
 impl Window {
@@ -23,6 +24,7 @@ impl Window {
         let window = Self {
             screen_scale: Cell::new(window.scale_factor()),
             text_size: Cell::new(0.0),
+            interface_size: Cell::new(1.0),
             window,
         };
         window.set_text_size(text_size);
@@ -34,19 +36,38 @@ impl Window {
         if self.text_size.replace(size) == size {
             return false;
         }
+        self.set_smallest();
+        true
+    }
+
+    /// How large the browser's own interface is, where 1 is as large as pages. Returns whether this
+    /// changes the scale.
+    pub fn set_interface_size(&self, size: f64) -> bool {
+        if self.interface_size.replace(size) == size {
+            return false;
+        }
+        self.set_smallest();
+        true
+    }
+
+    fn set_smallest(&self) {
+        let size = self.text_size.get() * self.interface_size.get();
         let smallest = LogicalSize::new(SMALLEST.width * size, SMALLEST.height * size);
         self.window.set_min_inner_size(Some(smallest));
-        true
     }
 
     pub fn set_screen_scale(&self, scale: f64) {
         self.screen_scale.set(scale);
     }
 
-    /// Pixels of the screen for each pixel that pages and the browser's own interface count in.
-    /// It hides the method of the system's window, which does not know about the text size.
-    pub fn scale_factor(&self) -> f64 {
+    /// Pixels of the screen for each pixel that pages count in.
+    pub fn page_scale(&self) -> f64 {
         self.screen_scale.get() * self.text_size.get()
+    }
+
+    /// Pixels of the screen for each pixel that the browser's own interface counts in. It hides the method of the system's window, which does not know about the text size.
+    pub fn scale_factor(&self) -> f64 {
+        self.page_scale() * self.interface_size.get()
     }
 }
 

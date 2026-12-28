@@ -339,6 +339,14 @@ impl VirtualMethods for SVGSVGElement {
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
 
+        // Not while the attribute is parsed: copies of an element take over the parsed value.
+        if *attr.namespace() == ns!() && *attr.local_name() == local_name!("viewBox") {
+            let view_box = mutation
+                .new_value(attr)
+                .map(|value| DOMString::from(&**value));
+            self.viewbox_ratio
+                .set(self.ratio_from_view_box(view_box.as_ref()));
+        }
         self.write_down_again(cx.no_gc());
     }
 
@@ -378,13 +386,6 @@ impl VirtualMethods for SVGSVGElement {
                 AttrValue::LengthPercentage(value.to_string(), val.ok())
             },
 
-            local_name!("viewBox") => {
-                let viewbox_ratio = self.ratio_from_view_box(Some(&value));
-                self.viewbox_ratio.set(viewbox_ratio);
-                self.super_type()
-                    .unwrap()
-                    .parse_plain_attribute(name, value)
-            },
             _ => self
                 .super_type()
                 .unwrap()

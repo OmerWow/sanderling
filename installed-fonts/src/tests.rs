@@ -409,3 +409,44 @@ fn replacements() {
     assert_eq!(installed.replacement("Verdana"), None);
     assert_eq!(installed.replacement("Unknown"), None);
 }
+
+/// From version 2.18, Fontconfig prefers fonts of the general family that is wanted.
+#[test]
+fn general_families() {
+    let settings = r#"<fontconfig>
+        <alias><family>Nastaliq</family><default><family>cursive</family></default></alias>
+        <alias><family>serif</family><prefer><family>Tinos</family></prefer></alias>
+        <match target="pattern">
+            <test name="family" compare="contains"><string>mono</string></test>
+            <test qual="all" name="genericfamily" compare="contains">
+                <const xsi:nil="true"/>
+            </test>
+            <edit name="genericfamily" mode="append"><const>monospace</const></edit>
+        </match>
+    </fontconfig>"#;
+    let mut config = Config::default();
+    config.read_text(settings, "".as_ref(), 0).unwrap();
+    let font = |name, known| {
+        let mut font = Pattern::default();
+        font.add(Name::FAMILY, Value::text(name));
+        font.add(Name::GENERIC, Value::Integer(known));
+        config.add_generics(&mut font);
+        let generics = font.get(Name::GENERIC).iter();
+        generics.map(|(value, _)| value.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(font("Nastaliq", 0), [Value::Integer(4)]);
+    assert_eq!(font("Tinos", 2), [Value::Integer(2), Value::Integer(1)]);
+    assert_eq!(font("Other", 0), [Value::Integer(0)]);
+
+    let wanted = |known: Option<i32>| {
+        let mut wanted = Pattern::default();
+        wanted.add(Name::FAMILY, Value::text("mono"));
+        if let Some(known) = known {
+            wanted.add(Name::GENERIC, Value::Integer(known));
+        }
+        rules::apply(&config.wanted, &mut wanted, config.names.count());
+        wanted.first(Name::GENERIC).cloned()
+    };
+    assert_eq!(wanted(None), Some(Value::Integer(3)));
+    assert_eq!(wanted(Some(1)), Some(Value::Integer(1)));
+}

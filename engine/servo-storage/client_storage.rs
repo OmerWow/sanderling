@@ -3,11 +3,15 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::io::ErrorKind;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use std::{fs, thread};
 
 use log::warn;
+use net_traits::sites::Sites;
 use sanderling_store::redb::{ReadableTable, TableDefinition, WriteTransaction};
 use sanderling_store::{Store, earlier, sqlite};
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
@@ -54,6 +58,10 @@ trait RegistryEngine {
         permission_granted: bool,
     ) -> Result<bool, String>;
     fn estimate(&mut self, origin: ImmutableOrigin) -> Result<(u64, u64), String>;
+    /// Sanderling: see [`ClientStorageThreadMessage::ListOrigins`].
+    fn origins(&self) -> Result<Vec<(String, u64)>, String>;
+    /// Sanderling: see [`ClientStorageThreadMessage::Forget`].
+    fn forget(&mut self, sites: &Sites) -> Result<(), String>;
 }
 
 /// Local storage shelves: the id of each, and whether it is persistent, by origin.
@@ -75,6 +83,9 @@ const EARLIER_FILE: &str = "reg.sqlite";
 const FIRST_SESSION_SHELF: i64 = 1 << 40;
 /// More than there are endpoints.
 const BOTTLES_PER_SHELF: i64 = 8;
+/// How often to try to delete files, and how long to wait in between.
+const DELETE_ATTEMPTS: usize = 10;
+const DELETE_PAUSE: Duration = Duration::from_millis(20);
 
 struct RegistryFile {
     store: Arc<Store>,
@@ -95,6 +106,12 @@ fn bottle_id(shelf_id: i64, identifier: &StorageIdentifier) -> i64 {
         StorageIdentifier::SessionStorage => 4,
     };
     shelf_id * BOTTLES_PER_SHELF + number
+}
+
+/// The keys of all databases of a shelf.
+fn databases_of(shelf_id: i64) -> Range<(i64, &'static str)> {
+    let first = shelf_id * BOTTLES_PER_SHELF;
+    (first, "")..(first + BOTTLES_PER_SHELF, "")
 }
 
 /// <https://storage.spec.whatwg.org/#obtain-a-storage-shelf>
@@ -170,14 +187,32 @@ impl RegistryFile {
     /// storage shelf uses.
     fn storage_usage(&self, shelf_id: i64) -> Result<u64, StoreError> {
         let databases = self.store.read()?.open_table(DATABASES)?;
-        let first = shelf_id * BOTTLES_PER_SHELF;
         let mut usage = 0;
-        for database in databases.range((first, "")..(first + BOTTLES_PER_SHELF, ""))? {
+        for database in databases.range(databases_of(shelf_id))? {
             let path = PathBuf::from(database?.1.value());
             // What is in memory has no size, and neither has what is just being deleted.
             usage += directory_size(&path).unwrap_or(0);
         }
         Ok(usage)
+    }
+
+    /// Returns whether a database is gone.
+    fn delete_files(&self, path: &Path) -> bool {
+        if self.base_dir.is_none() {
+            delete_in_memory(path);
+            return true;
+        }
+        // Windows deletes nothing that is still open, and the last work on a database may be about to
+        // end.
+        for _ in 0..DELETE_ATTEMPTS {
+            match fs::remove_dir_all(path) {
+                Ok(()) => return true,
+                Err(error) if error.kind() == ErrorKind::NotFound => return true,
+                Err(error) => warn!("Could not delete {path:?}: {error}"),
+            }
+            thread::sleep(DELETE_PAUSE);
+        }
+        false
     }
 
     fn path_of(&self, bottle_id: i64, name: &str) -> Result<Option<PathBuf>, StoreError> {
@@ -480,6 +515,65 @@ impl RegistryEngine for RegistryFile {
         // Let quota be storage quota for shelf.
         Ok((usage, STORAGE_SHELF_QUOTA_BYTES))
     }
+
+    fn origins(&self) -> Result<Vec<(String, u64)>, String> {
+        let list = || -> Result<_, StoreError> {
+            let read = self.store.read()?;
+            let databases = read.open_table(DATABASES)?;
+            let mut origins = Vec::new();
+            for shelf in read.open_table(SHELVES)?.iter()? {
+                let (origin, shelf) = shelf?;
+                let (id, _) = shelf.value();
+                // A site that only asked how much room there is has a shelf without anything on it.
+                if databases.range(databases_of(id))?.next().is_some() {
+                    origins.push((origin.value().to_owned(), self.storage_usage(id)?));
+                }
+            }
+            Ok(origins)
+        };
+        list().map_err(|error| error.to_string())
+    }
+
+    fn forget(&mut self, sites: &Sites) -> Result<(), String> {
+        let forget = || -> Result<bool, StoreError> {
+            let change = self.store.change()?;
+            let mut is_deleted = true;
+            {
+                let mut shelves = change.open_table(SHELVES)?;
+                let mut databases = change.open_table(DATABASES)?;
+                let mut found = Vec::new();
+                for shelf in shelves.iter()? {
+                    let (origin, shelf) = shelf?;
+                    if sites.contain(origin.value()) {
+                        found.push((origin.value().to_owned(), shelf.value().0));
+                    }
+                }
+                for (origin, id) in found {
+                    databases.retain_in(databases_of(id), |_, path| {
+                        !self.delete_files(Path::new(path))
+                    })?;
+                    // What could not be deleted stays in the list, so that the user can try again.
+                    if databases.range(databases_of(id))?.next().is_none() {
+                        shelves.remove(&*origin)?;
+                    } else {
+                        is_deleted = false;
+                    }
+                }
+            }
+            self.store.commit_now(change)?;
+            Ok(is_deleted)
+        };
+        let is_deleted = forget().map_err(|error| error.to_string())?;
+        if let Some(base_dir) = &self.base_dir {
+            // This one names the sites too.
+            earlier::delete(&base_dir.join(EARLIER_FILE));
+        }
+        if is_deleted {
+            Ok(())
+        } else {
+            Err("Some databases are still in use".to_owned())
+        }
+    }
 }
 
 pub trait ClientStorageThreadFactory {
@@ -609,6 +703,20 @@ where
                 },
                 ClientStorageThreadMessage::Estimate { origin, sender } => {
                     let _ = sender.send(self.engine.estimate(origin));
+                },
+                ClientStorageThreadMessage::ListOrigins(sender) => {
+                    let origins = self.engine.origins().unwrap_or_else(|error| {
+                        warn!("Could not list what sites have stored: {error}");
+                        Vec::new()
+                    });
+                    let _ = sender.send(origins);
+                },
+                ClientStorageThreadMessage::Forget(sender, sites) => {
+                    let result = self.engine.forget(&sites);
+                    if let Err(error) = &result {
+                        warn!("Could not delete what sites have stored: {error}");
+                    }
+                    let _ = sender.send(result.is_ok());
                 },
                 ClientStorageThreadMessage::Exit(sender) => {
                     return Some(sender);

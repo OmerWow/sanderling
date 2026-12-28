@@ -200,6 +200,7 @@ use crate::dom::storage::Storage;
 use crate::dom::testrunner::TestRunner;
 use crate::dom::svg::geometry;
 use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
+use crate::dom::css::fontfaceset::FontFaceSet;
 use crate::dom::types::{FontFace, ImageBitmap, SVGSVGElement, UIEvent};
 use crate::dom::hiding::PageHiding;
 use crate::dom::userscripts::IsolatedWorld;
@@ -4327,6 +4328,7 @@ impl Window {
         changed_web_fonts: WebFontSetDifference,
     ) {
         // Added for Sanderling: layout may have found text for a font that was not loaded before.
+        FontFaceSet::load_script_fonts_with_text(cx, self);
         if self.font_context().web_fonts_still_loading() != 0 {
             self.Document()
                 .Fonts(cx)
@@ -4353,9 +4355,12 @@ impl Window {
         if !changed_web_fonts.added_font_faces.is_empty() {
             fonts.switch_to_loading(cx);
 
-            for new_web_font in changed_web_fonts.added_font_faces {
+            // Changed for Sanderling: in the order of the stylesheets. The rule that overrides the
+            // others, which is the last one, comes first in this list.
+            for new_web_font in changed_web_fonts.added_font_faces.into_iter().rev() {
                 if let Some(font_face) = FontFace::new_for_web_font(cx, self.upcast(), new_web_font)
                 {
+                    font_face.set_associated_font_face_set(&fonts);
                     fonts.add(cx, font_face);
                 }
             }

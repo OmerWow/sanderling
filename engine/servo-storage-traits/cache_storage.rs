@@ -77,6 +77,8 @@ pub enum CacheStorageThreadMessage {
         callback: GenericCallback<CacheStorageThreadResponse>,
         origin: ImmutableOrigin,
     },
+    /// Sanderling: forgets the caches of these sites. Their files are for whoever sends this.
+    Forget(GenericSender<()>, net_traits::sites::Sites),
     Exit(GenericSender<()>),
 }
 

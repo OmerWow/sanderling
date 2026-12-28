@@ -12,11 +12,13 @@ mod calls;
 mod cookies;
 mod downloads;
 mod idle;
+mod library;
 mod locks;
 mod manifest;
 mod menus;
 mod notifications;
 mod offscreen;
+mod package;
 mod permissions;
 mod protocol;
 mod requests;
@@ -27,7 +29,7 @@ mod session;
 mod storage;
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -55,6 +57,8 @@ use crate::downloads::Downloads;
 use self::bookmarks::Bookmarks;
 pub use self::bookmarks::{BookmarkChange, BookmarkItem};
 use self::cookies::CookieChanges;
+use self::library::Library;
+pub use self::library::{Candidate, InstallQuestion, Opener};
 pub use self::manifest::Extension;
 use self::manifest::{Access, ContentScript, ScriptPlace, SourceFile};
 use self::menus::Menus;
@@ -118,9 +122,11 @@ pub struct TabPlace {
 pub struct Extensions {
     language: String,
     storage_folder: PathBuf,
-    by_id: HashMap<String, Installed>,
-    /// The ids, in the order they were added.
-    ids: Vec<String>,
+    /// In the order they were added.
+    loaded: RefCell<Rc<[Rc<Installed>]>>,
+    /// Goes up when one is added or removed.
+    changes: Cell<u64>,
+    library: RefCell<Library>,
     served: Served,
     environment: RefCell<Option<Environment>>,
     /// Numbers for tabs, which scripts use.
@@ -158,6 +164,26 @@ struct Environment {
     tabs: Rc<dyn Tabs>,
 }
 
+impl Environment {
+    /// Closes the tabs that show the extension's own pages. A window keeps its last tab.
+    fn close_pages_of(&self, extension: &Extension) {
+        let window = |tab: &WebView| self.tabs.place(tab.id()).map(|place| place.window);
+        let (own, others): (Vec<_>, Vec<_>) = self
+            .tabs
+            .all()
+            .into_iter()
+            .partition(|tab| tab.url().is_some_and(|url| extension.owns(&url)));
+        let mut kept: HashSet<_> = others.iter().map(window).collect();
+        for tab in own {
+            if kept.insert(window(&tab)) {
+                tab.load(Url::parse("about:blank").expect("it is an address"));
+            } else if let Err(error) = self.tabs.close(tab.id()) {
+                eprintln!("sanderling: could not close a tab: {error}");
+            }
+        }
+    }
+}
+
 struct Installed {
     extension: Arc<Extension>,
     session: RefCell<Session>,
@@ -184,6 +210,8 @@ struct Installed {
     nonce: String,
     /// The scripts of [`Installed::install_worlds`].
     worlds: RefCell<Vec<Rc<UserScript>>>,
+    /// The scripts and stylesheets of the manifest, once pages get them.
+    content: RefCell<Vec<Content>>,
 }
 
 /// What to draw for an extension's button.
@@ -355,8 +383,9 @@ impl Extensions {
         Self {
             language,
             storage_folder,
-            by_id: HashMap::new(),
-            ids: Vec::new(),
+            loaded: RefCell::new(Rc::new([])),
+            changes: Cell::default(),
+            library: RefCell::default(),
             served: Served::new(rules.clone()),
             environment: RefCell::default(),
             tab_ids: RefCell::default(),
@@ -376,23 +405,64 @@ impl Extensions {
         }
     }
 
-    pub fn add(&mut self, extension: Extension) -> Result<(), Box<dyn Error>> {
-        if self.by_id.contains_key(&extension.id) {
+    /// Adds an extension. If the browser runs already, pages that open from now on get its scripts.
+    pub fn add(&self, extension: Extension) -> Result<(), Box<dyn Error>> {
+        if self.get(&extension.id).is_some() {
             return Err(format!("{} is already loaded", extension.name).into());
         }
         let extension = Arc::new(extension);
         let folder = self.storage_folder.join(&extension.id);
-        let installed = Installed::new(extension.clone(), &folder, &self.rules, &self.language);
-        let installed = installed.map_err(|error| format!("{}: {error}", extension.name))?;
+        let installed = Installed::new(extension.clone(), &folder, &self.rules, &self.language)
+            .and_then(|installed| {
+                if let Some(environment) = self.environment() {
+                    installed.install(&environment.content, &self.language)?;
+                }
+                Ok(Rc::new(installed))
+            })
+            .map_err(|error| {
+                self.rules.remove(&extension.id);
+                format!("{}: {error}", extension.name)
+            })?;
         if installed.rule_sets.borrow().is_some() {
             set_request_filter(Some(self.rules.clone()));
         }
         self.served.add(extension.clone(), installed.nonce.clone());
-        self.ids.push(extension.id.clone());
         self.use_permissions(&extension);
         installed.update_request_events(&self.rules);
-        self.by_id.insert(extension.id.clone(), installed);
+        let all = self.all();
+        self.set_loaded(all.iter().cloned().chain([installed.clone()]).collect());
+        if self.environment().is_some() {
+            installed.session.borrow_mut().installed(&|e| self.open(e));
+        }
         Ok(())
+    }
+
+    /// Stops an extension. Its scripts stay in the pages that are open, but can do nothing with the
+    /// browser any more.
+    fn unload(&self, id: &str) {
+        let Some(installed) = self.get(id) else {
+            return;
+        };
+        let environment = self.environment();
+        if let Some(environment) = &environment {
+            environment.close_pages_of(&installed.extension);
+            installed.uninstall(&environment.content);
+        }
+        installed.close_offscreen(self);
+        installed.session.borrow_mut().sleep();
+        self.questions
+            .borrow_mut()
+            .retain(|question| question.extension_id != id);
+        self.rules.remove(id);
+        let web_requests = &self.rules.web_requests;
+        web_requests.set_listeners(&installed.extension, &BTreeSet::new());
+        self.served.remove(id);
+        let mut left = self.all().to_vec();
+        left.retain(|it| it.extension.id != id);
+        self.set_loaded(left);
+        if environment.is_some() {
+            self.release_at.set(Some(Instant::now() + RELEASE_DELAY));
+        }
     }
 
     /// Blocks ads on all pages. Extensions see the requests first.
@@ -422,9 +492,36 @@ impl Extensions {
         set_request_filter(Some(self.rules.clone()));
     }
 
+    /// Only these sites may reach the local network from now on.
+    pub fn allow_local_network_on(&self, sites: &[String]) {
+        self.rules.local_network.allow_sites(sites);
+    }
+
     /// Their ids, in the order they were added.
-    pub fn ids(&self) -> &[String] {
-        &self.ids
+    pub fn ids(&self) -> Vec<String> {
+        let all = self.all();
+        all.iter().map(|it| it.extension.id.clone()).collect()
+    }
+
+    /// Another number each time an extension has been added or removed.
+    pub fn changes(&self) -> u64 {
+        self.changes.get()
+    }
+
+    fn all(&self) -> Rc<[Rc<Installed>]> {
+        self.loaded.borrow().clone()
+    }
+
+    fn get(&self, id: &str) -> Option<Rc<Installed>> {
+        let loaded = self.loaded.borrow();
+        loaded.iter().find(|it| it.extension.id == id).cloned()
+    }
+
+    fn set_loaded(&self, loaded: Vec<Rc<Installed>>) {
+        *self.loaded.borrow_mut() = loaded.into();
+        self.changes.set(self.changes.get() + 1);
+        self.buttons_changed.set(true);
+        self.notifications_changed.set(true);
     }
 
     /// Serves the extensions' files. For [`servo::ServoBuilder::protocol_registry`].
@@ -439,7 +536,7 @@ impl Extensions {
     /// Gives the content scripts and stylesheets to every page that uses this content manager,
     /// and the API to the extensions' own pages.
     pub fn install(&self, content: &UserContentManager) -> Result<(), Box<dyn Error>> {
-        for installed in self.by_id.values() {
+        for installed in self.all().iter() {
             installed.install(content, &self.language)?;
         }
         Ok(())
@@ -474,7 +571,7 @@ impl Extensions {
             }),
             tabs,
         });
-        for installed in self.by_id.values() {
+        for installed in self.all().iter() {
             installed.session.borrow_mut().installed(&|e| self.open(e));
         }
         self.startup_at.set(Some(Instant::now() + STARTUP_DELAY));
@@ -482,7 +579,7 @@ impl Extensions {
 
     /// Closes the background pages. Call this before Servo is dropped.
     pub fn stop(&self) {
-        for installed in self.by_id.values() {
+        for installed in self.all().iter() {
             installed.close_offscreen(self);
             installed.session.borrow_mut().sleep();
         }
@@ -511,8 +608,8 @@ impl Extensions {
             }
             !is_due
         });
-        self.by_id
-            .values()
+        self.all()
+            .iter()
             .filter_map(|installed| {
                 let mut session = installed.session.borrow_mut();
                 let was_awake = session.is_awake();
@@ -533,7 +630,7 @@ impl Extensions {
     /// Tells extensions about requests, and the network's threads who listens.
     fn pass_on_requests(&self) {
         for event in self.rules.web_requests.take_events() {
-            let Some(installed) = self.by_id.get(&event.extension_id) else {
+            let Some(installed) = self.get(&event.extension_id) else {
                 continue;
             };
             let tab = event
@@ -557,7 +654,7 @@ impl Extensions {
                 &|e| self.open(e),
             );
         }
-        for installed in self.by_id.values() {
+        for installed in self.all().iter() {
             installed.update_request_events(&self.rules);
         }
     }
@@ -565,7 +662,7 @@ impl Extensions {
     fn pass_on_cookies(&self) {
         for change in self.cookie_changes.take() {
             let mut args = None;
-            for installed in self.by_id.values() {
+            for installed in self.all().iter() {
                 if cookies::is_open_to(&installed.extension, &change.cookie) {
                     let args = args.get_or_insert_with(|| cookies::describe_change(&change));
                     installed.fire(self, "cookies.onChanged", args);
@@ -581,7 +678,7 @@ impl Extensions {
         let events = self.known_downloads.borrow_mut().update(downloads);
         for (name, args) in events {
             let (name, args) = (format!("downloads.{name}"), args.to_string());
-            for installed in self.by_id.values() {
+            for installed in self.all().iter() {
                 if installed.extension.has_permission("downloads") {
                     installed.fire(self, &name, &args);
                 }
@@ -593,7 +690,7 @@ impl Extensions {
     fn look_for_user(&self, now: Instant) -> Option<Instant> {
         const EVENT: &str = "idle.onStateChanged";
         let mut soonest = None;
-        for installed in self.by_id.values() {
+        for installed in self.all().iter() {
             if !installed.session.borrow().has_listeners(EVENT) {
                 continue;
             }
@@ -613,7 +710,7 @@ impl Extensions {
 
     /// Whether an extension's background page is open.
     pub fn is_awake(&self, extension_id: &str) -> bool {
-        let installed = self.by_id.get(extension_id);
+        let installed = self.get(extension_id);
         installed.is_some_and(|installed| installed.session.borrow().is_awake())
     }
 
@@ -631,7 +728,7 @@ impl Extensions {
 
     /// Call this from [`WebViewDelegate::handle_world_document_closed`].
     pub fn document_closed(&self, document: WorldDocumentId) {
-        for installed in self.by_id.values() {
+        for installed in self.all().iter() {
             installed.session.borrow_mut().document_closed(document);
             installed.update_request_events(&self.rules);
         }
@@ -640,7 +737,7 @@ impl Extensions {
     /// Call this from [`WebViewDelegate::handle_world_message`].
     pub fn handle(&self, webview: &WebView, message: WorldMessage, request: StringRequest) {
         let id = message.world.split(USER_WORLD).next().unwrap_or_default();
-        let Some(installed) = self.by_id.get(id) else {
+        let Some(installed) = self.get(id) else {
             return request.failure("This extension is not loaded.".into());
         };
         if !(installed.extension).may_be_in(webview.id(), &message.url, &message.site) {
@@ -724,14 +821,14 @@ impl Extensions {
         if let Some(blocker) = self.rules.ad_blocker.get() {
             blocker.page_closed(webview);
         }
-        for installed in self.by_id.values() {
+        for installed in self.all().iter() {
             installed.session.borrow_mut().webview_closed(webview);
         }
     }
 
     /// What an extension's button looks like for the active tab.
     pub fn button(&self, extension_id: &str) -> Option<Button> {
-        self.describe_button(self.by_id.get(extension_id)?)
+        self.describe_button(&*self.get(extension_id)?)
     }
 
     /// Whether a button may look different since this was last called. That it also does when
@@ -741,8 +838,8 @@ impl Extensions {
     }
 
     pub fn shortcuts(&self) -> Vec<Shortcut> {
-        self.by_id
-            .values()
+        self.all()
+            .iter()
             .flat_map(|installed| {
                 installed.extension.commands.iter().map(|command| Shortcut {
                     extension_id: installed.extension.id.clone(),
@@ -763,7 +860,7 @@ impl Extensions {
         ) {
             return self.click(extension_id);
         }
-        let installed = self.by_id.get(extension_id)?;
+        let installed = self.get(extension_id)?;
         let tab = self.used_tab(&installed.extension);
         installed.fire(
             self,
@@ -775,8 +872,8 @@ impl Extensions {
 
     /// Clicks an extension's button. Returns the page to show as a popup, if it has one.
     pub fn click(&self, extension_id: &str) -> Option<Url> {
-        let installed = self.by_id.get(extension_id)?;
-        let popup = self.popup(installed);
+        let installed = self.get(extension_id)?;
+        let popup = self.popup(&installed);
         let tab = self.used_tab(&installed.extension);
         if popup.is_none() {
             installed.fire(self, "action.onClicked", &json!([tab]).to_string());
@@ -786,8 +883,8 @@ impl Extensions {
 
     /// What extensions add to the menu of a right click on a page.
     pub fn menu(&self, info: &ContextMenuElementInformation) -> Vec<MenuEntry> {
-        let installed = self.ids.iter().filter_map(|id| self.by_id.get(id));
-        installed
+        self.all()
+            .iter()
             .flat_map(|installed| {
                 let menus = installed.menus.borrow();
                 menus
@@ -800,7 +897,7 @@ impl Extensions {
 
     /// What an extension adds to the menu of its button.
     pub fn button_menu(&self, extension_id: &str) -> Vec<MenuEntry> {
-        let Some(installed) = self.by_id.get(extension_id) else {
+        let Some(installed) = self.get(extension_id) else {
             return Vec::new();
         };
         let menus = installed.menus.borrow();
@@ -812,7 +909,8 @@ impl Extensions {
 
     /// An extension's name, and the page with its options if it has one.
     pub fn about(&self, extension_id: &str) -> Option<(String, Option<Url>)> {
-        let extension = &self.by_id.get(extension_id)?.extension;
+        let installed = self.get(extension_id)?;
+        let extension = &installed.extension;
         let options = extension.options_page.as_ref();
         Some((
             extension.name.clone(),
@@ -828,7 +926,7 @@ impl Extensions {
         item: &Value,
         info: &ContextMenuElementInformation,
     ) {
-        let Some(installed) = self.by_id.get(extension_id) else {
+        let Some(installed) = self.get(extension_id) else {
             return;
         };
         let data = {
@@ -871,7 +969,7 @@ impl Extensions {
     }
 
     fn bookmark_events(&self, events: &[bookmarks::Event]) {
-        for installed in self.by_id.values() {
+        for installed in self.all().iter() {
             if installed.extension.has_permission("bookmarks") {
                 for (name, args) in events {
                     installed.fire(self, name, &args.to_string());
@@ -882,8 +980,8 @@ impl Extensions {
 
     /// The notifications to show, the oldest of each extension first.
     pub fn notifications(&self) -> Vec<Rc<Notification>> {
-        let installed = self.ids.iter().filter_map(|id| self.by_id.get(id));
-        installed
+        self.all()
+            .iter()
             .flat_map(|installed| installed.notifications.borrow().all().collect::<Vec<_>>())
             .collect()
     }
@@ -894,13 +992,13 @@ impl Extensions {
     }
 
     pub fn notification_clicked(&self, extension_id: &str, id: &str) {
-        if let Some(installed) = self.by_id.get(extension_id) {
+        if let Some(installed) = self.get(extension_id) {
             installed.fire(self, "notifications.onClicked", &json!([id]).to_string());
         }
     }
 
     pub fn notification_button_clicked(&self, extension_id: &str, id: &str, button: usize) {
-        if let Some(installed) = self.by_id.get(extension_id) {
+        if let Some(installed) = self.get(extension_id) {
             let args = json!([id, button]).to_string();
             installed.fire(self, "notifications.onButtonClicked", &args);
         }
@@ -908,16 +1006,16 @@ impl Extensions {
 
     /// The user has closed a notification.
     pub fn close_notification(&self, extension_id: &str, id: &str) {
-        if let Some(installed) = self.by_id.get(extension_id)
+        if let Some(installed) = self.get(extension_id)
             && installed.notifications.borrow_mut().remove(id)
         {
-            self.notifications_closed(installed, &[id.to_owned()], true);
+            self.notifications_closed(&installed, &[id.to_owned()], true);
         }
     }
 
     fn close_old_notifications(&self, now: Instant) -> Option<Instant> {
         let mut soonest = None;
-        for installed in self.by_id.values() {
+        for installed in self.all().iter() {
             let (closed, next) = installed.notifications.borrow_mut().tick(now);
             if !closed.is_empty() {
                 self.notifications_closed(installed, &closed, false);
@@ -942,12 +1040,7 @@ impl Extensions {
         questions
             .iter()
             .filter_map(|question| {
-                let name = self
-                    .by_id
-                    .get(&question.extension_id)?
-                    .extension
-                    .name
-                    .clone();
+                let name = self.get(&question.extension_id)?.extension.name.clone();
                 Some((question.id, name, permissions::describe(&question.access)))
             })
             .collect()
@@ -962,7 +1055,7 @@ impl Extensions {
         };
         let Some(question) = question else { return };
         self.notifications_changed.set(true);
-        let Some(installed) = self.by_id.get(&question.extension_id) else {
+        let Some(installed) = self.get(&question.extension_id) else {
             return question.request.failure("The extension is gone.".into());
         };
         if is_allowed {
@@ -973,7 +1066,7 @@ impl Extensions {
             access
                 .origins
                 .extend(question.access.origins.iter().cloned());
-            if let Err(error) = self.change_access(installed, access) {
+            if let Err(error) = self.change_access(&installed, access) {
                 return question.request.failure(error);
             }
             let args = json!([question.access]).to_string();
@@ -1035,8 +1128,8 @@ impl Extensions {
 
     /// The page that an extension has for new tabs. The last one that was added goes first.
     pub fn new_tab_page(&self) -> Option<Url> {
-        let installed = self.ids.iter().rev().filter_map(|id| self.by_id.get(id));
-        let mut pages = installed.filter_map(|installed| {
+        let all = self.all();
+        let mut pages = all.iter().rev().filter_map(|installed| {
             let extension = &installed.extension;
             extension.url(extension.new_tab.as_ref()?)
         });
@@ -1050,13 +1143,13 @@ impl Extensions {
     }
 
     fn fire(&self, event: &str, args: &str) {
-        for installed in self.by_id.values() {
+        for installed in self.all().iter() {
             installed.fire(self, event, args);
         }
     }
 
     fn tab_event(&self, tab: &WebView, name: &str, args: impl Fn(u64, Value) -> Value) {
-        for installed in self.by_id.values() {
+        for installed in self.all().iter() {
             if installed.session.borrow().has_listeners(name) {
                 let details = self.describe_tab(tab, &installed.extension);
                 let args = args(self.tab_id(tab.id()), details);
@@ -1080,7 +1173,7 @@ struct BackgroundPages {
 impl WebViewDelegate for BackgroundPages {
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
         if let Some(extensions) = self.extensions.upgrade() {
-            for installed in extensions.by_id.values() {
+            for installed in extensions.all().iter() {
                 installed.offscreen_load_status(webview.id(), status);
             }
         }
@@ -1199,6 +1292,7 @@ impl Installed {
             },
             nonce: random_name()?,
             worlds: RefCell::default(),
+            content: RefCell::default(),
             extension,
         })
     }
@@ -1255,10 +1349,29 @@ impl Installed {
     fn install(&self, content: &UserContentManager, language: &str) -> Result<(), Box<dyn Error>> {
         self.install_worlds(content, language)?;
         self.install_registered(content);
-        for script in &self.extension.content_scripts {
-            self.prepare(script)?.add_to(content);
+        let scripts = self.extension.content_scripts.iter();
+        let prepared = scripts.map(|script| self.prepare(script));
+        let prepared = prepared.collect::<Result<Vec<_>, _>>()?;
+        for script in &prepared {
+            script.add_to(content);
         }
+        *self.content.borrow_mut() = prepared;
         Ok(())
+    }
+
+    /// Pages that open from now on get nothing of the extension.
+    fn uninstall(&self, content: &UserContentManager) {
+        for script in self.content.take() {
+            script.remove_from(content);
+        }
+        for registered in [&self.registered, &self.user_scripts] {
+            if let Some(registered) = &mut *registered.borrow_mut() {
+                registered.uninstall(content);
+            }
+        }
+        for script in self.worlds.take() {
+            content.remove_script(script);
+        }
     }
 
     /// Gives the scripts that the extension has added to pages, in place of those from before.

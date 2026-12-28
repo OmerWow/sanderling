@@ -58,6 +58,8 @@ const PARTS: f32 = 64.0;
 struct Face {
     shaping: Font,
     drawing: FontData,
+    /// The style of a variable font: how far it is along each of its axes. Empty for others.
+    coordinates: Arc<[i16]>,
 }
 
 /// A font that may be used.
@@ -65,6 +67,8 @@ struct Candidate {
     file: PathBuf,
     /// Which one it is in a file with several.
     index: u32,
+    /// Which of the styles of a variable font, from 1. 0 is how it is without any settings.
+    named_instance: u16,
     is_emoji: bool,
     /// None if it has not been needed yet, and `Some(None)` if it cannot be opened.
     face: Option<Option<Face>>,
@@ -78,6 +82,7 @@ pub struct Fonts {
 
 pub struct Run {
     pub font: FontData,
+    pub coordinates: Arc<[i16]>,
     /// Placed from the start of the line, on its baseline.
     pub glyphs: Vec<Glyph>,
 }
@@ -150,7 +155,7 @@ impl Fonts {
             for candidate in installed::all() {
                 let is_known = self.candidates[..known]
                     .iter()
-                    .any(|known| known.file == candidate.file && known.index == candidate.index);
+                    .any(|known| known.is_same_font(&candidate));
                 if !is_known {
                     self.candidates.push(candidate);
                 }
@@ -181,7 +186,7 @@ impl Fonts {
         let candidate = self.candidates.get_mut(index)?;
         candidate
             .face
-            .get_or_insert_with(|| open(&candidate.file, candidate.index))
+            .get_or_insert_with(|| open(&candidate.file, candidate.index, candidate.named_instance))
             .as_ref()
     }
 
@@ -277,6 +282,7 @@ impl Fonts {
         }
         line.runs.push(Run {
             font: face.drawing.clone(),
+            coordinates: face.coordinates.clone(),
             glyphs,
         });
     }
@@ -301,9 +307,17 @@ impl Candidate {
         Self {
             file,
             index,
+            named_instance: 0,
             is_emoji,
             face: None,
         }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn is_same_font(&self, other: &Self) -> bool {
+        self.file == other.file
+            && self.index == other.index
+            && self.named_instance == other.named_instance
     }
 }
 
@@ -319,13 +333,25 @@ fn in_system_folder(file: &str) -> PathBuf {
     PathBuf::from(file)
 }
 
-fn open(file: &Path, index: u32) -> Option<Face> {
+fn open(file: &Path, index: u32, named_instance: u16) -> Option<Face> {
     let file = File::open(file).ok()?;
     // SAFETY: the system's font files do not change while programs use them. Servo does the same.
     let data = Arc::new(unsafe { Mmap::map(&file) }.ok()?);
     let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = data.clone();
+    let mut shaping = Font::new(shared.clone(), index)?;
+    if let Some(style) = named_instance.checked_sub(1) {
+        shaping = shaping
+            .instance_builder()
+            .named_instance(style.into())
+            .build();
+    }
+    let coordinates = shaping.normalized_coords();
     Some(Face {
-        shaping: Font::new(shared.clone(), index)?,
+        coordinates: coordinates
+            .iter()
+            .map(|coordinate| coordinate.to_bits())
+            .collect(),
+        shaping,
         drawing: FontData::new(Blob::new(shared), index),
     })
 }
@@ -352,11 +378,18 @@ mod installed {
     /// Those that have characters that no earlier one has. This looks into all fonts, which takes
     /// a while.
     pub fn all() -> Vec<Candidate> {
-        Installed::get().all(WISH).into_iter().map(candidate).collect()
+        Installed::get()
+            .all(WISH)
+            .into_iter()
+            .map(candidate)
+            .collect()
     }
 
     fn candidate(font: Font) -> Candidate {
-        Candidate::new(font.path().into(), u32::from(font.face()), font.has_colors())
+        Candidate {
+            named_instance: font.named_instance(),
+            ..Candidate::new(font.path().into(), font.face().into(), font.has_colors())
+        }
     }
 }
 

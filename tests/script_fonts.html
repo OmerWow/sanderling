@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<style>
+    span { font-family: serif; font-size: 40px; white-space: nowrap; }
+    @font-face { font-family: Sheet; src: url(font.ttf?sheet); }
+    @font-face { font-family: "Idle sheet"; src: url(font.ttf?idle-sheet); }
+    @font-face { font-family: Broken; src: url(none.ttf?sheet); }
+</style>
+<body>
+<script>
+// The fonts of fonts.google.com came from a script that only adds them to document.fonts. The answers
+// here are those of Chromium.
+const wrong = [];
+const check = (what, is, should) => {
+    if (JSON.stringify(is) !== JSON.stringify(should))
+        wrong.push(`${what}: ${JSON.stringify(is)}, not ${JSON.stringify(should)}`);
+};
+const unhandled = [];
+addEventListener("unhandledrejection", event => unhandled.push(String(event.reason)));
+
+const show = (family, style = "") => {
+    const line = document.body.appendChild(document.createElement("div"));
+    const span = line.appendChild(document.createElement("span"));
+    span.style = `font-family: ${family}; ${style}`;
+    span.textContent = "Everyone has the right to freedom of thought";
+    return span;
+};
+const width = span => Math.round(span.getBoundingClientRect().width);
+const plain = width(show("serif"));
+const plainBold = width(show("serif", "font-weight: bold"));
+const until = async (what, done) => {
+    for (const end = performance.now() + 5000; !done();) {
+        if (performance.now() > end) {
+            wrong.push(`${what}: never`);
+            return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 5));
+    }
+};
+const add = (name, descriptors, address = `url("font.ttf?${encodeURIComponent(name)}")`) => {
+    const font = new FontFace(name, address, descriptors);
+    document.fonts.add(font);
+    return font;
+};
+const named = name => [...document.fonts].find(font => font.family === name);
+
+async function run() {
+    // Text loads the font, whether it is there before the font or after it.
+    for (const name of ["Added", "With spaces", "Play 400:x@1;9", "'Quoted'"]) {
+        const font = add(name);
+        check(`${name} before there is text`, font.status, "unloaded");
+        const text = show(CSS.escape(name));
+        await until(`${name} in text`, () => width(text) !== plain);
+        check(name, font.status, "loaded");
+        check(`the promise of ${name}`, await font.loaded === font, true);
+    }
+    const early = show("Late");
+    width(early);
+    const late = add("Late");
+    await until("a font added after its text", () => width(early) !== plain);
+    check("the late font", late.status, "loaded");
+    const renamed = add("Old name");
+    const waiting = show('"New name"');
+    width(waiting);
+    renamed.family = "New name";
+    await until("a font with a new name", () => width(waiting) !== plain);
+
+    // Only the best font of a family.
+    const light = add("Family", { weight: "300" });
+    const bold = add("Family", { weight: "700" }, "url(font.ttf?bold)");
+    const greek = add("Family", { weight: "700", unicodeRange: "U+370-3FF" });
+    const heavy = show("family", "font-weight: 800");
+    await until("the bold font", () => width(heavy) !== plainBold);
+    check("fonts that no text needs", [light.status, bold.status, greek.status],
+        ["unloaded", "loaded", "unloaded"]);
+    check("load() for one weight", await document.fonts.load("300 12px Family"), [light]);
+    check("its status", [light.status, greek.status], ["loaded", "unloaded"]);
+
+    // A canvas.
+    const drawn = add("Drawn");
+    const context = document.createElement("canvas").getContext("2d");
+    context.font = "40px Drawn";
+    context.measureText("thought");
+    await until("a font in a canvas", () => drawn.status === "loaded");
+
+    // Fonts that do not exist, and ones that were removed.
+    const missing = add("Missing", {}, "url(none.ttf?script)");
+    const fallback = show("Missing");
+    width(fallback);
+    await until("a font that does not exist", () => missing.status === "error");
+    check("its text", width(fallback), plain);
+    check("load() of it", await document.fonts.load("12px Missing").catch(error => error.name), "NetworkError");
+    const removed = add("Removed");
+    document.fonts.delete(removed);
+    width(show("Removed"));
+
+    // The fonts of the stylesheet have a status too, and their promises are kept.
+    check("the stylesheet's fonts", ["Sheet", "Idle sheet", "Broken"].map(name => named(name).status),
+        ["unloaded", "unloaded", "unloaded"]);
+    check("check() before", document.fonts.check("12px Sheet"), false);
+    const loads = document.fonts.load("12px Sheet");
+    check("load()", (await loads).map(font => font.family), ["Sheet"]);
+    check("check() after", document.fonts.check("12px sheet"), true);
+    check("the same promise", await named("Sheet").loaded === named("Sheet"), true);
+    check("load() of the font itself", await named("Idle sheet").load() === named("Idle sheet"), true);
+    check("load() of a broken one", await document.fonts.load("12px Broken").catch(error => error.name), "NetworkError");
+    check("its status", named("Broken").status, "error");
+    check("a family that does not exist", document.fonts.check("12px Nothing"), true);
+    check("two families", document.fonts.check("12px Sheet, Missing"), false);
+    try {
+        document.fonts.check("Sheet");
+        wrong.push("check() without a size");
+    } catch (error) {
+        check("check() without a size", error.name, "SyntaxError");
+    }
+
+    check("names", ["Plain-1", "a b", "'a'", 'a"b', "", "1a", "serif", "Inherit", "-a", "--a", "\u00e9"]
+        .map(name => new FontFace(name, "url(font.ttf)").family),
+        ["Plain-1", '"a b"', "\"'a'\"", '"a\\"b"', '""', '"1a"', '"serif"', '"Inherit"', "-a", '"--a"', "\u00e9"]);
+
+    await document.fonts.ready;
+    document.fonts.clear();
+    check("clear()", [...document.fonts].map(font => font.family), ["Sheet", "Idle sheet", "Broken"]);
+    check("rejections that nobody asked for", unhandled, []);
+    check("the removed font", removed.status, "unloaded");
+}
+let result = "";
+run().catch(error => wrong.push(`${error} ${error.stack}`)).then(() => result = wrong.join("\n") || "ok");
+</script>

@@ -1,7 +1,7 @@
 //! Reads Fontconfig's settings: where fonts are, which are left out, and the rules.
 //! <https://www.freedesktop.org/software/fontconfig/fontconfig-user.html>
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -80,6 +80,8 @@ pub struct Config {
     pub wanted: Vec<Rule>,
     /// For what a font is said to be.
     pub scanned: Vec<Rule>,
+    /// Which general families the rules put a family in. By its name without spaces.
+    generics: HashMap<String, Vec<i32>>,
     pub names: Names,
     files: HashSet<PathBuf>,
 }
@@ -214,7 +216,12 @@ impl Config {
             allow_dtd: true,
             ..ParsingOptions::default()
         };
-        let document = Document::parse_with_options(text, options)?;
+        // Fontconfig's own files use this prefix without saying what it stands for.
+        let text = match text.contains("xmlns:xsi") {
+            true => text.into(),
+            false => text.replace("xsi:nil=", "nil="),
+        };
+        let document = Document::parse_with_options(&text, options)?;
         for node in document.root_element().children().filter(Node::is_element) {
             let content = text_of(node);
             let prefix = node.attribute("prefix");
@@ -392,6 +399,8 @@ impl Config {
         if families.is_empty() || prefer.is_empty() && accept.is_empty() && default.is_empty() {
             return;
         }
+        self.note_generics(&families, &default);
+        self.note_generics(&prefer, &families);
         rule.push(Step::Test(Test {
             name: Name::FAMILY,
             which: Which::Any,
@@ -418,6 +427,47 @@ impl Config {
         self.wanted.push(rule);
     }
 
+    /// Remembers which of the general families, among others, these belong to.
+    fn note_generics(&mut self, families: &[Expression], general: &[Expression]) {
+        let text = |family: &Expression| match family {
+            Expression::Value(Value::Text(text)) => Some(text.clone()),
+            _ => None,
+        };
+        let numbers: Vec<i32> = general
+            .iter()
+            .filter_map(|family| generic(&text(family)?.folded))
+            .collect();
+        if numbers.is_empty() {
+            return;
+        }
+        for family in families.iter().filter_map(text) {
+            let known = self.generics.entry(family.squeezed.clone()).or_default();
+            known.extend(&numbers);
+        }
+    }
+
+    /// Adds the general families that a font belongs to by the rules.
+    pub fn add_generics(&self, font: &mut Pattern) {
+        let more: Vec<Value> = font
+            .get(Name::FAMILY)
+            .iter()
+            .filter_map(|(family, _)| self.generics.get(&family.as_text()?.squeezed))
+            .flatten()
+            .map(|number| Value::Integer(*number))
+            .collect();
+        if more.is_empty() {
+            return;
+        }
+        font.edit(Name::GENERIC, |list| {
+            list.retain(|(value, _)| *value != Value::Integer(0));
+            for value in more {
+                if !list.iter().any(|(known, _)| *known == value) {
+                    list.push((value, Binding::Strong));
+                }
+            }
+        });
+    }
+
     fn expressions(&mut self, node: Node) -> Vec<Expression> {
         node.children()
             .filter(Node::is_element)
@@ -432,6 +482,8 @@ impl Config {
             "int" => Value::Integer(integer(&text)? as i32),
             "double" => Value::Real(text.trim().parse().ok()?),
             "bool" => Value::Bool(boolean(text.trim())?),
+            // Stands for no value at all.
+            "const" if is_nil(node) => Value::Void,
             "const" => constant(text.trim())?,
             "range" => {
                 let (first, last) = ends(node)?;
@@ -509,6 +561,11 @@ fn text_of(node: Node) -> String {
         .filter(Node::is_text)
         .filter_map(|node| node.text())
         .collect()
+}
+
+fn is_nil(node: Node) -> bool {
+    let mut attributes = node.attributes();
+    attributes.any(|attribute| attribute.name() == "nil" && attribute.value() == "true")
 }
 
 fn family(node: Node) -> Expression {
@@ -615,7 +672,27 @@ fn constant(name: &str) -> Option<Value> {
         "vrgb" | "hintfull" | "lcdlegacy" => 3,
         "vbgr" => 4,
         "none" => 5,
-        _ => return None,
+        name => generic(name)?,
     };
     Some(Value::Integer(number))
+}
+
+/// The numbers of the general families.
+fn generic(name: &str) -> Option<i32> {
+    Some(match name {
+        "serif" => 1,
+        "sans-serif" => 2,
+        "monospace" => 3,
+        "cursive" => 4,
+        "fantasy" => 5,
+        "system-ui" => 6,
+        "ui-serif" => 7,
+        "ui-sans-serif" => 8,
+        "ui-monospace" => 9,
+        "ui-rounded" => 10,
+        "emoji" => 11,
+        "math" => 12,
+        "fangsong" => 13,
+        _ => return None,
+    })
 }

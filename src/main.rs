@@ -38,6 +38,7 @@ mod private;
 mod running;
 mod session;
 mod settings;
+mod settings_page;
 mod side;
 mod sign_in;
 #[cfg(unix)]
@@ -50,6 +51,7 @@ mod text;
 mod text_field;
 mod text_size;
 mod updates;
+mod usage;
 mod window;
 
 // Asks laptops with two GPUs for the fast one. Without it surfman prints a warning to

@@ -231,7 +231,9 @@ impl Browser {
     }
 
     pub(super) fn reopen_session(&mut self) {
-        self.notice = None;
+        if self.usage_note.is_none() {
+            self.notice = None;
+        }
         self.has_last_session = false;
         let last = self
             .session

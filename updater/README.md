@@ -41,6 +41,25 @@ lost, nobody who has Sanderling can be reached any more.
 
 The files have the format of [minisign](https://jedisct1.github.io/minisign/), with Ed25519.
 
+## Windows' own signature
+
+Windows says who made a program if it has a signature that Microsoft trusts. That is separate from
+the keys above, and updates do not depend on it. The workflow Package lets Microsoft's
+[Artifact Signing](https://learn.microsoft.com/azure/artifact-signing/) sign `sanderling.exe`, the
+launcher, the uninstaller and the setup program when it is given a version, if there is a file
+`packaging/signing.json`:
+
+    {"tenant": "ID", "client": "ID", "endpoint": "https://eus.codesigning.azure.net/",
+     "account": "NAME", "profile": "NAME", "publisher": "The name in the certificate"}
+
+None of that is secret. At Microsoft it needs an account for signing, a certificate profile of the
+type Public Trust, and an app registration with a federated credential for the repository and the
+branch that releases are built from. The app has the role Artifact Signing Certificate Profile
+Signer, and no password. If signing fails, there is no package.
+
+A signature changes a file, so it comes before all checksums. Files are signed again for each
+build, so two builds of one commit differ.
+
 ## Making a release
 
 1. The workflow Package builds the program and writes to `target/package`, among others,

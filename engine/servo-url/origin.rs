@@ -16,6 +16,16 @@ use uuid::Uuid;
 /// Sanderling: the scheme of the pages of browser extensions.
 pub const EXTENSION_SCHEME: &str = "chrome-extension";
 
+/// Sanderling: the scheme of the browser's own pages, such as the settings. They are part of the
+/// program, and only the browser itself opens them.
+pub const BROWSER_SCHEME: &str = "sanderling";
+
+/// Sanderling: whether pages with this scheme come from this computer and have an origin, by their
+/// host. The specification only knows that of the web.
+pub fn is_local_with_origin(scheme: &str) -> bool {
+    matches!(scheme, EXTENSION_SCHEME | BROWSER_SCHEME)
+}
+
 /// The origin of an URL
 #[derive(Clone, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
 pub enum ImmutableOrigin {
@@ -66,9 +76,9 @@ impl ImmutableOrigin {
 
         match url.origin() {
             // Sanderling: the pages of a browser extension share an origin.
-            Origin::Opaque(_) if url.scheme() == EXTENSION_SCHEME => match url.host() {
+            Origin::Opaque(_) if is_local_with_origin(url.scheme()) => match url.host() {
                 Some(host) => {
-                    ImmutableOrigin::Tuple(EXTENSION_SCHEME.to_owned(), host.to_owned(), 0)
+                    ImmutableOrigin::Tuple(url.scheme().to_owned(), host.to_owned(), 0)
                 },
                 None => ImmutableOrigin::new_opaque(),
             },
@@ -189,7 +199,7 @@ impl ImmutableOrigin {
         if let ImmutableOrigin::Tuple(scheme, host, _) = self {
             // 3. If origin’s scheme is either "https" or "wss", return "Potentially Trustworthy"
             // Sanderling: so is an extension, whose files are on this computer.
-            if scheme == "https" || scheme == "wss" || scheme == EXTENSION_SCHEME {
+            if scheme == "https" || scheme == "wss" || is_local_with_origin(scheme) {
                 return true;
             }
 
@@ -223,7 +233,7 @@ impl ImmutableOrigin {
         match self {
             ImmutableOrigin::Opaque(_) => Cow::Borrowed("null"),
             // Sanderling: without the port, which is there only because the type needs one.
-            ImmutableOrigin::Tuple(scheme, host, _) if scheme == EXTENSION_SCHEME => {
+            ImmutableOrigin::Tuple(scheme, host, _) if is_local_with_origin(scheme) => {
                 Cow::Owned(format!("{scheme}://{host}"))
             },
             ImmutableOrigin::Tuple(..) => {

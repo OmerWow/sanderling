@@ -28,6 +28,7 @@ use crate::no_sandbox;
 use crate::on_screen;
 use crate::picture;
 use crate::session::{Saved, SavedTab};
+use crate::settings_page;
 use crate::strip::{self, TabView};
 use crate::window::Window;
 
@@ -40,8 +41,6 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(10);
 /// The same while the page has not said yet whether the click leads anywhere. Many pages take a
 /// while for that, but the click has to show at once.
 const CLICK_LIMIT: Duration = Duration::from_millis(400);
-/// How long a tab stays awake without being looked at, unless the settings say otherwise.
-const SLEEP_AFTER: Duration = Duration::from_secs(10 * 60);
 /// What a sleeping tab holds instead of its page. The engine then keeps only the address, the data
 /// of the session and what the page has put in its history. constellation.rs has the same address.
 const ASLEEP: &str = "about:blank#sanderling-asleep";
@@ -295,8 +294,8 @@ pub struct Tabs {
     servo: Servo,
     window: Rc<Window>,
     area: Rc<PageArea>,
-    /// Scripts that every page gets. None without extensions.
-    content: Option<Rc<UserContentManager>>,
+    /// Scripts that every page gets.
+    content: Rc<UserContentManager>,
     extensions: Rc<Extensions>,
 
     /// Never empty, except when the browser is closing.
@@ -372,7 +371,7 @@ impl Tabs {
         servo: Servo,
         window: Rc<Window>,
         area: Rc<PageArea>,
-        content: Option<Rc<UserContentManager>>,
+        content: Rc<UserContentManager>,
         extensions: Rc<Extensions>,
         ad_blocker: Arc<AdBlocker>,
         theme: Theme,
@@ -418,7 +417,7 @@ impl Tabs {
             seen: RefCell::default(),
             theme: Cell::new(theme),
             zoom: Cell::new(1.0),
-            sleep_after: Cell::new(Some(SLEEP_AFTER)),
+            sleep_after: Cell::default(),
             release_at: Cell::default(),
             used_at: Cell::new(Instant::now()),
             report_at: Cell::new(memory::report_file().map(|_| Instant::now())),
@@ -604,14 +603,11 @@ impl Tabs {
 
     /// Prepares a page with everything but its address.
     fn prepare(&self, builder: WebViewBuilder) -> WebViewBuilder {
-        let mut builder = builder.hidpi_scale_factor(Scale::new(self.window.scale_factor() as f32));
+        let mut builder = builder.hidpi_scale_factor(Scale::new(self.window.page_scale() as f32));
         if let Some(this) = self.this.upgrade() {
             builder = builder.delegate(this);
         }
-        if let Some(content) = &self.content {
-            builder = builder.user_content_manager(content.clone());
-        }
-        builder
+        builder.user_content_manager(self.content.clone())
     }
 
     /// Lets Servo prepare what every page needs for drawing, also while all tabs are empty. Does
@@ -1409,6 +1405,10 @@ impl WebViewDelegate for Tabs {
         if request.is_top_level && self.close_if_ad(&webview, &request.url) {
             return request.deny();
         }
+        // Only the user opens the browser's own pages, which does not come by here.
+        if settings_page::is_own(&request.url) && !webview.url().is_some_and(|url| settings_page::is_own(&url)) {
+            return request.deny();
+        }
         // Frames ask here too, but not for what was just clicked.
         let is_clicked = self.link.borrow().as_ref() == Some(&request.url)
             && self
@@ -1676,6 +1676,9 @@ impl Tabs {
     /// Decides about a window that a page wants to open. Returns who opens it if that is fine.
     fn may_open(&self, parent: &WebView, request: &CreateNewWebViewRequest) -> Option<Opener> {
         let index = self.index(parent.id())?;
+        if request.url.as_ref().is_some_and(settings_page::is_own) {
+            return None;
+        }
         let mut tabs = self.tabs.borrow_mut();
         let tab = &mut tabs[index];
         // An empty page is at the address of the one that opened it.

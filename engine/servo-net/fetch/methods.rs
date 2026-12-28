@@ -55,6 +55,7 @@ use crate::fetch::fetch_params::{
     ConsumePreloadedResources, FetchParams, SharedPreloadedResources,
 };
 use crate::filemanager_thread::FileManager;
+use crate::http_cache::tidy_up_later;
 use crate::http_loader::{HttpState, determine_requests_referrer, http_fetch, note_page_redirect, set_default_accept};
 use crate::protocols::{ProtocolRegistry, is_url_potentially_trustworthy};
 use crate::request_filter::{self, Action, Stage, Verdict};
@@ -330,6 +331,12 @@ pub async fn fetch(request: Request, target: Target<'_>, context: &FetchContext)
 
 pub(crate) fn convert_request_to_csp_request(request: &Request) -> Option<csp::Request> {
     if request.is_internal_request == InternalRequest::Yes {
+        return None;
+    }
+    // As in Chrome, policies do not count for the files of extensions, neither those of pages nor
+    // those of extensions, which often leave themselves out. What a page may load of an extension
+    // is decided by the extension's `web_accessible_resources`.
+    if request.current_url().scheme() == EXTENSION_SCHEME {
         return None;
     }
     let origin = match &request.origin {
@@ -1056,6 +1063,7 @@ pub async fn main_fetch(
         .await;
     // Added for Sanderling.
     context.state.http_cache.note_arrival(&response);
+    tidy_up_later(&context.state);
 
     // Steps 25-27.
     // TODO: remove this line when only asynchronous fetches are used

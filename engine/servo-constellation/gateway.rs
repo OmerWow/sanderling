@@ -80,7 +80,7 @@ use servo_config::pref;
 use servo_constellation_traits::{
     IFrameLoadInfoWithData, LoadData, LoadOrigin, ScriptToConstellationMessage,
 };
-use servo_url::origin::EXTENSION_SCHEME;
+use servo_url::origin::{BROWSER_SCHEME, EXTENSION_SCHEME};
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
 use storage_traits::cache_storage::CacheStorageThreadMessage;
@@ -115,6 +115,8 @@ enum Kind {
     Files,
     /// The pages of the extension with this id.
     Extension(String),
+    /// The browser's own pages, such as the settings.
+    Browser,
 }
 
 /// What the browser has given to a process.
@@ -193,6 +195,7 @@ impl Rights {
         let kind = match url.scheme() {
             "file" => Kind::Files,
             EXTENSION_SCHEME => Kind::Extension(url.host_str().unwrap_or_default().to_owned()),
+            BROWSER_SCHEME => Kind::Browser,
             _ => Kind::Web,
         };
         Self {
@@ -296,11 +299,13 @@ impl Rights {
             }
     }
 
-    /// Whether the address is not that of a file or an extension from outside this process.
+    /// Whether the address is not that of a file, an extension or the browser from outside this
+    /// process.
     fn is_right_kind_for(&self, url: &ServoUrl) -> bool {
         match url.scheme() {
             "file" => self.kind == Kind::Files,
             EXTENSION_SCHEME => self.is_extension(url.host_str()),
+            BROWSER_SCHEME => self.kind == Kind::Browser,
             _ => true,
         }
     }
@@ -313,6 +318,9 @@ impl Rights {
                 self.is_extension(Some(&host.to_string()))
             },
             ImmutableOrigin::Tuple(scheme, ..) if scheme == "file" => self.kind == Kind::Files,
+            ImmutableOrigin::Tuple(scheme, ..) if scheme == BROWSER_SCHEME => {
+                self.kind == Kind::Browser
+            },
             ImmutableOrigin::Tuple(..) => {
                 site(origin).is_some_and(|site| self.known.read().sites.contains(&site))
             },
@@ -328,7 +336,11 @@ impl Rights {
     /// Whether the process may load this. Extensions decide for themselves which of their files
     /// are for others, by the origin of the request.
     fn may_load(&self, url: &ServoUrl) -> bool {
-        url.scheme() != "file" || self.kind == Kind::Files
+        match url.scheme() {
+            "file" => self.kind == Kind::Files,
+            BROWSER_SCHEME => self.kind == Kind::Browser,
+            _ => true,
+        }
     }
 
     fn may_refer(&self, referrer: &Referrer) -> bool {
@@ -449,6 +461,7 @@ impl Rights {
             },
             CoreResourceMsg::ToFileManager(message) => self.check_file_message(message),
             CoreResourceMsg::NetworkMediator(_, origin) => self.can_have(origin),
+            CoreResourceMsg::LeaveLink(webview, ..) => self.has_webview(*webview),
             CoreResourceMsg::Cancel(..) |
             CoreResourceMsg::RemoveCookieListener(..) |
             CoreResourceMsg::GetHistoryState(..) |
@@ -495,6 +508,7 @@ impl Rights {
             WebStorageThreadMsg::Clone { .. } => true,
             WebStorageThreadMsg::ListOrigins(..) |
             WebStorageThreadMsg::ClearDataForSites(..) |
+            WebStorageThreadMsg::Forget(..) |
             WebStorageThreadMsg::Exit(_) |
             WebStorageThreadMsg::CollectMemoryReport(_) => false,
         }
@@ -519,7 +533,9 @@ impl Rights {
                 SyncOperation::Version(_, origin, ..) |
                 SyncOperation::AbortPendingUpgrades { origin, .. } |
                 SyncOperation::NotifyEndOfVersionChange { origin, .. } => self.can_have(origin),
-                SyncOperation::ProcessEnded(_) | SyncOperation::Exit(_) => false,
+                SyncOperation::ProcessEnded(_) |
+                SyncOperation::Forget(..) |
+                SyncOperation::Exit(_) => false,
             },
             IndexedDBThreadMsg::Async(origin, ..) |
             IndexedDBThreadMsg::AsyncSchemaOperation { origin, .. } => self.can_have(origin),
@@ -533,10 +549,12 @@ impl Rights {
             ClientStorageThreadMessage::Persisted { origin, .. } |
             ClientStorageThreadMessage::Persist { origin, .. } |
             ClientStorageThreadMessage::Estimate { origin, .. } => self.can_have(origin),
-            // Only the browser's own managers of databases and caches use these.
+            // Only the browser itself and its managers of databases and caches use these.
             ClientStorageThreadMessage::ObtainBottleMap { .. } |
             ClientStorageThreadMessage::CreateDatabase { .. } |
             ClientStorageThreadMessage::DeleteDatabase { .. } |
+            ClientStorageThreadMessage::ListOrigins(_) |
+            ClientStorageThreadMessage::Forget(..) |
             ClientStorageThreadMessage::Exit(_) => false,
         }
     }
@@ -547,7 +565,7 @@ impl Rights {
             CacheStorageThreadMessage::OpenCache { origin, .. } |
             CacheStorageThreadMessage::Keys { origin, .. } |
             CacheStorageThreadMessage::DeleteCache { origin, .. } => self.can_have(origin),
-            CacheStorageThreadMessage::Exit(_) => false,
+            CacheStorageThreadMessage::Forget(..) | CacheStorageThreadMessage::Exit(_) => false,
         }
     }
 
@@ -873,8 +891,10 @@ fn was_there_input(webview: WebViewId) -> bool {
 mod tests {
     use net_traits::blob_url_store::UrlWithBlobClaim;
     use net_traits::request::{InsecureRequestsPolicy, RequestClient};
+    use servo_base::cross_process_instant::CrossProcessInstant;
     use servo_base::id::{
         PipelineNamespace, TEST_BROWSING_CONTEXT_ID, TEST_NAMESPACE, TEST_PIPELINE_ID,
+        TEST_WEBVIEW_ID,
     };
     use servo_url::MutableOrigin;
     // Has the list of domains.
@@ -985,6 +1005,15 @@ mod tests {
         assert!(rights.can_be_at(&url("https://a.com/")));
         assert!(!rights.owns(&url("https://a.com/")));
         assert!(!rights.can_have(&url("https://a.com/").origin()));
+    }
+
+    #[test]
+    fn processes_say_for_their_own_tabs_that_the_mouse_has_left_a_link() {
+        let rights = process_at("https://a.com/");
+        let mut message = CoreResourceMsg::LeaveLink(TEST_WEBVIEW_ID, CrossProcessInstant::now());
+        assert!(!rights.check_resource_message(&mut message));
+        rights.note_webview(TEST_WEBVIEW_ID);
+        assert!(rights.check_resource_message(&mut message));
     }
 
     #[test]
@@ -1116,6 +1145,7 @@ mod tests {
         assert!(web.check_load(&load("https://b.com/")));
         assert!(!web.check_load(&load("file:///C:/a.html")));
         assert!(!web.check_load(&load("chrome-extension://abc/a.html")));
+        assert!(!web.check_load(&load("sanderling://settings/")));
         assert!(process_at("file:///C:/a.html").check_load(&load("file:///C:/a.html")));
 
         assert!(web.check_load(&load_from("https://a.com/", "https://b.com/")));

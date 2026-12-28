@@ -99,6 +99,9 @@ impl Deref for SkrifaFont {
 pub enum WebFontLoadEvent {
     LoadedSuccessfully,
     UnblockedFontReadyPromise,
+    /// Added for Sanderling: there is text for a font that a script has added to `document.fonts`
+    /// and that is not loaded yet.
+    FoundTextForScriptFont,
 }
 
 pub type StylesheetWebFontLoadFinishedCallback =

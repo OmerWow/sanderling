@@ -27,7 +27,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE.parent))
 
-from package import is_a_version, native_licenses, run, source_note  # noqa: E402
+from package import check_release, is_a_version, native_licenses, run, source_note  # noqa: E402
 
 BUILT = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
 OUT = BUILT / "package" / "macos"
@@ -66,6 +66,8 @@ def make_app(version, profile="preview"):
     check_libraries(program)
     if b"SANDERLING_TEST_UPDATES" in program.read_bytes():
         sys.exit("this build takes updates from anywhere, for tests only")
+    if profile == "preview":
+        check_release(program, version)
 
     about = plistlib.loads((HERE / "Info.plist").read_bytes())
     # Apple wants numbers here. The full version is in the name of the download.

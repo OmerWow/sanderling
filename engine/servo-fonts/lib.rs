@@ -26,6 +26,7 @@ pub use font_context::{
     WebFontDocumentContext,
 };
 pub use font_store::FontTemplates;
+pub use fonts_on_demand::{FontOfRuleState, distance_of_font_face_rule};
 pub use fonts_traits::*;
 pub(crate) use glyph::*;
 pub use glyph::{GlyphInfo, ShapedText, ShapedTextSlice, ShapedTextSlicer, TrailingWhiteSpace};

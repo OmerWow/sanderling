@@ -168,7 +168,10 @@ fn page_with_thousands_of_requests() {
     // The sandbox does not let a page's process raise its limit later.
     let mut page_processes = 0;
     for thread in fs::read_dir("/proc/self/task").unwrap() {
-        let children = fs::read_to_string(thread.unwrap().path().join("children")).unwrap();
+        // The thread may have ended since.
+        let Ok(children) = fs::read_to_string(thread.unwrap().path().join("children")) else {
+            continue;
+        };
         for process in children.split_whitespace() {
             let limits = fs::read_to_string(format!("/proc/{process}/limits")).unwrap();
             let line = limits

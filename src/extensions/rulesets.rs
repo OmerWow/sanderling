@@ -85,7 +85,7 @@ impl RuleSets {
             let disabled = disabled.get(&file).cloned().unwrap_or_default();
             thread::spawn(move || {
                 match read(&extension, &file, &disabled, &folder) {
-                    Ok(set) => rules.change(&extension.id, |rules| {
+                    Ok(set) => rules.change(&extension, |rules| {
                         rules.files.insert(file, Arc::new(set));
                     }),
                     Err(error) => eprintln!("sanderling: {}: {error}", extension.name),
@@ -94,7 +94,7 @@ impl RuleSets {
             });
         }
         match compile(&dynamic) {
-            Ok(set) => rules.change(&extension.id, |rules| rules.dynamic = set),
+            Ok(set) => rules.change(&extension, |rules| rules.dynamic = set),
             Err(error) => eprintln!("sanderling: {}: {error}", extension.name),
         }
         Ok(Self {
@@ -119,7 +119,7 @@ impl RuleSets {
                 let (new, set) = updated(&self.dynamic, details)?;
                 self.dynamic = new;
                 self.rules
-                    .change(&self.extension.id, |rules| rules.dynamic = set);
+                    .change(&self.extension, |rules| rules.dynamic = set);
                 let rules: Vec<&RawValue> = self.dynamic.values().map(|rule| &**rule).collect();
                 save(&mut self.saved, "dynamic", &rules);
                 Ok(None)
@@ -128,7 +128,7 @@ impl RuleSets {
                 let (new, set) = updated(&self.session, details)?;
                 self.session = new;
                 self.rules
-                    .change(&self.extension.id, |rules| rules.session = set);
+                    .change(&self.extension, |rules| rules.session = set);
                 Ok(None)
             }
             "getEnabledRulesets" => Ok(Some(json!(self.enabled))),
@@ -202,7 +202,7 @@ impl RuleSets {
         }
         if self.enabled.contains(file) {
             let set = Arc::new(read(&self.extension, file, &ids, &self.folder)?);
-            self.rules.change(&self.extension.id, |rules| {
+            self.rules.change(&self.extension, |rules| {
                 rules.files.insert(file.to_owned(), set);
             });
         }
@@ -244,7 +244,7 @@ impl RuleSets {
                 })
                 .collect::<Result<_, _>>()
         })?;
-        self.rules.change(&self.extension.id, |rules| {
+        self.rules.change(&self.extension, |rules| {
             rules.files.retain(|id, _| enabled.contains(id));
             rules.files.extend(read);
         });

@@ -3,7 +3,8 @@ the profile `preview`.
 
     python packaging/package.py VERSION
 
-Needs cargo-about, and LLVM for llvm-readobj. Writes to target/package.
+Needs cargo-about, and LLVM for llvm-readobj. Writes to target/package. The programs are signed if
+signing.py was run before.
 """
 
 import glob
@@ -16,6 +17,8 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
+
+import signing
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "target" / "package"
@@ -30,6 +33,8 @@ To start it, unpack the whole folder and open sanderling.exe. Windows may say
 that it does not recognise the program, because it is not signed. Compare the
 SHA-256 of the zip with the one on the download page before you continue.
 """
+# Signed programs are asked about too, until enough people have them.
+NOT_SIGNED, SIGNED = "because it is not signed.", "because it is new."
 INSTALLED = """It updates itself. A right click on the address bar shows the version, and lets
 you turn that off.
 """
@@ -101,9 +106,19 @@ def native_licenses(target=TARGET):
     return "\n".join(sections)
 
 
+def about_signature(text):
+    return text.replace(NOT_SIGNED, SIGNED) if signing.is_on() else text
+
+
 def is_a_version(version):
     """Whether updates can tell which of two is newer."""
     return re.fullmatch(r"\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?", version)
+
+
+def check_release(program, version):
+    """The program says which version it is when it is counted, see src/usage.rs. Test builds are not."""
+    if not version.startswith("0.0.0") and version.encode() not in program.read_bytes():
+        sys.exit(f"build {program.name} with SANDERLING_RELEASE={version} in the environment")
 
 
 def source_note(version, archive=None):
@@ -148,10 +163,12 @@ def updates(version, folder, name):
     shutil.copy2(built / "sanderling-uninstall.exe", files / "uninstall.exe")
     readme = files / "README.txt"
     text = readme.read_text(encoding="utf-8")
-    text = text.replace(ZIP_ONLY, INSTALLED)
+    text = text.replace(about_signature(ZIP_ONLY), INSTALLED)
     if INSTALLED not in text:
         sys.exit("README.txt no longer has the sentences about the zip")
     readme.write_text(text, encoding="utf-8")
+    # Before their checksums are taken: a signature changes the file.
+    signing.sign(files / "launcher.exe", files / "uninstall.exe")
     package = OUT / f"{name}.tar.zst"
     run(str(built / "sanderling-release.exe"), "pack", str(files), str(package))
     build_updater(
@@ -161,6 +178,7 @@ def updates(version, folder, name):
     )
     setup = OUT / f"{name}-setup.exe"
     shutil.copy2(built / "sanderling-setup.exe", setup)
+    signing.sign(setup)
     for program in ("launcher", "uninstall", "setup"):
         check_stands_alone(built / f"sanderling-{program}.exe")
     # For signing the announcement of the release.
@@ -181,9 +199,12 @@ def main(version):
     if b"SANDERLING_TEST_UPDATES" in program.read_bytes():
         sys.exit("this build takes updates from anywhere, for tests only")
     check_stands_alone(program)
+    check_release(program, version)
+    signing.sign(program)
 
     readme = (ROOT / "packaging" / "README.txt").read_text(encoding="utf-8")
-    (folder / "README.txt").write_text(readme.replace("VERSION", version, 1), encoding="utf-8")
+    readme = about_signature(readme.replace("VERSION", version, 1))
+    (folder / "README.txt").write_text(readme, encoding="utf-8")
     shutil.copy2(ROOT / "LICENSE", folder / "LICENSE.txt")
     # With the credit for their authors.
     shutil.copytree(ROOT / "lists", folder / "lists")

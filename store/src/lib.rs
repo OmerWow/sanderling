@@ -24,8 +24,9 @@ use redb::{
 const SAVE_AFTER: Duration = Duration::from_millis(200);
 /// How long to wait for another process that is about to close the file.
 const LONGEST_WAIT: Duration = Duration::from_secs(2);
-/// How much larger a file has to be than it was for `compact` to do something.
-const LARGER: u64 = 256 * 1024;
+/// How much larger a file has to be than it was for `compact` to do something. It waits for the disk
+/// ten times and more, which on Windows made closing the browser take a second longer.
+const LARGER: u64 = 64 << 20;
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -48,6 +49,8 @@ pub struct Store {
 }
 
 static OPEN: LazyLock<Mutex<HashMap<PathBuf, Weak<Store>>>> = LazyLock::new(Mutex::default);
+/// Tells those who want to open a file that it has been closed.
+static CLOSED: Condvar = Condvar::new();
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -90,8 +93,11 @@ impl Store {
     pub fn open(path: &Path, cache_size: usize) -> Result<Arc<Self>> {
         let mut all = lock(&OPEN);
         all.retain(|_, store| store.strong_count() > 0);
-        if let Some(store) = all.get(path).and_then(Weak::upgrade) {
-            return Ok(store);
+        while let Some(store) = all.get(path).and_then(Weak::upgrade) {
+            if !store.is_closed.load(Ordering::Acquire) {
+                return Ok(store);
+            }
+            all = CLOSED.wait(all).unwrap_or_else(PoisonError::into_inner);
         }
         let database = match open_file(path, cache_size) {
             Err(error) if is_damaged(&error) => {
@@ -221,19 +227,22 @@ impl Store {
     /// `Store` get errors from then on. One in memory stays as long as someone has it.
     pub fn close(&self) {
         let Some(path) = &self.path else { return };
-        let mut all = lock(&OPEN);
         self.is_closed.store(true, Ordering::Release);
+        // Without the lock, so that many can close at the same time. This waits for the disk.
         self.let_go();
+        let mut all = lock(&OPEN);
         if all
             .get(path)
             .is_some_and(|store| std::ptr::eq(store.as_ptr(), self))
         {
             all.remove(path);
         }
+        drop(all);
+        CLOSED.notify_all();
     }
 
-    /// Gives back the space that a file has too much: it doubles in size when it is full, and
-    /// `close` does this too. Does nothing while someone reads or changes something.
+    /// Gives back the space that a file has too much if it has grown a lot: it doubles in size when
+    /// it is full. `close` does this too. Does nothing while someone reads or changes something.
     pub fn compact(&self) {
         let mut database = self
             .database

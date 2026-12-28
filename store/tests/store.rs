@@ -121,7 +121,7 @@ fn files_do_not_stay_large() {
     let folder = folder("large");
     let path = folder.join("a.redb");
     let store = Store::open(&path, CACHE).unwrap();
-    let value = [7; 6000];
+    let value = [7; 30_000];
     let add = |start: u64| {
         let change = store.change().unwrap();
         for number in start..start + 1000 {
@@ -132,12 +132,12 @@ fn files_do_not_stay_large() {
     };
     let is_compact = |count: u64| {
         let size = path.metadata().unwrap().len();
-        assert!(size < count * 9000, "{size} bytes for {count} values");
+        assert!(size < count * 45_000, "{size} bytes for {count} values");
     };
-    add(0);
+    (0..3).for_each(|i| add(i * 1000));
     store.compact();
-    is_compact(1000);
-    (1..5).for_each(|i| add(i * 1000));
+    is_compact(3000);
+    (3..5).for_each(|i| add(i * 1000));
     drop(store);
     is_compact(5000);
     let store = Store::open(&path, CACHE).unwrap();
@@ -148,5 +148,39 @@ fn files_do_not_stay_large() {
     drop((table, read));
     store.close();
 
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// Whoever opens a file while it is being closed waits, and finds everything in it.
+#[test]
+fn files_close_and_open_at_the_same_time() {
+    let folder = folder("closing");
+    std::thread::scope(|scope| {
+        for number in 0..4 {
+            let path = folder.join(format!("{}.redb", number % 2));
+            scope.spawn(move || {
+                let mut done = 0;
+                while done < 40 {
+                    let store = Store::open(&path, CACHE).unwrap();
+                    // The other thread may have closed it since.
+                    if let Ok(change) = store.change() {
+                        {
+                            let mut table = change.open_table(DATA).unwrap();
+                            table.insert(number * 1000 + done, &[7; 500][..]).unwrap();
+                        }
+                        store.commit(change).unwrap();
+                        done += 1;
+                    }
+                    store.close();
+                }
+            });
+        }
+    });
+    for number in 0..2 {
+        let store = Store::open(&folder.join(format!("{number}.redb")), CACHE).unwrap();
+        let count = store.read().unwrap().open_table(DATA).unwrap().len();
+        assert_eq!(count.unwrap(), 80);
+        store.close();
+    }
     std::fs::remove_dir_all(folder).unwrap();
 }

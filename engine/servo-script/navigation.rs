@@ -37,7 +37,7 @@ use servo_constellation_traits::{
     LoadData, LoadOrigin, NavigationHistoryBehavior, ScriptToConstellationMessage,
     TargetSnapshotParams,
 };
-use servo_url::origin::EXTENSION_SCHEME;
+use servo_url::origin::is_local_with_origin;
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use url::Position;
 
@@ -257,9 +257,9 @@ fn page_request(
 ) -> RequestBuilder {
     let client_origin = match load_data.load_origin {
         LoadOrigin::Script(ref initiator_origin) => initiator_origin.immutable().clone(),
-        // Sanderling: tells an extension's page that the embedder opens from one that a web page
-        // tries to open.
-        _ if load_data.url.scheme() == EXTENSION_SCHEME => load_data.url.origin(),
+        // Sanderling: tells an extension's page, or one of the browser, that the embedder opens from
+        // one that a web page tries to open.
+        _ if is_local_with_origin(load_data.url.scheme()) => load_data.url.origin(),
         // Sanderling: the same for files, which web pages cannot open.
         _ if load_data.url.scheme() == "file" => ImmutableOrigin::new_opaque_for_file(),
         _ => ImmutableOrigin::new_opaque(),
@@ -345,7 +345,8 @@ pub(crate) fn fetch_next_page_early(
     let url = &load_data.url;
     // Another site must not hear of somebody who only moves the mouse. This one can see that
     // anyway.
-    if matches!(channels, FetchChannels::Hover) && *document.origin().immutable() != url.origin() {
+    if matches!(channels, FetchChannels::Hover(_)) && *document.origin().immutable() != url.origin()
+    {
         return;
     }
     if !window.is_top_level() ||
@@ -359,7 +360,7 @@ pub(crate) fn fetch_next_page_early(
     let url_list = vec![UrlWithBlobClaim::from_url_without_having_claimed_blob(
         load_data.url.clone(),
     )];
-    if matches!(channels, FetchChannels::Hover) {
+    if matches!(channels, FetchChannels::Hover(_)) {
         // Tells the site that nobody has opened the page yet. It may refuse then.
         load_data
             .headers

@@ -106,6 +106,9 @@ pub enum WebStorageThreadMsg {
     /// clears storage data for given storage type and sites, affecting all matching origins
     ClearDataForSites(GenericSender<()>, WebStorageType, Vec<String>),
 
+    /// Sanderling: deletes both kinds of storage of these sites. Answers whether that worked.
+    Forget(GenericSender<bool>, net_traits::sites::Sites),
+
     /// send a reply when done cleaning up thread resources and then shut it down
     Exit(GenericSender<()>),
 

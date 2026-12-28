@@ -460,11 +460,11 @@ impl ResourceChannelManager {
                         protocols,
                     )
                 },
-                FetchChannels::Hover => {
+                FetchChannels::Hover(since) => {
                     if let Some(tab) = request_builder.target_webview_id &&
                         let Some(guesses) = self.link_guesses(http_state)
                     {
-                        let guess = guesses.lock().come(tab, &request_builder.url.url());
+                        let guess = guesses.lock().come(tab, &request_builder.url.url(), since);
                         if let Some(guess) = guess {
                             self.resource_manager.fetch(
                                 request_builder,
@@ -494,9 +494,9 @@ impl ResourceChannelManager {
                     None,
                 ),
             },
-            CoreResourceMsg::LeaveLink(tab) => {
+            CoreResourceMsg::LeaveLink(tab, time) => {
                 if let Some(guesses) = self.link_guesses(http_state) {
-                    guesses.lock().leave(tab);
+                    guesses.lock().leave(tab, time);
                 }
             },
             CoreResourceMsg::Cancel(request_ids) => {
@@ -512,6 +512,19 @@ impl ResourceChannelManager {
                     .cookie_jar
                     .write()
                     .delete_cookies_for_sites(&sites);
+                let _ = sender.send(());
+            },
+            CoreResourceMsg::Forget(sites, sender) => {
+                http_state.cookie_jar.write().forget(&sites);
+                http_state
+                    .auth_cache
+                    .write()
+                    .entries
+                    .retain(|origin, _| !sites.contain(origin));
+                // They must not come back if the browser does not close properly.
+                if let Some(config_dir) = &self.config_dir {
+                    crate::saved_cookies::save(&http_state.cookie_jar, config_dir);
+                }
                 let _ = sender.send(());
             },
             CoreResourceMsg::DeleteSessionCookies(sender) => {

@@ -1,0 +1,115 @@
+//! Checks that web pages cannot reach the browser's page with the settings, in any way there is.
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+use sanderling::bench;
+
+/// It has loaded only when the picture has come, which the server holds back until the page is done.
+/// The title is read a fixed time after that, and some computers are slow.
+const PAGE: &str = r#"<!DOCTYPE html><title>loading</title><body><img src="/held"><script>
+const failures = [];
+const SETTINGS = "sanderling://settings/";
+const refused = async (what, attempt) => {
+    try {
+        failures.push(`${what}: ${await attempt()}`);
+    } catch {}
+};
+const element = (name, set) => new Promise((done, fail) => {
+    const element = document.createElement(name);
+    element.onload = () => done("loaded");
+    element.onerror = fail;
+    set(element);
+    document.body.append(element);
+});
+(async () => {
+    const question = SETTINGS + "_ask?" + encodeURIComponent('"get"');
+    await refused("fetch", async () => (await fetch(question)).text());
+    await refused("no-cors", async () => (await fetch(question, { mode: "no-cors" })).type);
+    await refused("request", () => new Promise((done, fail) => {
+        const request = new XMLHttpRequest();
+        request.onload = () => done(request.responseText);
+        request.onerror = fail;
+        request.open("GET", question);
+        request.send();
+    }));
+    await refused("script", () => element("script", script => script.src = SETTINGS + "page.js"));
+    await refused("style", () => element("link", link => {
+        link.rel = "stylesheet";
+        link.href = SETTINGS + "page.css";
+    }));
+    try { if (open(SETTINGS)) failures.push("window"); } catch {}
+    const worker = new Worker(URL.createObjectURL(new Blob([
+        `fetch(${JSON.stringify(question)}).then(() => postMessage("read"), () => postMessage(""))`
+    ])));
+    const read = await new Promise(done => worker.onmessage = event => done(event.data));
+    if (read) failures.push("worker");
+    document.title = failures.join(" | ") || "settings are safe";
+    fetch("/done");
+})();
+// These would keep the page from ever having loaded. If one of them worked, the title would change.
+addEventListener("load", async () => {
+    const frame = document.createElement("iframe");
+    frame.src = SETTINGS;
+    document.body.append(frame);
+    await new Promise(done => setTimeout(done, 500));
+    let isOpen = Boolean(window[0]?.refresh);
+    try { isOpen ||= Boolean(frame.contentDocument?.getElementById("parts")); } catch {}
+    if (isOpen) document.title = "frame";
+    location.href = SETTINGS;
+});
+</script>"#;
+
+/// Whether the page is done.
+type Done = Arc<(Mutex<bool>, Condvar)>;
+
+fn answer(mut stream: TcpStream, done: &Done) -> std::io::Result<()> {
+    let mut lines = BufReader::new(stream.try_clone()?).lines();
+    let first = lines.next().unwrap_or(Ok(String::new()))?;
+    for line in lines {
+        if line?.is_empty() {
+            break;
+        }
+    }
+    let (is_done, changed) = &**done;
+    if first.starts_with("GET /done ") {
+        *is_done.lock().unwrap() = true;
+        changed.notify_all();
+    } else if first.starts_with("GET /held ") {
+        drop(changed.wait_while(is_done.lock().unwrap(), |is_done| !*is_done));
+    }
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{PAGE}",
+        PAGE.len()
+    )
+}
+
+#[test]
+fn pages_cannot_reach_the_settings() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let done = Done::default();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let done = done.clone();
+            // Fails when the browser closes the connection early.
+            thread::spawn(move || stream.and_then(|stream| answer(stream, &done)));
+        }
+    });
+    let browser = Path::new(env!("CARGO_BIN_EXE_sanderling"));
+    let result = bench::measure(browser, &url).unwrap();
+    assert_eq!(result.title.as_deref(), Some("settings are safe"));
+}
+
+/// The other test means nothing if the page does not work at all.
+#[test]
+fn the_browser_opens_the_settings() {
+    let browser = Path::new(env!("CARGO_BIN_EXE_sanderling"));
+    let result = bench::measure(browser, "sanderling://settings/privacy").unwrap();
+    let title = Some("Settings - Privacy and security");
+    assert_eq!(result.title.as_deref(), title);
+}

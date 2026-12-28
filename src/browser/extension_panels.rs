@@ -10,11 +10,12 @@ use vello_cpu::kurbo::Rect;
 
 use super::Browser;
 use super::bookmark_bar::Choice;
+use super::extension_installs::Card;
 use crate::menu::Row;
 use crate::notices::Wish;
 
 /// In place of an extension's id, for what the browser itself asks. No extension has it.
-const QUESTION: &str = "";
+pub(super) const QUESTION: &str = "";
 
 impl Browser {
     /// Opens what the right mouse button does with the button of an extension.
@@ -46,6 +47,14 @@ impl Browser {
             rows.push(Row::separator());
         }
         rows.push(Row::new("Options", options.map(Choice::OpenPage)));
+        if self.data.is_some() {
+            rows.push(Row::new("Turn off", Choice::TurnOffExtension(id.clone())));
+            let can_remove = self.extensions.can_remove(&id);
+            rows.push(Row::new(
+                "Remove…",
+                can_remove.then_some(Choice::RemoveExtension(id)),
+            ));
+        }
         self.close_popup();
         let (x, y) = (f64::from(self.cursor.x), f64::from(self.cursor.y));
         self.open_menu(rows, Rect::new(x, y, x, y), false);
@@ -78,6 +87,7 @@ impl Browser {
                 buttons: vec!["Allow".into(), "Don't allow".into()],
             })
         }));
+        notifications.extend(self.extension_card.as_ref().map(Card::notification));
         self.notices.update(notifications, &self.context);
         self.window.request_redraw();
     }
@@ -89,6 +99,9 @@ impl Browser {
         };
         let (extension, id) = (&notification.extension_id, &notification.id);
         if extension == QUESTION {
+            if self.click_card(id, &wish) {
+                return true;
+            }
             let answer = match wish {
                 Wish::Button(index) => Some(index == 0),
                 Wish::Close => Some(false),
