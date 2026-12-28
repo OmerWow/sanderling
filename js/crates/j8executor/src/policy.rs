@@ -31,6 +31,13 @@ impl Policy {
         self.adaptive && threshold >= 100 && waits >= 2 && size <= 256 && loops.iter().take(8).any(|n| n.get() >= threshold.saturating_mul(2))
     }
 
+    /// Leave compiler capacity for other functions if a single loop has
+    /// already batched half this interval. Cap the delay for long-running loops.
+    pub(crate) fn delay_batch(&self, threshold: u32, batched: u16, loops: &[Cell<u32>]) -> bool {
+        self.adaptive && threshold >= 100 && u32::from(batched) >= threshold.div_ceil(2)
+            && loops.len() == 1 && loops[0].get() < threshold.saturating_mul(64)
+    }
+
     /// No script contents, URLs or identifiers. A closed diagnostic pipe is harmless.
     pub(crate) fn event(&self, event: &str, size: usize, waits: u8) {
         if self.trace {
@@ -42,6 +49,20 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batching_only_delays_a_single_busy_loop_for_a_bounded_time() {
+        let policy = Policy { adaptive: true, trace: false };
+        let turns = [Cell::new(25_599)];
+        assert!(policy.delay_batch(400, 200, &turns));
+        assert!(!policy.delay_batch(400, 199, &turns));
+        assert!(!policy.delay_batch(400, 400, &[]));
+        assert!(!policy.delay_batch(400, 400, &[Cell::new(800), Cell::new(1)]));
+        assert!(!policy.delay_batch(1, 1, &[Cell::new(1)]));
+        assert!(!Policy::default().delay_batch(400, 400, &turns));
+        turns[0].set(25_600);
+        assert!(!policy.delay_batch(400, 400, &turns));
+    }
 
     #[test]
     fn one_loop_must_earn_early_compilation() {

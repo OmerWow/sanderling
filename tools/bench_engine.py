@@ -284,7 +284,7 @@ def run(exe, url, env, trace, names):
         ]
         out["events"] = {
             k: p.stderr.count("j8-jit " + k + " ")
-            for k in ("request", "install", "cache_hit", "defer", "failed", "recompile")
+            for k in ("request", "install", "cache_hit", "defer", "batch", "failed", "recompile")
         }
     return out
 

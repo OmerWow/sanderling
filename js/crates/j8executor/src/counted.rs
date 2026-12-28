@@ -115,6 +115,8 @@ impl Executor<'_> {
         window.set(acc, Value::Number(x.0.into()));
         window.set(branch.a(), Value::Number(end.into()));
         count.set(count.get() + n);
+        let batched = &prepared.heat.batched;
+        batched.set(batched.get().saturating_add(u16::try_from(n).unwrap_or(u16::MAX)));
         let turns = prepared.loop_counter(at);
         turns.set(turns.get().saturating_add(n));
         budget.tick -= charge;

@@ -1642,6 +1642,8 @@ pub(crate) struct Heat {
     enter: Cell<Option<Enter>>,
     /// The registers it has at least, its parameters among them.
     registers: Cell<u16>,
+    /// Iterations handled by the integer fast path in this tier interval.
+    pub(crate) batched: Cell<u16>,
     pub(crate) count: Cell<u32>,
     /// How often it was hot and not compiled out of patience.
     waits: Cell<u8>,
@@ -1685,7 +1687,7 @@ pub(crate) struct Heat {
 impl Default for Heat {
     fn default() -> Self {
         // The first call is the first look.
-        Self { count: Cell::new(u32::MAX - 1), waits: Cell::new(0), looks: Cell::new(0), stage: core::cell::RefCell::default(), enter: Cell::new(None), registers: Cell::new(0), entries: Cell::new(&[]), sites: Cell::new(core::ptr::null()), strays: Cell::new(0), unrun: Cell::new(0), used: Cell::new(false), seen: Cell::new(0), all: core::cell::RefCell::default(), all_sites: core::cell::RefCell::default(), kept: core::cell::RefCell::default(), reaches: core::cell::RefCell::default(), calls: core::cell::RefCell::default(), missed: core::cell::RefCell::default(), misses: Cell::new(0), apart: Cell::new(false), guesses: Cell::new(false), merged: core::cell::RefCell::default(), held: Cell::new(false), rests: Cell::new(0), simple: Cell::new(false), samples: Cell::new(0) }
+        Self { batched: Cell::new(0), count: Cell::new(u32::MAX - 1), waits: Cell::new(0), looks: Cell::new(0), stage: core::cell::RefCell::default(), enter: Cell::new(None), registers: Cell::new(0), entries: Cell::new(&[]), sites: Cell::new(core::ptr::null()), strays: Cell::new(0), unrun: Cell::new(0), used: Cell::new(false), seen: Cell::new(0), all: core::cell::RefCell::default(), all_sites: core::cell::RefCell::default(), kept: core::cell::RefCell::default(), reaches: core::cell::RefCell::default(), calls: core::cell::RefCell::default(), missed: core::cell::RefCell::default(), misses: Cell::new(0), apart: Cell::new(false), guesses: Cell::new(false), merged: core::cell::RefCell::default(), held: Cell::new(false), rests: Cell::new(0), simple: Cell::new(false), samples: Cell::new(0) }
     }
 }
 
@@ -2029,6 +2031,16 @@ impl Executor<'_> {
     #[cold]
     fn hot(&self, loaded: &Loaded, prepared: &ExecutionData) {
         let heat = &prepared.heat;
+        // A loop running mostly as native integer arithmetic takes longer
+        // to repay compilation. Check again at the next ordinary boundary.
+        let batched = heat.batched.replace(0);
+        if batched != 0 && self.debug.is_none() && prepared.calls.get().is_none()
+            && self.jit_policy.delay_batch(self.machine_threshold.0, batched, &prepared.loops)
+            && matches!(*heat.stage.borrow(), Stage::Interpreted) && !self.lasts(loaded)
+        {
+            self.jit_policy.event("batch", prepared.code.insns.len(), heat.waits.get());
+            return heat.count.set(0);
+        }
         if matches!(*heat.stage.borrow(), Stage::New) {
             let machine = self.shelf_of(loaded).and_then(|shelf| shelf.find(loaded.bytecode(), loaded.nature()));
             /// So often a function runs before it gets the machine code that was kept, for what better one is to go by.
