@@ -3499,6 +3499,10 @@ pub fn preferences(has_webgl: bool) -> Preferences {
         // Its name is from Servo's tests. A page that asks for WebGL gets null.
         webgl_testing_context_creation_error: !has_webgl,
         layout_css_aspect_ratio_enabled: true,
+        // Include the script thread in Stylo's pool. Keep Servo's three participants
+        // on smaller machines and leave room for painting and script compilation.
+        layout_threads: std::thread::available_parallelism()
+            .map_or(3, |cpus| (cpus.get() / 2).clamp(3, 6) as u64),
         layout_css_container_queries_enabled: true,
         layout_css_backdrop_filter_enabled: true,
         // Without this, bold text in a variable font is as thin as the rest.
