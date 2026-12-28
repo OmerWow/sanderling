@@ -20,9 +20,9 @@ use serde::{Deserialize, Serialize};
 use servo::Downloader;
 use url::Url;
 
+use crate::updates;
+
 const ADDRESS: &str = "https://metrics.sanderlingbrowser.com/v1/report";
-/// The version that people download, which the workflows set. Other builds do not count.
-const RELEASE: Option<&str> = option_env!("SANDERLING_RELEASE");
 /// Set to 0 where the browser is tested.
 const SWITCH: &str = "SANDERLING_USAGE";
 const FILE: &str = "usage.json";
@@ -209,14 +209,13 @@ impl Usage {
     }
 }
 
+/// Only the versions that people download count.
 fn version() -> Option<String> {
     #[cfg(feature = "test-updates")]
     if let Ok(version) = std::env::var("SANDERLING_TEST_RELEASE") {
         return Some(version);
     }
-    RELEASE
-        .filter(|version| !version.is_empty())
-        .map(str::to_owned)
+    updates::release().map(str::to_owned)
 }
 
 fn address() -> Url {

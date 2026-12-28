@@ -8,9 +8,9 @@ use servo::WindowRenderingContext;
 use vello_cpu::kurbo::{Point, Rect};
 use winit::window::Theme;
 
-use crate::canvas::{Canvas, Color};
+use crate::canvas::Canvas;
 use crate::strip::{
-    PLUS, TabLook, TabView, Target, close_button, colors, draw_lines, draw_tab, rounded, scaled,
+    PLUS, TabLook, TabView, Target, close_button, colors, draw_lines, draw_tab, mix, rounded, scaled,
 };
 use crate::text::Fonts;
 
@@ -130,6 +130,8 @@ struct Drawn {
     layout: Layout,
     scale: f64,
     theme: Theme,
+    /// Whether what is behind the window shows through.
+    is_clear: bool,
     active: usize,
     hovered: Option<Target>,
     tabs: Vec<TabView>,
@@ -138,6 +140,7 @@ struct Drawn {
 pub struct View<'a> {
     pub scale: f64,
     pub theme: Theme,
+    pub is_clear: bool,
     pub tabs: &'a [TabView],
     pub active: usize,
     pub hovered: Option<Target>,
@@ -325,6 +328,8 @@ impl Side {
             layout,
             scale: view.scale,
             theme: view.theme,
+            // Over the page it would show the page.
+            is_clear: view.is_clear && !self.is_open,
             active: view.active,
             hovered: view.hovered.filter(of_side),
             tabs: view.tabs.get(shown.clone()).unwrap_or_default().to_vec(),
@@ -340,7 +345,10 @@ impl Side {
         let side = |length: f64| (length * scale).round() as u32;
         canvas.begin(side(layout.width), side(bottom));
         let whole = Rect::new(0.0, 0.0, layout.width + 1.0, bottom + 1.0);
-        canvas.fill(&scaled(whole, scale), colors.back);
+        canvas.fill(
+            &scaled(whole, scale),
+            colors.behind_tabs(drawn.is_clear),
+        );
 
         let toggle = layout.toggle();
         if drawn.hovered == Some(Target::SideToggle) {
@@ -400,8 +408,8 @@ impl Side {
             (layout.height * scale).round() as i32,
         );
         let top = top as i32;
-        self.canvas
-            .fill_window((0, top, width, height), colors.back);
+        let back = colors.behind_tabs(drawn.is_clear);
+        self.canvas.fill_window((0, top, width, height), back);
         self.canvas.show(0, top);
         if self.is_open {
             // It is over the page, which can have the same colour.
@@ -410,14 +418,6 @@ impl Side {
             self.canvas.fill_window((width, top, line, height), color);
         }
     }
-}
-
-fn mix(one: Color, other: Color, part: f32) -> Color {
-    let mut mixed = one;
-    for (component, other) in mixed.components.iter_mut().zip(other.components) {
-        *component += (other - *component) * part;
-    }
-    mixed
 }
 
 /// A window with something at its side.

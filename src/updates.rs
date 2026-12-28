@@ -72,12 +72,18 @@ pub fn launcher() -> Option<PathBuf> {
     Some(installation.launcher())
 }
 
-/// The version as people know it. Only an installed copy knows which preview it is.
+/// The version that people download, such as "0.1.0-preview.10", which the workflows set. None in
+/// other builds.
+pub fn release() -> Option<&'static str> {
+    option_env!("SANDERLING_RELEASE").filter(|version| !version.is_empty())
+}
+
+/// The version as people know it.
 pub fn name_of_this_version() -> String {
     let program = std::env::current_exe().ok();
     let installed = program.as_deref().and_then(Installation::of);
     installed.map_or_else(
-        || env!("CARGO_PKG_VERSION").to_owned(),
+        || release().unwrap_or(env!("CARGO_PKG_VERSION")).to_owned(),
         |(_, version)| version.to_string(),
     )
 }

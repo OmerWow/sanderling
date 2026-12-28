@@ -5,6 +5,8 @@
 use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cssparser::Parser;
 use dom_struct::dom_struct;
@@ -62,6 +64,15 @@ pub(crate) struct SVGSVGElement {
 }
 
 impl SVGSVGElement {
+    /// Sanderling: what the image cache knows this element by. Pages can be full of small icons,
+    /// and a random number for each would have to come from the system.
+    fn next_id() -> Uuid {
+        static FIRST: LazyLock<u128> = LazyLock::new(|| Uuid::new_v4().as_u128());
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        let made = MADE.fetch_add(1, Ordering::Relaxed);
+        Uuid::from_u128(FIRST.wrapping_add(made.into()))
+    }
+
     fn new_inherited(
         local_name: LocalName,
         prefix: Option<Prefix>,
@@ -73,7 +84,7 @@ impl SVGSVGElement {
             y: Default::default(),
             width: Default::default(),
             height: Default::default(),
-            uuid: Uuid::new_v4(),
+            uuid: Self::next_id(),
             viewbox_ratio: Default::default(),
             is_serialized: Default::default(),
             is_undrawn: Default::default(),

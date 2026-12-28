@@ -138,6 +138,9 @@ pub(crate) struct HTMLImageElement {
     /// Added for Sanderling: whether this waits until it comes near the visible part of the page,
     /// the "lazy load resumption steps".
     is_waiting_to_be_near: Cell<bool>,
+    /// Added for Sanderling: whether the pending request is there because the window has another size
+    /// or resolution now, and not because the element has another picture.
+    is_reacting_to_environment_change: Cell<bool>,
     generation: Cell<u32>,
 }
 
@@ -466,6 +469,11 @@ impl HTMLImageElement {
                 self.abort_request(cx, State::Unavailable, ImageRequestPhase::Pending);
                 self.image_request.set(ImageRequestPhase::Current);
                 self.handle_loaded_image(cx, image, url);
+                // Added for Sanderling: the window has changed while this picture was loading, so it
+                // may be the wrong one, or have another density now.
+                if self.is_reacting_to_environment_change.replace(false) {
+                    self.react_to_environment_changes(cx);
+                }
                 (true, false)
             },
             (ImageResponse::MetadataLoaded(meta), ImageRequestPhase::Current) => {
@@ -596,6 +604,9 @@ impl HTMLImageElement {
                 // > resource type is multipart/x-mixed-replace, then set the pending
                 // > request to null and abort these steps.
                 self.abort_request(cx, State::Unavailable, ImageRequestPhase::Pending);
+                // Added for Sanderling: otherwise this was the last change that is noticed.
+                self.image_request.set(ImageRequestPhase::Current);
+                self.is_reacting_to_environment_change.set(false);
             },
             ImageResponse::MetadataLoaded(meta) => {
                 self.pending_request
@@ -923,6 +934,7 @@ impl HTMLImageElement {
     pub(crate) fn update_the_image_data(&self, cx: &mut JSContext) {
         // Cancel any outstanding tasks that were queued before.
         self.generation.set(self.generation.get() + 1);
+        self.is_reacting_to_environment_change.set(false);
         if self.is_waiting_to_be_near.replace(false) {
             self.owner_document()
                 .stop_intersection_observing_a_lazy_loading_element(cx.no_gc(), self.upcast());
@@ -1134,6 +1146,7 @@ impl HTMLImageElement {
 
         // Step 13. Set the element's pending request to image request.
         self.image_request.set(ImageRequestPhase::Pending);
+        self.is_reacting_to_environment_change.set(true);
         self.init_pending_image_request(cx, &self.pending_request, &image_url, &selected_source);
 
         // Step 15. If the list of available images contains an entry for key, then set image
@@ -1151,8 +1164,14 @@ impl HTMLImageElement {
         };
 
         match cache_result {
-            ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable { .. }) => {
-                self.finish_reacting_to_environment_change(
+            // Changed for Sanderling: Servo forgot to take the picture, so that it vanished.
+            ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable {
+                image,
+                url,
+            }) => {
+                self.process_image_response_for_environment_change(
+                    cx,
+                    ImageResponse::Loaded(image, url),
                     selected_source,
                     generation,
                     selected_pixel_density,
@@ -1329,6 +1348,9 @@ impl HTMLImageElement {
 
                 this.abort_request(cx, State::Unavailable, ImageRequestPhase::Pending);
                 this.image_request.set(ImageRequestPhase::Current);
+                this.is_reacting_to_environment_change.set(false);
+                // Added for Sanderling: the load event of the page need not wait any longer.
+                LoadBlocker::terminate(cx, &this.current_request.borrow().blocker);
 
                 // TODO Step 16.6. Prepare image request for presentation given the img element.
                 this.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
@@ -1360,6 +1382,7 @@ impl HTMLImageElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
             image_request: Cell::new(ImageRequestPhase::Current),
             is_waiting_to_be_near: Default::default(),
+            is_reacting_to_environment_change: Default::default(),
             current_request: AtomicRefCell::new(Box::new(ImageRequest {
                 state: State::Unavailable,
                 parsed_url: None,
@@ -1717,7 +1740,8 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
     make_setter!(SetLoading, "loading");
 
     // https://html.spec.whatwg.org/multipage/#dom-img-srcset
-    make_url_getter!(Srcset, "srcset");
+    // Changed for Sanderling: a list and not a URL, so it is returned as it is.
+    make_usv_string_getter!(Srcset, "srcset");
 
     // https://html.spec.whatwg.org/multipage/#dom-img-src
     make_url_setter!(SetSrcset, "srcset");

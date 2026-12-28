@@ -8,6 +8,7 @@ use super::Browser;
 use crate::address;
 use crate::appearance::{Appearance, SystemTheme};
 use crate::menu::Row;
+use crate::private;
 use crate::settings::Settings;
 use crate::strip::{self, Target};
 
@@ -78,6 +79,7 @@ impl Browser {
     /// the settings and the system say. Call this when one of them changes.
     pub(super) fn apply_appearance(&mut self) {
         let theme = show_appearance(&self.settings, &self.shared.system_theme, &self.window);
+        self.window.frame.set_theme(&self.window, frame_theme(theme));
         if theme != self.theme {
             self.set_theme(theme);
         }
@@ -87,6 +89,15 @@ impl Browser {
         address::set_search(engine.clone());
         self.settings.search = engine;
         self.save_settings();
+    }
+}
+
+/// Private windows are dark in every theme.
+pub(super) fn frame_theme(theme: Theme) -> Theme {
+    if private::is_private() {
+        Theme::Dark
+    } else {
+        theme
     }
 }
 

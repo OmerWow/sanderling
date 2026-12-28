@@ -102,6 +102,20 @@ macro_rules! make_url_getter(
     );
 );
 
+/// Added for Sanderling: the attribute as it is, for a `USVString` that is not a URL.
+#[macro_export]
+macro_rules! make_usv_string_getter(
+    ( $attr:ident, $htmlname:tt ) => (
+        fn $attr(&self) -> USVString {
+            use $crate::dom::bindings::inheritance::Castable;
+            use $crate::dom::element::Element;
+            let element = self.upcast::<Element>();
+            let value = element.get_string_attribute(&html5ever::local_name!($htmlname));
+            USVString(String::from(value))
+        }
+    );
+);
+
 #[macro_export]
 macro_rules! make_url_setter(
     ( $attr:ident, $htmlname:tt ) => (

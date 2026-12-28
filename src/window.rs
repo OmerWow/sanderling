@@ -8,10 +8,14 @@ use std::ops::Deref;
 use winit::dpi::LogicalSize;
 use winit::window::Window as SystemWindow;
 
-const SMALLEST: LogicalSize<f64> = LogicalSize::new(360.0, 200.0);
+use crate::frame::Frame;
+
+/// With room for the buttons, the address and the frame's own buttons in one row.
+const SMALLEST: LogicalSize<f64> = LogicalSize::new(500.0, 200.0);
 
 pub struct Window {
     window: SystemWindow,
+    pub frame: Frame,
     /// As the last event said. With X11, winit's window keeps the scale that it opened with when
     /// the user changes it.
     screen_scale: Cell<f64>,
@@ -20,12 +24,13 @@ pub struct Window {
 }
 
 impl Window {
-    pub fn new(window: SystemWindow, text_size: f64) -> Self {
+    pub fn new(window: SystemWindow, frame: Frame, text_size: f64) -> Self {
         let window = Self {
             screen_scale: Cell::new(window.scale_factor()),
             text_size: Cell::new(0.0),
             interface_size: Cell::new(1.0),
             window,
+            frame,
         };
         window.set_text_size(text_size);
         window
@@ -53,7 +58,7 @@ impl Window {
     fn set_smallest(&self) {
         let size = self.text_size.get() * self.interface_size.get();
         let smallest = LogicalSize::new(SMALLEST.width * size, SMALLEST.height * size);
-        self.window.set_min_inner_size(Some(smallest));
+        self.frame.set_smallest(&self.window, smallest);
     }
 
     pub fn set_screen_scale(&self, scale: f64) {

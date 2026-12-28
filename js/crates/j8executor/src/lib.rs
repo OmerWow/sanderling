@@ -3262,8 +3262,7 @@ impl Executor<'_> {
             }
             Intrinsic::AsyncFunctionAwait => {
                 let Some(co) = arg(0).as_object() else { unreachable!("a generator object") };
-                let p = a.promise_resolve(arg(1))?;
-                a.perform_then(p, j8framework::Reaction::Await { coroutine: co });
+                a.await_value(arg(1), co)?;
                 Ok(Self::coroutine(co, |c| c.promise).map_or(Value::Undefined, Value::Object))
             }
             Intrinsic::AsyncFunctionResolve | Intrinsic::AsyncFunctionReject => {

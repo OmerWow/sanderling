@@ -317,6 +317,7 @@ impl Browser {
         pop_ups::choose(&self.tabs, &self.settings);
         self.apply_appearance();
         self.arrange_tabs();
+        self.arrange_frame();
         self.redraw_strip();
     }
 }

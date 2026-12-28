@@ -9,7 +9,7 @@ readelf, dpkg-deb, rpmbuild and mksquashfs. Writes to package/linux in the targe
 
 For a version that people download, build with it in the environment, so that it counts its users:
 
-    SANDERLING_RELEASE=VERSION cargo build --profile preview --locked --bin sanderling
+    SANDERLING_RELEASE=VERSION python3 packaging/profile/build.py --profile preview --locked --bin sanderling
 """
 
 import hashlib

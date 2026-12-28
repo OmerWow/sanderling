@@ -160,6 +160,20 @@ impl<'scope> Scope<'scope, '_> {
         Ok(p)
     }
 
+    /// `coroutine` waits for `v`.
+    #[inline]
+    pub fn await_value(&mut self, v: Value<'scope>, coroutine: JsObject<'scope>) -> Result<(), Error> {
+        let reaction = Reaction::Await { coroutine };
+        if v.as_object().is_none() {
+            // The promise for it would be fulfilled at once, and nobody else sees it.
+            self.enqueue_job(Job::Reaction { reaction, value: v, rejected: false });
+            return Ok(());
+        }
+        let p = self.promise_resolve(v)?;
+        self.perform_then(p, reaction);
+        Ok(())
+    }
+
     pub fn drive(&mut self, coroutine: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<(), Error> {
         self.drive_in(coroutine, mode, value, false)
     }
@@ -237,11 +251,8 @@ impl<'scope> Scope<'scope, '_> {
         let step = self.reenter(safe, &mut held, |a| a.resume(coroutine, mode, value));
         let Some(coroutine) = held[0].as_object() else { unreachable!("an async generator") };
         match step {
-            Ok(Step::Await(v)) => match self.promise_resolve(v) {
-                Ok(p) => {
-                    self.perform_then(p, Reaction::Await { coroutine });
-                    Ok(())
-                }
+            Ok(Step::Await(v)) => match self.await_value(v, coroutine) {
+                Ok(()) => Ok(()),
                 Err(Error::Exception) => {
                     let reason = self.take_exception();
                     self.drive_async_generator_in(coroutine, Resume::Throw, reason, safe)

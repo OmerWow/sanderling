@@ -362,6 +362,7 @@ impl Panel {
         g.label(if chat { "?" } else { ">" }, 12., h - 43., 16., MINT);
         let colors = Colors {
             back: BG,
+            clear_back: BG,
             front: BAR,
             field: BAR,
             hover: RULE,

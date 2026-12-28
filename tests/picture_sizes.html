@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<style>iframe { width: 200px; height: 120px; border: 0; }</style>
+<body>
+<script>
+// Netflix' start page has a picture in several sizes. It vanished once the window had another size.
+const wrong = [];
+const sleep = time => new Promise(resolve => setTimeout(resolve, time));
+const frame = async name => {
+    const element = document.createElement("iframe");
+    element.src = `/frame?${name}`;
+    document.body.append(element);
+    while (!element.contentDocument?.images?.[0]) await sleep(2);
+    return element;
+};
+const until = async (what, done) => {
+    for (const end = performance.now() + 5000; !done(); await sleep(5))
+        if (performance.now() > end) return wrong.push(`${what}: never`);
+};
+// A script sees whether the picture is there by drawing it.
+const red = image => {
+    const context = document.createElement("canvas").getContext("2d");
+    context.drawImage(image, 0, 0, 1, 1);
+    return context.getImageData(0, 0, 1, 1).data[0] > 200;
+};
+
+async function resized(name, whenLoaded, ...times) {
+    const element = await frame(name);
+    const image = element.contentDocument.images[0];
+    const isLoaded = () => element.contentDocument.readyState === "complete";
+    if (whenLoaded) await until(`${name}: loaded`, isLoaded);
+    let width = 200;
+    for (const time of times) {
+        await sleep(time);
+        width += 40;
+        element.style.width = `${width}px`;
+    }
+    await until(`${name}: the page has loaded`, isLoaded);
+    await until(`${name}: the size of the picture is ${image.naturalWidth}`, () => image.naturalWidth === width);
+    if (!image.complete || !red(image)) wrong.push(`${name}: the picture is gone`);
+}
+
+async function run() {
+    // The server sends the head of the picture after 100 ms and the rest after another 200 ms.
+    await Promise.all([
+        resized("still", false),
+        resized("afterwards", true, 0),
+        resized("twice", true, 0, 50),
+        resized("head", false, 50),
+        resized("rest", false, 200),
+        resized("often", false, 20, 20, 20, 50, 50, 50, 50, 50, 50, 50),
+    ]);
+    const image = new Image();
+    const set = "a b.png 1x, c.png 2x";
+    image.srcset = set;
+    if (image.srcset !== set) wrong.push(`srcset: ${image.srcset}`);
+}
+let result = "";
+run().catch(error => wrong.push(`${error} ${error.stack}`)).then(() => result = wrong.join("\n") || "ok");
+</script>

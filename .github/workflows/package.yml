@@ -50,7 +50,7 @@ jobs:
         run: |
           # Only a version for people to download counts its users, see src/usage.rs.
           [ "$GITHUB_REF_TYPE" != tag ] || VERSION="${VERSION:-${GITHUB_REF_NAME#v}}"
-          SANDERLING_RELEASE="$VERSION" cargo build --profile preview --locked --bin sanderling
+          SANDERLING_RELEASE="$VERSION" python packaging/profile/build.py --profile preview --locked --bin sanderling
       # Kept even if a later step fails, so that the next run does not have to build Servo again.
       - uses: actions/cache/save@v4
         with:

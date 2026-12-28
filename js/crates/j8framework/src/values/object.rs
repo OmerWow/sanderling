@@ -220,12 +220,12 @@ impl<'scope> ObjectData<'scope> {
     #[inline]
     pub fn function(mc: &Mutation<'scope>, proto: JsObject<'scope>, closure: Closure<'scope>) -> JsObject<'scope> {
         let class = Class::of(&ObjectKind::Function(closure)) | Class::UNIT_DERIVED;
-        Self::unit(mc, Some(proto), Some(mc.alloc(Fast::Closure(closure))), crate::Props::default(), class)
+        Self::unit(mc, Some(proto), Some(Fast::closure(mc, closure)), crate::Props::default(), class)
     }
 
     /// An object that has no state beside `call` (see [`Class::unit`]).
     #[inline]
-    fn unit(mc: &Mutation<'scope>, proto: Option<JsObject<'scope>>, call: Option<ScopeLocal<'scope, Fast<'scope>>>, props: crate::Props<'scope>, class: u8) -> JsObject<'scope> {
+    fn unit(mc: &Mutation<'scope>, proto: Option<JsObject<'scope>>, call: Option<ScopeLocal<'scope, crate::Erased>>, props: crate::Props<'scope>, class: u8) -> JsObject<'scope> {
         mc.alloc_shareable(Object {
             proto: GcSlot::from(proto),
             call: GcSlot::from(call),
@@ -343,24 +343,99 @@ impl fmt::Debug for ObjectState<'_> {
 
 #[derive(Clone, Copy, Collect)]
 #[collect(no_drop)]
-pub struct RegExpShared<'scope>(ScopeLocal<'scope, Fast<'scope>>);
+pub struct RegExpShared<'scope>(ScopeLocal<'scope, FastCell<RegExpData<'scope>>>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum FastKind {
+    Closure,
+    Native,
+    RegExp,
+    Bound,
+    Host,
+}
+
+/// What an object does when it is called, or the pattern it is: at [`Object::call`], where only the kind is known. Most are functions of scripts, so each
+/// has the size of what it is.
+#[repr(C)]
+struct FastCell<T> {
+    kind: FastKind,
+    data: T,
+}
+
+unsafe impl<T: crate::Trace> crate::Trace for FastCell<T> {
+    fn trace(&self, t: &mut crate::Tracer<'_>) {
+        self.data.trace(t);
+    }
+
+    fn relocate(&mut self, t: &mut crate::Tracer<'_>) {
+        self.data.relocate(t);
+    }
+}
+
+/// The function of a bound function without arguments of its own, and the `this` for it.
 #[derive(Collect)]
-#[repr(C, u8)]
+#[collect(no_drop)]
+struct BoundStart<'scope> {
+    target: Value<'scope>,
+    this: Value<'scope>,
+}
+
+/// A native closure of the embedder, and its first slots.
+#[derive(Collect)]
+#[collect(no_drop)]
+struct HostStart<'scope> {
+    #[collect(require_static)]
+    f: ClosureFn,
+    #[collect(require_static)]
+    constant: bool,
+    first: [Value<'scope>; 2],
+}
+
+/// A [`FastCell`], by its kind.
+#[derive(Clone, Copy)]
 enum Fast<'scope> {
-    Closure(Closure<'scope>),
-    Native(Native),
-    RegExp(RegExpData<'scope>),
-    /// A bound function without arguments of its own.
-    Bound { target: Value<'scope>, this: Value<'scope> },
-    /// A native closure of the embedder, and its first slots.
-    Host {
-        #[collect(require_static)]
-        f: ClosureFn,
-        #[collect(require_static)]
-        constant: bool,
-        first: [Value<'scope>; 2],
-    },
+    Closure(&'scope Closure<'scope>),
+    Native(&'scope Native),
+    RegExp(&'scope RegExpData<'scope>),
+    Bound(&'scope BoundStart<'scope>),
+    Host(&'scope HostStart<'scope>),
+}
+
+impl<'scope> Fast<'scope> {
+    #[inline]
+    fn alloc<T: crate::Trace + 'scope>(mc: &Mutation<'scope>, kind: FastKind, data: T) -> ScopeLocal<'scope, crate::Erased> {
+        crate::erase(mc.alloc(FastCell { kind, data }))
+    }
+
+    #[inline]
+    fn closure(mc: &Mutation<'scope>, c: Closure<'scope>) -> ScopeLocal<'scope, crate::Erased> {
+        Self::alloc(mc, FastKind::Closure, c)
+    }
+
+    /// # Safety
+    /// `call` is of an object's [`Object::call`].
+    #[inline]
+    unsafe fn of(call: ScopeLocal<'scope, crate::Erased>) -> Self {
+        /// # Safety
+        /// `p` is that of a cell with a `T`, which lasts for `'a`.
+        #[inline]
+        unsafe fn data<'a, T: 'a>(p: *const FastKind) -> &'a T {
+            // SAFETY: by the contract. Only what the cell has is referred to.
+            unsafe { &(*p.cast::<FastCell<T>>()).data }
+        }
+        let p = call.as_ptr().cast::<FastKind>();
+        // SAFETY: the kind is the first in each of the cells, and says which one it is.
+        unsafe {
+            match *p {
+                FastKind::Closure => Self::Closure(data(p)),
+                FastKind::Native => Self::Native(data(p)),
+                FastKind::RegExp => Self::RegExp(data(p)),
+                FastKind::Bound => Self::Bound(data(p)),
+                FastKind::Host => Self::Host(data(p)),
+            }
+        }
+    }
 }
 
 struct Class;
@@ -390,7 +465,7 @@ impl Class {
         }
     }
 
-    fn unit_state<'scope>(class: u8, fast: Option<&Fast<'scope>>) -> ObjectState<'scope> {
+    fn unit_state<'scope>(class: u8, fast: Option<Fast<'scope>>) -> ObjectState<'scope> {
         let kind = match (class & Self::UNIT_MASK, fast) {
             (Self::UNIT_ERROR, _) => ObjectKind::Error(Vec::new()),
             (Self::UNIT_DERIVED, Some(Fast::Closure(c))) => ObjectKind::Function(*c),
@@ -421,7 +496,8 @@ pub struct Object<'scope> {
     flags: crate::IsoCell<u8>,
     owner: crate::IsoCell<u16>,
     props: crate::Props<'scope>,
-    call: GcSlot<'scope, Fast<'scope>>,
+    /// A [`FastCell`].
+    call: GcSlot<'scope, crate::Erased>,
     elements: crate::ValueArray<'scope>,
     data: GcCell<'scope, ObjectState<'scope>>,
 }
@@ -697,9 +773,15 @@ impl<'scope> Object<'scope> {
     pub(crate) const ARRAY_BIT: u8 = Class::ARRAY;
     pub(crate) const SYMBOLS_BIT: u8 = Class::SYMBOLS;
     pub(crate) const CALLABLE_BIT: u8 = Class::CALLABLE;
-    pub const FAST_NATIVE_TAG: u8 = 1;
-    pub(crate) const FAST_BOUND_TAG: u8 = 3;
-    pub const FAST_NATIVE_FN: usize = 8;
+    pub const FAST_NATIVE_TAG: u8 = FastKind::Native as u8;
+    pub(crate) const FAST_BOUND_TAG: u8 = FastKind::Bound as u8;
+    pub const FAST_NATIVE_FN: usize = core::mem::offset_of!(FastCell<Native>, data) + core::mem::offset_of!(Native, f);
+    pub(crate) const FAST_CLOSURE_TAG: u8 = FastKind::Closure as u8;
+    pub(crate) const FAST_CLOSURE: usize = core::mem::offset_of!(FastCell<Closure<'static>>, data);
+    pub(crate) const FAST_BOUND: [usize; 2] = {
+        let data = core::mem::offset_of!(FastCell<BoundStart<'static>>, data);
+        [data + core::mem::offset_of!(BoundStart<'static>, target), data + core::mem::offset_of!(BoundStart<'static>, this)]
+    };
 
     pub fn borrow(&self) -> ObjRef<'_, 'scope> {
         ObjRef { obj: self, data: core::cell::OnceCell::new(), unit: core::cell::OnceCell::new() }
@@ -925,21 +1007,22 @@ impl<'scope> Object<'scope> {
         ObjMut { obj: self, mc, data: core::cell::OnceCell::new() }
     }
 
-    fn call_of(mc: &Mutation<'scope>, kind: &ObjectKind<'scope>) -> Option<ScopeLocal<'scope, Fast<'scope>>> {
+    fn call_of(mc: &Mutation<'scope>, kind: &ObjectKind<'scope>) -> Option<ScopeLocal<'scope, crate::Erased>> {
         match kind {
-            ObjectKind::Function(c) => Some(mc.alloc(Fast::Closure(*c))),
-            ObjectKind::Native(n) => Some(mc.alloc(Fast::Native(*n))),
-            ObjectKind::RegExp(r) => Some(mc.alloc(Fast::RegExp(*r))),
+            ObjectKind::Function(c) => Some(Fast::closure(mc, *c)),
+            ObjectKind::Native(n) => Some(Fast::alloc(mc, FastKind::Native, *n)),
+            ObjectKind::RegExp(r) => Some(Fast::alloc(mc, FastKind::RegExp, *r)),
             // The embedder's have this many. They are made once and called often, those of promises the other way round.
-            ObjectKind::NativeClosure(NativeClosure { f, slots, constant, .. }) if slots.len() >= 5 => Some(mc.alloc(Fast::Host { f: *f, constant: *constant, first: [slots[0], slots[1]] })),
-            ObjectKind::Bound(b) if b.args.is_empty() => Some(mc.alloc(Fast::Bound { target: b.target, this: b.this })),
+            ObjectKind::NativeClosure(NativeClosure { f, slots, constant, .. }) if slots.len() >= 5 => Some(Fast::alloc(mc, FastKind::Host, HostStart { f: *f, constant: *constant, first: [slots[0], slots[1]] })),
+            ObjectKind::Bound(b) if b.args.is_empty() => Some(Fast::alloc(mc, FastKind::Bound, BoundStart { target: b.target, this: b.this })),
             _ => None,
         }
     }
 
     #[inline]
-    fn fast(&self) -> Option<&'scope Fast<'scope>> {
-        self.call.get().map(ScopeLocal::get)
+    fn fast(&self) -> Option<Fast<'scope>> {
+        // SAFETY: it is this object's.
+        self.call.get().map(|call| unsafe { Fast::of(call) })
     }
 
     #[inline]
@@ -963,7 +1046,7 @@ impl<'scope> Object<'scope> {
     #[inline]
     pub fn bound_to(&self) -> Option<(Value<'scope>, Value<'scope>)> {
         match self.fast()? {
-            Fast::Bound { target, this } => Some((*target, *this)),
+            Fast::Bound(b) => Some((b.target, b.this)),
             _ => None,
         }
     }
@@ -972,7 +1055,7 @@ impl<'scope> Object<'scope> {
     #[inline]
     pub fn native_closure(&self) -> Option<(ClosureFn, bool)> {
         match self.fast() {
-            Some(Fast::Host { f, constant, .. }) => return Some((*f, *constant)),
+            Some(Fast::Host(h)) => return Some((h.f, h.constant)),
             Some(_) => return None,
             None => {}
         }
@@ -986,7 +1069,7 @@ impl<'scope> Object<'scope> {
     #[inline]
     pub fn host_closure(&self) -> Option<(ClosureFn, [Value<'scope>; 2])> {
         match self.fast()? {
-            Fast::Host { f, first, .. } => Some((*f, *first)),
+            Fast::Host(h) => Some((h.f, h.first)),
             _ => None,
         }
     }
@@ -1034,12 +1117,12 @@ impl<'scope> Object<'scope> {
 
     /// Whether there is nothing to the object that its memory, and that of a function it is, does not say.
     pub(crate) fn is_bare(&self) -> bool {
-        !self.data.has_value() && self.call.get().is_none_or(|call| matches!(call.get(), Fast::Closure(_)))
+        !self.data.has_value() && matches!(self.fast(), None | Some(Fast::Closure(_)))
     }
 
     /// Where it says what the object does when it is called.
     pub(crate) fn call_data(&self) -> Option<ScopeLocal<'scope, crate::Erased>> {
-        self.call.get().map(crate::erase)
+        self.call.get()
     }
 
     #[inline]
@@ -1814,19 +1897,16 @@ impl<'scope> Object<'scope> {
     }
 
     pub fn share_regexp(mc: &Mutation<'scope>, data: RegExpData<'scope>) -> RegExpShared<'scope> {
-        RegExpShared(mc.alloc(Fast::RegExp(data)))
+        RegExpShared(mc.alloc(FastCell { kind: FastKind::RegExp, data }))
     }
 
     pub fn regexp_with(mc: &Mutation<'scope>, proto: JsObject<'scope>, shared: RegExpShared<'scope>) -> JsObject<'scope> {
-        let data = match ScopeLocal::get(shared.0) {
-            Fast::RegExp(r) => *r,
-            _ => unreachable!("a shared regexp body"),
-        };
+        let data = ScopeLocal::get(shared.0).data;
         let state = ObjectState { kind: ObjectKind::RegExp(data), ..ObjectState::default() };
         let class = Class::of(&state.kind) | Class::unit(&state).unwrap_or(0);
         mc.alloc_shareable(Object {
             proto: GcSlot::from(Some(proto)),
-            call: GcSlot::from(Some(shared.0)),
+            call: GcSlot::from(Some(crate::erase(shared.0))),
             props: crate::Props::default(),
             elements: crate::ValueArray::default(),
             class: crate::IsoCell::new(class),

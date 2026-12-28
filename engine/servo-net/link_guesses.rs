@@ -130,6 +130,8 @@ pub(crate) struct LinkGuesses {
     everywhere: Counts,
     sites: FxHashMap<ImmutableOrigin, Counts>,
     hovers: FxHashMap<WebViewId, Hover>,
+    /// The last page that was fetched for a tab and not opened, for when the mouse comes back.
+    unused: FxHashMap<WebViewId, (String, Instant)>,
     last_number: u64,
 }
 
@@ -148,6 +150,7 @@ impl LinkGuesses {
             everywhere: everywhere.unwrap_or_default(),
             sites: FxHashMap::default(),
             hovers: FxHashMap::default(),
+            unused: FxHashMap::default(),
             last_number: 0,
         })
     }
@@ -165,6 +168,10 @@ impl LinkGuesses {
         if url.query().is_some() {
             return None;
         }
+        let address = address(url);
+        let fetched = (self.unused.get(&tab))
+            .filter(|(unused, at)| *unused == address && at.elapsed() < PAGE_LIMIT)
+            .map(|(_, at)| *at);
         self.last_number += 1;
         let site = url.origin();
         let wait = self.wait(&site);
@@ -172,10 +179,10 @@ impl LinkGuesses {
             tab,
             Hover {
                 number: self.last_number,
-                address: address(url),
+                address,
                 site,
                 since,
-                fetched: None,
+                fetched,
             },
         );
         Some(Guess {
@@ -196,7 +203,7 @@ impl LinkGuesses {
     /// Whether the mouse has been over the link since then. The page is fetched if so.
     pub(crate) fn is_still_there(&mut self, guess: Guess) -> bool {
         match self.hovers.get_mut(&guess.tab) {
-            // Not when the button is down already.
+            // Not when the button is down already, or the page is there from the last time.
             Some(hover) if hover.number == guess.number && hover.fetched.is_none() => {
                 hover.fetched = Some(Instant::now());
                 true
@@ -228,12 +235,16 @@ impl LinkGuesses {
             let is_clicked = hover.address == address(url);
             self.end(tab, is_clicked, CrossProcessInstant::now());
         }
+        self.unused.remove(&tab);
     }
 
     fn end(&mut self, tab: WebViewId, is_clicked: bool, time: CrossProcessInstant) {
         let Some(hover) = self.hovers.remove(&tab) else {
             return;
         };
+        if let Some(at) = hover.fetched {
+            self.unused.insert(tab, (hover.address, at));
+        }
         let time = time_between(hover.since, time);
         self.everywhere.add(time, is_clicked);
         if self.sites.len() >= MAX_SITES && !self.sites.contains_key(&hover.site) {

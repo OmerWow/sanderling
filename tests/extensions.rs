@@ -510,9 +510,10 @@ fn extension_on_a_hostile_page() {
          return typeof frame.contentWindow.chrome"
     ));
     assert!(frame.starts_with("threw SecurityError"), "{frame}");
+    // To its end: otherwise the next wait for a page takes the end of this one for its own.
+    browser.page.loaded.set(false);
     browser.evaluate(&format!("location = 'chrome-extension://{id}/page.html'"));
-    thread::sleep(Duration::from_millis(300));
-    browser.wait_until("events", || true);
+    browser.wait_until("error page", || browser.page.loaded.get());
     assert_eq!(browser.text("document.title"), "Error loading page");
 
     // An early script on a page that cannot be loaded.
@@ -521,7 +522,8 @@ fn extension_on_a_hostile_page() {
     let port = unused.local_addr().unwrap().port();
     drop(unused);
     unreachable.set_port(Some(port)).unwrap();
-    browser.open(unreachable);
+    browser.open(unreachable.clone());
+    assert_eq!(browser.text("location.href"), unreachable.as_str());
     assert_eq!(browser.text("document.title"), "Error loading page");
     assert_eq!(browser.text("String(window.early)"), "0 1");
 
