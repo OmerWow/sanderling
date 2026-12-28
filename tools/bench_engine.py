@@ -1,0 +1,263 @@
+"""Time local browser workloads in randomized blocks, checking every result.
+
+Run with the preview 11 executable first, then one or more release candidates.
+With --trace each jobs row contains bytecode instruction count, queue, compile
+and publication times in microseconds, and emitted machine code size in bytes.
+"""
+
+import argparse
+from http.server import HTTPServer
+import json
+import os
+from pathlib import Path
+import random
+import re
+import statistics
+import subprocess
+import threading
+
+from bench_jit import Page, page
+
+# Feed entries of different kinds put the same fields in different slots.
+FEED = """
+const feed = Array.from({length:512}, (_, i) => {
+  const price = i % 87, qty = 1 + i % 5;
+  switch(i % 4) {
+    case 0: return {price, qty};
+    case 1: return {id:i, qty, price};
+    case 2: return {ad:true, price, region:i%3, qty};
+    default: return {qty, price, offer:i};
+  }
+});
+"""
+# Keep one validation pass per rule below the threshold for hot code.
+RULE = """
+function check@ (row) { return row.qty > @ % 4 && row.price >= @; }
+function adjust@ (row, fee) { return row.price * row.qty + fee; }
+function quote@ (row) { return check@(row) ? adjust@(row, @) : 0; }
+function run@(rows) {
+  let total=0;
+  for(let i=0; i<rows.length; ++i) total+=quote@(rows[i]);
+  return total;
+}
+"""
+FIELDS = """
+function run@(rows) {
+  let total=0;
+  for(let i=0; i<rows.length; ++i) {
+    const row=rows[i];
+    total+=(row.price + @) * row.qty - (row.price >> 2);
+  }
+  return total;
+}
+"""
+BURST = """
+function run@(n) {
+  let x=@+1;
+  for(let i=0; i<n; ++i) x = ((x << 5) - x + i) | 0;
+  return x;
+}
+"""
+
+
+def modules(body, count, data):
+    functions = [body.replace("@", str(i)) for i in range(count)]
+    calls = [f"sum=(sum+run{i}({data}))|0;" for i in range(count)]
+    return "\n".join(functions + ["let sum=0;"] + calls + ["return sum;"])
+
+
+DASHBOARD = """
+const rows = JSON.parse(JSON.stringify(feed));
+const table = document.createElement("table");
+document.body.appendChild(table);
+let digest=0;
+for(let day=0; day<50; day++){
+  const bins = new Array(10).fill(0);
+  const active = rows.filter(row => row.price >= (day & 15));
+  for(const row of active){
+    const key = (row.price / 10) | 0;
+    bins[key] += row.price * row.qty;
+  }
+  table.innerHTML = bins.map((v,k) => '<tr><td>'+k+'</td><td>'+v+'</td></tr>').join('');
+  digest += bins.reduce((a,b)=>a+b,0) + Number(table.firstChild.firstChild.lastChild.textContent);
+}
+return digest;
+"""
+CHECK = (
+    "return (\n"
+    + (Path(__file__).resolve().parents[1] / "tests/j8-fast-paths.js").read_text(encoding="utf8")
+    + "\n);"
+)
+
+
+EXPECTED = [
+    "app ready",
+    3230600,
+    29035600,
+    1771685,
+    746839398,
+    [6000, 1000, 2000, 600],
+    748149579,
+    [98800, 4701, 2000, 12000],
+]
+
+
+def metrics():
+    # Exercise the project's actual validator and aggregation code offline.
+    source = Path(__file__).resolve().parents[1] / "metrics/counts.js"
+    return (
+        source.read_text(encoding="utf8").replace("export function ", "function ")
+        + """
+const inputs = Array.from({length:120}, (_,i)=>JSON.stringify({
+    daily:true, monthly:i%6===0, new:false, day7:false, day30:false,
+    platform:SYSTEMS[i%3], version:"0.1.0-preview."+(i%10)
+}));
+const totals=emptyDay();
+for(let i=0;i<6000;i++){
+    const report=read(inputs[i%120]);
+    if(report!==null) add(totals,report);
+}
+return [totals.daily,totals.monthly,totals.platforms.linux,totals.versions["0.1.0-preview.7"]];
+"""
+    )
+
+
+WARMUP = """
+function steady(n) {
+  let x=11;
+  for(let i=0; i<n; ++i) x=((x<<5)-x+i)|0;
+  return x;
+}
+steady(500000);
+"""
+
+
+def cases():
+    return {
+        "dashboard": FEED + DASHBOARD,
+        "fields": FEED + modules(FIELDS, 160, "feed"),
+        "calls": "const rows = Array.from({length:256}, (_,i)=>({price:i%87,qty:i%5+1}));"
+        + modules(RULE, 128, "rows"),
+        "burst": modules(BURST, 60, 12000),
+        "metrics": metrics(),
+        "warm": "return steady(10000000);",
+        "checks": CHECK,
+    }
+
+
+CASES = cases()
+
+
+def suite():
+    html = page("app") + "<script>window.timings=[window.result];</script>"
+    for name, body in CASES.items():
+        html += (
+            "<script>(function(){"
+            + (WARMUP if name == "warm" else "")
+            + """
+const t=performance.now();
+const value=(function(){
+"""
+            + body
+            + """
+})();
+window.timings.push([performance.now()-t,value]);
+})();</script>"""
+        )
+    return (html + "<script>document.title=JSON.stringify(window.timings);</script>").encode()
+
+
+def run(exe, url, env, trace):
+    child = os.environ.copy()
+    for key in ("J8_ADAPTIVE_JIT", "J8_TRACE_JIT"):
+        child.pop(key, None)
+    child.update(env)
+    if trace:
+        child["J8_TRACE_JIT"] = "1"
+    p = subprocess.run(
+        [str(exe.resolve()), "--measure", url],
+        env=child,
+        text=True,
+        encoding="utf8",
+        capture_output=True,
+        timeout=45,
+        check=True,
+    )
+    if "panicked at" in p.stderr:
+        raise RuntimeError(p.stderr[-3000:])
+    try:
+        result = json.loads(p.stdout)
+        times = json.loads(result["title"])
+        names = ["app", *CASES]
+        checks = [v for _, v in times]
+        ms = {key: t for key, (t, _) in zip(names, times, strict=True)}
+        del ms["checks"]
+    except (KeyError, ValueError, TypeError):
+        raise RuntimeError(p.stdout + p.stderr[-1000:])
+    out = dict(
+        ms=ms, results=checks, load_ms=result["load_ms"], private_bytes=result["memory"]["private_bytes"]
+    )
+    if trace:
+        out["jobs"] = [
+            list(map(int, m))
+            for m in re.findall(
+                r"j8-compile insns=(\d+) queue_us=(\d+) compile_us=(\d+) publish_us=(\d+) bytes=(\d+)",
+                p.stderr,
+            )
+        ]
+        out["events"] = {
+            k: p.stderr.count("j8-jit " + k + " ")
+            for k in ("request", "install", "cache_hit", "defer", "failed", "recompile")
+        }
+    return out
+
+
+def compare(builds, rounds, output, trace=False):
+    rng = random.Random(11)
+    names = list(builds)
+    samples = {k: [] for k in builds}
+    with HTTPServer(("127.0.0.1", 0), Page) as server, output.open("x", encoding="utf8") as f:
+        server.pages = {"/suite": suite()}
+        url = f"http://127.0.0.1:{server.server_port}/suite"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            for r in range(rounds):
+                if r % 2 == 0:
+                    rng.shuffle(names)
+                else:
+                    names.reverse()
+                for name in names:
+                    exe, env = builds[name]
+                    sample = run(exe, url, env, trace)
+                    if sample["results"] != EXPECTED:
+                        raise ValueError(name, sample["results"], EXPECTED)
+                    samples[name].append(sample)
+                    print(json.dumps(dict(round=r, build=name, **sample)), file=f, flush=True)
+                print("completed round", r + 1, flush=True)
+        finally:
+            server.shutdown()
+    if trace:
+        return
+    for case in samples[names[0]][0]["ms"]:
+        medians = [statistics.median(row["ms"][case] for row in group) for group in samples.values()]
+        print(
+            case,
+            *[f"{name} {t:.2f} ms ({(t / medians[0] - 1) * 100:+.1f}%)" for name, t in zip(builds, medians)],
+        )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("builds", nargs="+", type=Path)
+    parser.add_argument("--rounds", type=int, default=12)
+    parser.add_argument("--trace", action="store_true", help="Diagnostic runs only")
+    parser.add_argument("--legacy", action="store_true", help="Disable adaptive promotion throughout")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    builds = {path.stem: (path, {}) for path in args.builds}
+    if args.rounds < 1 or len(builds) != len(args.builds):
+        parser.error("Use a positive round count and unique executable names")
+    if args.legacy:
+        for _, env in builds.values():
+            env["J8_ADAPTIVE_JIT"] = "0"
+    compare(builds, args.rounds, args.output, args.trace)
