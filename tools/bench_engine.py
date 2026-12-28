@@ -167,7 +167,46 @@ window.timings.push([performance.now()-t,value]);
     return (html + "<script>document.title=JSON.stringify(window.timings);</script>").encode()
 
 
-def run(exe, url, env, trace):
+def workload(name):
+    """Serve each page separately so load_ms covers one navigation."""
+    if name == "suite":
+        return suite(), ["app", *CASES], EXPECTED
+    html = page("app")
+    if name == "article":
+        path = Path(__file__).resolve().parents[1] / "pages/article.html"
+        html = path.read_text(encoding="utf8").replace("<script>", "<script>const start=performance.now();", 1)
+        html = html.replace("</script>", "window.result=[performance.now()-start,document.title];</script>", 1)
+    elif name == "components":
+        # Same draw, layout and class changes, with a populated registry and
+        # a real custom element for each card. Include registration in the time.
+        html = html.replace(
+            "const COUNT",
+            """for (let i=0; i<96; ++i) customElements.define('x-card-'+i, class extends HTMLElement {});
+  const COUNT""",
+        ).replace('const card = document.createElement("div")', 'const card = document.createElement("x-card-"+(id%96))')
+        html = html.replace("if (sorted &&", "if (grid.firstChild instanceof customElements.get('x-card-0') && sorted &&")
+    elif name == "pricing":
+        html = (
+            "<!doctype html><script>function pricing(){"
+            + CASES["calls"]
+            + """
+}
+const start=performance.now();
+const first=pricing();
+const cold=performance.now()-start;
+let digest=0;
+for(let i=0;i<12;i++) digest+=pricing();
+const began=performance.now();
+for(let i=0;i<8;i++) digest+=pricing();
+document.title=JSON.stringify([[cold,first],[performance.now()-began,digest]]);
+</script>"""
+        )
+        return html.encode(), ["calls", "repeated"], [1771685, 1771685 * 20]
+    html += "<script>document.title=JSON.stringify([window.result]);</script>"
+    return html.encode(), [name], ["article ready" if name == "article" else "app ready"]
+
+
+def run(exe, url, env, trace, names):
     child = os.environ.copy()
     for key in ("J8_ADAPTIVE_JIT", "J8_TRACE_JIT"):
         child.pop(key, None)
@@ -188,10 +227,9 @@ def run(exe, url, env, trace):
     try:
         result = json.loads(p.stdout)
         times = json.loads(result["title"])
-        names = ["app", *CASES]
         checks = [v for _, v in times]
         ms = {key: t for key, (t, _) in zip(names, times, strict=True)}
-        del ms["checks"]
+        ms.pop("checks", None)
     except (KeyError, ValueError, TypeError):
         raise RuntimeError(p.stdout + p.stderr[-1000:])
     out = dict(
@@ -212,12 +250,13 @@ def run(exe, url, env, trace):
     return out
 
 
-def compare(builds, rounds, output, trace=False):
+def compare(builds, rounds, output, trace=False, page_name="suite"):
     rng = random.Random(11)
     names = list(builds)
     samples = {k: [] for k in builds}
     with HTTPServer(("127.0.0.1", 0), Page) as server, output.open("x", encoding="utf8") as f:
-        server.pages = {"/suite": suite()}
+        html, cases, expected = workload(page_name)
+        server.pages = {"/suite": html}
         url = f"http://127.0.0.1:{server.server_port}/suite"
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
@@ -228,9 +267,9 @@ def compare(builds, rounds, output, trace=False):
                     names.reverse()
                 for name in names:
                     exe, env = builds[name]
-                    sample = run(exe, url, env, trace)
-                    if sample["results"] != EXPECTED:
-                        raise ValueError(name, sample["results"], EXPECTED)
+                    sample = run(exe, url, env, trace, cases)
+                    if sample["results"] != expected:
+                        raise ValueError(name, sample["results"], expected)
                     samples[name].append(sample)
                     print(json.dumps(dict(round=r, build=name, **sample)), file=f, flush=True)
                 print("completed round", r + 1, flush=True)
@@ -238,8 +277,11 @@ def compare(builds, rounds, output, trace=False):
             server.shutdown()
     if trace:
         return
-    for case in samples[names[0]][0]["ms"]:
-        medians = [statistics.median(row["ms"][case] for row in group) for group in samples.values()]
+    for case in [*samples[names[0]][0]["ms"], "load_ms"]:
+        medians = [
+            statistics.median(row["load_ms"] if case == "load_ms" else row["ms"][case] for row in group)
+            for group in samples.values()
+        ]
         print(
             case,
             *[f"{name} {t:.2f} ms ({(t / medians[0] - 1) * 100:+.1f}%)" for name, t in zip(builds, medians)],
@@ -250,6 +292,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("builds", nargs="+", type=Path)
     parser.add_argument("--rounds", type=int, default=12)
+    parser.add_argument("--page", choices=("suite", "app", "article", "components", "pricing"), default="suite")
     parser.add_argument("--trace", action="store_true", help="Diagnostic runs only")
     parser.add_argument("--legacy", action="store_true", help="Disable adaptive promotion throughout")
     parser.add_argument("--output", type=Path, required=True)
@@ -260,4 +303,4 @@ if __name__ == "__main__":
     if args.legacy:
         for _, env in builds.values():
             env["J8_ADAPTIVE_JIT"] = "0"
-    compare(builds, args.rounds, args.output, args.trace)
+    compare(builds, args.rounds, args.output, args.trace, args.page)

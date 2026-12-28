@@ -30,3 +30,16 @@ Set J8_ADAPTIVE_JIT=0 to restore the previous scheduling rule. Set J8_TRACE_JIT=
 ~~~sh
 python tools/bench_jit.py target/release/sanderling target/release/sanderling --legacy-before --trace --pairs 1 --cases numbers short --output target/diagnostic.jsonl
 ~~~
+
+## Measure page loads
+
+Use `tools/bench_engine.py` to compare complete browser navigations with in-page timings. Pass the preview 11 binary first. Additional binaries can be intermediate commits. Each round shuffles the builds or reverses the previous round's order. All runs start a fresh browser, fetch the page over loopback and check the results before recording a sample.
+
+~~~sh
+python tools/bench_engine.py target/preview11 target/release/sanderling --page app --rounds 12 --output target/grid.jsonl
+python tools/bench_engine.py target/preview11 target/release/sanderling --page pricing --rounds 12 --output target/pricing.jsonl
+~~~
+
+The default `suite` measures the card grid followed by several scripts on the same page. Choose `app` or `article` for a standalone repository page. The `components` variant registers 96 custom elements and uses them as the cards. The `pricing` page times one invocation before any warm-up, then eight invocations after twelve warm-ups. Its navigation includes all 21 invocations.
+
+The browser measures `load_ms` from the navigation request until the load completes. The `ms` entries time work inside a script, excluding its initial parse. Avoid running builds alongside measurements. Keep raw samples so that background load and differences between paired runs remain visible.
