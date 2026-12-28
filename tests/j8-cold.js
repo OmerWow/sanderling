@@ -23,5 +23,31 @@
   function shift(a, b) { return a << b; }
   if (shift(1n, 65n) !== 36893488147419103232n) return "bigint";
   try { shift(1n, 0); return "mixed"; } catch (e) { if (!(e instanceof TypeError)) throw e; }
+  // Compare first execution and hot code at the edges of an integer loop.
+  function mix(x, start, n) {
+    let i = start;
+    for (; i < n; ++i) x = ((x << 3) - x - i + 17) | 0;
+    return [x, i];
+  }
+  for (const n of [399, 400, 401, 17, 18, 63, 64, 65, 511, 4096, 8191, 16000, 50000]) {
+    let x = 2147483647;
+    for (let j = 0; j < n; ++j) x = (Math.imul(x, 7) + 26 - j) | 0;
+    const result = mix(2147483647, -9, n - 9);
+    if (result[0] !== x || result[1] !== n - 9) return "counted loop";
+  }
+  function pair(n) {
+    let x = 0, y = 1;
+    for (let i = 0; i < n; ++i) {
+      y += i;
+      x = (x + y) | 0;
+    }
+    return [x, y];
+  }
+  if (pair(1200).join() !== "288001000,719401") return "live registers";
+  let reads = 0;
+  const bound = { valueOf() { ++reads; return 200; } };
+  if (mix(0, 0, bound)[1] !== 200 || reads !== 201) return "limit coercion";
+  if (mix(0, 0, 200.25)[1] !== 201 || mix(0, 0, NaN)[1] !== 0) return "fractional limit";
+  if (!Object.is(mix(-0, -0, 0)[0], -0)) return "empty loop";
   return total;
 })()

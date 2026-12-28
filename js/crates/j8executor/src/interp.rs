@@ -987,6 +987,7 @@ impl Executor<'_> {
                 | Op::CallNamed
                 | Op::Return
                 | Op::JumpLoop
+                | Op::LoopInc
                 | Op::TypeOf
                 | Op::TestNull
                 | Op::TestUndefined
@@ -1772,6 +1773,22 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
         if core.exe.runs_on(core.budget) && core.exe.loop_short(prepared, unsafe { f.as_mut() }, w) {
             next_in!(core, st, prepared, f, window, insns);
             return Ok(Flow::Next);
+        }
+    } else if const { OP == Op::LoopInc.code() } {
+        if core.exe.runs_on(core.budget)
+            && let Some(i) = window.get(w.a()).as_number()
+            && let Some(limit) = window.get(w.b()).as_number()
+        {
+            let next = i + 1.0;
+            // The comparison reads the limit after the update, so aliased
+            // operands always exit. Commit only once the back edge is accepted.
+            let taken = w.a() != w.b() && next < limit;
+            // SAFETY: as for JumpLoop, this is still the running frame.
+            if !taken || core.exe.loop_short(prepared, unsafe { f.as_mut() }, w) {
+                window.set(w.a(), Value::Number(next));
+                next_in!(core, st, prepared, f, window, insns);
+                return Ok(Flow::Next);
+            }
         }
     // SAFETY: as above.
     } else if Executor::step_short::<OP>(core.a, unsafe { f.as_mut() }, &window, prepared, w) {
