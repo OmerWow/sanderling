@@ -14,7 +14,7 @@
   <a href="https://sanderlingbrowser.com">sanderlingbrowser.com</a> · <a href="https://x.com/getsanderling">X</a> · <a href="https://bsky.app/profile/sanderlingbrowser.com">Bluesky</a> · <a href="https://www.youtube.com/@SanderlingBrowser">YouTube</a>
 </p>
 
-Most new browsers are Chromium with a different coat of paint. Sanderling is not. It is built in Rust, on the [Servo](https://servo.org/) engine, and where the parts that make a browser quick were missing or written in C++, we built our own.
+Most new browsers are Chromium with a different coat of paint. Sanderling is not. It is 100% Rust, on the [Servo](https://servo.org/) engine, and where the parts that make a browser quick were missing or written in C++, we built our own.
 
 > [!WARNING]
 > **This is an early preview, not for banking, passwords or anything private yet.** Nobody outside the project has reviewed its security, and the sandbox for web pages is new.
@@ -142,6 +142,8 @@ The Windows program is not signed, so Windows may say that it does not recognise
 | WebGL | Our own, in Rust, on [wgpu](https://wgpu.rs/) |
 | Encryption of connections | [Graviola](https://github.com/ctz/graviola), in Rust with proven assembly inside; on older processors [RustCrypto](https://github.com/RustCrypto) |
 | Ad blocker, history search, media player, sandbox, updater, window | Our own, in Rust |
+
+No C or C++ code is compiled into the browser. Like every Rust program, it uses the system's own libraries, such as graphics drivers and video decoders, and on Windows a small part of Microsoft's C runtime is linked in. The encryption has proven assembly inside Rust files. The AppImage for Linux starts with a small C program that opens it.
 
 Most of the code was written by Claude, Anthropic's AI, under the direction of one person.
 
