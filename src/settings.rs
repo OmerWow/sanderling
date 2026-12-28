@@ -1,7 +1,8 @@
-//! What the user has chosen, kept from one start to the next. So far all of it comes from the
-//! import of another browser's settings.
+//! What the user has chosen, kept from one start to the next.
 
 use std::path::{Path, PathBuf};
+
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -11,6 +12,7 @@ use crate::appearance::Appearance;
 use crate::printing::Paper;
 
 pub const FILE: &str = "settings.json";
+const SLEEP_AFTER_MINUTES: f32 = 10.0;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
@@ -33,6 +35,8 @@ pub struct Settings {
     pub downloads: Option<PathBuf>,
     /// How large pages are, where 1 is normal.
     pub zoom: Option<f32>,
+    /// How large the browser's own text, buttons and menus are, where 1 is normal.
+    pub interface_size: Option<f64>,
     /// How long a tab that is not looked at stays in memory. None is 10 minutes, and 0 for ever.
     pub sleep_after_minutes: Option<f32>,
     /// Whether ads and trackers are blocked. None is yes.
@@ -60,6 +64,8 @@ pub struct Settings {
     pub keep_history: Option<bool>,
     /// Whether new versions are looked for and installed. None is yes.
     pub updates: Option<bool>,
+    /// Whether the browser reports once a day that it was used, see `usage.rs`. None is yes.
+    pub usage_report: Option<bool>,
     /// Whether Ctrl+Tab goes through the tabs as they stand, and not to the last used one.
     pub tabs_in_order: bool,
     /// Where pages were printed last. An empty name is a PDF file.
@@ -88,6 +94,17 @@ impl Settings {
         };
         let known: Map<_, _> = all.into_iter().filter(is_understood).collect();
         serde_json::from_value(known.into())
+    }
+
+    pub fn interface_size(&self) -> f64 {
+        self.interface_size.unwrap_or(1.0).clamp(0.5, 3.0)
+    }
+
+    /// How long a tab that is not looked at stays in memory. None is for ever.
+    pub fn sleep_after(&self) -> Option<Duration> {
+        let minutes = self.sleep_after_minutes.unwrap_or(SLEEP_AFTER_MINUTES);
+        let limit = Duration::try_from_secs_f32(minutes * 60.0).ok();
+        limit.filter(|limit| !limit.is_zero())
     }
 
     pub fn save(&self, folder: &Path) -> std::io::Result<()> {

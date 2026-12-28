@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use log::error;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::WebViewId;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use url::Position;
@@ -64,7 +65,11 @@ static IS_OFF: AtomicBool = AtomicBool::new(false);
 
 /// Pages are only fetched when the button of the mouse is down.
 pub fn turn_off() {
-    IS_OFF.store(true, Ordering::Relaxed);
+    turn(false);
+}
+
+pub fn turn(is_on: bool) {
+    IS_OFF.store(!is_on, Ordering::Relaxed);
 }
 
 /// How often a click followed, and how often not.
@@ -107,7 +112,8 @@ struct Hover {
     number: u64,
     address: String,
     site: ImmutableOrigin,
-    since: Instant,
+    /// When the browser saw it, which a busy page can be late to say.
+    since: CrossProcessInstant,
     fetched: Option<Instant>,
 }
 
@@ -148,8 +154,13 @@ impl LinkGuesses {
 
     /// The mouse has come to a link. After the time in the answer, [`Self::is_still_there`] says
     /// whether to fetch the page.
-    pub(crate) fn come(&mut self, tab: WebViewId, url: &ServoUrl) -> Option<Guess> {
-        self.end(tab, false);
+    pub(crate) fn come(
+        &mut self,
+        tab: WebViewId,
+        url: &ServoUrl,
+        since: CrossProcessInstant,
+    ) -> Option<Guess> {
+        self.end(tab, false, since);
         // Sites should not use links for anything but pages, but do. Most of those have parameters.
         if url.query().is_some() {
             return None;
@@ -163,12 +174,12 @@ impl LinkGuesses {
                 number: self.last_number,
                 address: address(url),
                 site,
-                since: Instant::now(),
+                since,
                 fetched: None,
             },
         );
         Some(Guess {
-            wait: wait?,
+            wait: wait?.saturating_sub(time_between(since, CrossProcessInstant::now())),
             tab,
             number: self.last_number,
         })
@@ -194,8 +205,8 @@ impl LinkGuesses {
         }
     }
 
-    pub(crate) fn leave(&mut self, tab: WebViewId) {
-        self.end(tab, false);
+    pub(crate) fn leave(&mut self, tab: WebViewId, time: CrossProcessInstant) {
+        self.end(tab, false, time);
     }
 
     /// The button of the mouse is down on a link. Returns whether its page is on the way already.
@@ -215,15 +226,15 @@ impl LinkGuesses {
     pub(crate) fn open(&mut self, tab: WebViewId, url: &ServoUrl) {
         if let Some(hover) = self.hovers.get(&tab) {
             let is_clicked = hover.address == address(url);
-            self.end(tab, is_clicked);
+            self.end(tab, is_clicked, CrossProcessInstant::now());
         }
     }
 
-    fn end(&mut self, tab: WebViewId, is_clicked: bool) {
+    fn end(&mut self, tab: WebViewId, is_clicked: bool, time: CrossProcessInstant) {
         let Some(hover) = self.hovers.remove(&tab) else {
             return;
         };
-        let time = hover.since.elapsed();
+        let time = time_between(hover.since, time);
         self.everywhere.add(time, is_clicked);
         if self.sites.len() >= MAX_SITES && !self.sites.contains_key(&hover.site) {
             self.sites.clear();
@@ -254,6 +265,10 @@ impl LinkGuesses {
             error!("Could not save how links are used: {problem}");
         }
     }
+}
+
+fn time_between(start: CrossProcessInstant, end: CrossProcessInstant) -> Duration {
+    (end - start).try_into().unwrap_or_default()
 }
 
 /// Without the part of the page.

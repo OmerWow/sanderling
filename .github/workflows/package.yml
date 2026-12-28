@@ -11,6 +11,8 @@ on:
 
 permissions:
   contents: read
+  # For signing: lets Microsoft know which repository and branch asks.
+  id-token: write
 
 concurrency:
   group: package-${{ github.ref }}-${{ inputs.version }}-${{ inputs.version && github.sha }}
@@ -41,12 +43,23 @@ jobs:
       - if: steps.about.outputs.cache-hit != 'true'
         run: cargo install cargo-about --version 0.9.3 --locked --features cli --root about
       - run: echo "$PWD/about/bin" >> $env:GITHUB_PATH
-      - run: cargo build --profile preview --locked --bin sanderling
+      - name: Build
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          # Only a version for people to download counts its users, see src/usage.rs.
+          [ "$GITHUB_REF_TYPE" != tag ] || VERSION="${VERSION:-${GITHUB_REF_NAME#v}}"
+          SANDERLING_RELEASE="$VERSION" cargo build --profile preview --locked --bin sanderling
       # Kept even if a later step fails, so that the next run does not have to build Servo again.
       - uses: actions/cache/save@v4
         with:
           path: *cached
           key: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
+      # Only what people download. A copy of this repository elsewhere may not sign as us.
+      - name: Get ready to sign the programs
+        if: inputs.version && github.event.repository.private
+        run: python packaging/signing.py
       - name: Make the zip
         shell: bash
         env:

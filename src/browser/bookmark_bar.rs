@@ -14,12 +14,10 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{KeyEvent, MouseButton};
 use winit::keyboard::{Key, NamedKey};
 
-use super::main_menu::open_extensions_folder;
 use super::print_page::PrintChoice;
 use super::tab_menu::TabAction;
 use super::{Browser, TextAction, edit};
 use crate::address;
-use crate::appearance::Appearance;
 use crate::bookmarks::{Bookmarks, Item, Place, Root};
 use crate::editor::{Editor, Purpose, Wish};
 use crate::keys;
@@ -66,22 +64,16 @@ pub enum Choice {
     /// Opens the menu for updates next to this one.
     Updates,
     CheckForUpdates,
-    /// Opens the menu for the settings next to this one.
-    Settings,
-    /// The same for the search engines.
-    SearchEngines,
-    /// The address of a search. None is Brave Search.
-    SearchWith(Option<String>),
-    /// The menu for light and dark.
-    Appearances,
-    /// None is as the system is.
-    Appear(Option<Appearance>),
+    /// Opens this part of the settings.
+    OpenSettings(&'static str),
     ShowDownloads,
     Find,
     PrintPage,
+    Watch(TabId, String),
     FullScreen,
-    /// Opens the folder that extensions are put into.
-    OpenExtensions,
+    /// By its id.
+    TurnOffExtension(String),
+    RemoveExtension(String),
     /// Takes a page out of the history.
     Forget(String),
     /// Opens the menu for reporting a problem next to this one.
@@ -126,9 +118,6 @@ impl Choice {
                 | Self::History
                 | Self::Updates
                 | Self::Report
-                | Self::Settings
-                | Self::SearchEngines
-                | Self::Appearances
         )
     }
 }
@@ -304,6 +293,7 @@ impl Browser {
             bookmarks.show_bar(!bookmarks.shows_bar());
             self.bookmarks_changed();
         }
+        self.shared.are_settings_stale.set(true);
     }
 
     // Opening
@@ -436,9 +426,6 @@ impl Browser {
                 Choice::Folder(folder) => self.rows(&folder, 0),
                 Choice::Updates => self.update_rows(),
                 Choice::Report => self.report_rows(),
-                Choice::Settings => self.settings_rows(),
-                Choice::SearchEngines => self.search_rows(),
-                Choice::Appearances => self.appearance_rows(),
                 _ => self.history_rows(),
             };
             self.open_menu(rows, area, true);
@@ -551,13 +538,14 @@ impl Browser {
             Choice::WriteReport(names_page) => self.write_report(names_page),
             Choice::CopyReport => self.copy_report(),
             Choice::Restart => self.restart(),
-            Choice::SearchWith(engine) => self.search_with(engine),
-            Choice::Appear(appearance) => self.appear(appearance),
+            Choice::OpenSettings(part) => self.open_settings(part),
             Choice::ShowDownloads => self.show_downloads(),
             Choice::Find => self.open_find_bar(),
             Choice::PrintPage => self.print_page(),
+            Choice::Watch(tab, url) => self.watch(tab, url),
             Choice::FullScreen => self.tabs.set_fullscreen(!self.tabs.is_fullscreen.get()),
-            Choice::OpenExtensions => open_extensions_folder(),
+            Choice::TurnOffExtension(id) => self.turn_off_extension(&id),
+            Choice::RemoveExtension(id) => self.ask_to_remove(&id),
             Choice::Forget(url) => self.forget_page(&url),
             Choice::ToggleAdBlocking => self.toggle_ad_blocking(),
             Choice::ToggleAdsOn(site) => self.toggle_ads_on(site),
@@ -576,9 +564,6 @@ impl Browser {
             | Choice::History
             | Choice::Updates
             | Choice::Report
-            | Choice::Settings
-            | Choice::SearchEngines
-            | Choice::Appearances
             | Choice::MoveTo(_) => {}
         }
     }

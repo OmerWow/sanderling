@@ -59,6 +59,7 @@ names! {
     NAMED_INSTANCE "namedinstance" Bool,
     HAS_HINTS "fonthashint" Bool,
     ORDER "order" Number,
+    GENERIC "genericfamily" Number,
     PROGRAM "prgname" Text,
     ANTIALIAS "antialias" Bool,
     // Not looked at here, but their kinds matter where rules set them.

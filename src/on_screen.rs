@@ -28,7 +28,7 @@ pub fn geometry(window: &Window) -> Option<ScreenGeometry> {
 /// The point on the screen for one on the window, in the pixels that pages count in.
 pub fn point(window: &Window, on_window: DevicePoint) -> Option<ScreenPoint> {
     let corner = window.inner_position().ok()?;
-    let scale = window.scale_factor() as f32;
+    let scale = window.page_scale() as f32;
     Some(ScreenPoint::new(
         (corner.x as f32 + on_window.x) / scale,
         (corner.y as f32 + on_window.y) / scale,

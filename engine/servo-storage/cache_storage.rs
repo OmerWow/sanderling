@@ -10,6 +10,7 @@ use std::thread;
 use log::{error, warn};
 use net_traits::request::Request;
 use net_traits::response::Response;
+use net_traits::sites::Sites;
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
 use servo_url::ImmutableOrigin;
 use storage_traits::cache_storage::{
@@ -52,6 +53,9 @@ trait CacheStorageEngine {
         cache_name: &str,
         proxy_map: &StorageProxyMap,
     ) -> Result<bool, CacheStorageError<Self::Error>>;
+
+    /// Sanderling: forgets the caches of these sites.
+    fn forget(&mut self, sites: &Sites);
 }
 
 /// <https://w3c.github.io/ServiceWorker/#dfn-request-response-list>
@@ -198,6 +202,11 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         // Step 2.3.2: Resolve promise with true.
         // Note: promise resolved in script.
         Ok(has)
+    }
+
+    fn forget(&mut self, sites: &Sites) {
+        self.name_to_cache_map
+            .retain(|(origin, _), _| !sites.contain(&origin.ascii_serialization()));
     }
 }
 
@@ -361,6 +370,10 @@ where
                     {
                         error!("Failed to send response to script for DeleteCache message.");
                     }
+                },
+                CacheStorageThreadMessage::Forget(sender, sites) => {
+                    self.engine.forget(&sites);
+                    let _ = sender.send(());
                 },
                 CacheStorageThreadMessage::Exit(sender) => {
                     let _ = sender.send(());

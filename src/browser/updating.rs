@@ -112,14 +112,7 @@ impl Browser {
         else {
             return vec![Row::new("This copy does not update itself", None)];
         };
-        let status = match updates.status() {
-            Status::Ready { version, .. } => format!("{NAME} {version} is ready"),
-            Status::Checking => "Looking for a new version…".into(),
-            Status::Fetching(version) => format!("Getting {NAME} {version}…"),
-            Status::Failed => "Could not look for a new version".into(),
-            Status::Quiet => format!("{NAME} {}", updates.version()),
-        };
-        let mut rows = vec![Row::new(&status, None)];
+        let mut rows = vec![Row::new(&status_line(updates), None)];
         if updates.is_blocked() {
             rows.push(Row::new("No news about updates for 30 days", None));
             rows.push(Row::new("Please get it from sanderlingbrowser.com", None));
@@ -166,6 +159,17 @@ impl Browser {
     pub(super) fn restart(&self) {
         self.shared.wish(Wish::Restart);
         self.window.request_redraw();
+    }
+}
+
+/// What the updates are doing.
+pub(super) fn status_line(updates: &Updates) -> String {
+    match updates.status() {
+        Status::Ready { version, .. } => format!("{NAME} {version} is ready"),
+        Status::Checking => "Looking for a new version…".into(),
+        Status::Fetching(version) => format!("Getting {NAME} {version}…"),
+        Status::Failed => "Could not look for a new version".into(),
+        Status::Quiet => format!("{NAME} {}", updates.version()),
     }
 }
 

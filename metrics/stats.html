@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>How many people use Sanderling</title>
+<meta name="description" content="Daily and monthly users of the Sanderling browser, counted without knowing who they are.">
+<link rel="canonical" href="https://sanderlingbrowser.com/stats">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#1f7480">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231f7480'/%3E%3Cpath d='M0 25q8-3 16 0t16 0v0a7 7 0 0 1-7 7H7a7 7 0 0 1-7-7z' fill='%23ecc98d'/%3E%3Cpath d='M3 16C8 12 12 10 16 9c2-4 9-5 10 0 0 7-4 12-10 12-6 0-10-2-13-5z' fill='%23fffdf8'/%3E%3Cpath d='M3 16C8 12 12 10 16 9c2-4 9-5 10 0-3 1-3 2-5 4-4 4-10 4-18 3z' fill='%23c8552b'/%3E%3Cpath d='M26 8l5 2-5 .6z' fill='%230c2a30'/%3E%3C/svg%3E">
+<style>
+@font-face{font-family:Figtree;src:url(/fonts/figtree-latin.woff2) format("woff2");font-weight:400 600;font-display:swap}
+@font-face{font-family:Gabarito;src:url(/fonts/gabarito-latin.woff2) format("woff2");font-weight:700;font-display:swap}
+:root{color-scheme:light;--ink:#0c2a30;--sea:#1f7480;--sand:#ecc98d;--rust:#b84a22;--foam:#fffdf8;--soft:#3d565b;--line:#0c2a3022}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--foam);color:var(--ink);font:17px/1.55 Figtree,system-ui,sans-serif}
+h1,h2,.name{font-family:Gabarito,Figtree,system-ui,sans-serif;font-weight:700;line-height:1.08;margin:0;letter-spacing:-.01em;text-wrap:balance}
+h1{font-size:clamp(36px,5.4vw,64px)}h2{font-size:clamp(26px,3vw,36px)}h3{font-size:18px;line-height:1.3;margin:0}
+p{margin:0;max-width:64ch}a{color:inherit;text-underline-offset:3px}
+:focus-visible{outline:3px solid var(--rust);outline-offset:3px;border-radius:6px}
+[hidden]{display:none!important}
+.w{width:min(1080px,100% - 40px);margin-inline:auto}
+header{background:var(--sea);color:var(--foam);padding-bottom:44px}
+nav{display:flex;flex-wrap:wrap;align-items:center;gap:4px 26px;padding-block:18px 40px}
+nav a{min-height:44px;display:inline-flex;align-items:center;text-decoration:none}nav a:hover{text-decoration:underline}
+nav .name{font-size:26px;margin-right:auto}
+header p{margin-top:16px;font-size:19px}
+main{padding-block:44px 80px}
+section+section{margin-top:64px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:28px 24px;margin:0}
+.tiles div{border-top:2px solid var(--sea);padding-top:12px}
+dt{font-weight:600}dd{margin:0}dd.value{font-size:40px;font-weight:600;line-height:1.2}dd.small{font-size:15px;color:var(--soft)}
+.range{display:flex;gap:8px;margin-bottom:28px}
+.range button{min-height:44px;padding:0 18px;border:0;border-radius:22px;background:none;box-shadow:inset 0 0 0 1.5px var(--ink);color:var(--ink);font:600 15px Figtree,sans-serif;cursor:pointer}
+.range button[aria-pressed=true]{background:var(--ink);color:var(--foam)}
+.charts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:48px 40px}.wide{grid-column:1/-1}
+@media(max-width:760px){.charts{grid-template-columns:minmax(0,1fr)}}
+figure{margin:0;position:relative}figcaption{margin-bottom:10px}figcaption span{display:block;font-size:15px;color:var(--soft)}
+svg{display:block;width:100%;overflow:visible}
+svg text{font:14px Figtree,system-ui,sans-serif;fill:var(--soft)}svg text.end{font-weight:600;fill:var(--ink)}
+.tip{position:absolute;pointer-events:none;background:var(--ink);color:var(--foam);border-radius:8px;padding:8px 12px;font-size:14px;line-height:1.35;white-space:nowrap;z-index:2}.tip b{display:block;font-size:17px}
+.bars{display:grid;grid-template-columns:max-content 1fr;gap:12px 14px;align-items:center;margin:0}
+.bars dt{font-weight:400}.bars dd{display:flex;align-items:center;gap:10px}.bars i{height:18px;min-width:2px;background:var(--sea);border-radius:0 4px 4px 0}
+details{margin-top:36px}summary{cursor:pointer;font-weight:600;padding-block:10px}
+.table{overflow:auto;max-height:420px}table{border-collapse:collapse;font-size:15px;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:6px 16px 6px 0;border-bottom:1px solid var(--line);white-space:nowrap}th:first-child{text-align:left}
+#sent{display:grid;gap:18px}#sent h2:not(:first-child){margin-top:26px}
+pre{margin:0;padding:18px 20px;background:var(--ink);color:var(--foam);border-radius:12px;overflow:auto;font:15px/1.5 ui-monospace,Consolas,monospace;max-width:560px}
+ul{margin:0;padding-left:20px;display:grid;gap:8px;max-width:64ch}
+#message:not(:empty) { margin-bottom: 56px; }
+</style>
+</head>
+<body>
+<header><div class="w">
+<nav aria-label="Main"><a class="name" href="/">Sanderling</a><a href="#sent">What is sent</a><a href="/#install">Download</a></nav>
+<h1>How many people use Sanderling</h1>
+<p>Each copy reports once a day that it was used, but not by whom. These are all the numbers we have.</p>
+</div></header>
+
+<main class="w">
+<section id="none" aria-live="polite"><p id="message">Getting the numbers…</p></section>
+<div id="numbers" hidden>
+<section aria-label="Now"><dl class="tiles" id="tiles"></dl></section>
+<section aria-label="Over time">
+<div class="range" role="group" aria-label="Time range"><button type="button" data-days="30" aria-pressed="false">30 days</button><button type="button" data-days="90" aria-pressed="true">90 days</button><button type="button" data-days="100000" aria-pressed="false">All</button></div>
+<div class="charts">
+<figure class="wide" id="daily"><figcaption><h3>Active each day</h3></figcaption></figure>
+<figure id="months"><figcaption><h3>Active each month</h3><span>Calendar months in UTC, all of them</span></figcaption></figure>
+<figure id="new"><figcaption><h3>New each day</h3><span>Copies that report for the first time ever</span></figcaption></figure>
+<figure><figcaption><h3>Systems</h3><span>Share of the reports of the last 7 days</span></figcaption><dl class="bars" id="systems"></dl></figure>
+<figure><figcaption><h3>Versions</h3><span>Share of the reports of the last 7 days</span></figcaption><dl class="bars" id="versions"></dl></figure>
+</div>
+<details><summary>All numbers as a table</summary><div class="table" tabindex="0" role="region" aria-label="All numbers"><table><thead><tr><th>Day (UTC)</th><th>Active</th><th>First time this month</th><th>New</th><th>Back after 7 days</th><th>Back after 30 days</th></tr></thead><tbody id="rows"></tbody></table></div></details>
+</section>
+</div>
+
+<section id="sent">
+<h2>What is sent</h2>
+<p>On the first use of a day, Sanderling sends this, and nothing else:</p>
+<pre>{
+  "daily": true,
+  "monthly": false,
+  "new": false,
+  "day7": false,
+  "day30": false,
+  "platform": "windows",
+  "version": "0.1.0-preview.10"
+}</pre>
+<p>Your computer remembers when it was last counted, so it can say whether this is its first report of the month, its first ever, or exactly 7 or 30 days after that. It does not send the date it remembers. The days are those of UTC.</p>
+<ul>
+<li>There is no ID, no list of pages, searches or extensions, and nothing about your computer except whether it runs Windows, macOS or Linux.</li>
+<li>Our server adds each report to the sums of its day and keeps only the sums.</li>
+<li>Like every server, it is reached from your network address. We do not write that down. Cloudflare, which runs the server for us, keeps the address and the time of requests in its own traffic records, and lets us look at them for 31 days. We don’t use them for these numbers.</li>
+<li>Private windows, AI agents and tests do not report.</li>
+</ul>
+<p>Nothing is sent before Sanderling has told you about it. To turn it off, open the settings from the menu button and switch off “Help count Sanderling users”.</p>
+<h2>What the numbers mean</h2>
+<p>They count installed copies, not people. Somebody with two computers counts twice, and so does somebody who installs it anew. Copies with reporting off are missing, and so are versions before 0.1.0-preview.10. Anybody can send made-up reports, which we can limit but not rule out. A month here is a calendar month, not the last 30 days. Today’s numbers appear tomorrow.</p>
+<p>The code is public: <a href="https://github.com/sanderlingbrowser/sanderling/blob/main/src/usage.rs">what the browser does</a>, <a href="https://github.com/sanderlingbrowser/sanderling/tree/main/metrics">what the server does, and this page</a>. The numbers are at <a href="https://metrics.sanderlingbrowser.com/v1/stats">metrics.sanderlingbrowser.com</a>.</p>
+</section>
+</main>
+
+<script>
+"use strict";
+const DAY = 864e5;
+// Fewer say more about chance than about the browser.
+const FEWEST_FOR_SHARE = 20;
+const SYSTEMS = { windows: "Windows", macos: "macOS", linux: "Linux" };
+const $ = (id) => document.getElementById(id);
+const time = (day) => Date.parse(`${day}T00:00:00Z`);
+const format = (options) => (day) => new Intl.DateTimeFormat("en", { timeZone: "UTC", ...options }).format(time(day));
+const long = format({ day: "numeric", month: "long", year: "numeric" });
+const short = format({ day: "numeric", month: "short" });
+const monthName = format({ month: "long", year: "numeric" });
+const monthShort = format({ month: "short" });
+const number = (value) => value.toLocaleString("en");
+const percent = (part, whole) => `${Math.round((100 * part) / whole)}%`;
+const sum = (days, name) => days.reduce((all, day) => all + day[name], 0);
+
+function make(name, attributes = {}, text) {
+  const isSvg = ["svg", "path", "line", "text", "circle", "rect"].includes(name);
+  const node = isSvg ? document.createElementNS("http://www.w3.org/2000/svg", name) : document.createElement(name);
+  for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+/** Days without any report are not in the answer. */
+function whole({ days, through }) {
+  const known = new Map(days.map((day) => [day.day, day]));
+  const all = [];
+  for (let at = time(days[0].day); at <= time(through); at += DAY) {
+    const day = new Date(at).toISOString().slice(0, 10);
+    all.push(known.get(day) ?? { day, daily: 0, monthly: 0, new: 0, day7: 0, day30: 0, platforms: {}, versions: {} });
+  }
+  return all;
+}
+
+function byMonth(days) {
+  const months = new Map();
+  for (const day of days) {
+    const key = `${day.day.slice(0, 7)}-01`;
+    if (!months.has(key)) months.set(key, []);
+    months.get(key).push(day);
+  }
+  return [...months].map(([day, days]) => ({ day, value: sum(days, "monthly"), days }));
+}
+
+/** Of the copies that were new `after` days before each of the last 30 days, how many were used again then. */
+function returned(days, after) {
+  const name = `day${after}`;
+  const last = days.slice(after).slice(-30);
+  const first = days.slice(Math.max(0, days.length - after - 30), Math.max(0, days.length - after));
+  const count = sum(first, "new");
+  return count >= FEWEST_FOR_SHARE ? { value: percent(sum(last, name), count), count } : null;
+}
+
+function showTiles(days, months) {
+  const last = days.at(-1);
+  const month = months.at(-1);
+  const before = months.at(-2);
+  const isWhole = new Date(time(last.day) + DAY).getUTCDate() === 1;
+  // The first month is not whole either, because the counting began in it.
+  const full = months.filter((month, index) => index > 0 && (index < months.length - 1 || isWhole)).at(-1);
+  const share = full && full.value >= FEWEST_FOR_SHARE ? percent(sum(full.days, "daily") / full.days.length, full.value) : null;
+  const month30 = returned(days, 30);
+  const week = returned(days, 7);
+  const soon = "Not enough new copies yet";
+  const tiles = [
+    ["Active in a day", number(last.daily), `On ${long(last.day)}`],
+    ["Active in a month", number(month.value), `${monthName(month.day)}${isWhole ? "" : " so far"}${before ? `. ${monthName(before.day)}: ${number(before.value)}` : ""}`],
+    ["New in 30 days", number(sum(days.slice(-30), "new")), `Up to ${long(last.day)}`],
+    ["Back after 30 days", month30?.value ?? "–", month30 ? `Of ${number(month30.count)} new copies` : soon],
+    ["Back after 7 days", week?.value ?? "–", week ? `Of ${number(week.count)} new copies` : soon],
+    ["Used on a usual day", share ?? "–", share ? `Of the copies active in ${monthName(full.day)}` : "Known after the first full month"],
+  ];
+  $("tiles").replaceChildren(...tiles.map(([label, value, note]) => {
+    const tile = make("div");
+    tile.append(make("dt", {}, label), make("dd", { class: "value" }, value), make("dd", { class: "small" }, note));
+    return tile;
+  }));
+}
+
+function steps(most) {
+  const rough = Math.max(most, 4) / 4;
+  const power = 10 ** Math.floor(Math.log10(rough));
+  const step = Math.max(1, [1, 2, 5, 10].map((times) => times * power).find((step) => step >= rough));
+  return Array.from({ length: Math.ceil(Math.max(most, 1) / step) + 1 }, (_, index) => index * step);
+}
+
+/** `points` are { day, value }. As a line if `isLine`, and otherwise as columns. */
+function chart(figure, points, { isLine, label, name, unit }) {
+  figure.querySelectorAll("svg, .tip").forEach((old) => old.remove());
+  const width = figure.clientWidth;
+  const [height, left, right, top, bottom] = [isLine ? 280 : 220, 48, isLine ? 56 : 8, 18, 28];
+  const ticks = steps(Math.max(...points.map((point) => point.value)));
+  const slot = (width - left - right) / points.length;
+  const x = (index) => isLine
+    ? left + (points.length > 1 ? (index / (points.length - 1)) * (width - left - right) : 0)
+    : left + (index + 0.5) * slot;
+  const y = (value) => height - bottom - (value / ticks.at(-1)) * (height - top - bottom);
+  const last = points.at(-1);
+  const title = figure.querySelector("h3").textContent;
+  const svg = make("svg", { viewBox: `0 0 ${width} ${height}`, height, role: "img", tabindex: 0,
+    "aria-label": `${title}: ${number(points[0].value)} ${name(points[0].day)}, ${number(last.value)} ${name(last.day)}. Arrow keys go through the values.` });
+  for (const tick of ticks) {
+    svg.append(make("line", { x1: left, x2: width - right, y1: y(tick), y2: y(tick), stroke: "#0c2a30", "stroke-opacity": tick ? 0.12 : 0.4 }));
+    svg.append(make("text", { x: left - 10, y: y(tick) + 5, "text-anchor": "end" }, number(tick)));
+  }
+  const every = Math.ceil(points.length / Math.max(1, Math.floor((width - left - right) / (isLine || points.length > 24 ? 90 : 40))));
+  points.forEach((point, index) => {
+    if ((points.length - 1 - index) % every) return;
+    const anchor = isLine && points.length > 1 && index === 0 ? "start" : !isLine && slot < 40 && index === points.length - 1 ? "end" : "middle";
+    svg.append(make("text", { x: x(index), y: height - 6, "text-anchor": anchor }, label(point.day)));
+  });
+  const marks = [];
+  if (isLine) {
+    const path = points.map((point, index) => `${index ? "L" : "M"}${x(index)} ${y(point.value)}`).join("");
+    svg.append(make("path", { d: `${path}L${x(points.length - 1)} ${y(0)}L${x(0)} ${y(0)}Z`, fill: "#1f7480", "fill-opacity": 0.1 }));
+    svg.append(make("path", { d: path, fill: "none", stroke: "#1f7480", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+    svg.append(make("circle", { cx: x(points.length - 1), cy: y(last.value), r: 5, fill: "#1f7480", stroke: "#fffdf8", "stroke-width": 2 }));
+    svg.append(make("text", { class: "end", x: x(points.length - 1) + 11, y: y(last.value) + 5 }, number(last.value)));
+  } else {
+    const thick = Math.max(1, Math.min(24, slot - 2));
+    points.forEach((point, index) => {
+      const [from, tip, radius] = [x(index) - thick / 2, y(point.value), Math.min(4, thick / 2, y(0) - y(point.value))];
+      const mark = make("path", { fill: "#1f7480", d: `M${from} ${y(0)}V${tip + radius}q0 ${-radius} ${radius} ${-radius}h${thick - 2 * radius}q${radius} 0 ${radius} ${radius}V${y(0)}Z` });
+      marks.push(mark);
+      if (point.value) svg.append(mark);
+    });
+    if (slot >= 44) points.forEach((point, index) => svg.append(make("text", { class: "end", x: x(index), y: y(point.value) - 6, "text-anchor": "middle" }, number(point.value))));
+  }
+  const line = make("line", { y1: top, y2: y(0), stroke: "#0c2a30", "stroke-opacity": 0.5, visibility: "hidden" });
+  const dot = make("circle", { r: 5, fill: "#1f7480", stroke: "#fffdf8", "stroke-width": 2, visibility: "hidden" });
+  if (isLine) svg.append(line, dot);
+  const tip = make("div", { class: "tip", hidden: "", "aria-live": "polite" });
+  figure.append(svg, tip);
+
+  let chosen = null;
+  const choose = (index) => {
+    marks[chosen]?.removeAttribute("fill-opacity");
+    chosen = index;
+    for (const mark of [line, dot]) mark.setAttribute("visibility", index === null ? "hidden" : "visible");
+    tip.hidden = index === null;
+    if (index === null) return;
+    const point = points[index];
+    marks[index]?.setAttribute("fill-opacity", 0.7);
+    line.setAttribute("x1", x(index));
+    line.setAttribute("x2", x(index));
+    dot.setAttribute("cx", x(index));
+    dot.setAttribute("cy", y(point.value));
+    tip.replaceChildren(make("b", {}, `${number(point.value)} ${unit}`), name(point.day));
+    const place = x(index) - tip.offsetWidth / 2;
+    tip.style.left = `${Math.max(0, Math.min(width - tip.offsetWidth, place))}px`;
+    tip.style.top = `${svg.getBoundingClientRect().top - figure.getBoundingClientRect().top + Math.max(-8, y(point.value) - tip.offsetHeight - 14)}px`;
+  };
+  svg.addEventListener("pointermove", (event) => {
+    const at = event.clientX - svg.getBoundingClientRect().left;
+    const index = isLine ? Math.round(((at - left) / (width - left - right)) * (points.length - 1)) : Math.floor((at - left) / slot);
+    choose(Math.max(0, Math.min(points.length - 1, index || 0)));
+  });
+  svg.addEventListener("pointerleave", () => choose(null));
+  svg.addEventListener("focus", () => svg.matches(":focus-visible") && choose(points.length - 1));
+  svg.addEventListener("blur", () => choose(null));
+  svg.addEventListener("keydown", (event) => {
+    const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+    if (!step) return;
+    event.preventDefault();
+    choose(Math.max(0, Math.min(points.length - 1, (chosen ?? points.length) + step)));
+  });
+}
+
+function showShares(list, days, kind, label) {
+  const counts = new Map();
+  for (const day of days) for (const [name, count] of Object.entries(day[kind])) counts.set(name, (counts.get(name) ?? 0) + count);
+  const all = [...counts.values()].reduce((sum, count) => sum + count, 0);
+  const sorted = [...counts].sort((one, other) => other[1] - one[1]);
+  const shown = sorted.slice(0, 6);
+  const rest = sorted.slice(6).reduce((sum, [, count]) => sum + count, 0);
+  if (rest) shown.push(["Others", rest]);
+  const most = Math.max(...shown.map(([, count]) => count));
+  list.replaceChildren(...shown.flatMap(([name, count]) => {
+    const value = make("dd", { title: `${number(count)} reports` });
+    const bar = make("i");
+    bar.style.width = `${(82 * count) / most}%`;
+    value.append(bar, percent(count, all));
+    return [make("dt", {}, label(name)), value];
+  }));
+  if (!all) list.replaceChildren(make("dt", {}, "No reports in these days"));
+}
+
+function show(days, range) {
+  const months = byMonth(days);
+  const shown = days.slice(-range);
+  const points = (name) => shown.map((day) => ({ day: day.day, value: day[name] }));
+  chart($("daily"), points("daily"), { isLine: true, label: short, name: long, unit: "active" });
+  chart($("months"), months.slice(-24), { label: monthShort, name: monthName, unit: "active" });
+  chart($("new"), points("new"), { label: short, name: long, unit: "new" });
+}
+
+function start(answer) {
+  if (!answer.days.length) {
+    $("message").textContent = "There are no numbers yet. They begin with version 0.1.0-preview.10, and each day appears here once it is over.";
+    return;
+  }
+  const days = whole(answer);
+  $("none").hidden = true;
+  $("numbers").hidden = false;
+  $("numbers").style.marginBottom = "64px";
+  showTiles(days, byMonth(days));
+  showShares($("systems"), days.slice(-7), "platforms", (name) => SYSTEMS[name] ?? name);
+  showShares($("versions"), days.slice(-7), "versions", (name) => (name === "other" ? "Unknown" : name));
+  $("rows").replaceChildren(...days.toReversed().map((day) => {
+    const row = make("tr");
+    row.append(make("th", { scope: "row" }, day.day), ...["daily", "monthly", "new", "day7", "day30"].map((name) => make("td", {}, number(day[name]))));
+    return row;
+  }));
+  let range = 90;
+  const buttons = document.querySelectorAll(".range button");
+  buttons.forEach((button) => button.addEventListener("click", () => {
+    range = Number(button.dataset.days);
+    buttons.forEach((other) => other.setAttribute("aria-pressed", other === button));
+    show(days, range);
+  }));
+  show(days, range);
+  // The numbers have pushed it down.
+  if (location.hash === "#sent") $("sent").scrollIntoView();
+  let width = innerWidth;
+  addEventListener("resize", () => {
+    if (width !== innerWidth) show(days, range);
+    width = innerWidth;
+  });
+}
+
+fetch("https://metrics.sanderlingbrowser.com/v1/stats")
+  .then((response) => (response.ok ? response.json() : Promise.reject(response.status)))
+  .then(start)
+  .catch(() => { $("message").textContent = "The numbers cannot be reached right now. Please try again later."; });
+</script>
+</body>
+</html>

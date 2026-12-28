@@ -720,9 +720,11 @@ impl Strip {
         let cursor_x = f64::from(self.address.x(cursor));
         let most = (f64::from(self.address.width) + 2.0 - area.width()).max(0.0);
         self.address_offset = if view.is_address_focused {
+            // Not `clamp`, which panics where there is no room at all.
             self.address_offset
-                .clamp((cursor_x + 2.0 - area.width()).max(0.0), cursor_x.max(0.0))
-                .min(most)
+                .max(cursor_x + 2.0 - area.width())
+                .min(cursor_x)
+                .clamp(0.0, most)
         } else {
             0.0
         };

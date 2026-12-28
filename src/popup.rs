@@ -124,7 +124,7 @@ impl Popup {
         url: Url,
         (right, top): (i32, i32),
     ) -> Self {
-        let scale = window.scale_factor();
+        let scale = window.page_scale();
         let size = physical(LARGEST, scale, room(&window, top));
         let context = Rc::new(window_context.offscreen_context(size));
         let page = Rc::new(Page {
@@ -166,7 +166,7 @@ impl Popup {
     pub fn prepare(&self) {
         if let Some(size) = self.page.content_size.get() {
             let window = &self.page.window;
-            let size = physical(size, window.scale_factor(), room(window, self.top));
+            let size = physical(size, window.page_scale(), room(window, self.top));
             if size != self.context.size() {
                 self.webview.resize(size);
             }

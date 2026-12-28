@@ -3,11 +3,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, Ref, RefCell};
+use std::sync::atomic::AtomicUsize;
 
-use cssparser::Parser;
+use cssparser::{Parser, serialize_string};
 use dom_struct::dom_struct;
 use fonts::{
-    FontContext, FontContextWebFontMethods, FontFaceRuleInfo, FontTemplate, LowercaseFontFamilyName,
+    FontContext, FontContextWebFontMethods, FontFaceRuleInfo, FontOfRuleState, FontTemplate,
+    LowercaseFontFamilyName,
 };
 use js::context::JSContext;
 use js::rust::HandleObject;
@@ -18,6 +20,7 @@ use servo_arc::Arc as ServoArc;
 use style::error_reporting::ParseErrorReporter;
 use style::font_face::SourceList;
 use style::properties::font_face::Descriptors;
+use style::shared_lock::SharedRwLock;
 use style::stylesheets::{CssRuleType, FontFaceRule, UrlExtraData};
 use style_traits::{ParsingMode, ToCss};
 
@@ -77,6 +80,53 @@ pub struct FontFace {
     #[no_trace]
     #[conditional_malloc_size_of]
     css_font_face_rule: DomRefCell<Option<ServoArc<FontFaceRuleInfo>>>,
+
+    /// Added for Sanderling: whether a `@font-face` rule created this and not a script. It stays
+    /// `true` when the rule is removed.
+    created_by_rule: Cell<bool>,
+
+    /// Added for Sanderling: what a `@font-face` rule for this font would say, if a script created
+    /// it. The [`FontContext`] knows a font by its rule.
+    #[no_trace]
+    #[conditional_malloc_size_of]
+    rule_for_text: DomRefCell<Option<ServoArc<FontFaceRuleInfo>>>,
+}
+
+/// Added for Sanderling: whether CSS can name this family without quotation marks. The answer is
+/// the one that Chromium gives, which never does that for names with a space.
+fn is_family_name_without_quotes(name: &str) -> bool {
+    let rest = name.strip_prefix('-').unwrap_or(name);
+    let is_start = |character: char| {
+        character.is_ascii_alphabetic() || character == '_' || !character.is_ascii()
+    };
+    let is_keyword = [
+        "serif",
+        "sans-serif",
+        "cursive",
+        "fantasy",
+        "monospace",
+        "system-ui",
+        "math",
+        "inherit",
+        "initial",
+        "unset",
+        "revert",
+        "revert-layer",
+        "default",
+    ]
+    .iter()
+    .any(|keyword| keyword.eq_ignore_ascii_case(name));
+    !is_keyword
+        && rest.starts_with(is_start)
+        && rest
+            .chars()
+            .all(|character| is_start(character) || matches!(character, '0'..='9' | '-'))
+}
+
+fn quoted_family_name(name: &str) -> String {
+    let mut quoted = String::new();
+    serialize_string(name, &mut quoted).expect("Writing to a string cannot fail");
+    quoted
 }
 
 /// Given the various font face descriptors, construct the equivalent `@font-face` css rule as a
@@ -124,6 +174,10 @@ fn parse_font_face_descriptors(
         variation_settings,
         weight,
     } = input_descriptors;
+
+    // Changed for Sanderling: scripts give the name itself, not a value of CSS. So it can have spaces
+    // and any other characters, as the names on fonts.google.com do.
+    let family_name = quoted_family_name(&family_name.clone().root().str());
 
     let maybe_sources = sources.map_or_else(String::new, |sources| format!("src: {sources};"));
     let font_face_rule = format!(
@@ -278,6 +332,8 @@ impl FontFace {
                 status: Cell::new(FontFaceLoadStatus::Error),
                 template: RefCell::default(),
                 css_font_face_rule: Default::default(),
+                created_by_rule: Cell::new(false),
+                rule_for_text: Default::default(),
             }),
             global,
             proto,
@@ -306,6 +362,8 @@ impl FontFace {
             template: RefCell::default(),
             font_status_promise: font_status_promise.to_traced(),
             css_font_face_rule: Default::default(),
+            created_by_rule: Cell::new(false),
+            rule_for_text: Default::default(),
         }
     }
 
@@ -342,7 +400,8 @@ impl FontFace {
     ) -> Self {
         Self {
             reflector: Reflector::new(),
-            status: Cell::new(FontFaceLoadStatus::Loading),
+            // Changed for Sanderling: the font is loaded once there is text for it.
+            status: Cell::new(FontFaceLoadStatus::Unloaded),
             descriptors: DomRefCell::new(descriptors),
             font_face_set: MutNullableDom::default(),
             family_name: DomRefCell::new(family_name.traced()),
@@ -350,6 +409,8 @@ impl FontFace {
             template: RefCell::default(),
             font_status_promise: font_status_promise.to_traced(),
             css_font_face_rule: DomRefCell::new(Some(font_face_rule)),
+            created_by_rule: Cell::new(true),
+            rule_for_text: Default::default(),
         }
     }
 
@@ -392,9 +453,82 @@ impl FontFace {
 
     /// Added for Sanderling: loads the font of the `@font-face` rule, if there is one and there was
     /// no text for it yet.
-    pub(super) fn load_font_of_rule(&self) {
-        if let Some(rule) = self.css_font_face_rule().as_ref() {
-            self.global().font_context().load_font_on_demand(rule);
+    fn load_font_of_rule(&self, cx: &mut JSContext) {
+        let Some(rule) = self.css_font_face_rule().clone() else {
+            return;
+        };
+        self.global().font_context().load_font_on_demand(&rule);
+        if let Some(font_face_set) = self.font_face_set.get() {
+            font_face_set.switch_to_loading_if_fonts_are_loading(cx);
+        }
+    }
+
+    /// Added for Sanderling: loads the font because there is text for it. No script asked for this,
+    /// so none is told if it fails, unless it looks at the promise.
+    pub(super) fn load_for_text(&self, cx: &mut JSContext) {
+        self.font_status_promise.root(cx).set_promise_is_handled(cx);
+        self.Load(cx);
+    }
+
+    /// Added for Sanderling: takes over what has become of the font of the `@font-face` rule.
+    /// Returns whether it has been loaded, or has failed to load, since the last call.
+    pub(super) fn settle_font_of_rule(&self, cx: &mut JSContext) -> bool {
+        if !self.is_waiting_for_font_of_rule() {
+            return false;
+        }
+        let status = self.Status();
+        self.status.set(status);
+        match status {
+            FontFaceLoadStatus::Unloaded | FontFaceLoadStatus::Loading => return false,
+            FontFaceLoadStatus::Loaded => self.font_status_promise.resolve_native(cx, &self),
+            FontFaceLoadStatus::Error => {
+                self.font_status_promise.root(cx).set_promise_is_handled(cx);
+                self.font_status_promise
+                    .reject_error(cx, Error::Network(Some("Failed to load font data".into())));
+            }
+        }
+        true
+    }
+
+    /// Added for Sanderling: whether [`Self::settle_font_of_rule`] has something to do.
+    pub(super) fn is_waiting_for_font_of_rule(&self) -> bool {
+        self.is_css_connected()
+            && matches!(
+                self.status.get(),
+                FontFaceLoadStatus::Unloaded | FontFaceLoadStatus::Loading
+            )
+    }
+
+    /// Added for Sanderling: the rule that says for which text this font is. `None` if there is
+    /// none any more, or if what the script said about the font was wrong.
+    pub(super) fn rule_for_matching(&self) -> Option<ServoArc<FontFaceRuleInfo>> {
+        if self.created_by_rule.get() {
+            return self.css_font_face_rule().clone();
+        }
+        if let Some(rule) = self.rule_for_text() {
+            return Some(rule);
+        }
+        let mut rule = self.font_face_rule(&self.global()).ok()?;
+        rule.descriptors.src = self.urls.borrow().clone();
+        let rule = ServoArc::new(FontFaceRuleInfo {
+            cascade_index: AtomicUsize::new(usize::MAX),
+            descriptors: rule.descriptors.clone(),
+            rule: ServoArc::new(SharedRwLock::new().wrap(rule)),
+        });
+        *self.rule_for_text.borrow_mut() = Some(rule.clone());
+        Some(rule)
+    }
+
+    /// Added for Sanderling: the rule from [`Self::rule_for_matching`], if there is one already.
+    pub(super) fn rule_for_text(&self) -> Option<ServoArc<FontFaceRuleInfo>> {
+        self.rule_for_text.borrow().clone()
+    }
+
+    /// Added for Sanderling: the script has changed what it says about the font.
+    fn descriptors_changed(&self) {
+        let old_rule = self.rule_for_text.borrow_mut().take();
+        if let Some(font_face_set) = self.font_face_set.get() {
+            font_face_set.handle_font_face_descriptors_changed(self, old_rule);
         }
     }
 
@@ -403,6 +537,10 @@ impl FontFace {
     /// [css-connected]: https://drafts.csswg.org/css-font-loading/#css-connected
     pub(crate) fn disconnect_from_css(&self) {
         *self.css_font_face_rule.borrow_mut() = None;
+        // Added for Sanderling: a script can still load the font itself.
+        if self.status.get() == FontFaceLoadStatus::Loading {
+            self.status.set(FontFaceLoadStatus::Unloaded);
+        }
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#css-connected>
@@ -482,7 +620,7 @@ impl FontFace {
         }
     }
 
-    pub(super) fn set_associated_font_face_set(&self, font_face_set: &FontFaceSet) {
+    pub(crate) fn set_associated_font_face_set(&self, font_face_set: &FontFaceSet) {
         self.font_face_set.set(Some(font_face_set));
     }
 
@@ -507,6 +645,7 @@ impl FontFace {
 
         *self.descriptors.borrow_mut() =
             serialize_parsed_descriptors(&parsed_font_face_rule.descriptors);
+        self.descriptors_changed();
         Ok(())
     }
 
@@ -525,15 +664,24 @@ impl FontFace {
 impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-family>
     fn Family(&self) -> DOMString {
-        self.family_name.borrow().clone().root()
+        let family_name = self.family_name.borrow().clone().root();
+        // Changed for Sanderling: as in Chromium.
+        if self.created_by_rule.get() || is_family_name_without_quotes(&family_name.str()) {
+            return family_name;
+        }
+        quoted_family_name(&family_name.str()).into()
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-family>
     fn SetFamily(&self, family_name: DOMString) -> ErrorResult {
         let descriptors = self.descriptors.borrow();
         let global = self.global();
+        let family_name = family_name.traced();
         let _ = parse_font_face_descriptors(&global, &family_name, None, &descriptors)?;
-        *self.family_name.borrow_mut() = family_name.traced();
+        *self.family_name.borrow_mut() = family_name;
+        self.created_by_rule.set(false);
+        drop(descriptors);
+        self.descriptors_changed();
         Ok(())
     }
 
@@ -659,6 +807,17 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-status>
     fn Status(&self) -> FontFaceLoadStatus {
+        // Changed for Sanderling: the fonts of stylesheets have a status as well.
+        if self.is_waiting_for_font_of_rule()
+            && let Some(rule) = self.css_font_face_rule().as_ref()
+        {
+            return match self.global().font_context().state_of_font_of_rule(rule) {
+                FontOfRuleState::Unloaded => FontFaceLoadStatus::Unloaded,
+                FontOfRuleState::Loading => FontFaceLoadStatus::Loading,
+                FontOfRuleState::Loaded => FontFaceLoadStatus::Loaded,
+                FontOfRuleState::Failed => FontFaceLoadStatus::Error,
+            };
+        }
         self.status.get()
     }
 
@@ -670,13 +829,16 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
         // Step 2. If font face’s [[Urls]] slot is null, or its status attribute is anything
         // other than "unloaded", return font face’s [[FontStatusPromise]] and abort these
         // steps.
-        self.load_font_of_rule();
-        let Some(sources) = self.urls.safe_borrow_mut(cx.no_gc()).take() else {
+        if self.is_css_connected() {
+            self.load_font_of_rule(cx);
             return self.font_status_promise.root(cx);
-        };
+        }
         if self.status.get() != FontFaceLoadStatus::Unloaded {
             return self.font_status_promise.root(cx);
         }
+        let Some(sources) = self.urls.safe_borrow_mut(cx.no_gc()).take() else {
+            return self.font_status_promise.root(cx);
+        };
 
         let global = self.global();
         let trusted = Trusted::new(self);
@@ -784,8 +946,12 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
         // according to the grammars of the corresponding descriptors of the CSS @font-face rule If
         // the source argument is a CSSOMString, parse it according to the grammar of the CSS src
         // descriptor of the @font-face rule.
-        let parse_result =
-            parse_font_face_descriptors(global, &family, url_source, &descriptors.into());
+        let parse_result = parse_font_face_descriptors(
+            global,
+            &family.clone().traced(),
+            url_source,
+            &descriptors.into(),
+        );
 
         let Ok(ref parsed_font_face_rule) = parse_result else {
             // If any of them fail to parse correctly, reject font face’s
@@ -824,13 +990,13 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
             StringOrArrayBufferViewOrArrayBuffer::String(_) => {
                 // Return font face.
                 return font_face;
-            },
+            }
             StringOrArrayBufferViewOrArrayBuffer::ArrayBufferView(view) => {
                 get_buffer_source_copy(view.into())
-            },
+            }
             StringOrArrayBufferViewOrArrayBuffer::ArrayBuffer(buffer) => {
                 get_buffer_source_copy(buffer.into())
-            },
+            }
         };
         let trusted_font_face = Trusted::new(&*font_face);
         let trusted_global = Trusted::new(global);

@@ -9,7 +9,8 @@ use servo_url::ImmutableOrigin;
 
 use crate::cache_storage::CacheStorageThreadMessage;
 use crate::client_storage::{ClientStorageThreadHandle, ClientStorageThreadMessage};
-use crate::indexeddb::IndexedDBThreadMsg;
+use crate::indexeddb::{IndexedDBThreadMsg, SyncOperation};
+use net_traits::sites::Sites;
 use crate::webstorage_thread::{OriginDescriptor, WebStorageThreadMsg, WebStorageType};
 
 pub mod cache_storage;
@@ -113,6 +114,41 @@ impl StorageThreads {
                 sites,
             ));
         let _ = receiver.recv();
+    }
+
+    /// Sanderling: the origins that have databases or caches, and how many bytes those take.
+    pub fn database_origins(&self) -> Vec<(String, u64)> {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let _ = self
+            .client_storage_thread
+            .send(ClientStorageThreadMessage::ListOrigins(sender));
+        receiver.recv().unwrap_or_default()
+    }
+
+    /// Sanderling: deletes everything that these sites have stored, except for cookies. Their open
+    /// pages lose their databases at once. Returns whether all of it is gone.
+    pub fn forget(&self, sites: &Sites) -> bool {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let _ = self
+            .web_storage_thread
+            .send(WebStorageThreadMsg::Forget(sender, sites.clone()));
+        let is_forgotten = receiver.recv().unwrap_or(false);
+
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let _ = self
+            .cache_storage_thread
+            .send(CacheStorageThreadMessage::Forget(sender, sites.clone()));
+        let _ = receiver.recv();
+
+        // Last, because this also deletes the files of the caches.
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let _ = self
+            .idb_thread
+            .send(IndexedDBThreadMsg::Sync(SyncOperation::Forget(
+                sender,
+                sites.clone(),
+            )));
+        receiver.recv().unwrap_or(false) && is_forgotten
     }
 }
 

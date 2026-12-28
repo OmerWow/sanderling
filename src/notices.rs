@@ -26,6 +26,8 @@ const CLOSE: f64 = 24.0;
 const BUTTON: f64 = 30.0;
 const BAR: f64 = 4.0;
 const MOST_LINES: usize = 6;
+/// The browser's own questions must not hide anything.
+const MOST_LINES_OF_QUESTIONS: usize = 24;
 
 /// What a click asks for.
 pub enum Wish {
@@ -143,6 +145,11 @@ impl Notice {
         let size = (strip::TEXT_SIZE * scale) as f32;
 
         let left = PADDING + if icon.is_some() { ICON + 12.0 } else { 0.0 };
+        let most_lines = if notification.extension_id.is_empty() {
+            MOST_LINES_OF_QUESTIONS
+        } else {
+            MOST_LINES
+        };
         let text_width = |right: f64| ((right - left) * scale) as f32;
         let mut lines = Vec::new();
         for (text, right, most, color) in [
@@ -151,7 +158,7 @@ impl Notice {
             (
                 &notification.message,
                 WIDTH - PADDING,
-                MOST_LINES,
+                most_lines,
                 colors.text,
             ),
             (&notification.context, WIDTH - PADDING, 1, colors.faint),

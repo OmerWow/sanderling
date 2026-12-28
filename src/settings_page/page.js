@@ -1,0 +1,539 @@
+"use strict";
+
+// Each part is built once from what is set, and again when that has changed. What the user is
+// typing stays, because fields are kept by name.
+
+const PARTS = [
+  ["", "General", general],
+  ["appearance", "Appearance", appearance],
+  ["privacy", "Privacy and security", privacy],
+  ["downloads", "Downloads", downloads],
+  ["extensions", "Extensions", extensions],
+  ["performance", "Performance", performance],
+  ["updates", "Updates", updates],
+];
+
+let state = null;
+/** What sites keep. Null until it has been asked for. */
+let sites = null;
+let extensionList = [];
+let filter = "";
+/** The button whose question is open. */
+let asking = null;
+
+// Asking the browser
+
+async function send(wish) {
+  const answer = await fetch("/_ask?" + encodeURIComponent(JSON.stringify(wish)));
+  const content = await answer.json();
+  if (content?.error) throw new Error(content.error);
+  return content;
+}
+
+let problemTimer = 0;
+function tell(text) {
+  const problem = document.getElementById("problem");
+  problem.textContent = text;
+  problem.hidden = false;
+  clearTimeout(problemTimer);
+  problemTimer = setTimeout(() => (problem.hidden = true), 8000);
+}
+
+/** Returns whether it worked. */
+async function wish(what) {
+  try {
+    state = await send(what);
+    if (what !== "get") document.getElementById("problem").hidden = true;
+    return true;
+  } catch (error) {
+    tell(error.message);
+    return false;
+  } finally {
+    show();
+  }
+}
+
+const set = (name, value) => wish({ set: { [name]: value } });
+
+window.refresh = async () => {
+  try {
+    extensionList = await send("extensions");
+  } catch (error) {
+    tell(error.message);
+  }
+  await wish("get");
+};
+
+async function loadSites() {
+  try {
+    sites = await send("sites");
+  } catch (error) {
+    sites = [];
+    tell(error.message);
+  }
+  show();
+}
+
+// Building
+
+function make(tag, properties = {}, ...children) {
+  const element = document.createElement(tag);
+  for (const [name, value] of Object.entries(properties)) {
+    if (name in element) element[name] = value;
+    else element.setAttribute(name, value);
+  }
+  element.append(...children.filter((child) => child != null));
+  return element;
+}
+
+function row(title, note, ...controls) {
+  const words = make("div", { className: "words" }, make("div", {}, title));
+  if (note) words.append(make("div", { className: "note" }, note));
+  return make("div", { className: "row" }, words, ...controls);
+}
+
+const card = (...rows) => make("div", { className: "card" }, ...rows);
+const space = () => make("div", { className: "space" });
+const heading = (text) => make("h3", {}, text);
+
+function button(name, label, act, kind = "") {
+  return make("button", { type: "button", "data-name": name, className: kind, onclick: act }, label);
+}
+
+function toggle(name, title, note) {
+  const isOn = state[name];
+  const control = button(name, "", () => set(name, !isOn), "switch");
+  control.setAttribute("role", "switch");
+  control.setAttribute("aria-checked", isOn);
+  control.setAttribute("aria-label", title);
+  return row(title, note, control);
+}
+
+/** `options` are pairs of a label and a value. */
+function choice(name, title, note, options) {
+  const now = options.findIndex(([, value]) => value === state[name]);
+  const select = make("select", { "data-name": name, "aria-label": title });
+  select.append(...options.map(([label], index) => make("option", { value: index }, label)));
+  select.selectedIndex = now;
+  select.onchange = () => set(name, options[select.selectedIndex][1]);
+  return row(title, note, select);
+}
+
+/** Numbers that are not among the options come from the settings file or another browser. */
+function withNow(name, options, label) {
+  const now = state[name];
+  if (options.some(([, value]) => Math.abs(value - now) < 0.001)) {
+    return options.map(([text, value]) => [text, Math.abs(value - now) < 0.001 ? now : value]);
+  }
+  return [...options, [label(now), now]].sort((a, b) => a[1] - b[1]);
+}
+
+/** A button that asks before it does something that cannot be undone. */
+function risky(name, title, note, label, question, act) {
+  if (asking !== name) {
+    const open = () => {
+      asking = name;
+      show();
+      document.querySelector(`[data-name="${CSS.escape(name)} no"]`)?.focus();
+    };
+    return row(title, note, button(name, label, open));
+  }
+  const close = (then) => async () => {
+    asking = null;
+    if (then) await then();
+    show();
+  };
+  return row(
+    title,
+    question,
+    button(name + " yes", label, close(act), "danger"),
+    button(name + " no", "Cancel", close()),
+  );
+}
+
+function list(name, title, note, placeholder) {
+  const rows = state[name].map((entry) =>
+    row(entry, null, button(`${name} ${entry}`, "Remove", () => wish({ remove: [name, entry] }))),
+  );
+  const input = make("input", {
+    "data-name": name,
+    "aria-label": title,
+    placeholder,
+    spellcheck: false,
+  });
+  const form = make("form", {}, input, make("button", {}, "Add"));
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const typed = input.value.trim();
+    if (!typed) return;
+    if (await wish({ add: [name, typed] })) field(name).value = "";
+  };
+  return card(row(title, note), ...rows, make("div", { className: "row" }, form));
+}
+
+const field = (name) => document.querySelector(`input[data-name="${CSS.escape(name)}"]`);
+
+// The parts
+
+function general() {
+  const engines = state.engines.map(({ name, address }) => [name, address]);
+  if (engines.every(([, address]) => address !== state.search)) {
+    engines.push(["Imported search engine", state.search]);
+  }
+  return [
+    card(choice("search", "Search engine", "For words typed in the address bar.", engines)),
+    heading("When Sanderling starts"),
+    card(toggle("reopen_tabs", "Open the tabs of last time again")),
+    space(),
+    list(
+      "start_pages",
+      "Pages that open at the start",
+      state.start_pages.length ? null : "None. Sanderling starts with a new tab.",
+      "example.com",
+    ),
+    heading("Another browser"),
+    card(
+      row(
+        "Import from Brave or Chrome",
+        "Bookmarks, history, sign-ins and settings.",
+        make("button", { disabled: !state.can_import, onclick: () => wish("import") }, "Import…"),
+      ),
+    ),
+  ];
+}
+
+function appearance() {
+  const sizes = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
+  const percent = (zoom) => `${Math.round(zoom * 100)}%`;
+  const zooms = sizes.map((size) => [`${size}%`, size / 100]);
+  const interfaceSizes = zooms.filter(([, size]) => size >= 0.75 && size <= 2);
+  return [
+    card(
+      choice("appearance", "Light or dark", "Also tells sites which one you like.", [
+        ["Same as the system", null],
+        ["Light", "light"],
+        ["Dark", "dark"],
+      ]),
+    ),
+    heading("Size"),
+    card(
+      choice(
+        "interface_size",
+        "Tabs, address bar and menus",
+        "The browser's own text and buttons, and these settings.",
+        withNow("interface_size", interfaceSizes, percent),
+      ),
+      choice("zoom", "Websites", "Ctrl and + or - changes a single page.", withNow("zoom", zooms, percent)),
+    ),
+    heading("Window"),
+    card(
+      toggle("bookmarks_bar", "Bookmarks bar"),
+      toggle("vertical_tabs", "Tabs at the side"),
+      toggle("tabs_in_order", "Ctrl+Tab goes through tabs in order", "Otherwise to the tab used last."),
+    ),
+  ];
+}
+
+function bytes(count) {
+  const units = ["bytes", "KB", "MB", "GB"];
+  let unit = 0;
+  while (count >= 1000 && unit < units.length - 1) {
+    count /= 1000;
+    unit += 1;
+  }
+  return `${count < 10 && unit ? count.toFixed(1) : Math.round(count)} ${units[unit]}`;
+}
+
+function describe(site) {
+  const kept = [];
+  if (site.cookies) kept.push(site.cookies === 1 ? "1 cookie" : `${site.cookies} cookies`);
+  if (site.has_data) kept.push(site.bytes ? `${bytes(site.bytes)} of data` : "data");
+  return kept.join(", ");
+}
+
+async function forget(site) {
+  await wish({ forget: site });
+  await loadSites();
+}
+
+/** More rows would be slow to build, and nobody reads them. */
+const MOST_ROWS = 100;
+
+function siteData() {
+  if (!sites) {
+    loadSites();
+    return [card(row("Looking at what sites have kept…"))];
+  }
+  const count = sites.length === 1 ? "1 site has" : `${sites.length} sites have`;
+  const all = risky(
+    "forget all",
+    `${count} stored something on this computer`,
+    "Such as sign-ins, shopping carts and choices about cookies.",
+    "Delete all",
+    "Delete what all sites have stored? You will be signed out of most of them.",
+    () => forget(null),
+  );
+  if (!sites.length) return [card(row("No site has stored anything"))];
+  const input = make("input", {
+    "data-name": "site filter",
+    "aria-label": "Search sites",
+    placeholder: "Search sites",
+    spellcheck: false,
+    value: filter,
+  });
+  const found = make("div");
+  const fill = () => {
+    const matching = sites.filter((site) => site.name.includes(filter.trim().toLowerCase()));
+    const rows = matching
+      .slice(0, MOST_ROWS)
+      .map((site) =>
+        row(site.name, describe(site), button(`forget ${site.name}`, "Delete", () => forget(site.name))),
+      );
+    const rest = matching.length - rows.length;
+    if (rest > 0) rows.push(row(`${rest} more. Search to find them.`));
+    if (!matching.length) rows.push(row("No such site."));
+    found.replaceChildren(...rows);
+  };
+  input.oninput = () => {
+    filter = input.value;
+    fill();
+  };
+  fill();
+  input.style.flex = "1";
+  return [
+    card(all),
+    space(),
+    card(make("div", { className: "row" }, input), found),
+  ];
+}
+
+/** Only copies that count their users have a switch for it. */
+function usageReport() {
+  if (state.usage_report === null) return [];
+  const note = make("span");
+  const link = make("a", { href: "https://sanderlingbrowser.com/stats", target: "_blank" }, "See the numbers");
+  note.append("Once a day, Sanderling reports that it was used, with its version and your system. No ID, nothing about pages. ", link);
+  return [toggle("usage_report", "Help count Sanderling users", note)];
+}
+
+function privacy() {
+  const hour = 3600;
+  const parts = [];
+  if (!state.sandbox) {
+    parts.push(
+      card(
+        row(
+          "Pages run without the sandbox",
+          "A page that takes over the engine could reach your files. Counts from the next start.",
+          button("sandbox", "Turn the sandbox on", () => set("sandbox", true), "main"),
+        ),
+      ),
+      space(),
+    );
+  }
+  parts.push(
+    card(toggle("ad_blocking", "Block ads and trackers"), toggle("pop_up_blocking", "Block pop-ups")),
+    heading("Cookies and site data"),
+    ...siteData(),
+    heading("History"),
+    card(
+      toggle("keep_history", "Keep history", "For suggestions in the address bar."),
+      risky(
+        "history hour",
+        "The last hour",
+        null,
+        "Clear",
+        "Clear the history of the last hour?",
+        () => wish({ clear_history: hour }),
+      ),
+      risky(
+        "history day",
+        "The last 24 hours",
+        null,
+        "Clear",
+        "Clear the history of the last 24 hours?",
+        () => wish({ clear_history: 24 * hour }),
+      ),
+      risky("history all", "All history", null, "Clear", "Clear all history?", () =>
+        wish({ clear_history: null }),
+      ),
+    ),
+    heading("More"),
+    card(
+      row(
+        "Cached files",
+        "Copies of pictures and other files that make pages open faster.",
+        button("cache", "Clear", async (event) => {
+          const { target } = event;
+          target.disabled = true;
+          if (await wish("clear_cache")) document.querySelector('[data-name="cache"]').textContent = "Cleared";
+        }),
+      ),
+      toggle(
+        "guess_links",
+        "Get pages ready before the click",
+        "When the mouse rests on a link. The site can see that its page was fetched.",
+      ),
+      ...usageReport(),
+    ),
+    heading("Exceptions"),
+    list("ads_allowed_on", "Sites that may show ads", null, "example.com"),
+    space(),
+    list("pop_ups_allowed_on", "Sites that may open pop-ups", null, "example.com"),
+    space(),
+    list(
+      "local_network_allowed_on",
+      "Sites that may reach your network",
+      "Other sites cannot reach this computer, your router or your printer.",
+      "example.com",
+    ),
+  );
+  return parts;
+}
+
+function downloads() {
+  return [
+    card(
+      row("Downloads folder", state.downloads ?? "None", button("downloads", "Change…", () => wish("choose_downloads"))),
+    ),
+  ];
+}
+
+const extensionWish = (what) => wish({ extension: what });
+
+function extension(item) {
+  const { id, name } = item;
+  const note = make("div", {}, make("div", {}, item.description));
+  const line = (text) => note.append(make("div", {}, text));
+  if (item.error) line(item.error);
+  if (item.permissions?.length) line(`It can: ${item.permissions.join("; ")}`);
+  if (item.unsupported) line(`Sanderling does not have all it needs yet: ${item.unsupported}`);
+  if (item.source) line(item.source);
+  const controls = [];
+  if (id && !item.error) {
+    if (item.options) {
+      controls.push(button(`options ${id}`, "Options", () => extensionWish({ options: id })));
+    }
+    const isOn = button(`turn ${id}`, "", () => extensionWish({ [item.is_on ? "turn_off" : "turn_on"]: id }), "switch");
+    isOn.setAttribute("role", "switch");
+    isOn.setAttribute("aria-checked", item.is_on);
+    isOn.setAttribute("aria-label", name);
+    controls.push(isOn);
+  }
+  if (id && item.can_remove) {
+    controls.unshift(button(`remove ${id}`, "Remove", () => extensionWish({ remove: id })));
+  }
+  const element = row(item.version ? `${name} ${item.version}` : name, note, ...controls);
+  if (item.icon) element.prepend(make("img", { src: item.icon, alt: "" }));
+  return element;
+}
+
+function extensions() {
+  const add = button("add extension", "Add extension…", () => extensionWish("add"), "main");
+  const none = "None yet. Extensions for Chrome and Brave work here, from .crx and .zip files.";
+  return [card(row("Your extensions", extensionList.length ? null : none, add), ...extensionList.map(extension))];
+}
+
+function performance() {
+  const minutes = (count) => (count === 1 ? "1 minute" : `${Math.round(count * 10) / 10} minutes`);
+  const times = [5, 10, 30, 60].map((count) => [minutes(count), count]);
+  const all = withNow("sleep_after_minutes", [...times, ["Never", 0]], minutes);
+  return [
+    card(
+      choice(
+        "sleep_after_minutes",
+        "Put unused tabs to sleep after",
+        "Gives their memory back. They load again when you return.",
+        // The rest is in order.
+        [...all.filter(([, value]) => value), ...all.filter(([, value]) => !value)],
+      ),
+      toggle("webgl", "3D graphics (WebGL)", "Counts from the next start."),
+    ),
+  ];
+}
+
+function updates() {
+  const now = state.updates;
+  if (!now) return [card(row(`Sanderling ${state.version}`, "This copy does not update itself."))];
+  const act = now.is_ready
+    ? make("button", { className: "main", disabled: now.is_busy, onclick: () => wish("restart") }, "Restart")
+    : make("button", { disabled: !now.is_on, onclick: () => wish("check_for_updates") }, "Check now");
+  let note = null;
+  if (now.is_blocked) note = "No news about updates for 30 days. Please get it from sanderlingbrowser.com.";
+  else if (now.is_ready) note = now.is_busy ? "Restart once the downloads are done." : "Restart to use it. Your tabs come back.";
+  const automatic = button("updates", "", () => set("updates", !now.is_on), "switch");
+  automatic.setAttribute("role", "switch");
+  automatic.setAttribute("aria-checked", now.is_on);
+  automatic.setAttribute("aria-label", "Automatic updates");
+  return [card(row(now.status, note, act), row("Automatic updates", null, automatic))];
+}
+
+// Showing
+
+function part() {
+  const name = location.pathname.slice(1);
+  return PARTS.find(([path]) => path === name) ?? PARTS[0];
+}
+
+function show() {
+  if (!state) return;
+  // This page is as large as the rest of the browser, and not as other pages.
+  document.documentElement.style.fontSize = `${(16 * state.interface_size) / state.zoom}px`;
+  document.body.hidden = false;
+  const [path, title, build] = part();
+  document.title = path ? `Settings - ${title}` : "Settings";
+  document.getElementById("version").textContent = `Sanderling ${state.version}`;
+  document.getElementById("parts").replaceChildren(
+    ...PARTS.map(([other, label]) => {
+      const link = make("a", { href: `/${other}` }, label);
+      if (other === path) link.setAttribute("aria-current", "page");
+      return link;
+    }),
+  );
+
+  const main = document.getElementById("part");
+  const typed = new Map();
+  for (const input of main.querySelectorAll("input[data-name]")) typed.set(input.dataset.name, input.value);
+  const focused = document.activeElement?.dataset?.name;
+  const [start, end] = [document.activeElement?.selectionStart, document.activeElement?.selectionEnd];
+
+  main.replaceChildren(make("h2", {}, title), ...build());
+
+  for (const [name, value] of typed) {
+    const input = field(name);
+    if (input) input.value = value;
+  }
+  if (focused) {
+    const control = main.querySelector(`[data-name="${CSS.escape(focused)}"]`);
+    control?.focus({ preventScroll: true });
+    if (start != null && control?.setSelectionRange) control.setSelectionRange(start, end);
+  }
+}
+
+function go(path) {
+  asking = null;
+  sites = null;
+  if (path !== location.pathname) history.pushState(null, "", path);
+  show();
+  scrollTo(0, 0);
+}
+
+document.getElementById("parts").addEventListener("click", (event) => {
+  const link = event.target.closest("a");
+  if (!link || event.button || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  // Links to websites open as everywhere else.
+  if (link.protocol !== location.protocol) return;
+  event.preventDefault();
+  go(link.pathname);
+});
+addEventListener("popstate", () => {
+  asking = null;
+  sites = null;
+  show();
+});
+// Sites may have stored something while another tab was in front.
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && sites) loadSites();
+});
+
+window.refresh();

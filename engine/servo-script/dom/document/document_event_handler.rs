@@ -654,12 +654,12 @@ impl DocumentEventHandler {
         self.hide_alt_image_tooltip();
 
         let previous_hover_target = self.current_hover_target.take();
-        self.note_hovered_link(previous_hover_target.as_deref());
+        self.note_hovered_link(previous_hover_target.as_deref(), input_event.event.time);
         self.most_recent_mousemove_point.set(None);
     }
 
     /// Added for Sanderling: tells the network side when the mouse comes to a link or leaves it.
-    fn note_hovered_link(&self, previous_target: Option<&Element>) {
+    fn note_hovered_link(&self, previous_target: Option<&Element>, time: CrossProcessInstant) {
         let link_around = |element: &Element| {
             element
                 .upcast::<Node>()
@@ -676,10 +676,13 @@ impl DocumentEventHandler {
                 .window
                 .as_global_scope()
                 .resource_threads()
-                .send(CoreResourceMsg::LeaveLink(self.window.webview_id()));
+                .send(CoreResourceMsg::LeaveLink(
+                    self.window.webview_id(),
+                    time,
+                ));
         }
         if let Some(link) = new_link {
-            prepare_to_follow_hyperlink(&link, FetchChannels::Hover);
+            prepare_to_follow_hyperlink(&link, FetchChannels::Hover(time));
         }
     }
 
@@ -987,13 +990,14 @@ impl DocumentEventHandler {
         mouse_event.upcast::<Event>().fire(cx, &pointer_target);
 
         self.is_mouse_in_frame.set(false);
-        self.update_current_hover_target_and_status(cx, Some(new_target));
+        self.update_current_hover_target_and_status(cx, Some(new_target), input_event);
     }
 
     fn update_current_hover_target_and_status(
         &self,
         cx: &mut JSContext,
         new_hover_target: Option<DomRoot<Element>>,
+        input_event: &ConstellationInputEvent,
     ) {
         let current_hover_target = self.current_hover_target.get();
         if current_hover_target == new_hover_target {
@@ -1002,7 +1006,7 @@ impl DocumentEventHandler {
 
         let previous_hover_target = self.current_hover_target.get();
         self.current_hover_target.set(new_hover_target.as_deref());
-        self.note_hovered_link(previous_hover_target.as_deref());
+        self.note_hovered_link(previous_hover_target.as_deref(), input_event.event.time);
 
         self.update_image_alt_text(cx, new_hover_target.as_deref());
 

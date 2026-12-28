@@ -1167,15 +1167,24 @@ impl Rules {
         });
     }
 
-    pub fn change(&self, extension_id: &str, change: impl FnOnce(&mut ExtensionRules)) {
+    /// Does nothing if the extension is gone, or there is another version of it by now.
+    pub fn change(&self, extension: &Arc<Extension>, change: impl FnOnce(&mut ExtensionRules)) {
+        self.change_active(|active| {
+            let mut active = active.iter_mut();
+            if let Some(rules) = active.find(|rules| Arc::ptr_eq(&rules.extension, extension)) {
+                change(rules);
+            }
+        });
+    }
+
+    pub fn remove(&self, extension_id: &str) {
+        self.change_active(|active| active.retain(|rules| rules.extension.id != extension_id));
+    }
+
+    fn change_active(&self, change: impl FnOnce(&mut Vec<ExtensionRules>)) {
         let mut active = self.active.write().unwrap_or_else(PoisonError::into_inner);
         // Requests that are being checked go on with the old rules.
-        let rules = Arc::make_mut(&mut active)
-            .iter_mut()
-            .find(|rules| rules.extension.id == extension_id);
-        if let Some(rules) = rules {
-            change(rules);
-        }
+        change(Arc::make_mut(&mut active));
         let about_responses = active
             .iter()
             .any(|rules| rules.sets().any(|set| set.for_responses.is_some()));

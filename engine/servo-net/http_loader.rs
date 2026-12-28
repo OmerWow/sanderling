@@ -69,7 +69,7 @@ use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::GenericSharedMemory;
 use servo_base::id::HistoryStateId;
 use servo_config::pref;
-use servo_url::origin::EXTENSION_SCHEME;
+use servo_url::origin::{BROWSER_SCHEME, EXTENSION_SCHEME};
 use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::mpsc::{
     Receiver as TokioReceiver, Sender as TokioSender, UnboundedReceiver, UnboundedSender, channel,
@@ -1118,6 +1118,9 @@ pub(crate) async fn http_fetch(
                         is_from_extension ||
                             !matches!(to, Ok(to) if to.scheme() == EXTENSION_SCHEME)
                     });
+                    // Nor to one of the browser itself, which nobody can.
+                    let location_url = location_url
+                        .filter(|to| !matches!(to, Ok(to) if to.scheme() == BROWSER_SCHEME));
                     // Sanderling: this page belongs in another process.
                     if let Some(Ok(to)) = &location_url &&
                         page_redirects::changes_process(&request.current_url(), to) &&

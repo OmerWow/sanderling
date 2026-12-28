@@ -1,0 +1,14 @@
+{
+  "name": "sanderling-metrics",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "routes": [{ "pattern": "metrics.sanderlingbrowser.com", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false,
+  // Nothing about a request is to be written down.
+  "observability": { "enabled": false },
+  "logpush": false,
+  "durable_objects": { "bindings": [{ "name": "COUNTS", "class_name": "Counts" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Counts"] }],
+  "ratelimits": [{ "name": "LIMIT", "namespace_id": "4201", "simple": { "limit": 20, "period": 60 } }]
+}

@@ -6,6 +6,7 @@ use std::cell::{Cell, OnceCell};
 use std::cmp::min;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -99,6 +100,23 @@ fn parse_svg_document_in_memory(
         .map_err(|_| "Not a valid SVG document")
 }
 
+/// Sanderling: the attributes of the tag whose name ends at `at`: their names, and where their values
+/// are.
+fn svg_attributes(text: &str, mut at: usize) -> impl Iterator<Item = (&str, Range<usize>)> {
+    std::iter::from_fn(move || {
+        let (name, after) = text[at..].split_once('=')?;
+        if name.contains('>') {
+            return None;
+        }
+        let after = after.trim_start();
+        let quote = after.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let start = text.len() - after.len() + 1;
+        let end = start + text[start..].find(quote)?;
+        at = end + 1;
+        Some((name.trim(), start..end))
+    })
+}
+
 /// Sanderling: whether an SVG file says how wide and how high it is. Percentages say nothing. Files
 /// without a `viewBox` count as having both, as there is no aspect ratio to go by.
 fn has_width_and_height(bytes: &[u8]) -> (bool, bool) {
@@ -107,26 +125,14 @@ fn has_width_and_height(bytes: &[u8]) -> (bool, bool) {
         // With a namespace prefix, or compressed.
         return (true, true);
     };
-    let mut rest = &text[start + "<svg".len()..];
     let (mut has_width, mut has_height, mut has_view_box) = (false, false, false);
-    while let Some((name, after)) = rest.split_once('=') {
-        if name.contains('>') {
-            break;
-        }
-        let after = after.trim_start();
-        let Some(quote) = after.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
-            break;
-        };
-        let Some((value, after)) = after[1..].split_once(quote) else {
-            break;
-        };
-        match name.trim() {
-            "width" => has_width = !value.trim_end().ends_with('%'),
-            "height" => has_height = !value.trim_end().ends_with('%'),
+    for (name, value) in svg_attributes(&text, start + "<svg".len()) {
+        match name {
+            "width" => has_width = !text[value].trim_end().ends_with('%'),
+            "height" => has_height = !text[value].trim_end().ends_with('%'),
             "viewBox" => has_view_box = true,
             _ => {},
         }
-        rest = after;
     }
     if has_view_box {
         (has_width, has_height)
@@ -135,9 +141,32 @@ fn has_width_and_height(bytes: &[u8]) -> (bool, bool) {
     }
 }
 
+/// Sanderling: the SVG file as its `<view>` with this ID shows it, if there is one. Files with several
+/// icons are used in this way, as in `icons.svg#settings`.
+/// <https://www.w3.org/TR/SVG2/linking.html#LinksIntoSVG>
+fn svg_with_view(bytes: &[u8], id: &str) -> Option<String> {
+    let text = str::from_utf8(bytes).ok()?;
+    let view_box = text.match_indices("<view").find_map(|(start, tag)| {
+        let attributes: Vec<_> = svg_attributes(text, start + tag.len()).collect();
+        let value = |wanted: &str| {
+            let (_, value) = attributes.iter().find(|(name, _)| *name == wanted)?;
+            Some(&text[value.clone()])
+        };
+        value("viewBox").filter(|_| value("id") == Some(id))
+    })?;
+    let root = text.find("<svg")? + "<svg".len();
+    let old = svg_attributes(text, root).find(|(name, _)| *name == "viewBox");
+    Some(match old {
+        Some((_, old)) => [&text[..old.start], view_box, &text[old.end..]].concat(),
+        None if view_box.contains('"') => return None,
+        None => format!("{} viewBox=\"{view_box}\"{}", &text[..root], &text[root..]),
+    })
+}
+
 fn decode_bytes_sync(
     key: LoadKey,
     bytes: &[u8],
+    fragment: Option<&str>,
     cors: CorsStatus,
     content_type: Option<Mime>,
     usvg_options: Arc<usvg::Options>,
@@ -151,6 +180,8 @@ fn decode_bytes_sync(
     });
 
     let image = if is_svg_document {
+        let view = fragment.and_then(|id| svg_with_view(bytes, id));
+        let bytes = view.as_deref().map_or(bytes, str::as_bytes);
         parse_svg_document_in_memory(bytes, usvg_options)
             .ok()
             .map(|svg_tree| {
@@ -1503,7 +1534,7 @@ impl ImageCache for ImageCacheImpl {
                 debug!("Received EOF for {:?}", key);
                 match result {
                     Ok(_) => {
-                        let (bytes, cors_status, content_type) = {
+                        let (bytes, url, cors_status, content_type) = {
                             let mut store = self.store.lock();
                             if let Some(pending_load) = store.pending_loads.get_by_key_mut(&id) {
                                 pending_load.result = Some(Ok(()));
@@ -1513,6 +1544,7 @@ impl ImageCache for ImageCacheImpl {
                                 debug!("Async decoding {} ({:?})", pending_load.url, key);
                                 (
                                     pending_load.bytes.mark_complete(),
+                                    pending_load.url.clone(),
                                     pending_load.cors_status,
                                     pending_load.content_type.clone(),
                                 )
@@ -1528,6 +1560,7 @@ impl ImageCache for ImageCacheImpl {
                             let msg = decode_bytes_sync(
                                 key,
                                 &bytes,
+                                url.as_url().fragment(),
                                 cors_status,
                                 content_type,
                                 usvg_options,

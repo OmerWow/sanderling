@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::default::Default;
 use std::hash::{Hash, Hasher};
 use std::iter;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -64,7 +64,7 @@ use crate::font_feature_values::{
     ResolvedFontVariantAlternates,
 };
 use crate::font_store::{CrossThreadFontStore, FontStore};
-use crate::fonts_on_demand::{FontOnDemand, FontsOnDemand};
+use crate::fonts_on_demand::{FontOfRuleState, FontOnDemand, FontsOnDemand};
 use crate::system_font_service_proxy::SystemFontServiceProxy;
 use crate::{FontData, LowercaseFontFamilyName, SkrifaFont};
 
@@ -150,6 +150,14 @@ pub struct FontContext {
     /// Added for Sanderling: the fonts of `@font-face` rules, which are not loaded before there is
     /// text for them.
     fonts_on_demand: FontsOnDemand,
+
+    /// Added for Sanderling: the fonts that scripts have added to `document.fonts` without loading
+    /// them, and for which there is text now. See [`Self::remember_script_font`].
+    #[ignore_malloc_size_of = "Small, and shared with the FontFaceSet"]
+    script_fonts_with_text: Mutex<Vec<ServoArc<FontFaceRuleInfo>>>,
+    /// Added for Sanderling: tells the script thread that the list above is not empty any more.
+    #[ignore_malloc_size_of = "Does not own memory"]
+    script_font_callback: OnceLock<StylesheetWebFontLoadFinishedCallback>,
 
     /// A collection of WebRender [`FontKey`]s generated for the web fonts that this
     /// [`FontContext`] controls.
@@ -264,6 +272,8 @@ impl FontContext {
             resolved_font_groups: Default::default(),
             web_fonts: Default::default(),
             fonts_on_demand: Default::default(),
+            script_fonts_with_text: Default::default(),
+            script_font_callback: Default::default(),
             webrender_font_keys: RwLock::default(),
             webrender_font_instance_keys: RwLock::default(),
             have_removed_web_fonts: AtomicBool::new(false),
@@ -545,6 +555,60 @@ impl FontContext {
         if let Some(font) = self.fonts_on_demand.for_rule(font_face_rule) {
             self.fonts_on_demand.load(&font);
         }
+    }
+
+    /// Added for Sanderling: how far loading the font of this `@font-face` rule has come.
+    pub fn state_of_font_of_rule(
+        &self,
+        font_face_rule: &ServoArc<FontFaceRuleInfo>,
+    ) -> FontOfRuleState {
+        self.fonts_on_demand.state(font_face_rule)
+    }
+
+    /// Added for Sanderling: sets what is called when there is text for a font that a script has
+    /// added, see [`Self::remember_script_font`].
+    pub fn set_script_font_callback(&self, callback: StylesheetWebFontLoadFinishedCallback) {
+        let _ = self.script_font_callback.set(callback);
+    }
+
+    /// Added for Sanderling: a script has added this font to `document.fonts`, but not loaded it.
+    /// Once there is text for it, [`Self::take_script_fonts_with_text`] returns it. The rule was
+    /// made from what the script says about the font. Returns whether there has been text in this
+    /// family already, which then has to be laid out again.
+    pub fn remember_script_font(self: &Arc<Self>, rule: &ServoArc<FontFaceRuleInfo>) -> bool {
+        let font_context = Arc::downgrade(self);
+        let rule_with_text = rule.clone();
+        let is_used = self.fonts_on_demand.add(
+            rule,
+            Box::new(move || {
+                let Some(font_context) = font_context.upgrade() else {
+                    return;
+                };
+                font_context
+                    .script_fonts_with_text
+                    .lock()
+                    .push(rule_with_text);
+                if let Some(callback) = font_context.script_font_callback.get() {
+                    callback(WebFontLoadEvent::FoundTextForScriptFont);
+                }
+            }),
+        );
+        if is_used {
+            self.invalidate_font_groups_after_web_font_load();
+        }
+        is_used
+    }
+
+    /// Added for Sanderling: forgets a font that was removed from `document.fonts`, or that could
+    /// not be loaded, so that text looks for another one.
+    pub fn forget_script_font(&self, rule: &ServoArc<FontFaceRuleInfo>) {
+        self.fonts_on_demand.remove(rule);
+        self.invalidate_font_groups_after_web_font_load();
+    }
+
+    /// Added for Sanderling: the fonts of [`Self::remember_script_font`] that should be loaded now.
+    pub fn take_script_fonts_with_text(&self) -> Vec<ServoArc<FontFaceRuleInfo>> {
+        std::mem::take(&mut *self.script_fonts_with_text.lock())
     }
 
     pub(crate) fn fonts_on_demand(&self) -> &FontsOnDemand {
@@ -894,6 +958,9 @@ impl WebFontDownloadState {
                     .write()
                     .add_new_template(family_name, new_template);
                 self.font_context
+                    .fonts_on_demand
+                    .set_arrived(&initiator.font_face_rule);
+                self.font_context
                     .invalidate_font_groups_after_web_font_load();
 
                 // Note: We intentionally do not call decrement_count_of_loading_fonts_by_one here.
@@ -924,16 +991,13 @@ impl WebFontDownloadState {
                     return;
                 }
 
-                if self
-                    .font_context
+                // Changed for Sanderling: tell the script thread about each font, not only about the
+                // last one, because the promise of this font has to be rejected. After the last one
+                // this is also an opportunity to resolve document.fonts.ready.
+                self.font_context
                     .number_of_loading_web_fonts
-                    .fetch_sub(1, Ordering::SeqCst) ==
-                    1
-                {
-                    // This was the last loading font - we must inform the script thread that the load
-                    // has finished because this an opportunity to resolve document.fonts.ready.
-                    (initiator.callback)(WebFontLoadEvent::UnblockedFontReadyPromise);
-                }
+                    .fetch_sub(1, Ordering::SeqCst);
+                (initiator.callback)(WebFontLoadEvent::UnblockedFontReadyPromise);
             },
             WebFontLoadInitiator::Script(callback) => {
                 self.font_context.decrement_count_of_loading_fonts_by_one();

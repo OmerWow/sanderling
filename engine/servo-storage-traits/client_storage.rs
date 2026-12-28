@@ -275,5 +275,10 @@ pub enum ClientStorageThreadMessage {
         origin: ImmutableOrigin,
         sender: GenericCallback<Result<(u64, u64), String>>,
     },
+    /// Sanderling: the origins that have databases, and how many bytes those take.
+    ListOrigins(GenericSender<Vec<(String, u64)>>),
+    /// Sanderling: deletes the databases of these sites, which nobody may have open. Answers whether
+    /// that worked.
+    Forget(GenericSender<bool>, net_traits::sites::Sites),
     Exit(GenericSender<()>),
 }

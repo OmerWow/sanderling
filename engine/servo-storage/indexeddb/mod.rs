@@ -13,6 +13,7 @@ use std::thread;
 use log::{debug, error, trace, warn};
 use malloc_size_of::MallocSizeOf;
 use malloc_size_of_derive::MallocSizeOf;
+use net_traits::sites::Sites;
 use profile_traits::generic_callback::GenericCallback;
 use profile_traits::mem::{
     ProcessReports, ProfilerChan as MemProfilerChan, Report, ReportKind, perform_memory_report,
@@ -23,7 +24,8 @@ use servo_base::generic_channel::{self, GenericReceiver, GenericSender, ReceiveE
 use servo_base::threadpool::ThreadPool;
 use servo_url::origin::ImmutableOrigin;
 use storage_traits::client_storage::{
-    ClientStorageThreadHandle, StorageIdentifier, StorageProxyMap, StorageType,
+    ClientStorageThreadHandle, ClientStorageThreadMessage, StorageIdentifier, StorageProxyMap,
+    StorageType,
 };
 use storage_traits::indexeddb::{
     AsyncOperation, BackendError, BackendResult, ConnectionMsg, CreateObjectResult, DatabaseInfo,
@@ -1107,8 +1109,14 @@ impl IndexedDBManager {
             match message {
                 IndexedDBThreadMsg::Sync(SyncOperation::Exit(sender)) => {
                     // Sanderling: the browser may end right after the answer, and this saves the
-                    // latest changes.
-                    self.databases.clear();
+                    // latest changes. All at once, as each waits for the disk several times.
+                    std::thread::scope(|scope| {
+                        for (_, database) in self.databases.drain() {
+                            // If there is no other thread, this one drops it.
+                            let _ = std::thread::Builder::new()
+                                .spawn_scoped(scope, move || drop(database));
+                        }
+                    });
                     let _ = sender.send(());
                     break;
                 },
@@ -1652,6 +1660,29 @@ impl IndexedDBManager {
     /// Sanderling: gives back what a page process still had when it ended. After a crash that is
     /// everything, otherwise nothing.
     fn handle_process_ended(&mut self, process: u64) {
+        self.end_connections(|_, from| from == process);
+        self.close_unused_databases();
+    }
+
+    /// Sanderling: deletes all that these sites have in files. Their pages may still use it. What
+    /// those ask for then fails, as it does for a database that was deleted under them.
+    fn forget(&mut self, sites: &Sites) -> bool {
+        let contain =
+            |key: &IndexedDBDescription| sites.contain(&key.origin.ascii_serialization());
+        self.end_connections(|key, _| contain(key));
+        // The files cannot be deleted before these are closed.
+        self.databases.retain(|key, _| !contain(key));
+        self.closed.retain(|key, _| !contain(key));
+        self.unused.retain(|key| !contain(key));
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let _ = self
+            .client_storage
+            .send(ClientStorageThreadMessage::Forget(sender, sites.clone()));
+        receiver.recv().unwrap_or(false)
+    }
+
+    /// Sanderling: ends the connections of these databases and processes, with their transactions.
+    fn end_connections(&mut self, is_meant: impl Fn(&IndexedDBDescription, u64) -> bool) {
         let mut left: HashMap<ImmutableOrigin, HashMap<String, HashSet<Uuid>>> = HashMap::new();
         let mut add = |key: &IndexedDBDescription, id: Uuid| {
             left.entry(key.origin.clone())
@@ -1662,7 +1693,7 @@ impl IndexedDBManager {
         };
         for (key, connections) in &self.connections {
             for (id, connection) in connections {
-                if connection.process == process {
+                if is_meant(key, connection.process) {
                     add(key, *id);
                 }
             }
@@ -1671,7 +1702,7 @@ impl IndexedDBManager {
             for request in queue {
                 // Requests to delete are carried out all the same.
                 if let OpenRequest::Open { process: from, .. } = request &&
-                    *from == process
+                    is_meant(key, *from)
                 {
                     add(key, request.get_id());
                 }
@@ -1705,7 +1736,6 @@ impl IndexedDBManager {
                 self.abort_pending_upgrades(databases, origin, proxy_map);
             }
         }
-        self.close_unused_databases();
     }
 
     /// <https://w3c.github.io/IndexedDB/#open-a-database-connection>
@@ -2458,6 +2488,9 @@ impl IndexedDBManager {
                 }
             },
             SyncOperation::ProcessEnded(process) => self.handle_process_ended(process),
+            SyncOperation::Forget(sender, sites) => {
+                let _ = sender.send(self.forget(&sites));
+            },
             SyncOperation::DeleteDatabase(callback, origin, db_name, id) => {
                 match self.trusted_bottle_map(&origin) {
                     Some(proxy_map) => {

@@ -30,6 +30,7 @@ use rustls::{CipherSuite, NamedGroup, ProtocolVersion};
 use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use serde_with::{FromInto, serde_as};
+use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::{
     self, CallbackSetter, GenericCallback, GenericOneshotSender, GenericSend, GenericSender,
     SendResult,
@@ -68,6 +69,7 @@ pub mod quality;
 pub mod request;
 pub(crate) mod resource_fetch_timing;
 pub mod response;
+pub mod sites;
 pub use resource_fetch_timing::{
     RedirectEndValue, RedirectStartValue, ResourceAttribute, ResourceFetchTiming,
     ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType,
@@ -638,6 +640,16 @@ impl ResourceThreads {
         let _ = receiver.recv();
     }
 
+    /// Sanderling: deletes the cookies of these sites, those that they have in the tabs of others
+    /// and those that others have in theirs, and forgets the passwords of HTTP sign-ins.
+    pub fn forget(&self, sites: &sites::Sites) {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let _ = self
+            .core_thread
+            .send(CoreResourceMsg::Forget(sites.clone(), sender));
+        let _ = receiver.recv();
+    }
+
     pub fn clear_cookies(&self) {
         let (sender, receiver) = generic_channel::channel().unwrap();
         let _ = self
@@ -792,16 +804,17 @@ pub enum FetchChannels {
     /// If the fetch is just being done to populate the cache,
     /// not because the data is needed now.
     Prefetch,
-    /// Added for Sanderling: the mouse is over a link to this page. It is up to the network side
-    /// whether to fetch the page, and when.
-    Hover,
+    /// Added for Sanderling: the mouse is over a link to this page, since then. It is up to the
+    /// network side whether to fetch the page, and when.
+    Hover(CrossProcessInstant),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 pub enum CoreResourceMsg {
     Fetch(RequestBuilder, FetchChannels),
-    /// Added for Sanderling: the mouse has left the link of [`FetchChannels::Hover`].
-    LeaveLink(WebViewId),
+    /// Added for Sanderling: when the mouse left the link of [`FetchChannels::Hover`]. A busy page
+    /// can be late to say so.
+    LeaveLink(WebViewId, CrossProcessInstant),
     Cancel(Vec<RequestId>),
     /// Initiate a fetch in response to processing a redirection
     FetchRedirect(
@@ -853,6 +866,8 @@ pub enum CoreResourceMsg {
     GetCookieDataForUrlAsync(CookieStoreId, ServoUrl, Option<String>, FramePlace),
     GetAllCookieDataForUrlAsync(CookieStoreId, ServoUrl, Option<String>, FramePlace),
     DeleteCookiesForSites(Vec<String>, GenericSender<()>),
+    /// Sanderling: signs the user out of these sites, on the disk too.
+    Forget(sites::Sites, GenericSender<()>),
     /// This currently is used by unit tests and WebDriver only.
     /// When url is `None`, this clears cookies across all origins.
     DeleteCookies(Option<ServoUrl>, Option<GenericSender<()>>),
@@ -906,11 +921,13 @@ pub struct BlobTokenRefreshRequest {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SiteDescriptor {
     pub name: String,
+    /// Sanderling: how many it has.
+    pub cookies: usize,
 }
 
 impl SiteDescriptor {
-    pub fn new(name: String) -> Self {
-        SiteDescriptor { name }
+    pub fn new(name: String, cookies: usize) -> Self {
+        SiteDescriptor { name, cookies }
     }
 }
 

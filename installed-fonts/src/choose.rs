@@ -18,7 +18,7 @@ enum Matter {
 }
 
 /// What matters more comes first.
-const MATTERS: [Matter; 24] = [
+const MATTERS: [Matter; 25] = [
     Matter::By(Name::FILE, text),
     Matter::By(Name::FORMAT, text),
     Matter::By(Name::VARIABLE, truth),
@@ -28,6 +28,8 @@ const MATTERS: [Matter; 24] = [
     Matter::By(Name::FOUNDRY, text),
     Matter::By(Name::CHARS, chars),
     Matter::Family(Binding::Strong),
+    // Only asked for by the rules of Fontconfig 2.18 and later.
+    Matter::By(Name::GENERIC, same),
     LANGUAGE,
     Matter::Family(Binding::Weak),
     Matter::By(Name::SYMBOL, truth),
@@ -61,6 +63,10 @@ fn truth(wanted: &Value, has: &Value) -> f64 {
         .as_bool()
         .zip(has.as_bool())
         .is_some_and(|(wanted, has)| wanted != has))
+}
+
+fn same(wanted: &Value, has: &Value) -> f64 {
+    far(wanted != has)
 }
 
 fn chars(wanted: &Value, has: &Value) -> f64 {

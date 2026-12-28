@@ -1,13 +1,15 @@
 //! The system's window for choosing files, for pages that take uploads and for opening a file.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::thread;
 
 use rfd::{AsyncFileDialog, FileHandle};
 use servo::{EventLoopWaker, FilePicker};
 use winit::window::Window;
+
+use crate::private;
 
 /// Lets the user choose what a page wants. The page gets the answer without coming back here.
 pub fn choose(window: &Window, mut picker: FilePicker, waker: Box<dyn EventLoopWaker>) {
@@ -59,6 +61,43 @@ pub fn open(window: &Window, open: impl FnOnce(PathBuf) + Send + 'static) {
     thread::spawn(move || {
         if let Some(path) = pollster::block_on(chosen).and_then(|mut paths| paths.pop()) {
             open(path);
+        }
+    });
+}
+
+/// Whether the file is one that only extensions are in. Nothing can be added in private windows.
+pub fn can_be_added(path: &Path) -> bool {
+    let ending = path.extension();
+    ending.is_some_and(|ending| ending.eq_ignore_ascii_case("crx")) && !private::is_private()
+}
+
+/// Lets the user choose a file with one of these endings. `open` gets its path on another thread.
+pub fn open_kind(
+    window: &Window,
+    kind: &str,
+    endings: &[&str],
+    open: impl FnOnce(PathBuf) + Send + 'static,
+) {
+    let dialog = AsyncFileDialog::new()
+        .set_parent(window)
+        .add_filter(kind, endings);
+    let chosen: Chosen = Box::pin(path(dialog.pick_file()));
+    thread::spawn(move || {
+        if let Some(path) = pollster::block_on(chosen).and_then(|mut paths| paths.pop()) {
+            open(path);
+        }
+    });
+}
+
+/// Lets the user choose a folder, starting in the one of now. `take` gets its path on another thread.
+pub fn choose_folder(window: &Window, now: &Path, take: impl FnOnce(PathBuf) + Send + 'static) {
+    let dialog = AsyncFileDialog::new()
+        .set_parent(window)
+        .set_directory(now);
+    let chosen: Chosen = Box::pin(path(dialog.pick_folder()));
+    thread::spawn(move || {
+        if let Some(path) = pollster::block_on(chosen).and_then(|mut paths| paths.pop()) {
+            take(path);
         }
     });
 }

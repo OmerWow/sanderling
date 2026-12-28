@@ -9,6 +9,7 @@ use vello_cpu::kurbo::Rect;
 use winit::window::Theme;
 
 use crate::canvas::Canvas;
+use crate::files;
 use crate::overlay::Room;
 use crate::strip::{self, CROSS, draw_lines, rounded, scaled};
 use crate::text::Fonts;
@@ -230,6 +231,7 @@ fn status(item: &Item, is_hovered: bool) -> String {
             format!("{} of {}", size(item.received), size(length))
         }
         (State::Running, None) => size(item.received),
+        (State::Done, _) if is_hovered && files::can_be_added(&item.path) => "Add extension".into(),
         (State::Done, _) if is_hovered => "Show in folder".into(),
         (State::Done, _) => size(item.received),
         (State::Stopped, _) => "Stopped".into(),

@@ -65,6 +65,7 @@ pub fn all(config: &Config, cache: Option<&Path>) -> Vec<Pattern> {
         for mut font in face.styles {
             font.add(Name::CHARS, Value::Chars(face.chars.clone()));
             font.add(Name::LANGUAGES, Value::Languages(face.languages.clone()));
+            config.add_generics(&mut font);
             rules::apply(&config.scanned, &mut font, config.names.count());
             if config.accepts_font(&font) {
                 fonts.push(font);
@@ -395,6 +396,8 @@ fn pattern(
         }
     }
     pattern.add(Name::FOUNDRY, Value::text(&foundry));
+    let generic = generic(font, &pattern).unwrap_or(0);
+    pattern.add(Name::GENERIC, Value::Integer(generic));
 
     // The rest from the names of the style.
     let styles: Vec<String> = pattern
@@ -443,6 +446,41 @@ fn pattern(
     ];
     pattern.add(Name::DECORATIVE, yes(find(&FANCY).is_some()));
     Some(pattern)
+}
+
+/// Which general family a font belongs to, by the numbers that Fontconfig has for them, if the font
+/// says so itself. Fontconfig also knows many by name. The rules of the system say it of some more.
+fn generic(font: &FontRef, pattern: &Pattern) -> Option<i32> {
+    // What says more comes first: "Sans Mono" is monospace.
+    const WORDS: [(&str, i32); 9] = [
+        ("emoji", 11),
+        ("math", 12),
+        ("fangsong", 13),
+        ("mono", 3),
+        ("nastaliq", 4),
+        ("naskh", 1),
+        ("kufi", 2),
+        ("sans", 2),
+        ("serif", 1),
+    ];
+    let name = &pattern.first(Name::FAMILY)?.as_text()?.folded;
+    if name.ends_with(" ui") {
+        return Some(6);
+    }
+    let word = WORDS.iter().find(|(word, _)| name.contains(word));
+    if let Some((_, generic)) = word {
+        return Some(*generic);
+    }
+    if font.post().is_ok_and(|post| post.is_fixed_pitch() != 0) {
+        return Some(3);
+    }
+    // The kind of the font, that of its serifs, its weight, and how wide its letters are.
+    match font.os2().ok()?.panose_10() {
+        [2, _, _, 9, ..] => Some(3),
+        [2, 2..=10, ..] => Some(1),
+        [2, 11..=15, ..] => Some(2),
+        _ => None,
+    }
 }
 
 /// The sizes of its pictures with colors.

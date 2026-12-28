@@ -5,6 +5,7 @@ use sanderling::ad_block::{lists, site};
 use super::Browser;
 use super::bookmark_bar::Choice;
 use crate::menu::Row;
+use crate::settings_page;
 use crate::strip::{self, ShieldView};
 
 impl Browser {
@@ -73,7 +74,7 @@ impl Browser {
         self.ad_choices_changed();
     }
 
-    fn ad_choices_changed(&mut self) {
+    pub(super) fn ad_choices_changed(&mut self) {
         self.save_settings();
         self.ad_blocker.choose(
             self.settings.ad_blocking.unwrap_or(true),
@@ -81,7 +82,9 @@ impl Browser {
         );
         lists::load(&self.ad_blocker, &self.list_folders);
         // What was left out comes back, and the other way round.
-        self.tabs.reload();
+        if !self.tabs.url().is_some_and(|url| settings_page::is_own(&url)) {
+            self.tabs.reload();
+        }
         self.redraw_strip();
     }
 }

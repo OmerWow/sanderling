@@ -18,6 +18,7 @@ use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::cookie_context::{CookieContext, CookiePartition, FramePlace};
 use net_traits::pub_domains::reg_suffix;
+use net_traits::sites::Sites;
 use net_traits::{
     CookieAsyncResponse, CookieChange, CookieChangeType, CookieData, CookieSource, SiteDescriptor,
 };
@@ -324,6 +325,29 @@ impl CookieStorage {
         }
     }
 
+    /// Sanderling: see [`net_traits::ResourceThreads::forget`].
+    pub(crate) fn forget(&mut self, sites: &Sites) {
+        self.changes += 1;
+        for (site, cookies) in &mut self.cookies_map {
+            let is_meant = match sites {
+                Sites::All => true,
+                Sites::Named(names) => names.contains(site),
+                // They have none of their own.
+                Sites::Extension(_) => false,
+            };
+            for cookie in cookies {
+                let partition = cookie.partition.as_ref();
+                if is_meant
+                    || partition.is_some_and(|partition| sites.contain(&partition.top_level_site))
+                {
+                    cookie.set_expiry_time_in_past();
+                }
+            }
+        }
+        // This tells the pages and extensions that watch them.
+        self.remove_all_expired_cookies();
+    }
+
     pub fn clear_session_cookies(&mut self) {
         self.changes += 1;
         self.cookies_map
@@ -600,9 +624,9 @@ impl CookieStorage {
 
     pub fn cookie_site_descriptors(&self) -> Vec<SiteDescriptor> {
         self.cookies_map
-            .keys()
-            .cloned()
-            .map(SiteDescriptor::new)
+            .iter()
+            .filter(|(_, cookies)| !cookies.is_empty())
+            .map(|(site, cookies)| SiteDescriptor::new(site.clone(), cookies.len()))
             .collect()
     }
 }

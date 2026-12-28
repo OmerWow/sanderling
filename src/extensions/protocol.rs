@@ -66,6 +66,11 @@ impl Served {
         entries.insert(extension.id.clone(), Arc::new(Entry { extension, nonce }));
     }
 
+    pub fn remove(&self, id: &str) {
+        let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
+        entries.remove(id);
+    }
+
     pub fn set_downloads(&self, downloads: Downloads) {
         // There is one list for as long as the browser runs.
         let _ = self.downloads.set(downloads);

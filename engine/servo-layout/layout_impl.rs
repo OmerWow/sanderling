@@ -1043,11 +1043,15 @@ impl LayoutThread {
 
         let locked_script_channel = Mutex::new(config.script_chan.clone());
         let pipeline_id = config.id;
-        let web_font_finished_loading_callback = move |event| {
+        let web_font_finished_loading_callback = Arc::new(move |event| {
             let _ = locked_script_channel
                 .lock()
                 .send(ScriptThreadMessage::WebFontLoadFinished(pipeline_id, event));
-        };
+        }) as StylesheetWebFontLoadFinishedCallback;
+        // Added for Sanderling: for fonts that scripts have added and that text needs now.
+        config
+            .font_context
+            .set_script_font_callback(web_font_finished_loading_callback.clone());
 
         LayoutThread {
             id: config.id,
@@ -1096,8 +1100,7 @@ impl LayoutThread {
             accessibility_tree: Default::default(),
             force_accessibility_update_if_active: Cell::new(false),
             pending_accessibility_actions: RefCell::new(vec![]),
-            web_font_finished_loading_callback: Arc::new(web_font_finished_loading_callback)
-                as StylesheetWebFontLoadFinishedCallback,
+            web_font_finished_loading_callback,
         }
     }
 

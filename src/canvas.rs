@@ -82,6 +82,7 @@ impl Canvas {
             self.drawing
                 .glyph_run(&mut self.resources, &run.font)
                 .font_size(size)
+                .normalized_coords(&run.coordinates)
                 .hint(true)
                 .fill_glyphs(run.glyphs.iter().copied());
         }

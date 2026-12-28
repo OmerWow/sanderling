@@ -83,6 +83,7 @@ addEventListener("load", async () => {
     port.postMessage(2);
   }));
 
+  // Although the policy in the manifest does not name them.
   await check("own files", async () => (await (await fetch("accessible/file.txt")).text()).startsWith("for web pages"));
   await check("no such file", () => fails(() => fetch("missing.txt")));
   await check("nothing outside the folder", () => fails(() => fetch("..%2f..%2fCargo.toml")));

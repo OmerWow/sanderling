@@ -33,7 +33,8 @@ If Sanderling is started while it runs, the new link opens in the running window
 | Ctrl+P | print the page, or save it as a PDF |
 | Ctrl+L, Alt+D or F6 | go to the address bar |
 | Alt+Enter | open the typed address in a new tab |
-| Ctrl+Shift+Delete | clear the history |
+| Ctrl+Shift+Delete | clear the history, or cookies and other site data |
+| Ctrl+, | open the settings |
 | Alt+Left, Alt+Right, F5, Alt+Home | back, forward, reload, start page |
 | Ctrl+plus, Ctrl+minus, Ctrl+0 | zoom |
 | F11 | full screen |
@@ -41,27 +42,43 @@ If Sanderling is started while it runs, the new link opens in the running window
 
 Ctrl or the middle button opens a link in a new tab, also in a frame. Tabs can be dragged, and a right click on one has the rest, also for Ctrl+Tab to go through the tabs in order (`tabs_in_order` in `settings.json`). Copied links keep the letters of all languages, except in the name of the site, where letters that look alike could mislead.
 
-Sanderling is light or dark as the system is. "Light or dark mode" in the settings of the menu button chooses one of them instead (`appearance` in `settings.json`, `"light"` or `"dark"`). It counts for the browser's own interface and for pages that have a dark version (`prefers-color-scheme`); pages without one stay as they are, unless an extension such as Dark Reader changes them. `src/appearance.rs` finds out what the system is set to.
+Sanderling is light or dark as the system is. "Light or dark" in the settings chooses one of them instead (`appearance` in `settings.json`, `"light"` or `"dark"`). It counts for the browser's own interface and for pages that have a dark version (`prefers-color-scheme`); pages without one stay as they are, unless an extension such as Dark Reader changes them. `src/appearance.rs` finds out what the system is set to.
 
 "Show tabs at the side" in the menu of a tab puts the tabs into a list at the left. Its right edge can be dragged, and the button at its top leaves only the icons; the names then show while the mouse is there. `vertical_tabs`, `narrow_tabs` and `tabs_width` in `settings.json` keep that. The list is in `src/side.rs`.
 
 Printing shows the sheets first, as they will come out. It uses the styles that a page has for `print`, and leaves backgrounds out unless "Backgrounds" is ticked. `src/printing.rs` describes how it works. The printer, the paper and that choice are remembered (`printer`, `paper` and `print_backgrounds` in `settings.json`). Linux needs CUPS (`lp`) for printers, but not for PDFs. `sanderling --pdf page.pdf https://example.com` saves a page as a PDF without opening a window.
 
+Ctrl+, or "Settings" in the menu button opens the settings, a page at `sanderling://settings`. What it changes is in `settings.json`, in the data folder. `src/settings_page/` has the page and `src/browser/settings_page.rs` what it does. Web pages and extensions can neither open nor ask it.
+
+"Privacy and security" there lists the sites that keep something on this computer. It deletes the cookies, storage, databases and caches of one site or of all, also from the disk. That signs you out. Extensions keep their data. A page that is still open can store something again.
+
 After a crash Sanderling offers to open the tabs again. "Always start with the tabs of last time" in the menu of a tab does that at every start (`reopen_tabs` in `settings.json`). The open tabs are kept in the folder `sessions` in the data folder, with their addresses and titles. `src/session.rs` describes it.
 
 On a Mac, Cmd takes the place of Ctrl, except in Ctrl+Tab. Cmd+[ and Cmd+] go back and forward, Cmd+Shift+[ and Cmd+Shift+] go to another tab, Ctrl+Cmd+F fills the screen, and a click with Ctrl is a right click.
 
-A tab that has not been looked at for 10 minutes sleeps: its page is taken out of memory and loaded again when the tab is chosen, scrolled to the same place. Tabs stay awake when something has been typed into them, when they play sound or video, when they have changed their title in the background, as chats do, or when another tab belongs to them. `sleep_after_minutes` in `settings.json` changes the time, and 0 turns it off.
+A tab that has not been looked at for 10 minutes sleeps: its page is taken out of memory and loaded again when the tab is chosen, scrolled to the same place. Tabs stay awake when something has been typed into them, when they play sound or video, when they have changed their title in the background, as chats do, or when another tab belongs to them. The settings change the time or turn it off, under "Performance".
 
-Sanderling is as large as the system asks for, as Chrome is: the scale of the screen times the text size, which on Windows is in the settings under Accessibility and in GNOME under Large Text. macOS keeps its text size for Apple's own programs. `src/text_size.rs` reads it.
+Sanderling is as large as the system asks for, as Chrome is: the scale of the screen times the text size, which on Windows is in the settings under Accessibility and in GNOME under Large Text. macOS keeps its text size for Apple's own programs. `src/text_size.rs` reads it. The settings change that under "Appearance": one size for the browser's own tabs, address bar and menus (`interface_size` in `settings.json`), and one for websites (`zoom`).
 
-Sites on the internet cannot reach this computer or devices in the network around it, such as a router or a printer. A site that needs to, such as one that plays from your own media server, can be named in `local_network_allowed_on` in `settings.json`, as in `["example.com"]`. The code is in `src/local_network.rs`.
+Sites on the internet cannot reach this computer or devices in the network around it, such as a router or a printer. A site that needs to, such as one that plays from your own media server, can be named in the settings under "Privacy and security". The code is in `src/local_network.rs`.
 
-When the mouse stays over a link for a moment, Sanderling fetches the page behind it, so that it is there when you click. It learns after how long that is worth it, from how often a click followed, on all sites and on each one. Only links within the same site count, not those that look as if they do something, and nothing of this happens in private windows. What it keeps are ten numbers without addresses (`link_guesses.json`). `"guess_links": false` in `settings.json` turns it off from the next start. The code is in `engine/servo-net/link_guesses.rs`.
+When the mouse stays over a link for a moment, Sanderling fetches the page behind it, so that it is there when you click. It learns after how long that is worth it, from how often a click followed, on all sites and on each one. Only links within the same site count, not those that look as if they do something, and nothing of this happens in private windows. What it keeps are ten numbers without addresses (`link_guesses.json`). The settings turn it off, under "Privacy and security". The code is in `engine/servo-net/link_guesses.rs`.
 
-If 3D pages make trouble with your graphics driver, `"webgl": false` in `settings.json` turns WebGL off from the next start.
+If 3D pages make trouble with your graphics driver, the settings turn WebGL off from the next start, under "Performance".
 
 Pages run in a sandbox. If the system does not allow it, no page opens and the tab says why. `"sandbox": false` in the same file turns the sandbox off. That is less safe: a page that finds a bug in the browser can then reach your files.
+
+## Counting users
+
+Once on each day that you use it, Sanderling reports that it was used, with its version and whether it runs on Windows, macOS or Linux. It sends no ID and nothing about pages, searches or extensions: your computer remembers whether it has been counted. A note tells you before the first report, and "Help count Sanderling users" in the settings turns it off (`"usage_report": false` in `settings.json`). The numbers are public at [sanderlingbrowser.com/stats](https://sanderlingbrowser.com/stats), and [metrics/README.md](../metrics/README.md) has the details, including what Cloudflare, which runs the server, keeps.
+
+## Protected video
+
+On a Netflix title, watch or browse page, or on the page or play link of a Disney+ title, open the main menu or right-click the address bar. Choose **Watch in Edge player window** or **Watch in Chrome player window**. The menu names the browser Sanderling found. Standard installations of Edge or Chrome work as launch targets on Windows, macOS and Linux.
+
+The player is a separate window owned by that browser. It uses its own profile, history and sign-in. You may need to sign in there and press Play. Sanderling sends a public page address with no query string or fragment. On Netflix browse pages it uses the selected title number when available. Private windows omit the action.
+
+Playback depends on the streaming service, your subscription and the browser's protected media support. Close the player to return to Sanderling.
 
 ## Updates
 
@@ -151,11 +168,17 @@ Run `python tools/test_console.py target/release/sanderling` to try the console 
 
 ## Extensions
 
+Choose "Extensions" in the main menu, then add one from a file: a package from Chrome (`.crx`) or a ZIP file with the extension's files in it. Sanderling says what the extension may do and asks before it adds it. A click on a `.crx` file in the list of downloads does the same. On the same page you can switch extensions off and on, read what they may do, and remove them. Removing one deletes its settings and its data. Pages that are open get an extension's scripts once you load them again.
+
+A `.crx` file must have a valid signature, and a new version only takes the place of an old one if the same maker has signed it. ZIP files are not signed, so add only those that you trust. Extensions do not update by themselves yet.
+
+To try an extension from a folder, use the command line. Repeat `--extension` for more than one, such as `extensions/page-tweaks`:
+
 ```
 sanderling --extension FOLDER URL
 ```
 
-This loads an unpacked Chromium extension. Repeat it for more than one. Without a command line, put its folder in a folder named `extensions` next to the program, or on a Mac in `~/Library/Application Support/Sanderling/extensions`. Try it with `extensions/page-tweaks`.
+Folders with extensions also load from the folder `extensions` next to the program, or on a Mac in `~/Library/Application Support/Sanderling/extensions`.
 
 Alt+1 opens the popup of the first extension, Alt+2 that of the second, and so on. On a Mac it is Ctrl+1 and Ctrl+2. The shortcuts that extensions suggest work too, such as Alt+Shift+T for `page-tweaks`. Escape or a click next to a popup closes it.
 

@@ -16,6 +16,7 @@ use log::warn;
 use malloc_size_of::MallocSizeOf;
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::pub_domains::registered_domain_name;
+use net_traits::sites::Sites;
 use profile_traits::mem::{
     ProcessReports, ProfilerChan as MemProfilerChan, Report, ReportKind, perform_memory_report,
 };
@@ -124,6 +125,14 @@ impl StorageOrigins {
         });
 
         result
+    }
+
+    /// Sanderling: takes out the origins of these sites.
+    fn take(&mut self, sites: &Sites) -> Vec<ImmutableOrigin> {
+        self.origin_descriptors
+            .extract_if(|origin, _| sites.contain(origin))
+            .filter_map(|(origin, _)| Some(ServoUrl::parse(&origin).ok()?.origin()))
+            .collect()
     }
 }
 
@@ -288,6 +297,9 @@ impl WebStorageManager {
                 WebStorageThreadMsg::ClearDataForSites(sender, storage_type, sites) => {
                     self.clear_data_for_sites(storage_type, &sites);
                     let _ = sender.send(());
+                },
+                WebStorageThreadMsg::Forget(sender, sites) => {
+                    let _ = sender.send(self.forget(&sites));
                 },
                 WebStorageThreadMsg::CollectMemoryReport(sender) => {
                     let reports = self.collect_memory_reports();
@@ -680,34 +692,47 @@ impl WebStorageManager {
             },
             WebStorageType::Local => {
                 let origins = self.local_storage_origins.take_origins_for_sites(sites);
-
-                if self.config_dir.is_some() {
-                    for origin in origins {
-                        self.environments.remove(&origin);
-
-                        let origin_location = self
-                            .get_origin_location(&origin)
-                            .expect("Should always be able to get origin location.");
-
-                        let result = match std::fs::remove_dir_all(&origin_location) {
-                            Err(error) if error.kind() != ErrorKind::NotFound => {
-                                Err(error.to_string())
-                            },
-                            _ => self.delete_file(&origin).map_err(|error| error.to_string()),
-                        };
-                        if let Err(error) = result {
-                            warn!("Failed to delete localStorage of an origin: {error}");
-                            self.local_storage_origins.ensure_origin_descriptor(&origin);
-                        }
-                    }
-
-                    self.save_local_storage_origins();
-                } else {
-                    for origin in origins {
-                        self.environments.remove(&origin);
-                    }
-                }
+                self.delete_local_storage(origins);
             },
         }
+    }
+
+    /// Returns whether all of it is gone. What is not stays in the list of origins.
+    fn delete_local_storage(&mut self, origins: Vec<ImmutableOrigin>) -> bool {
+        let mut is_deleted = true;
+        for origin in origins {
+            self.environments.remove(&origin);
+            let Some(origin_location) = self.get_origin_location(&origin) else {
+                continue;
+            };
+            let result = match std::fs::remove_dir_all(&origin_location) {
+                Err(error) if error.kind() != ErrorKind::NotFound => Err(error.to_string()),
+                _ => self.delete_file(&origin).map_err(|error| error.to_string()),
+            };
+            if let Err(error) = result {
+                warn!("Failed to delete localStorage of an origin: {error}");
+                self.local_storage_origins.ensure_origin_descriptor(&origin);
+                is_deleted = false;
+            }
+        }
+        self.save_local_storage_origins();
+        is_deleted
+    }
+
+    /// Sanderling: deletes what these sites have stored, also for the tabs that are open.
+    fn forget(&mut self, sites: &Sites) -> bool {
+        self.session_storage_origins.take(sites);
+        self.session_data.retain(|_, origins| {
+            origins.retain(|origin, _| !sites.contain(&origin.ascii_serialization()));
+            !origins.is_empty()
+        });
+        let mut origins = self.local_storage_origins.take(sites);
+        // Those that have only been read are not in the list.
+        for origin in self.environments.keys() {
+            if sites.contain(&origin.ascii_serialization()) && !origins.contains(origin) {
+                origins.push(origin.clone());
+            }
+        }
+        self.delete_local_storage(origins)
     }
 }

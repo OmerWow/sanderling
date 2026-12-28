@@ -6,6 +6,10 @@ every distribution, an AppImage, a .deb and an .rpm.
 Build and run this on the oldest distribution to support, which is Ubuntu 22.04, because a
 program does not start with an older glibc than the one it was linked with. Needs cargo-about,
 readelf, dpkg-deb, rpmbuild and mksquashfs. Writes to package/linux in the target folder.
+
+For a version that people download, build with it in the environment, so that it counts its users:
+
+    SANDERLING_RELEASE=VERSION cargo build --profile preview --locked --bin sanderling
 """
 
 import hashlib
@@ -23,7 +27,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE.parent))
 
-from package import native_licenses, run, source_note  # noqa: E402
+from package import check_release, native_licenses, run, source_note  # noqa: E402
 
 BUILT = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
 OUT = BUILT / "package" / "linux"
@@ -309,7 +313,9 @@ def make_rpm(root, version):
 def main(version):
     shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir(parents=True)
-    libraries = linked(BUILT / "preview" / "sanderling")
+    program = BUILT / "preview" / "sanderling"
+    check_release(program, version)
+    libraries = linked(program)
     files = OUT / "files"
     program_folder(files, version)
     root = make_root(files)

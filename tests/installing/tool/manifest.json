@@ -1,0 +1,18 @@
+{
+    "manifest_version": 3,
+    "name": "__MSG_name__",
+    "description": "Says that it is there, and blocks one address.",
+    "version": "1.0",
+    "default_locale": "en",
+    "permissions": ["storage", "bookmarks", "declarativeNetRequest"],
+    "background": { "service_worker": "worker.js" },
+    "options_page": "options.html",
+    "action": {},
+    "commands": { "go": { "description": "Go", "suggested_key": { "default": "Alt+Shift+G" } } },
+    "content_scripts": [
+        { "matches": ["http://127.0.0.1/*"], "js": ["scripts/content.js"], "css": ["content.css"] }
+    ],
+    "declarative_net_request": {
+        "rule_resources": [{ "id": "one", "enabled": true, "path": "rules.json" }]
+    }
+}
