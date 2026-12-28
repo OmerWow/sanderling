@@ -1,6 +1,6 @@
 # Using Sanderling
 
-A web browser written mostly in Rust, built on the [Servo](https://servo.org/) engine.
+A web browser written in Rust, built on the [Servo](https://servo.org/) engine.
 
 This is an early preview, and not safe enough for banking, passwords or anything private. Pages run in a sandbox, in processes of their own (`sandbox` and `engine/servo-constellation/gateway.rs`), but drawing and decoding video still happen outside of it. It has tabs, an address bar that also searches (with Brave Search), typing into pages, drop-down lists, page messages, a right-click menu, page zoom, full screen, bookmarks, uploads, a search on the page, windows for HTTP sign-in, printing, and downloads, which are lost when the browser closes before they are done. It blocks ads and trackers, see below. Cookies and what sites store are kept in the folder `profile` of Sanderling's data folder. Only the cookies are encrypted there, on Windows, and on a Mac if the app is signed with a certificate from Apple (`src/import/sign_ins.rs` says why). They are saved within seconds, and when the browser is closed. Which site gets which cookies follows the rules of Chrome (`engine/servo-net-traits/cookie_context.rs`). Sign-ins that a site made for one session end when you start the browser again, unless it opens your last tabs. Passkeys and security keys work on Windows, which asks for them in its own window: with Windows Hello, a key that is plugged in, or a phone (`passkeys`). On Linux and macOS, sites offer another way to sign in. Extensions work in part, see below.
 
