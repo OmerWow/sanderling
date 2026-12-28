@@ -288,6 +288,9 @@ pub enum PasskeyNews {
 }
 
 pub struct Tabs {
+    pub devtools_open: Cell<bool>,
+    pub console: RefCell<Option<crate::browser::devtools::Log>>,
+    pub document_generation: Cell<u64>,
     this: Weak<Self>,
     servo: Servo,
     window: Rc<Window>,
@@ -375,6 +378,9 @@ impl Tabs {
         theme: Theme,
     ) -> Rc<Self> {
         Rc::new_cyclic(|this| Self {
+            devtools_open: Cell::default(),
+            console: RefCell::default(),
+            document_generation: Cell::default(),
             this: this.clone(),
             servo,
             window,
@@ -1233,10 +1239,20 @@ impl Tabs {
         }
     }
 
+    pub fn devtools_width(&self) -> u32 {
+        if !self.devtools_open.get() || self.is_fullscreen.get() {
+            return 0;
+        }
+        let available = self.window.inner_size().width.saturating_sub(self.side_width());
+        let scale = self.window.scale_factor();
+        let width = (f64::from(available) / scale * 0.38).clamp(320., 420.);
+        ((width * scale).round() as u32).min(available.saturating_sub(1))
+    }
+
     fn page_size(&self) -> PhysicalSize<u32> {
         let window = self.window.inner_size();
         PhysicalSize::new(
-            window.width.saturating_sub(self.side_width()).max(1),
+            window.width.saturating_sub(self.side_width() + self.devtools_width()).max(1),
             window.height.saturating_sub(self.strip_height()).max(1),
         )
     }
@@ -1441,6 +1457,16 @@ impl WebViewDelegate for Tabs {
         }
     }
 
+    fn show_console_message(&self, page: WebView, level: servo::ConsoleLogLevel, message: String) {
+        if self.devtools_open.get() && self.is_active(&page)
+            && let Some(log) = self.console.borrow().as_ref()
+        {
+            if log.record(level, &message) {
+                self.window.request_redraw();
+            }
+        }
+    }
+
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
         if self.has_slept(&webview, status) {
             return;
@@ -1461,6 +1487,14 @@ impl WebViewDelegate for Tabs {
     }
 
     fn notify_page_changed(&self, webview: WebView) {
+        // Reload sets Started directly. Swap logs here before the new document can log,
+        // even if it runs scripts before the next browser update.
+        if self.is_active(&webview) {
+            self.document_generation.set(self.document_generation.get().wrapping_add(1));
+            if self.devtools_open.get() {
+                self.console.replace(Some(Default::default()));
+            }
+        }
         self.update(&webview, |tab| {
             tab.gate.clear();
             tab.blocked = Blocked::default();

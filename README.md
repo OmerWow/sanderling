@@ -98,7 +98,7 @@ No extension is included. [You add the ones you want](docs/guide.md#extensions),
 | ✅ | Printing and PDF | With a preview of the sheets |
 | ✅ | The basics | Bookmarks, downloads, uploads, search on the page, zoom, your tabs back after a crash |
 | 🔨 | Protected video | Netflix and others need a licensed decoder |
-| 🔨 | Developer tools | Not started |
+| 🔨 | Developer tools | [F12 console, element picker and optional local chat](docs/guide.md#developer-tools-f12) |
 | | **For AI agents** | |
 | ✅ | A browser your agent can drive | An [MCP](https://modelcontextprotocol.io/) server is built in: pages as text, clicks, forms, screenshots. No port is opened, and the agent never sees your tabs or cookies |
 | | **Systems** | |

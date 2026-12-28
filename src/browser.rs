@@ -6,6 +6,7 @@ mod address_clicks;
 mod address_menu;
 mod bookmark_bar;
 mod extension_panels;
+pub(crate) mod devtools;
 mod finding;
 mod importing;
 mod main_menu;
@@ -365,6 +366,8 @@ struct Browser {
     /// The folder that was chosen last for a new bookmark.
     last_folder: Option<Place>,
 
+    devtools: Option<Box<devtools::Panel>>,
+    pending_inspection: Option<(u64, devtools::Log)>,
     find_bar: Option<FindBar>,
     /// What was looked for the last time.
     last_words: String,
@@ -641,6 +644,8 @@ impl Browser {
             drag: None,
             drop: None,
             last_folder: None,
+            devtools: None,
+            pending_inspection: None,
             find_bar: None,
             last_words: String::new(),
             password_windows: Vec::new(),
@@ -753,6 +758,12 @@ impl Browser {
         }
         if changes.has_blocked || changes.has_update_news {
             self.tabs.is_changed.set(true);
+        }
+        if self.pending_inspection.is_some() {
+            self.finish_inspection(is_switched);
+        }
+        if self.devtools.is_some() {
+            self.update_devtools(is_switched);
         }
         if is_switched {
             self.page_input = None;
@@ -951,6 +962,9 @@ impl Browser {
             self.draw_private_note();
             self.draw_sandbox_note();
             self.draw_start_page();
+        }
+        if self.devtools.is_some() {
+            self.draw_devtools();
         }
         if let Some(overlay) = overlay(&mut self.overlays, &self.tabs) {
             overlay.draw(&mut self.fonts, self.theme);
@@ -1165,6 +1179,7 @@ impl Browser {
             self.overlays.retain(|overlay| !overlay.is_closed());
         }
         match outcome {
+            Outcome::Inspect(point) => self.inspect_at(point),
             Outcome::Open(url) => {
                 self.tabs.open(Some(url), false);
             }
@@ -1253,6 +1268,7 @@ impl Browser {
         let is_wanted = self.is_address_focused
             || self.page_input.is_some()
             || self.editor.is_some()
+            || self.devtools_focused()
             || self.is_finding()
             || self.shown_password_window().is_some();
         if self.is_ime_on != is_wanted {
@@ -1354,6 +1370,9 @@ impl Browser {
 
     /// Moves the focus to the address bar or to the page.
     fn focus_address(&mut self, focus: bool) {
+        if focus && let Some(panel) = &mut self.devtools {
+            panel.blur();
+        }
         self.is_address_focused = focus;
         self.is_address_edited = false;
         self.suggestions = None;
@@ -1474,7 +1493,7 @@ impl Browser {
             .and_then(|popup| popup.point(self.cursor));
         self.point_at_side();
         let is_on_strip = !self.is_on_page_area();
-        let mut is_on_list = self.point_at_panels() || self.notices.contains(self.cursor);
+        let mut is_on_list = self.point_at_panels() || self.notices.contains(self.cursor) || self.on_devtools() || self.picking_element() && !is_on_strip;
         if let Some(list) = &mut self.download_list {
             is_on_list |= list.contains(self.cursor);
             if list.mouse_moved(self.cursor) {
@@ -1557,6 +1576,7 @@ impl Browser {
             self.window.set_cursor(match hovered {
                 Some(Target::Address) => CursorIcon::Text,
                 Some(Target::SideEdge) => CursorIcon::EwResize,
+                None if self.picking_element() && !self.on_devtools() => CursorIcon::Crosshair,
                 None if self.is_on_text() => CursorIcon::Text,
                 _ => CursorIcon::Default,
             });
@@ -1644,6 +1664,10 @@ impl Browser {
             }
         }
         if is_down && on_popup.is_none() && (self.press_on_notice(button) || self.press_on_find_bar()) {
+            self.pressed = Some(Pressed::List);
+            return;
+        }
+        if is_down && on_popup.is_none() && self.press_devtools(button) {
             self.pressed = Some(Pressed::List);
             return;
         }
@@ -1930,6 +1954,11 @@ impl Browser {
         }
         let is_on_popup =
             (self.popup.as_ref()).is_some_and(|popup| popup.point(self.cursor).is_some());
+        if !is_on_popup && self.on_devtools() {
+            self.devtools.as_mut().unwrap().scroll(y);
+            self.window.request_redraw();
+            return;
+        }
         if !is_on_popup && self.scroll_side(y) {
             return;
         }
@@ -1977,12 +2006,21 @@ impl Browser {
             if !self.is_address_focused && self.printing_key(event) {
                 return;
             }
+            if event.logical_key == Key::Named(NamedKey::F12) && self.import.is_none() {
+                if !event.repeat {
+                    self.toggle_devtools();
+                }
+                return;
+            }
             if self.is_finding()
                 && self.popup.is_none()
                 && self.menus.is_empty()
                 && event.logical_key == Key::Named(NamedKey::Escape)
             {
                 return self.close_find_bar();
+            }
+            if self.devtools_focused() && !keys::has_command(self.modifiers) {
+                return self.devtools_key(event);
             }
             if self.shortcut(event) || self.extension_shortcut(event.physical_key) {
                 return;
@@ -1993,6 +2031,12 @@ impl Browser {
                 self.editor_key(event);
             } else if is_down {
                 self.menu_key(event);
+            }
+            return;
+        }
+        if self.devtools_focused() {
+            if is_down {
+                self.devtools_key(event);
             }
             return;
         }
@@ -2170,6 +2214,11 @@ impl Browser {
             self.tabs.note_typing();
             for event in keys::ime_events(event, &mut self.is_composing) {
                 popup.notify_input_event(InputEvent::Ime(event));
+            }
+        } else if self.devtools_focused() {
+            if let Ime::Commit(text) = event {
+                self.devtools.as_mut().unwrap().insert(&text);
+                self.window.request_redraw();
             }
         } else if self.is_finding() {
             if let Ime::Commit(text) = event {

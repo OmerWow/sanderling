@@ -15,6 +15,7 @@ impl Browser {
     /// Opens the bar, or goes back to typing in it.
     pub(super) fn open_find_bar(&mut self) {
         let Some(page) = self.tabs.page() else { return };
+        if let Some(panel) = &mut self.devtools { panel.blur(); }
         self.close_popup();
         self.close_lists();
         if self.is_address_focused {

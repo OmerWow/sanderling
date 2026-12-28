@@ -31,6 +31,10 @@ gleam = "0.15"
 glow = "0.17"
 harfrust = "0.15"
 http = "1"
+# Reuse Servo's HTTP stack for the optional loopback chat client.
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 # Takes accents off letters. The version that `url` uses.
 icu_normalizer = "2"
 # For the icons of extensions, with the formats that Servo has anyway.
@@ -79,7 +83,7 @@ sha2 = "0.10"
 stylo_static_prefs = "0.25"
 surfman = "0.14"
 sys-locale = "0.3"
-tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+tokio = { version = "1", default-features = false, features = ["sync", "time", "net", "rt", "macros"] }
 unicode-bidi = "0.3"
 unicode-segmentation = "1"
 url = "2"
