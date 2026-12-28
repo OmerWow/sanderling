@@ -18,7 +18,6 @@ use hyper::body::Bytes;
 use hyper::rt::Executor;
 use hyper_rustls::{HttpsConnector as HyperRustlsHttpsConnector, MaybeHttpsStream};
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::proxy::Tunnel;
 use hyper_util::client::legacy::connect::{
     Connected, Connection, HttpConnector as HyperHttpConnector,
 };
@@ -37,6 +36,7 @@ use tower::Service;
 use crate::async_runtime::spawn_task;
 use crate::hosts::replace_host;
 use crate::preconnect::EarlyConnector;
+use crate::proxy::{self, Failure, ProxyStream, Route, Routes};
 use crate::request_filter::Resolver;
 
 pub const BUF_SIZE: usize = 32768;
@@ -350,6 +350,7 @@ impl CertificateErrorOverrideManager {
         let Ok(name) = ServerName::try_from(host) else {
             return;
         };
+        net_traits::doubted_sites::note(host);
         let new = (name.to_owned(), certificate.clone());
         let overrides = &mut self.0.lock().overrides;
         if !overrides.contains(&new) {
@@ -635,8 +636,7 @@ pub type BoxedBody = BoxBody<Bytes, hyper::Error>;
 /// The error type for the MaybeProxyConnector
 pub enum ConnectionError {
     HttpError(BoxError),
-    // It looks like currently the type is not exported.
-    ProxyError(BoxError),
+    ProxyError(Failure),
 }
 
 impl std::fmt::Display for ConnectionError {
@@ -649,90 +649,150 @@ impl std::error::Error for ConnectionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             ConnectionError::HttpError(error) => error.source(),
-            ConnectionError::ProxyError(error) => error.source(),
+            ConnectionError::ProxyError(failure) => Some(failure),
         }
     }
 }
 
+/// Connects to a site directly or through a proxy. Changed for Sanderling: with one way, or several to
+/// try in turn, see proxy.rs. Servo asked for a tunnel also to unencrypted sites, which most proxies
+/// refuse.
 #[derive(Clone)]
-/// A proxy connector. This will automatically open a proxy connection if the uri matches the proxy uri.
-/// Also respects 'no_proxy'.
 pub struct ProxyConnector {
-    /// A client without proxy for `no_proxy` matches.
+    /// Makes direct connections.
     client: ServoHttpConnector,
-    /// Matcher to see if we should forward to the proxy or not.
-    matcher: std::sync::Arc<hyper_util::client::proxy::matcher::Matcher>,
+    routes: Routes,
+    /// For proxies that encrypt what goes to themselves.
+    tls_config: TlsConfig,
 }
 
-impl ProxyConnector {
-    fn new() -> Self {
-        let matcher_builder = hyper_util::client::proxy::matcher::Matcher::builder()
-            .http(servo_config::pref!(network_http_proxy_uri))
-            .https(servo_config::pref!(network_https_proxy_uri))
-            .no(servo_config::pref!(network_http_no_proxy));
-        ProxyConnector {
-            client: ServoHttpConnector::new(),
-            matcher: std::sync::Arc::new(matcher_builder.build()),
-        }
-    }
-}
-
-// Just forward everything to the inner type except that we modify the errors returned.
 impl Service<Destination> for ProxyConnector {
     type Error = ConnectionError;
-    type Future =
-        std::pin::Pin<Box<dyn Future<Output = Result<TokioIo<TcpStream>, ConnectionError>> + Send>>;
-    type Response = TokioIo<TcpStream>;
+    type Future = std::pin::Pin<
+        Box<dyn Future<Output = Result<TokioIo<ProxyStream>, ConnectionError>> + Send>,
+    >;
+    type Response = TokioIo<ProxyStream>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.client
-            .poll_ready(cx)
-            .map_err(|error| ConnectionError::ProxyError(BoxError::from(error)))
+        self.client.poll_ready(cx)
     }
 
     fn call(&mut self, req: Destination) -> Self::Future {
-        match self.matcher.intercept(&req) {
-            Some(intercept) => {
-                let mut tunnel = Tunnel::new(intercept.uri().clone(), self.client.clone());
-                let final_tunnel = if let Some(auth) = intercept.basic_auth() {
-                    tunnel.with_auth(auth.clone())
-                } else {
-                    tunnel
+        let mut this = self.clone();
+        Box::pin(async move {
+            let mut failure = None;
+            for route in proxy::in_order(&this.routes) {
+                let server = match route {
+                    Route::Direct => {
+                        let stream = this.client.call(req).await?;
+                        return Ok(TokioIo::new(ProxyStream::direct(stream.into_inner())));
+                    },
+                    Route::Through(server) => server,
+                };
+                let is_encrypted = req.scheme_str() == Some("https");
+                let port = req.port_u16().unwrap_or(if is_encrypted { 443 } else { 80 });
+                let host = req.host().unwrap_or_default().trim_matches(['[', ']']);
+                match proxy::connect(&server, host, port, !is_encrypted, &this.tls_config).await {
+                    Ok(stream) => return Ok(TokioIo::new(stream)),
+                    Err(error) => {
+                        proxy::note_failure(&error);
+                        let is_gone = error.reason == proxy::Reason::Unreachable;
+                        failure = Some(error);
+                        // The others are for when this one is gone, not for what it does not allow.
+                        if !is_gone {
+                            break;
+                        }
+                    },
                 }
-                .call(req)
-                .map_err(|error| ConnectionError::ProxyError(BoxError::from(error)));
-                Box::pin(final_tunnel)
-            },
-            None => Box::pin(
-                self.client
-                    .call(req)
-                    .map_err(|error| ConnectionError::ProxyError(BoxError::from(error))),
-            ),
-        }
+            }
+            Err(match failure {
+                Some(failure) => ConnectionError::ProxyError(failure),
+                None => ConnectionError::HttpError("there is no way to this site".into()),
+            })
+        })
     }
 }
 
 pub type ServoClient = Client<EarlyConnector, BoxedBody>;
 
-/// The client for everything but private pages. Changed for Sanderling: `preconnect` works with it.
-pub(crate) fn create_public_http_client(tls_config: TlsConfig) -> ServoClient {
-    let connector = create_connector(tls_config);
-    connector.make_public();
-    create_http_client_with_connector(connector)
+/// Sanderling: a client for each way to the internet, so that no request takes a connection which was
+/// made another way. Most people need only the direct one.
+pub struct Clients {
+    tls_config: TlsConfig,
+    direct: (ServoClient, EarlyConnector),
+    /// The last one used is at the end.
+    others: Mutex<Vec<(Routes, ServoClient, EarlyConnector)>>,
 }
 
-pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
-    create_http_client_with_connector(create_connector(tls_config))
+/// A script can choose a proxy for each site, but there are seldom more than a few ways.
+const MOST_CLIENTS: usize = 16;
+
+impl Clients {
+    fn new(tls_config: TlsConfig) -> Self {
+        Self {
+            direct: create_client(&tls_config, proxy::direct()),
+            tls_config,
+            others: Mutex::default(),
+        }
+    }
+
+    fn get(&self, routes: &Routes) -> (ServoClient, EarlyConnector) {
+        if **routes == [Route::Direct] {
+            return self.direct.clone();
+        }
+        let mut others = self.others.lock();
+        let known = others.iter().position(|(other, ..)| other == routes);
+        let entry = match known {
+            Some(index) => others.remove(index),
+            None => {
+                let (client, connector) = create_client(&self.tls_config, routes.clone());
+                if others.len() == MOST_CLIENTS {
+                    // What it is loading goes on.
+                    others.remove(0);
+                }
+                (routes.clone(), client, connector)
+            },
+        };
+        others.push(entry.clone());
+        (entry.1, entry.2)
+    }
+
+    pub(crate) fn client(&self, routes: &Routes) -> ServoClient {
+        self.get(routes).0
+    }
+
+    pub(crate) fn connector(&self, routes: &Routes) -> EarlyConnector {
+        self.get(routes).1
+    }
 }
 
-fn create_connector(tls_config: TlsConfig) -> EarlyConnector {
+/// The clients for everything but private pages. Changed for Sanderling: `preconnect` works with them.
+pub(crate) fn create_public_http_client(tls_config: TlsConfig) -> Arc<Clients> {
+    let clients = Arc::new(Clients::new(tls_config));
+    crate::preconnect::make_public(&clients);
+    clients
+}
+
+pub fn create_http_client(tls_config: TlsConfig) -> Arc<Clients> {
+    Arc::new(Clients::new(tls_config))
+}
+
+fn create_client(tls_config: &TlsConfig, routes: Routes) -> (ServoClient, EarlyConnector) {
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_tls_config(tls_config)
+        .with_tls_config(tls_config.clone())
         .https_or_http()
         .enable_http1()
         .enable_http2()
-        .wrap_connector(ProxyConnector::new());
-    EarlyConnector::new(InstrumentedConnector::from(connector))
+        .wrap_connector(ProxyConnector {
+            client: ServoHttpConnector::new(),
+            routes: routes.clone(),
+            tls_config: tls_config.clone(),
+        });
+    let connector = EarlyConnector::new(InstrumentedConnector::from(connector), routes);
+    (
+        create_http_client_with_connector(connector.clone()),
+        connector,
+    )
 }
 
 fn create_http_client_with_connector(connector: EarlyConnector) -> ServoClient {

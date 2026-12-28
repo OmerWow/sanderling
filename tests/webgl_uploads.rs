@@ -43,6 +43,23 @@ for (const size of [1, 64, 4096, 4097, 20000, 65536, 70000]) {
     });
 }
 
+/* Buffers of a size without data. */
+const buffer = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+gl.bufferData(gl.ARRAY_BUFFER, bytes(5000, 1), gl.STATIC_DRAW);
+for (const size of [2 ** 30 + 1, 2 ** 40, 2 ** 48, Number.MAX_SAFE_INTEGER]) {
+    gl.bufferData(gl.ARRAY_BUFFER, size, gl.STATIC_DRAW);
+    if (gl.getError() !== gl.OUT_OF_MEMORY) wrong.push(`no error for ${size} bytes`);
+}
+for (const size of [5000, 200 << 20, 4]) {
+    gl.bufferData(gl.ARRAY_BUFFER, size, gl.STATIC_DRAW);
+    gl.bufferSubData(gl.ARRAY_BUFFER, size - 2, bytes(2, 5));
+    const found = new Uint8Array(4);
+    gl.getBufferSubData(gl.ARRAY_BUFFER, size - 4, found);
+    if (!same(found, new Uint8Array([0, 0, ...bytes(2, 5)]))) wrong.push(`${size} zeros`);
+}
+gl.deleteBuffer(buffer);
+
 gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
 for (const side of [1, 32, 33, 100, 140]) {
     const textures = [];

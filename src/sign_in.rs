@@ -243,7 +243,8 @@ fn message(url: &Url, for_proxy: bool) -> Vec<String> {
         site.push_str(&format!(":{port}"));
     }
     let mut lines = vec![if for_proxy {
-        "Sign in to your network's proxy".to_owned()
+        // It says who gets the password: anybody can set up a proxy.
+        format!("Sign in to the proxy {site}")
     } else {
         format!("Sign in to {site}")
     }];

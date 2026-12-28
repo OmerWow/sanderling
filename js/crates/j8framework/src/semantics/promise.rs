@@ -1,13 +1,40 @@
 use crate::ValueKind;
-use alloc::vec::Vec;
+use alloc::boxed::Box;
 
 use crate::ScopeLocal;
 
-use crate::{Capability, Error, ErrorKind, HostReaction, Job, JsObject, ObjectData, ObjectKind, Reaction, Request, Resume, Scope, Settled, Static, Step, Value};
+use crate::{Capability, Coroutine, Error, ErrorKind, HostReaction, Job, JsObject, Key, ObjectData, ObjectKind, Reaction, Request, Resume, Scope, Settled, Slot, Static, Step, Value, Waiters};
 
 impl<'scope> Scope<'scope, '_> {
     pub fn new_promise(&self) -> JsObject<'scope> {
-        ObjectData { kind: ObjectKind::Promise { state: Settled::Pending, reactions: Vec::new(), handled: false }, proto: Some(self.context.promise_proto), ..ObjectData::default() }.alloc(self.mc)
+        self.new_promise_of(Waiters::Nobody)
+    }
+
+    /// The promise of a call of async function `f`. It is also what the function's code knows as its generator object.
+    pub fn new_async_promise(&self, f: Value<'scope>) -> JsObject<'scope> {
+        self.new_promise_of(Waiters::Starts(f))
+    }
+
+    /// `promise` is that of an async function, which is about to wait: it gets something to keep its place in, if it has none yet.
+    pub fn prepare_to_wait(&self, promise: JsObject<'scope>) {
+        if promise.on_coroutine(|_| ()).is_some() {
+            return;
+        }
+        if let ObjectKind::Promise { waiters, body, .. } = &mut promise.borrow_mut(self.mc).kind {
+            let Waiters::Starts(f) = core::mem::take(waiters) else { unreachable!("an async function that is over") };
+            *body = Some(Box::new(Coroutine::new(f, Some(promise), false)));
+        }
+    }
+
+    /// The async function whose promise this is is over, if it is one.
+    pub fn done_waiting(&self, promise: JsObject<'scope>) {
+        if let ObjectKind::Promise { body, .. } = &mut promise.borrow_mut(self.mc).kind {
+            *body = None;
+        }
+    }
+
+    fn new_promise_of(&self, waiters: Waiters<'scope>) -> JsObject<'scope> {
+        ObjectData { kind: ObjectKind::Promise { state: Settled::Pending, waiters, body: None, handled: false }, proto: Some(self.context.promise_proto), ..ObjectData::default() }.alloc(self.mc)
     }
 
     pub fn is_promise(v: Value<'scope>) -> bool {
@@ -63,21 +90,19 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     fn settle(&mut self, promise: JsObject<'scope>, value: Value<'scope>, rejected: bool) {
-        let (reactions, handled) = {
+        let (waiters, handled) = {
             let mut d = promise.borrow_mut(self.mc);
-            let ObjectKind::Promise { state, reactions, handled } = &mut d.kind else { return };
+            let ObjectKind::Promise { state, waiters, handled, .. } = &mut d.kind else { return };
             if !matches!(state, Settled::Pending) {
                 return;
             }
             *state = if rejected { Settled::Rejected(value) } else { Settled::Fulfilled(value) };
-            (core::mem::take(reactions), *handled)
+            (core::mem::take(waiters), *handled)
         };
         if rejected && !handled && !self.platform.rejection(self, promise, false) {
             self.context.rejections.push(self.mc, promise);
         }
-        for reaction in reactions {
-            self.enqueue_job(Job::Reaction { reaction, value, rejected });
-        }
+        waiters.each(|reaction| self.enqueue_job(Job::Reaction { reaction, value, rejected }));
     }
 
     pub fn set_promise_handled(&self, promise: JsObject<'scope>, handled: bool) {
@@ -119,14 +144,14 @@ impl<'scope> Scope<'scope, '_> {
         let mut handled_late = false;
         let settled = {
             let mut d = promise.borrow_mut(self.mc);
-            let ObjectKind::Promise { state, reactions, handled } = &mut d.kind else { return };
+            let ObjectKind::Promise { state, waiters, handled, .. } = &mut d.kind else { return };
             let late = !core::mem::replace(handled, true) && matches!(state, Settled::Rejected(_));
             if late {
                 handled_late = true;
             }
             match *state {
                 Settled::Pending => {
-                    reactions.push(reaction);
+                    waiters.push(reaction);
                     None
                 }
                 Settled::Fulfilled(v) => Some((v, false)),
@@ -174,15 +199,49 @@ impl<'scope> Scope<'scope, '_> {
         Ok(())
     }
 
+    /// The async function with this promise waits for `v`, if finding out how runs no script: false, and nothing is done, if it might.
+    pub fn await_quietly(&mut self, v: Value<'scope>, promise: JsObject<'scope>) -> bool {
+        let reaction = Reaction::Await { coroutine: promise };
+        let Some(o) = v.as_object() else {
+            self.prepare_to_wait(promise);
+            self.enqueue_job(Job::Reaction { reaction, value: v, rejected: false });
+            return true;
+        };
+        let own = Self::is_promise(v)
+            && matches!(self.find_slot(o, Key::Str("constructor")), Some(Some(Slot::Data(c))) if c.as_object().is_some_and(|c| ScopeLocal::ptr_eq(c, self.context.promise_ctor)));
+        if own {
+            self.prepare_to_wait(promise);
+            self.perform_then(o, reaction);
+        }
+        own
+    }
+
+    /// As [`Self::resolve_promise`], if that runs no script: false, and nothing is done, if it might.
+    pub fn resolve_quietly(&mut self, promise: JsObject<'scope>, value: Value<'scope>) -> bool {
+        if let Some(o) = value.as_object() {
+            let then = match self.find_slot(o, Key::Str("then")) {
+                Some(None) => Value::Undefined,
+                Some(Some(Slot::Data(then))) => then,
+                _ => return false,
+            };
+            if ScopeLocal::ptr_eq(o, promise) {
+                return false;
+            }
+            if self.is_callable(then) {
+                self.enqueue_job(Job::Thenable { promise, thenable: value, then });
+                return true;
+            }
+        }
+        self.settle(promise, value, false);
+        true
+    }
+
     pub fn drive(&mut self, coroutine: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<(), Error> {
         self.drive_in(coroutine, mode, value, false)
     }
 
     fn drive_in(&mut self, coroutine: JsObject<'scope>, mode: Resume, value: Value<'scope>, safe: bool) -> Result<(), Error> {
-        let (promise, async_generator) = match &coroutine.borrow().kind {
-            ObjectKind::Coroutine(c) => (c.promise, c.requests.is_some()),
-            _ => (None, false),
-        };
+        let (promise, async_generator) = coroutine.on_coroutine(|c| (c.promise, c.requests.is_some())).unwrap_or_default();
         if async_generator {
             return self.drive_async_generator_in(coroutine, mode, value, safe);
         }

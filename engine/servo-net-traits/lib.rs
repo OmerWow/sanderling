@@ -61,6 +61,7 @@ pub mod filemanager_thread;
 pub mod http_status;
 pub mod image_cache;
 pub mod mime_classifier;
+pub mod doubted_sites;
 pub mod page_redirects;
 pub mod playback_sites;
 pub mod policy_container;

@@ -2129,6 +2129,10 @@ where
                     target_snapshot_params,
                 );
             },
+            // Sanderling: the gateway answers these. A process that all sites share has none, and
+            // whoever asks sees that the channel is closed.
+            ScriptToConstellationMessage::StoreMachineCode(..) |
+            ScriptToConstellationMessage::GetMachineCode(..) => {},
             ScriptToConstellationMessage::AbortLoadUrl => {
                 self.handle_abort_load_url_msg(webview_id, source_pipeline_id);
             },
@@ -3536,6 +3540,14 @@ where
                 crashed_pipelines.push(pipeline.id);
                 webview_ids.insert(pipeline.webview_id);
             }
+        }
+
+        // Sanderling: that may have been the fault of machine code from an earlier process.
+        if let Some(event_loop) = (self.pipelines.values())
+            .map(|pipeline| &pipeline.event_loop)
+            .find(|event_loop| event_loop.id() == event_loop_id)
+        {
+            event_loop.note_crash();
         }
 
         for webview_id in webview_ids {

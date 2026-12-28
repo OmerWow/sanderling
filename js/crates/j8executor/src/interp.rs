@@ -713,7 +713,15 @@ impl Executor<'_> {
                     // As for `Op::Add`.
                     return Self::served(budget, Ok(Flow::Next));
                 }
-                let args = st.regs[win..win + argc].to_vec();
+                // Most have few.
+                let (mut few, many) = ([Value::Undefined; 4], (argc > 4).then(|| st.regs[win..win + argc].to_vec()));
+                let args = match &many {
+                    Some(many) => &many[..],
+                    None => {
+                        few[..argc].copy_from_slice(&st.regs[win..win + argc]);
+                        &few[..argc]
+                    }
+                };
                 if rt == Runtime::LoadLookupSlotForCall {
                     let name = alloc::string::String::from(&**a.to_string(args.first().copied().unwrap_or_default())?);
                     let env = args.get(1).and_then(|c| c.as_context());
@@ -721,7 +729,7 @@ impl Executor<'_> {
                     st.regs[win] = callee;
                     st.regs[win + 1] = receiver;
                 } else {
-                    st.regs[win] = self.runtime(a, loaded, rt, &args)?;
+                    st.regs[win] = self.runtime(a, loaded, rt, args)?;
                 }
             }
             Op::CallIntrinsic => {
@@ -843,7 +851,7 @@ impl Executor<'_> {
                 st.regs[d] = input;
             }
             Op::GeneratorSwitch => {
-                if let Some(co) = st.regs[x].as_object().filter(|o| matches!(&o.borrow().kind, j8framework::ObjectKind::Coroutine(_))) {
+                if let Some(co) = st.regs[x].as_object().filter(|o| o.on_coroutine(|_| ()).is_some()) {
                     let continuation = Self::coroutine(co, |c| c.frame.continuation);
                     st.f_mut().pc = continuation as usize;
                 }

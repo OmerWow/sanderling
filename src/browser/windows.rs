@@ -11,6 +11,7 @@ use sanderling::ad_block::AdBlocker;
 use sanderling::ad_block::lists::Folders;
 use sanderling::downloads::Downloads;
 use sanderling::extensions::{self, Extensions, TabPlace};
+use sanderling::proxy::{Proxies, Runner};
 use servo::{Servo, UserContentManager, WebView, WebViewId};
 use url::Url;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -39,6 +40,9 @@ const MOST_CLOSED: usize = 10;
 pub struct Shared {
     pub servo: Servo,
     pub extensions: Rc<Extensions>,
+    pub proxies: Proxies,
+    /// None until there is a window.
+    pub proxy_script: RefCell<Option<Runner>>,
     /// Scripts that every page gets.
     pub content: Rc<UserContentManager>,
     pub ad_blocker: Arc<AdBlocker>,
@@ -168,6 +172,7 @@ impl Shared {
             downloads.close();
         }
         self.extensions.stop();
+        self.proxy_script.take();
     }
 }
 

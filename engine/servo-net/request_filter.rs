@@ -56,6 +56,8 @@ pub enum Stage {
     BeforeSendHeaders,
     SendHeaders,
     HeadersReceived,
+    /// A server or a proxy wants a name and a password.
+    AuthRequired,
     BeforeRedirect,
     ResponseStarted,
     Completed,
@@ -72,6 +74,10 @@ pub struct Moment<'a> {
     pub redirect_url: Option<&'a ServoUrl>,
     pub is_from_cache: bool,
     pub error: Option<&'a NetworkError>,
+    /// For `AuthRequired`: the host and the port of who asks.
+    pub challenger: Option<(&'a str, u16)>,
+    /// For `AuthRequired`: whether that is a proxy.
+    pub is_proxy: bool,
 }
 
 /// What a watcher wants to happen. `Action::Substitute` is not for watchers.
@@ -80,6 +86,8 @@ pub struct Reply {
     pub action: Action,
     /// Takes the place of the headers.
     pub headers: Option<HeaderMap>,
+    /// For `AuthRequired`: a name and a password.
+    pub credentials: Option<(String, String)>,
 }
 
 /// The request waits for this. If it is dropped, the request goes on.
@@ -113,7 +121,7 @@ pub trait RequestFilter: Send + Sync {
     /// another page, and may never go to this one.
     fn check_early_page(&self, request: &Request) -> Verdict;
 
-    /// Called for the stages of [`set_watched_stages`]. Only the first four can wait.
+    /// Called for the stages of [`set_watched_stages`]. Only the first five can wait.
     fn watch(&self, _moment: Moment) -> Option<Wait> {
         None
     }
@@ -236,6 +244,8 @@ pub(crate) fn tell<'a>(
                 redirect_url: None,
                 is_from_cache: false,
                 error: None,
+                challenger: None,
+                is_proxy: false,
             };
             fill_in(&mut moment);
             filter.watch(moment)

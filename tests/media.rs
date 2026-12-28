@@ -69,14 +69,15 @@ fn answer(mut stream: TcpStream) -> std::io::Result<()> {
         if line.is_empty() {
             break;
         }
-        // For `SITE` we are the proxy, and play the site as well.
+        // For `SITE` we are the proxy, and play the site as well. Without encryption the browser asks
+        // a proxy for whole addresses, not for a tunnel.
         if line.starts_with("connect ") {
             while !lines.next().unwrap_or(Ok(String::new()))?.is_empty() {}
             write!(stream, "HTTP/1.1 200 OK\r\n\r\n")?;
             continue;
         }
         if path.is_empty() {
-            path = line.split(' ').nth(1).unwrap_or("/").to_owned();
+            path = line.split(' ').nth(1).unwrap_or("/").replacen(SITE, "", 1);
         }
         if let Some(range) = line.strip_prefix("range: bytes=") {
             start = range.split('-').next().and_then(|start| start.parse().ok());

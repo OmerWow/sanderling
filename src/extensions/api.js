@@ -190,18 +190,24 @@
     addListener(listener, filter, options = []) {
       if (typeof listener !== "function") throw new TypeError("The listener must be a function.");
       if (!Array.isArray(filter?.urls)) throw new TypeError("The listener needs a filter with urls.");
-      if (options.includes("blocking") && !permissions.has("webRequestBlocking")) {
+      const isAuth = this.#name === "onAuthRequired";
+      const isLater = isAuth && options.includes("asyncBlocking");
+      const mayAnswer = permissions.has("webRequestBlocking") || (isAuth && permissions.has("webRequestAuthProvider"));
+      if ((options.includes("blocking") || isLater) && !mayAnswer) {
         throw new Error("You do not have permission to use blocking webRequest listeners.");
       }
       const { urls, types, tabId } = filter;
       const name = `webRequest.${this.#name} ${JSON.stringify([{ urls, types, tabId }, [...options].sort()])}`;
       this.removeListener(listener);
       const event = events.get(name) ?? new Event(name);
-      event.addListener(listener);
-      this.#listeners.set(listener, event);
+      // Such a listener gets a function for its answer.
+      const called = isLater ? (details) => new Promise((done) => listener(details, done)) : listener;
+      event.addListener(called);
+      this.#listeners.set(listener, [event, called]);
     }
     removeListener(listener) {
-      this.#listeners.get(listener)?.removeListener(listener);
+      const [event, called] = this.#listeners.get(listener) ?? [];
+      event?.removeListener(called);
       this.#listeners.delete(listener);
     }
     hasListener(listener) {
@@ -224,7 +230,7 @@
     const fetched = results.find((result) => result.fetched)?.fetched;
     if (fetched) return send("reply", { id, response: { value: fetched } });
     const value = {};
-    for (const key of ["cancel", "redirectUrl", "requestHeaders", "responseHeaders"]) {
+    for (const key of ["cancel", "redirectUrl", "requestHeaders", "responseHeaders", "authCredentials"]) {
       value[key] = results.find((result) => result[key])?.[key];
     }
     return send("reply", { id, response: { value } });
@@ -610,12 +616,11 @@
       };
     }
     if (needs("webRequest")) {
-      const names = ["onBeforeRequest", "onBeforeSendHeaders", "onSendHeaders", "onHeadersReceived", "onResponseStarted", "onBeforeRedirect", "onCompleted", "onErrorOccurred"];
+      const names = ["onBeforeRequest", "onBeforeSendHeaders", "onSendHeaders", "onHeadersReceived", "onAuthRequired", "onResponseStarted", "onBeforeRedirect", "onCompleted", "onErrorOccurred"];
       const enumeration = (values) => Object.fromEntries(values.map((value) => [value.replace(/([a-z])([A-Z])/g, "$1_$2").toUpperCase(), value]));
       chrome.webRequest = {
         ...Object.fromEntries(names.map((name) => [name, new RequestEvent(name)])),
-        // These never happen yet.
-        onAuthRequired: new Event(),
+        // This never happens.
         onActionIgnored: new Event(),
         MAX_HANDLER_BEHAVIOR_CHANGED_CALLS_PER_10_MINUTES: 20,
         ResourceType: enumeration(["main_frame", "sub_frame", "stylesheet", "script", "image", "font", "object", "xmlhttprequest", "ping", "csp_report", "media", "websocket", "other"]),
@@ -623,6 +628,7 @@
         OnBeforeSendHeadersOptions: enumeration(["requestHeaders", "blocking", "extraHeaders"]),
         OnSendHeadersOptions: enumeration(["requestHeaders", "extraHeaders"]),
         OnHeadersReceivedOptions: enumeration(["blocking", "responseHeaders", "extraHeaders"]),
+        OnAuthRequiredOptions: enumeration(["responseHeaders", "blocking", "asyncBlocking", "extraHeaders"]),
         OnResponseStartedOptions: enumeration(["responseHeaders", "extraHeaders"]),
         OnBeforeRedirectOptions: enumeration(["responseHeaders", "extraHeaders"]),
         OnCompletedOptions: enumeration(["responseHeaders", "extraHeaders"]),
@@ -644,6 +650,15 @@
         services: settings(["alternateErrorPagesEnabled", "autofillAddressEnabled", "autofillCreditCardEnabled", "passwordSavingEnabled", "safeBrowsingEnabled", "searchSuggestEnabled", "spellingServiceEnabled", "translationServiceEnabled"]),
         websites: settings(["adMeasurementEnabled", "doNotTrackEnabled", "fledgeEnabled", "hyperlinkAuditingEnabled", "protectedContentEnabled", "relatedWebsiteSetsEnabled", "topicsEnabled"]),
         IPHandlingPolicy: { DEFAULT: "default", DEFAULT_PUBLIC_AND_PRIVATE_INTERFACES: "default_public_and_private_interfaces", DEFAULT_PUBLIC_INTERFACE_ONLY: "default_public_interface_only", DISABLE_NON_PROXIED_UDP: "disable_non_proxied_udp" },
+      };
+    }
+    if (needs("proxy")) {
+      const enumeration = (names) => Object.fromEntries(names.map((name) => [name.toUpperCase(), name]));
+      chrome.proxy = {
+        settings: { ...remote("proxy", ["get", "set", "clear"]), ...eventsOf("proxy", ["onChange"]) },
+        ...eventsOf("proxy", ["onProxyError"]),
+        Mode: enumeration(["direct", "auto_detect", "pac_script", "fixed_servers", "system"]),
+        Scheme: enumeration(["http", "https", "quic", "socks4", "socks5"]),
       };
     }
     if (needs("idle")) {
@@ -722,7 +737,6 @@
       debugger: [["attach", "detach", "sendCommand", "getTargets"], ["onEvent", "onDetach"]],
       history: [["search", "getVisits", "addUrl", "deleteUrl", "deleteRange", "deleteAll"], ["onVisited", "onVisitRemoved"]],
       identity: [["getAuthToken", "launchWebAuthFlow", "getProfileUserInfo", "removeCachedAuthToken", "clearAllCachedAuthTokens", "getAccounts"], ["onSignInChanged"]],
-      proxy: [[], ["onProxyError"]],
       search: [["query"]],
       sessions: [["getRecentlyClosed", "getDevices", "restore"], ["onChanged"]],
       tabGroups: [["get", "query", "update", "move"], ["onCreated", "onUpdated", "onRemoved", "onMoved"]],

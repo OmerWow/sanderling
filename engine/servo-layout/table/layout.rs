@@ -6,7 +6,7 @@ use core::cmp::Ordering;
 use std::mem;
 use std::ops::Range;
 
-use app_units::Au;
+use app_units::{AU_PER_PX, Au};
 use atomic_refcell::AtomicRef;
 use log::warn;
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
@@ -2769,6 +2769,9 @@ impl Table {
     }
 }
 
+/// The same width as in Chrome, 1,000,000 px.
+const MAX_CONTENT_OF_FIXED_PERCENTAGE_TABLE: Au = Au(1_000_000 * AU_PER_PX);
+
 impl ComputeInlineContentSizes for Table {
     #[servo_tracing::instrument(name = "Table::compute_inline_content_sizes", skip_all)]
     fn compute_inline_content_sizes(
@@ -2787,7 +2790,21 @@ impl ComputeInlineContentSizes for Table {
             );
         layout.compute_measures(layout_context, writing_mode);
 
-        let grid_content_sizes = layout.compute_grid_min_max();
+        let mut grid_content_sizes = layout.compute_grid_min_max();
+        if layout.is_in_fixed_mode &&
+            self.style
+                .box_size(self.style.writing_mode)
+                .inline
+                .to_numeric()
+                .is_some_and(|size| size.has_percentage())
+        {
+            // The content of the cells doesn't count in fixed mode, so a parent that is as wide as
+            // its content would leave nothing for the columns. Not in the specification, but in
+            // Chrome such a table takes all the width it can get.
+            grid_content_sizes
+                .max_content
+                .max_assign(MAX_CONTENT_OF_FIXED_PERCENTAGE_TABLE);
+        }
 
         // Padding and border should apply to the table grid, but they will be taken into
         // account when computing the inline content sizes of the table wrapper (our parent), so

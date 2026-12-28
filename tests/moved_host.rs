@@ -63,7 +63,7 @@ fn serve(listener: TcpListener, page: &'static str, data: &'static str) -> Log {
 /// What the other processes do: open the page and close the browser.
 fn open_page(page: &str, cache: &str, title: &str) {
     let extensions = Extensions::new(Path::new(cache).with_extension("data"), "en-US".to_owned());
-    extensions.set_local_network(&[], &[]);
+    extensions.set_local_network(&[]);
     let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(100, 100)).unwrap());
     let servo = ServoBuilder::default()
         .preferences(Preferences {

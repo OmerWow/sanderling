@@ -82,7 +82,7 @@ use uuid::Uuid;
 
 use crate::async_runtime::spawn_task;
 use crate::connector::{
-    CertificateErrorOverrideManager, ServoClient, TlsHandshakeInfo, create_tls_config,
+    CertificateErrorOverrideManager, Clients, ServoClient, TlsHandshakeInfo, create_tls_config,
 };
 use crate::cookie::ServoCookie;
 use crate::cookie_storage::CookieStorage;
@@ -106,6 +106,7 @@ use crate::http_cache::{
     invalidate_cached_resources, is_early_page, refresh,
 };
 use crate::page_order::wait_for_more_important_files;
+use crate::proxy::{self, Server};
 use crate::request_filter::{self, Action, Stage};
 use crate::resource_thread::{AuthCache, AuthCacheEntry};
 use crate::websocket_loader::start_websocket;
@@ -134,7 +135,8 @@ pub struct HttpState {
     pub auth_cache: RwLock<AuthCache>,
     pub cors_cache: RwLock<CorsCache>,
     pub history_states: RwLock<FxHashMap<HistoryStateId, Vec<u8>>>,
-    pub client: ServoClient,
+    /// Changed for Sanderling: one for each proxy.
+    pub client: StdArc<Clients>,
     pub override_manager: CertificateErrorOverrideManager,
     pub embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
 }
@@ -165,26 +167,53 @@ impl HttpState {
         ]
     }
 
+    /// Changed for Sanderling: `proxy` is the one that asks, if it is not the site. Extensions are
+    /// asked before the user.
     async fn request_authentication(
         &self,
         request: &Request,
         response: &Response,
+        proxy: Option<&Server>,
     ) -> Option<AuthenticationResponse> {
+        let url = request.current_url();
+        let challenger = match proxy {
+            Some(server) => (&*server.host, server.port),
+            None => (
+                url.host_str().unwrap_or_default(),
+                url.port_or_known_default().unwrap_or_default(),
+            ),
+        };
+        let reply = request_filter::tell(Stage::AuthRequired, request, |moment| {
+            moment.headers = Some(&response.headers);
+            moment.status = Some(&response.status);
+            moment.challenger = Some(challenger);
+            moment.is_proxy = proxy.is_some();
+        })
+        .await;
+        if let Some((username, password)) = reply.credentials {
+            return Some(AuthenticationResponse { username, password });
+        }
+        if matches!(reply.action, Action::Block) {
+            return None;
+        }
+
         // We do not make an authentication request for non-WebView associated HTTP requests.
         let webview_id = request.target_webview_id?;
-        let for_proxy = response.status == StatusCode::PROXY_AUTHENTICATION_REQUIRED;
-
         // If this is not actually a navigation request return None.
         if request.mode != RequestMode::Navigate {
             return None;
         }
 
+        let asks = match proxy {
+            Some(server) => ServoUrl::parse(&server.to_string()).ok()?,
+            None => request.url(),
+        };
         let (sender, receiver) = tokio::sync::oneshot::channel();
         self.embedder_proxy
             .send(NetToEmbedderMsg::RequestAuthentication(
                 webview_id,
-                request.url(),
-                for_proxy,
+                asks,
+                proxy.is_some(),
                 sender,
             ));
         receiver.await.ok()?
@@ -570,7 +599,8 @@ const FRAGMENT: &AsciiSet = &CONTROLS.add(b'|').add(b'{').add(b'}');
 /// This sets up the callback infrastructure to send body frames to `body_sender` and fires the client request.
 async fn obtain_response(
     fetch_params: &mut FetchParams,
-    client: &ServoClient,
+    // Changed for Sanderling: with what a proxy wants to know.
+    (client, proxy_authorization): (&ServoClient, Option<HeaderValue>),
     url: &ServoUrl,
     body_sender: Option<StdArc<Mutex<Option<IpcSender<BodyChunkRequest>>>>>,
     request_id: Option<&Uuid>,
@@ -689,6 +719,11 @@ async fn obtain_response(
         Err(error) => return Err(NetworkError::HttpError(error.to_string())),
     };
     *request.headers_mut() = headers.clone();
+    // Not for sites, nor for the page's scripts to choose.
+    request.headers_mut().remove(header::PROXY_AUTHORIZATION);
+    if let Some(value) = proxy_authorization {
+        request.headers_mut().insert(header::PROXY_AUTHORIZATION, value);
+    }
 
     let connect_end = CrossProcessInstant::now();
     fetch_params
@@ -770,6 +805,14 @@ async fn obtain_response(
         })
         .map_err(move |error| {
             warn!("network error: {error:?}");
+            if let Some(failure) = proxy::failure_in(&error) {
+                return match failure.reason {
+                    proxy::Reason::NeedsSignIn(ref words) => NetworkError::ResourceLoadError(
+                        format!("{PROXY_CHALLENGE}{}\n{words}", failure.server),
+                    ),
+                    _ => NetworkError::HttpError(failure.to_string()),
+                };
+            }
             NetworkError::from_hyper_error(
                 &error,
                 override_manager.remove_certificate_failing_verification(host.as_str()),
@@ -1286,6 +1329,41 @@ fn location_url_for_response(
 /// Sanderling: marks a response that an extension redirects to an address that is not on the web.
 const EXTENSION_REDIRECT: &str = "x-sanderling-extension-redirect";
 
+/// Sanderling: on an answer that is not from the site but from a proxy which wants a name and a
+/// password, and says which.
+const PROXY_CHALLENGE: &str = "x-sanderling-proxy-challenge";
+
+/// How often one request asks for them.
+const MOST_PROXY_SIGN_INS: usize = 6;
+
+fn challenger(response: &Response) -> Option<Server> {
+    let value = response.headers.get(PROXY_CHALLENGE)?;
+    Server::parse(value.to_str().ok()?, proxy::Kind::Http)
+}
+
+/// The place of the site's answer when a proxy wants a name and a password first.
+/// `words` are from its `Proxy-Authenticate`, or empty.
+fn proxy_challenge(
+    url: &ServoUrl,
+    server: &Server,
+    words: &str,
+    fetch_params: &FetchParams,
+) -> Response {
+    let mut response = Response::new(url.clone(), fetch_params.timing_info.inner().clone());
+    let reason = b"Proxy Authentication Required".to_vec();
+    response.status = HttpStatus::new(StatusCode::PROXY_AUTHENTICATION_REQUIRED, reason);
+    if let Ok(value) = HeaderValue::from_str(&server.to_string()) {
+        response.headers.insert(PROXY_CHALLENGE, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(words) {
+        response.headers.insert(header::PROXY_AUTHENTICATE, value);
+    }
+    let no_store = HeaderValue::from_static("no-store");
+    response.headers.insert(header::CACHE_CONTROL, no_store);
+    *response.body.lock() = ResponseBody::Done(vec![]);
+    response
+}
+
 /// [HTTP redirect fetch](https://fetch.spec.whatwg.org/#http-redirect-fetch)
 #[async_recursion]
 pub async fn http_redirect_fetch(
@@ -1512,10 +1590,85 @@ pub(crate) fn note_page_redirect(
     Ok(())
 }
 
+/// Changed for Sanderling: the part about proxies that ask for a name and a password is out here, so
+/// that it is not in itself when they ask again.
+async fn http_network_or_cache_fetch(
+    fetch_params: &mut FetchParams,
+    authentication_fetch_flag: bool,
+    cors_flag: bool,
+    done_chan: &mut DoneChannel,
+    context: &FetchContext,
+) -> Response {
+    let mut response = http_network_or_cache_fetch_once(
+        fetch_params,
+        authentication_fetch_flag,
+        cors_flag,
+        done_chan,
+        context,
+    )
+    .await;
+
+    // Step 15. If response’s status is 407, then:
+    // Only if it is from a proxy that is in use. A site could get at the
+    // password for the proxy otherwise. It is kept for the proxy, and not for the site.
+    let mut tries = 0;
+    while response.status == StatusCode::PROXY_AUTHENTICATION_REQUIRED &&
+        !is_early_page(&fetch_params.request) &&
+        let Some(server) = challenger(&response)
+    {
+        let words = response.headers.get(header::PROXY_AUTHENTICATE);
+        let words = words.and_then(|words| words.to_str().ok()).unwrap_or_default();
+        let words = words.to_owned();
+        let refuse = || {
+            Response::network_error(NetworkError::HttpError(
+                proxy::Failure {
+                    server: server.clone(),
+                    reason: proxy::Reason::NeedsSignIn(words.clone()),
+                }
+                .to_string(),
+            ))
+        };
+        let request = &mut fetch_params.request;
+        // The body cannot be sent twice.
+        let is_gone = (request.body.as_ref()).is_some_and(|body| body.source_is_null());
+        tries += 1;
+        if is_gone || tries > MOST_PROXY_SIGN_INS || !proxy::takes_basic(&words) {
+            return refuse();
+        }
+
+        // Step 15.4 Prompt the end user as appropriate in request’s window
+        // window and store the result as a proxy-authentication entry.
+        let Some(credentials) = context
+            .state
+            .request_authentication(request, &response, Some(&server))
+            .await
+        else {
+            return refuse();
+        };
+        proxy::set_credentials(&server, Some((credentials.username, credentials.password)));
+
+        // Make sure this is set to None,
+        // since we're about to start a new `http_network_or_cache_fetch`.
+        *done_chan = None;
+
+        // Step 15.5 Set response to the result of running HTTP-network-or-cache fetch given fetchParams.
+        response = http_network_or_cache_fetch_once(
+            fetch_params,
+            authentication_fetch_flag,
+            cors_flag,
+            done_chan,
+            context,
+        )
+        .await;
+    }
+
+    response
+}
+
 /// [HTTP network or cache fetch](https://fetch.spec.whatwg.org/#concept-http-network-or-cache-fetch)
 #[async_recursion]
 #[servo_tracing::instrument(skip_all,fields(url=fetch_params.request.url().as_str()))]
-async fn http_network_or_cache_fetch(
+async fn http_network_or_cache_fetch_once(
     fetch_params: &mut FetchParams,
     authentication_fetch_flag: bool,
     cors_flag: bool,
@@ -1922,7 +2075,7 @@ async fn http_network_or_cache_fetch(
         if !request.use_url_credentials || authentication_fetch_flag {
             let answer = context
                 .state
-                .request_authentication(request, &response)
+                .request_authentication(request, &response, None)
                 .await;
             // Changed for Sanderling: Servo put the name and the password into the address, where
             // the page could read them, and asked again for every page of the site.
@@ -1964,62 +2117,7 @@ async fn http_network_or_cache_fetch(
     }
 
     // Step 15. If response’s status is 407, then:
-    if response.status == StatusCode::PROXY_AUTHENTICATION_REQUIRED &&
-        !is_early_page(&fetch_params.request)
-    {
-        let request = &mut fetch_params.request;
-        // Step 15.1 If request’s traversable for user prompts is "no-traversable", then return a network error.
-
-        if request.traversable_for_user_prompts == TraversableForUserPrompts::NoTraversable {
-            return Response::network_error(NetworkError::ResourceLoadError(
-                "Can't find Window object".into(),
-            ));
-        }
-
-        // (Step 15.2 does not exist, requires testing on Proxy-Authenticate headers)
-
-        // TODO(#33616): Step 15.3 If fetchParams is canceled, then return
-        // the appropriate network error for fetchParams.
-
-        // Step 15.4 Prompt the end user as appropriate in request’s window
-        // window and store the result as a proxy-authentication entry.
-        let Some(credentials) = context
-            .state
-            .request_authentication(request, &response)
-            .await
-        else {
-            return response;
-        };
-
-        // Store the credentials as a proxy-authentication entry.
-        let entry = AuthCacheEntry {
-            user_name: credentials.username,
-            password: credentials.password,
-        };
-        {
-            let mut auth_cache = context.state.auth_cache.write();
-            let key = request
-                .current_url()
-                .origin()
-                .ascii_serialization()
-                .into_owned();
-            auth_cache.entries.insert(key, entry);
-        }
-
-        // Make sure this is set to None,
-        // since we're about to start a new `http_network_or_cache_fetch`.
-        *done_chan = None;
-
-        // Step 15.5 Set response to the result of running HTTP-network-or-cache fetch given fetchParams.
-        response = http_network_or_cache_fetch(
-            fetch_params,
-            false, /* authentication flag */
-            cors_flag,
-            done_chan,
-            context,
-        )
-        .await;
-    }
+    // Changed for Sanderling: see `http_network_or_cache_fetch`.
 
     // TODO(#33616): Step 16. If all of the following are true:
     // * response’s status is 421
@@ -2469,9 +2567,15 @@ async fn http_network_fetch(
         // Let connection be the result of obtaining a connection, given networkPartitionKey,
         // request’s current URL, includeCredentials, and newConnection.
         _ => {
+            // Sanderling: each way to the internet has a client of its own.
+            let routes = match proxy::routes(url.as_url()).await {
+                Ok(routes) => routes,
+                Err(reason) => return Response::network_error(NetworkError::HttpError(reason)),
+            };
+            let client = context.state.client.client(&routes);
             let response_future = obtain_response(
                 fetch_params,
-                &context.state.client,
+                (&client, proxy::authorization(url.as_url(), &routes)),
                 &url,
                 body,
                 Some(&request_id),
@@ -2481,6 +2585,26 @@ async fn http_network_fetch(
 
             // This will only get the headers, the body is read later
             let (response_stream, msg) = match response_future.await {
+                Ok((stream, _))
+                    if stream.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED &&
+                        let Some(server) = stream.extensions().get::<Server>().cloned() =>
+                {
+                    let words = stream.headers().get_all(header::PROXY_AUTHENTICATE);
+                    let words: Vec<_> = (words.iter())
+                        .filter_map(|words| words.to_str().ok())
+                        .collect();
+                    let basic = words.iter().find(|words| proxy::takes_basic(words));
+                    let words = basic.or(words.first()).copied().unwrap_or_default();
+                    return proxy_challenge(&url, &server, words, fetch_params);
+                },
+                Err(NetworkError::ResourceLoadError(reason))
+                    if let Some(reason) = reason.strip_prefix(PROXY_CHALLENGE) &&
+                        let Some((server, words)) = reason.split_once('\n') &&
+                        let Some(server) = Server::parse(server, proxy::Kind::Http) &&
+                        let words = words.to_owned() =>
+                {
+                    return proxy_challenge(&url, &server, &words, fetch_params);
+                },
                 Ok(wrapped_response) => wrapped_response,
                 // Changed for Sanderling: in place of the certificate, the page gets a secret for
                 // allowing it. Others get nothing, and neither does a site that has asked browsers
@@ -2567,6 +2691,7 @@ async fn http_network_fetch(
 
     // Not for sites to say.
     response.headers.remove(EXTENSION_REDIRECT);
+    response.headers.remove(PROXY_CHALLENGE);
     if !is_preflight {
         let reply = request_filter::tell(Stage::HeadersReceived, request, |moment| {
             describe(&response, moment)

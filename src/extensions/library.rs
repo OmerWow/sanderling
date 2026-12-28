@@ -426,6 +426,7 @@ impl Extensions {
         })?;
         drop(library);
         self.unload(id);
+        self.forget_proxy(id);
         self.changes.set(self.changes.get() + 1);
         let _ = fs::remove_dir_all(record.folder(&self.storage_folder));
         self.forget_removed(forget);

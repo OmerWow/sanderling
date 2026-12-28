@@ -949,6 +949,24 @@ pub static SIMPLE_GLOBAL_CLASS: JSClass = JSClass {
     oOps: ptr::null(),
 };
 
+/// Whether scripts have made half of what makes a garbage collection due.
+///
+/// # Safety
+/// `cx` is the context of this thread.
+pub unsafe fn is_collection_nearly_due(cx: &mut crate::context::JSContext) -> bool {
+    crate::engine::Cx::from_raw(cx.raw_cx()).is_nearly_due()
+}
+
+/// Collects garbage before that is due, for a thread that has nothing to do: otherwise it happens
+/// while a script runs. Unlike `JS_GC` this keeps memory for what scripts make next. Returns false,
+/// and does nothing, while a script runs.
+///
+/// # Safety
+/// `cx` is the context of this thread, and all that is in use is rooted.
+pub unsafe fn collect_early(cx: &mut crate::context::JSContext) -> bool {
+    crate::engine::Cx::from_raw(cx.raw_cx()).collect_early()
+}
+
 #[inline]
 pub unsafe fn get_object_class(obj: *mut JSObject) -> *const JSClass {
     crate::engine::object_class(obj)

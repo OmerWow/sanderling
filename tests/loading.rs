@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use servo::{
-    DeviceIntPoint, DeviceIntRect, DeviceIntSize, JSValue, Preferences, RenderingContext, Servo,
+    DeviceIntPoint, DeviceIntRect, DeviceIntSize, JSValue, LoadStatus, Preferences, RenderingContext, Servo,
     ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate,
 };
 use url::Url;
@@ -271,4 +271,13 @@ fn pages_show_and_run_while_they_load() {
             "load",
         ]
     );
+    // A body that a script makes later does not make it look as if the page loaded again.
+    let is_complete = || webview.load_status() == LoadStatus::Complete;
+    wait_until(&servo, "the end of loading", is_complete);
+    let script = "document.implementation.createHTMLDocument(''); \
+        new DOMParser().parseFromString('<body>', 'text/html'); \
+        document.body = document.createElement('body')";
+    evaluate(&servo, &webview, script);
+    evaluate(&servo, &webview, "1");
+    assert!(is_complete());
 }

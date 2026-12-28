@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
-use http::header::{HeaderMap, HeaderName, HeaderValue};
+use http::header::{HeaderMap, HeaderName, HeaderValue, PROXY_AUTHENTICATE, WWW_AUTHENTICATE};
 use net::request_filter::{
     Action, BLOCKED, Moment, Reply, Sender, Stage, Wait, reply_channel, set_watched_stages,
 };
@@ -103,6 +103,14 @@ struct Decision {
     redirect_url: Option<String>,
     request_headers: Option<Vec<Header>>,
     response_headers: Option<Vec<Header>>,
+    auth_credentials: Option<Credentials>,
+}
+
+/// `AuthCredentials`.
+#[derive(Deserialize)]
+struct Credentials {
+    username: String,
+    password: String,
 }
 
 #[derive(Deserialize)]
@@ -134,6 +142,7 @@ impl Listener {
             Some("onBeforeSendHeaders") => Stage::BeforeSendHeaders,
             Some("onSendHeaders") => Stage::SendHeaders,
             Some("onHeadersReceived") => Stage::HeadersReceived,
+            Some("onAuthRequired") => Stage::AuthRequired,
             Some("onBeforeRedirect") => Stage::BeforeRedirect,
             Some("onResponseStarted") => Stage::ResponseStarted,
             Some("onCompleted") => Stage::Completed,
@@ -143,8 +152,12 @@ impl Listener {
         let (filter, options): (Filter, Vec<String>) =
             serde_json::from_str(details).map_err(|error| format!("Invalid filter: {error}"))?;
         let has = |option| options.iter().any(|name| name == option);
-        let is_blocking = has("blocking");
-        if is_blocking && !extension.has_permission("webRequestBlocking") {
+        // In place of `blocking`, a listener that answers later.
+        let is_later = stage == Stage::AuthRequired && has("asyncBlocking");
+        let is_blocking = has("blocking") || is_later;
+        let may_answer = extension.has_permission("webRequestBlocking")
+            || stage == Stage::AuthRequired && extension.has_permission("webRequestAuthProvider");
+        if is_blocking && !may_answer {
             return Err("You do not have permission to use blocking webRequest listeners.".into());
         }
         // Patterns only know the web. A WebSocket's address is checked as if it were for a page.
@@ -181,7 +194,10 @@ impl Listener {
             is_blocking: is_blocking
                 && matches!(
                     stage,
-                    Stage::BeforeRequest | Stage::BeforeSendHeaders | Stage::HeadersReceived
+                    Stage::BeforeRequest
+                        | Stage::BeforeSendHeaders
+                        | Stage::HeadersReceived
+                        | Stage::AuthRequired
                 ),
         })
     }
@@ -410,10 +426,17 @@ fn combine(
     if decisions.iter().any(|(_, d)| d.cancel == Some(true)) {
         return Reply {
             action: Action::Block,
-            headers: None,
+            ..Reply::default()
         };
     }
     let mut reply = Reply::default();
+    if stage == Stage::AuthRequired {
+        reply.credentials = decisions.iter().find_map(|(_, decision)| {
+            let credentials = decision.auth_credentials.as_ref()?;
+            Some((credentials.username.clone(), credentials.password.clone()))
+        });
+        return reply;
+    }
     if stage != Stage::BeforeSendHeaders {
         reply.action = decisions
             .iter()
@@ -575,6 +598,22 @@ fn describe(moment: &Moment, type_index: usize, initiator: Option<&Url>) -> Map<
         Stage::BeforeRedirect | Stage::ResponseStarted | Stage::Completed | Stage::ErrorOccurred
     ) {
         set("fromCache", json!(moment.is_from_cache));
+    }
+    if let Some((host, port)) = moment.challenger {
+        set("challenger", json!({ "host": host, "port": port }));
+        set("isProxy", json!(moment.is_proxy));
+        let name = match moment.is_proxy {
+            true => PROXY_AUTHENTICATE,
+            false => WWW_AUTHENTICATE,
+        };
+        let challenge = moment.headers.and_then(|headers| headers.get(name));
+        let challenge = challenge.and_then(|value| value.to_str().ok());
+        let (scheme, rest) = challenge
+            .and_then(|text| text.split_once(' '))
+            .unwrap_or((challenge.unwrap_or("basic"), ""));
+        set("scheme", json!(scheme.to_ascii_lowercase()));
+        let realm = rest.split_once("realm=\"").and_then(|it| it.1.split_once('"'));
+        set("realm", json!(realm.map(|it| it.0).unwrap_or_default()));
     }
     if let Some(url) = moment.redirect_url {
         set("redirectUrl", json!(url.as_str()));

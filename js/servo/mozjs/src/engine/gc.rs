@@ -240,6 +240,18 @@ impl Cx {
         done
     }
 
+    /// Whether scripts have made half of what makes a collection due.
+    pub fn is_nearly_due(&self) -> bool {
+        let gc = self.scope().mc.gc_scope();
+        gc.taken_since_collection() >= gc.collect_threshold() / 2
+    }
+
+    /// Collects before it is due, so that it doesn't have to happen while a script runs. Unlike
+    /// [`Self::collect`] this keeps memory for what comes next.
+    pub fn collect_early(&self) -> bool {
+        unsafe { &*self.executor }.collect_early(self.scope())
+    }
+
     /// Collects if that was asked for while scripts ran, and none runs any more. What Rust holds has to be rooted.
     pub fn script_ended(&self) {
         if self.collect_after_script.get() && unsafe { &*self.executor }.is_idle() {

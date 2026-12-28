@@ -184,6 +184,8 @@ mod from_script {
                 Self::TraverseHistory(..) => target!("TraverseHistory"),
                 Self::PushHistoryState(..) => target!("PushHistoryState"),
                 Self::ReplaceHistoryState(..) => target!("ReplaceHistoryState"),
+                Self::StoreMachineCode(..) => target!("StoreMachineCode"),
+                Self::GetMachineCode(..) => target!("GetMachineCode"),
                 Self::JointSessionHistoryLength(..) => target!("JointSessionHistoryLength"),
                 Self::RemoveIFrame(..) => target!("RemoveIFrame"),
                 Self::ScriptLoadedURLInIFrame(..) => target!("ScriptLoadedURLInIFrame"),

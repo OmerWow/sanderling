@@ -70,11 +70,13 @@ use net_traits::pub_domains::Site;
 use net_traits::request::{
     Destination, Origin, RedirectMode, Referrer, RequestBuilder, RequestMode,
 };
-use net_traits::{CookieSource, CoreResourceMsg, ResourceThreads};
+use net_traits::{CookieSource, CoreResourceMsg, ResourceThreads, doubted_sites};
 use paint_api::{CrossProcessPaintApi, PaintMessage, PaintProxy};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use servo_base::generic_channel::{self, GenericCallback, GenericSender, SendError};
+use servo_base::generic_channel::{
+    self, GenericCallback, GenericSender, GenericSharedMemory, SendError,
+};
 use servo_base::id::{BrowsingContextId, PipelineId, ScriptEventLoopId, WebViewId};
 use servo_config::pref;
 use servo_constellation_traits::{
@@ -88,8 +90,13 @@ use storage_traits::client_storage::ClientStorageThreadMessage;
 use storage_traits::indexeddb::{IndexedDBThreadMsg, SyncOperation};
 use storage_traits::webstorage_thread::WebStorageThreadMsg;
 
+use crate::code_store;
+
 /// How long after a key or a click a page may read the clipboard.
 const PASTE_TIME: Duration = Duration::from_secs(2);
+
+/// How often a process may store its machine code. The engine does it less often.
+const CODE_TIME: Duration = Duration::from_millis(500);
 
 /// How many loads in frames are remembered while the process has not answered.
 const MAX_FRAME_LOADS: usize = 64;
@@ -130,6 +137,21 @@ struct Known {
     starters: HashMap<PipelineId, Starter>,
     /// What the constellation has asked it to load in frames, the oldest first.
     frame_loads: Vec<(BrowsingContextId, LoadData)>,
+    code: Code,
+}
+
+/// What a process has to do with the machine code of the site ([`crate::code_store`]).
+#[derive(Default)]
+struct Code {
+    /// Whether it had a page that must not get any code, nor leave any: one that others on the
+    /// network can have changed, or one without a site.
+    is_barred: bool,
+    /// Whether it asked for some, which it can do once: each answer is a copy.
+    has_asked: bool,
+    /// Whether it got some.
+    is_given: bool,
+    /// When it stored some last.
+    stored: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -149,6 +171,19 @@ fn site(origin: &ImmutableOrigin) -> Option<Host> {
     match Site::from_origin(origin) {
         Site::Tuple { host, .. } => Some(host),
         Site::Opaque(_) => None,
+    }
+}
+
+/// Whether nobody on the network can have changed a page of this origin.
+fn is_untouched(origin: &ImmutableOrigin) -> bool {
+    match origin {
+        ImmutableOrigin::Tuple(scheme, ..) if scheme == "https" => true,
+        ImmutableOrigin::Tuple(scheme, host, _) if scheme == "http" => match host {
+            Host::Ipv4(address) => address.is_loopback(),
+            Host::Ipv6(address) => address.is_loopback(),
+            Host::Domain(_) => false,
+        },
+        _ => false,
     }
 }
 
@@ -234,6 +269,9 @@ impl Rights {
             _ => load.url.origin(),
         };
         let mut known = self.known.write();
+        // An empty page that nobody made runs no scripts.
+        let is_empty = is_blank && script_origin(load).is_none();
+        known.code.is_barred |= is_sandboxed || !is_empty && !is_untouched(&origin);
         // The kind of the process says all about extensions and files.
         if matches!(&origin, ImmutableOrigin::Tuple(scheme, ..) if matches!(&**scheme, "http" | "https")) &&
             let Some(site) = site(&origin)
@@ -250,6 +288,51 @@ impl Rights {
             is_in_frame: load.parent_place.is_some(),
         };
         known.starters.insert(page, starter);
+    }
+
+    /// For the pages of private windows: see [`Self::code_site`].
+    pub(crate) fn store_no_code(&self) {
+        self.known.write().code.is_barred = true;
+    }
+
+    /// The site whose machine code the process may have and leave. One that had pages of a second
+    /// site, or any that are not to be trusted with it, gets nothing for the rest of its time.
+    fn code_site(&self) -> Option<Host> {
+        let known = self.known.read();
+        let mut sites = known.sites.iter();
+        let site = sites.next().filter(|_| sites.next().is_none())?;
+        let is_barred = known.code.is_barred ||
+            !known.sandboxed_sites.is_empty() ||
+            doubted_sites::has(site);
+        (self.kind == Kind::Web && !is_barred).then(|| site.clone())
+    }
+
+    fn store_code(&self, code: &[u8]) {
+        let Some(site) = self.code_site() else {
+            return;
+        };
+        let stored = &mut self.known.write().code.stored;
+        if stored.is_none_or(|stored| stored.elapsed() >= CODE_TIME) {
+            code_store::put(site, code);
+            *stored = Some(Instant::now());
+        }
+    }
+
+    fn stored_code(&self) -> Option<GenericSharedMemory> {
+        if std::mem::replace(&mut self.known.write().code.has_asked, true) {
+            return None;
+        }
+        let code = code_store::get(&self.code_site()?)?;
+        self.known.write().code.is_given = true;
+        Some(GenericSharedMemory::from_bytes(&code))
+    }
+
+    /// The process has crashed.
+    pub(crate) fn note_crash(&self) {
+        let known = self.known.read();
+        if known.code.is_given {
+            known.sites.iter().cloned().for_each(code_store::distrust);
+        }
     }
 
     pub(crate) fn remove_page(&self, page: PipelineId) {
@@ -620,8 +703,9 @@ impl Rights {
             InputEventsHandled(webview, ..) |
             AccessibilityTreeUpdate(webview, ..) => self.has_webview(*webview),
             // The webview is optional here; bind it to one of the process's own when present.
-            ShowNotification(Some(webview), ..) |
-            ShowConsoleApiMessage(Some(webview), ..) => self.has_webview(*webview),
+            ShowNotification(Some(webview), ..) | ShowConsoleApiMessage(Some(webview), ..) => {
+                self.has_webview(*webview)
+            },
             OnDevtoolsStarted(..) | RequestDevtoolsConnection(_) => false,
             _ => true,
         }
@@ -813,10 +897,18 @@ pub(crate) fn constellation(
     let rights = rights.clone();
     receiver.route_to(
         move |message: Result<(_, _, ScriptToConstellationMessage), SendError>| {
-            if let Ok((_, _, message)) = &message &&
-                !rights.check_script_message(message)
-            {
-                return refuse(&rights, message.into());
+            match &message {
+                Ok((_, _, ScriptToConstellationMessage::StoreMachineCode(code))) => {
+                    return rights.store_code(code);
+                },
+                Ok((_, _, ScriptToConstellationMessage::GetMachineCode(answer))) => {
+                    _ = answer.send(rights.stored_code());
+                    return;
+                },
+                Ok((_, _, message)) if !rights.check_script_message(message) => {
+                    return refuse(&rights, message.into());
+                },
+                _ => {},
             }
             _ = to.send(message.map(|message| (event_loop, message)));
         },
@@ -985,6 +1077,91 @@ mod tests {
         rights.add_page(PipelineId::new(), &load("http://127.0.0.1:1/"));
         assert!(clone.owns(&url("http://127.0.0.1:2/")));
         assert!(!clone.owns(&url("http://localhost/")));
+    }
+
+    #[test]
+    fn only_a_process_of_one_site_gets_its_machine_code() {
+        PipelineNamespace::install(TEST_NAMESPACE);
+        let site = |rights: &Rights| rights.code_site().map(|site| site.to_string());
+        let with = |first: &str, second: LoadData| {
+            let rights = process_at(first);
+            rights.add_page(PipelineId::new(), &second);
+            site(&rights)
+        };
+        assert_eq!(
+            site(&process_at("https://www.a.com/x")).as_deref(),
+            Some("a.com")
+        );
+        assert_eq!(
+            site(&process_at("http://127.0.0.1:81/")).as_deref(),
+            Some("127.0.0.1")
+        );
+        for other in [
+            "http://a.com/",
+            "http://localhost/",
+            "file:///a.html",
+            "data:text/html,a",
+            "about:blank",
+        ] {
+            assert_eq!(site(&process_at(other)), None, "{other}");
+        }
+        let a = Some("a.com".to_owned());
+        assert_eq!(with("https://a.com/", load("https://b.a.com/")), a);
+        assert_eq!(with("about:blank", load("https://a.com/")), a);
+        assert_eq!(with("https://a.com/", load("about:blank")), a);
+        assert_eq!(
+            with(
+                "https://a.com/",
+                load_from("https://a.com/", "about:srcdoc")
+            ),
+            a
+        );
+        for other in ["https://b.com/", "http://a.com/", "data:text/html,a"] {
+            assert_eq!(with("https://a.com/", load(other)), None, "{other}");
+            assert_eq!(with(other, load("https://a.com/")), None, "{other}");
+        }
+        assert_eq!(
+            with("https://a.com/", load_from("http://a.com/", "about:srcdoc")),
+            None
+        );
+        let mut sandboxed = load("https://a.com/");
+        sandboxed.creation_sandboxing_flag_set =
+            SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG;
+        assert_eq!(with("https://a.com/", sandboxed), None);
+        let private = process_at("https://a.com/");
+        private.store_no_code();
+        assert_eq!(site(&private), None);
+        // The user went on after a warning about the certificate.
+        let doubted = process_at("https://doubted.test/");
+        assert!(site(&doubted).is_some());
+        doubted_sites::note("www.doubted.test");
+        assert_eq!(site(&doubted), None);
+    }
+
+    #[test]
+    fn machine_code_stays_with_its_site() {
+        let [first, second, other] = [
+            "https://one.test/",
+            "https://b.one.test/",
+            "https://two.test/",
+        ]
+        .map(process_at);
+        assert!(first.stored_code().is_none());
+        first.store_code(&[1, 2]);
+        // Too soon.
+        first.store_code(&[3]);
+        assert_eq!(*second.stored_code().unwrap(), [1, 2]);
+        assert!(second.stored_code().is_none(), "it can ask once");
+        assert!(other.stored_code().is_none());
+        let third = || process_at("https://one.test/");
+        // The first process got nothing from here, so that this cannot be why it crashed.
+        first.note_crash();
+        assert!(third().stored_code().is_some());
+        second.note_crash();
+        assert!(third().stored_code().is_none());
+        first.known.write().code.stored = None;
+        first.store_code(&[1, 2]);
+        assert!(third().stored_code().is_none());
     }
 
     #[test]
@@ -1225,17 +1402,21 @@ mod tests {
         assert!(!rights.check_client_storage(&obtain("https://b.com/")));
 
         let (sender, _receiver) = generic_channel::channel().unwrap();
-        assert!(!rights.check_client_storage(&ClientStorageThreadMessage::CreateDatabase {
-            bottle_id: 1,
-            name: "victim".into(),
-            sender,
-        }));
+        assert!(
+            !rights.check_client_storage(&ClientStorageThreadMessage::CreateDatabase {
+                bottle_id: 1,
+                name: "victim".into(),
+                sender,
+            })
+        );
         let (sender, _receiver) = generic_channel::channel().unwrap();
-        assert!(!rights.check_client_storage(&ClientStorageThreadMessage::DeleteDatabase {
-            bottle_id: 1,
-            name: "victim".into(),
-            sender,
-        }));
+        assert!(
+            !rights.check_client_storage(&ClientStorageThreadMessage::DeleteDatabase {
+                bottle_id: 1,
+                name: "victim".into(),
+                sender,
+            })
+        );
         let (sender, _receiver) = generic_channel::channel().unwrap();
         assert!(!rights.check_client_storage(&ClientStorageThreadMessage::Exit(sender)));
 

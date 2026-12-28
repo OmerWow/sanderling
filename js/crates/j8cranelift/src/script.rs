@@ -1938,6 +1938,16 @@ impl<'a> Script<'a> {
         self.stay(status);
     }
 
+    /// What a call of the runtime does for an async function, for [`Helpers::WAITING`].
+    fn waits(w: Insn) -> Option<u32> {
+        match Runtime::from_u16(w.d())? {
+            Runtime::InlineAsyncFunctionEnter => Some(Helpers::STARTS),
+            Runtime::InlineAsyncFunctionAwait => Some(Helpers::WAITS),
+            Runtime::InlineAsyncFunctionResolve => Some(Helpers::ENDS),
+            _ => None,
+        }
+    }
+
     /// Leaves the machine code if `status` is to.
     fn stay(&mut self, status: Value) {
         let next = if self.is_cold() { self.cold() } else { self.block() };
@@ -6891,6 +6901,18 @@ impl<'a> Script<'a> {
                 self.store(word, self.window, y * 8);
                 self.known.retain(|&r, _| r < y);
             }
+            Op::CallRuntime if let Some(does) = Self::waits(w) => self.common_or_step(op, |s, other| {
+                let helper = s.helper(Helpers::WAITING);
+                let does = s.b.ins().iconst(I32, i64::from(does));
+                let parts = s.b.ins().iadd_imm_s(s.window, i64::try_from(y * 8).unwrap_or(0));
+                // Unlike others of its type it changes objects.
+                let call = s.b.ins().call_indirect(s.find, helper, &[s.ctx, does, parts]);
+                let word = s.b.inst_results(call)[0];
+                let made = s.b.ins().icmp_imm_s(IntCC::NotEqual, word, ValueBits::UNINIT.cast_signed());
+                s.need(made, other);
+                s.store(word, s.window, y * 8);
+                s.known.retain(|&r, _| r < y);
+            }),
             Op::CallRuntime if Runtime::from_u16(w.d()) == Some(Runtime::StepEntry) => self.common_or_step(op, |s, other| {
                 let helper = s.helper(Helpers::ENTRY);
                 let none = s.b.ins().iconst(I32, 0);

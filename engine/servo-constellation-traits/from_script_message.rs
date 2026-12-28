@@ -33,7 +33,9 @@ use profile_traits::{mem, time as profile_time};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use servo_base::Epoch;
-use servo_base::generic_channel::{GenericCallback, GenericReceiver, GenericSender, SendResult};
+use servo_base::generic_channel::{
+    GenericCallback, GenericReceiver, GenericSender, GenericSharedMemory, SendResult,
+};
 use servo_base::id::{
     BroadcastChannelRouterId, BrowsingContextId, HistoryStateId, MessagePortId,
     MessagePortRouterId, PipelineId, ScriptEventLoopId, ServiceWorkerId,
@@ -697,6 +699,11 @@ pub enum ConstellationInterest {
 /// Messages from the script to the constellation.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum ScriptToConstellationMessage {
+    /// Sanderling: the machine code of the scripts that this process has loaded, for the next
+    /// process of the same site. The browser knows which site that is.
+    StoreMachineCode(GenericSharedMemory),
+    /// Sanderling: asks for what an earlier process of the same site has stored.
+    GetMachineCode(GenericSender<Option<GenericSharedMemory>>),
     ServiceWorkerStateUpdateDone(ServiceWorkerId, PipelineId),
     ServiceWorkerAlgorithm(ServiceWorkerAlgorithm),
     /// Request to complete the transfer of a set of ports to a router.

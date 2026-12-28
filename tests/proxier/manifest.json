@@ -1,0 +1,10 @@
+{
+  // Used by tests/proxies.rs. Chooses the proxy.
+  "manifest_version": 3,
+  "name": "Test of proxies",
+  "version": "1.0",
+  "permissions": ["proxy", "storage", "webRequest", "webRequestAuthProvider"],
+  "host_permissions": ["<all_urls>"],
+  "options_page": "options.html",
+  "background": { "service_worker": "worker.js" }
+}

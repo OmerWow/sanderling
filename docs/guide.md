@@ -130,6 +130,16 @@ What keeps this from being a way in:
 
 Pages run in the sandbox, as in the browser. Uploads, downloads and permissions such as the camera are not possible. Behind a proxy, the proxy decides which addresses names lead to. On Linux it needs `libEGL.so.1`, but neither a display nor a graphics card. The code is in `src/agent`, and `cargo test --release --test agent` tries it.
 
+## Proxies
+
+Sanderling goes to the internet through the proxy that is set for the whole computer: in "Proxy" in the settings of Windows, in the network settings of a Mac, and in those of GNOME, KDE and other desktops on Linux. A change counts for the next page, on macOS and Linux once the window has the focus again. It knows proxies for HTTP, HTTPS and SOCKS (4 and 5), the list of exceptions, scripts that choose the proxy ("PAC", from an address), and finding such a script automatically. Pages do not wait while it looks for one. This computer itself is always reached without a proxy. On Linux, variables such as `https_proxy` come first; elsewhere they count if the system has no proxy. `"system_proxy": false` in `settings.json` leaves the system's proxy out.
+
+Extensions can choose the proxy too, such as SwitchyOmega or ZeroOmega, and theirs comes first. If there are several, the one that was added last decides. Private windows use the same proxy, although no extensions run there.
+
+If a proxy asks for a name and a password, a window asks you for them and says which proxy it is. They are kept until the browser closes, and no site gets them. Only this kind of sign-in works ("Basic"), not those of Windows networks (NTLM, Kerberos).
+
+`src/proxy` finds out which proxy to use, and `engine/servo-net/proxy.rs` talks to it. Scripts run in a page of their own that nobody sees, in the sandbox and without access to the internet. `cargo test --release --test proxies` tries all of it.
+
 ## Developer tools (F12)
 
 Press F12 to dock the panel beside the current page. Press F12 again to release it. The panel has access to the signed-in page, including changes that JavaScript can make. Only run code you understand. Before the first paste into the console, type `allow pasting` and press Enter, as in Chrome (`console_pasting` in `settings.json`). Closing the panel, switching tabs or starting a new page load clears the session. It works the same in private windows and on the pages of extensions, and nothing of the session is written to disk. Reports come from the page itself, so a dishonest page can make them wrong.
@@ -190,7 +200,8 @@ These parts work:
 - Background scripts and service workers. They run in a hidden page, which closes after 30 seconds with nothing to do and opens again for the next event.
 - Popups and options pages.
 - `chrome.runtime`, `storage`, `i18n`, `tabs`, `windows`, `alarms`, `commands`, `permissions` and `action`, for the most part. `src/extensions/calls.rs` has the list.
-- `chrome.webRequest`: all events but `onAuthRequired`, without the bodies of requests. With the permission `webRequestBlocking`, an extension can also stop, redirect and change requests. Unlike Chrome, this works for every extension that asks for it.
+- `chrome.proxy`, with fixed proxies and scripts, and `chrome.webRequest.onAuthRequired`, which can also answer when a proxy or a site asks for a password. `src/extensions/proxy.rs` says whose choice counts.
+- `chrome.webRequest`: all events, without the bodies of requests. With the permission `webRequestBlocking`, an extension can also stop, redirect and change requests. Unlike Chrome, this works for every extension that asks for it.
 - `chrome.declarativeNetRequest`: blocks, redirects and changes requests by an extension's rules. Changes to the headers of requests do not work yet.
 - `chrome.scripting`, and the functions of `chrome.tabs` that it took the place of: scripts and styles for open pages, and content scripts that are added while the browser runs.
 - `chrome.contextMenus`: entries in the right-click menu of a page. Those for an extension's button show when you click it with the right mouse button.
@@ -205,6 +216,8 @@ These parts work:
 - Databases (`indexedDB`), and `navigator.locks` between an extension's own pages.
 
 The original uBlock Origin, which Chrome no longer runs, works without changes, as far as it was tried on Linux: it blocks requests, hides ads, and its popup, settings, filter lists, element picker and "Block element…" in the right-click menu open.
+
+SwitchyOmega 2.5 and ZeroOmega 3.6 work, as far as they were tried on Linux: their settings and popups open, and a fixed proxy and switching by rules do what they should.
 
 Dark Reader, uBlock Origin Lite and Bitwarden work without changes, as far as they were tried on Linux and Windows. In Bitwarden that is: log in, see the vault, copy from it, and fill in a login form from the popup or from the menu in the form's fields.
 

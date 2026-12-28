@@ -695,7 +695,7 @@ impl<'scope> Installer<'_, 'scope> {
         let ctor = self.constructor("ArrayBuffer", Buffers::array_buffer, ab, 1);
         self.method(ctor, "isView", Buffers::is_view, 1);
         species(ctor);
-        self.getter(ab, "byteLength", Buffers::byte_length::<false>);
+        self.reading_getter(ab, "byteLength", Buffers::byte_length::<false>, j8framework::Reads::BufferBytes);
         self.getter(ab, "maxByteLength", Buffers::max_byte_length::<false>);
         self.getter(ab, "resizable", Buffers::resizable::<false>);
         self.getter(ab, "detached", Buffers::detached);
@@ -719,8 +719,8 @@ impl<'scope> Installer<'_, 'scope> {
         let dv = r.data_view_proto;
         self.constructor("DataView", Buffers::data_view, dv, 1);
         self.getter(dv, "buffer", Buffers::view_buffer);
-        self.getter(dv, "byteLength", Buffers::view_byte_length);
-        self.getter(dv, "byteOffset", Buffers::view_byte_offset);
+        self.reading_getter(dv, "byteLength", Buffers::view_byte_length, j8framework::Reads::ViewBytes);
+        self.reading_getter(dv, "byteOffset", Buffers::view_byte_offset, j8framework::Reads::ViewOffset);
         let getters: [j8framework::NativeFn; 12] = [
             Buffers::get_value::<0>,
             Buffers::get_value::<1>,

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_tungstenite::WebSocketStream;
-use async_tungstenite::tokio::{ConnectStream, client_async_tls_with_connector_and_config};
+use async_tungstenite::tokio::{ClientStream, client_async_tls_with_connector_and_config};
 use futures::stream::StreamExt;
 use headers::{
     Authorization, Connection, HeaderMapExt, SecWebsocketKey, SecWebsocketVersion, Upgrade,
@@ -42,6 +42,7 @@ use crate::async_runtime::spawn_task;
 use crate::connector::TlsConfig;
 use crate::cookie::ServoCookie;
 use crate::hosts::replace_host;
+use crate::proxy::{self, ProxyStream, Route};
 use crate::request_filter;
 use crate::http_loader::HttpState;
 
@@ -231,7 +232,7 @@ fn setup_dom_listener(
 async fn run_ws_loop(
     mut dom_receiver: UnboundedReceiver<DomMsg>,
     resource_event_sender: ProfileGenericCallback<WebSocketNetworkEvent>,
-    mut stream: WebSocketStream<ConnectStream>,
+    mut stream: WebSocketStream<ClientStream<ProxyStream>>,
 ) {
     loop {
         select! {
@@ -320,6 +321,12 @@ async fn run_ws_loop(
     }
 }
 
+async fn connect_directly(domain: &str, port: u16) -> std::io::Result<ProxyStream> {
+    let found = tokio::net::lookup_host((domain, port)).await?;
+    let addresses = request_filter::allowed_addresses(domain, found)?;
+    Ok(ProxyStream::direct(TcpStream::connect(&*addresses).await?))
+}
+
 /// Initiate a new async WS connection. Returns an error if the connection fails
 /// for any reason, or if the response isn't valid. Otherwise, the endless WS
 /// listening loop will be started.
@@ -355,10 +362,31 @@ pub(crate) async fn start_websocket(
     let connection = async {
         // Sanderling: only to addresses that the embedder's filter allows.
         let domain = domain.to_string();
-        let found = tokio::net::lookup_host((&*domain, port)).await.map_err(Error::Io)?;
-        let addresses = request_filter::allowed_addresses(&domain, found).map_err(Error::Io)?;
-        let try_socket = TcpStream::connect(&*addresses).await;
-        let socket = try_socket.map_err(Error::Io)?;
+        // The scheme is that of a page by now, but there can be a proxy for WebSockets alone.
+        let mut way = url.as_url().clone();
+        let scheme = if url.is_secure_scheme() { "wss" } else { "ws" };
+        if way.set_scheme(scheme).is_err() {
+            way = client.original_url().into_url();
+        }
+        let routes = proxy::routes(&way).await.map_err(|error| Error::Io(std::io::Error::other(error)))?;
+        let mut result = Err(Error::Url(UrlError::UnableToConnect("no way".into())));
+        for route in proxy::in_order(&routes) {
+            result = match route {
+                Route::Direct => connect_directly(&domain, port).await.map_err(Error::Io),
+                Route::Through(server) => {
+                    let host = domain.trim_matches(['[', ']']);
+                    let stream = proxy::connect(&server, host, port, false, &tls_config).await;
+                    stream.map_err(|failure| {
+                        proxy::note_failure(&failure);
+                        Error::Io(std::io::Error::other(failure))
+                    })
+                },
+            };
+            if result.is_ok() {
+                break;
+            }
+        }
+        let socket = result?;
         let connector = TlsConnector::from(Arc::new(tls_config));
 
         // TODO(pylbrecht): move request conversion to a separate function

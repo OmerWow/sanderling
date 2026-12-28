@@ -37,6 +37,7 @@ for path in sys.argv[1:]:
         for x in range(width // 4, width * 3 // 4, 4)
     )
     total = sum(counts.values())
-    part = 100 - 100 * counts.most_common(1)[0][1] / total
+    main, often = counts.most_common(1)[0]
+    part = 100 - 100 * often / total
     name = os.path.splitext(os.path.basename(path))[0]
-    print(f"{name}: {width}x{height}, {part:.0f} % not in the main colour, {len(counts)} colours")
+    print(f"{name}: {width}x{height}, {part:.0f} % not in the main colour, {len(counts)} colours, mostly #{main[::-1].hex()}")

@@ -11,6 +11,7 @@ use glow::*;
 use sanderling_picture::{Finishing, Front};
 use sanderling_shader::InputKind;
 
+use crate::buffer::Contents;
 use crate::copies::{self, ClearColor};
 use crate::draw::Indices;
 use crate::framebuffer::{Renderbuffer, Source};
@@ -976,16 +977,25 @@ impl Context {
     }
 
     pub fn buffer_data_u8_slice(&self, target: u32, data: &[u8], usage: u32) {
+        self.buffer_data(target, Contents::Data(data), usage);
+    }
+
+    /// glBufferData without data.
+    pub fn buffer_data_size(&self, target: u32, size: u64, usage: u32) {
+        self.buffer_data(target, Contents::Zeros(size), usage);
+    }
+
+    fn buffer_data(&self, target: u32, contents: Contents, usage: u32) {
         self.run(|state| {
             let buffer = state.buffer(target)?;
-            if state.recorder.staged() > crate::state::MAX_STAGED {
+            if state.recorder.waiting() > crate::state::MAX_STAGED {
                 state.settle();
                 state.submit();
             }
             let next_id = &mut state.next_serial;
             buffer
                 .borrow_mut()
-                .set(&mut state.recorder, data, usage, next_id)
+                .set(&mut state.recorder, contents, usage, next_id)
         });
     }
 
@@ -1020,11 +1030,8 @@ impl Context {
             let buffer = state.buffer(target)?;
             state.settle();
             let mut buffer = buffer.borrow_mut();
-            let bytes = buffer.bytes(&mut state.recorder);
-            let start = offset as usize;
-            let part = bytes.get(start..start + to.len()).ok_or(INVALID_VALUE)?;
-            to.copy_from_slice(part);
-            Ok(())
+            let is_read = buffer.read(&mut state.recorder, offset.into(), to);
+            is_read.then_some(()).ok_or(INVALID_VALUE)
         });
     }
 

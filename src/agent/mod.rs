@@ -32,6 +32,7 @@ use std::time::{Duration, SystemTime};
 use net::request_filter::{set_request_filter, set_watched_stages};
 use sanderling::ad_block::AdBlocker;
 use sanderling::ad_block::lists::{self, Folders};
+use sanderling::proxy::{Proxies, Runner};
 use serde_json::Value;
 use servo::{
     EventLoopWaker, Opts, Preferences, RenderingContext, Servo, ServoBuilder,
@@ -47,6 +48,7 @@ use self::session::{Session, Turn};
 use self::tools::Call;
 use self::window::AgentWindow;
 use crate::browser;
+use crate::settings::Settings;
 
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 900;
@@ -136,13 +138,16 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
     blocker.set_waker(waker.clone_box());
     servo::page_filter::set(Some(blocker.clone()));
     let preferences = browser::preferences(cfg!(feature = "webgl"));
-    let requests = Arc::new(Requests::new(
-        blocker,
-        &[
-            &preferences.network_http_proxy_uri,
-            &preferences.network_https_proxy_uri,
-        ],
-    ));
+    let requests = Arc::new(Requests::new(blocker));
+    // Without the system's proxy there may be no way to the internet.
+    let settings = data.as_deref().and_then(Settings::load);
+    let follows_system = settings.and_then(|settings| settings.system_proxy).unwrap_or(true);
+    let filter = requests.clone();
+    let proxies = browser::proxies(&preferences, follows_system, move |host| {
+        filter.choose_host(host);
+    });
+    proxies.set_waker(waker.clone_box());
+    proxies.use_for_all();
     set_request_filter(Some(requests.clone()));
     set_watched_stages(requests::STAGES);
 
@@ -162,6 +167,7 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
         })
         .event_loop_waker(waker.clone_box())
         .build();
+    proxies.set_downloader(servo.network_manager().downloader());
     // Otherwise what goes wrong in pages fills the agent's own log.
     if std::env::var_os("RUST_LOG").is_some() {
         servo.setup_logging();
@@ -172,7 +178,10 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
         requests.clone(),
         scale as f32,
     );
+    let runner = Runner::new(&servo, context.clone());
     let engine = Engine {
+        proxies,
+        proxy_script: RefCell::new(Some(runner)),
         servo,
         front,
         pages: pages.clone(),
@@ -186,6 +195,7 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
         Job::Read(address) => print(session, &address, &mut output),
     };
     pages.close_all();
+    engine.proxy_script.take();
     result
 }
 
@@ -245,6 +255,9 @@ fn print(mut session: Session, address: &str, output: &mut File) -> Result<(), B
 
 /// The engine, and what makes it go on.
 struct Engine {
+    proxies: Proxies,
+    /// None once the engine ends.
+    proxy_script: RefCell<Option<Runner>>,
     servo: Servo,
     front: Front,
     pages: Rc<Pages>,
@@ -272,6 +285,9 @@ impl Turn for Engine {
             }
         }
         self.servo.spin_event_loop();
+        if let Some(runner) = &mut *self.proxy_script.borrow_mut() {
+            runner.tick(&self.proxies);
+        }
         self.pages.clean_up();
         match &self.front {
             Front::Hidden(_) => self.draw(),

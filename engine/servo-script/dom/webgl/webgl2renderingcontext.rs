@@ -3814,10 +3814,8 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         let Some(pixels) = self.image_pixels_3d(no_gc, source, size, image.depth)? else {
             return Ok(());
         };
-        // An empty image first, and then the picture as for `texSubImage3D`.
-        let bytes = size.area() as usize *
-            image.depth as usize *
-            bytes_per_pixel(image.format, image.data_type) as usize;
+        // An image of zeros first, which takes no data, and then the picture as for
+        // `texSubImage3D`.
         self.tex_image_3d(
             &image.texture,
             image.target,
@@ -3831,7 +3829,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
             image.border,
             1,
             TexPixels::from_array(
-                GenericSharedMemory::from_byte(0, bytes),
+                GenericSharedMemory::from_bytes(&[]),
                 size,
                 None,
                 YAxisTreatment::AsIs,

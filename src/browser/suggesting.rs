@@ -416,6 +416,7 @@ impl Browser {
         if let Some(history) = &self.history {
             history.borrow_mut().clear(last);
             self.page_icons.clear();
+            self.servo.site_data_manager().forget_machine_code();
         }
     }
 

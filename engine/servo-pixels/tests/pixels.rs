@@ -8,9 +8,29 @@ use image::imageops::{FilterType, resize};
 use image::{ExtendedColorType, ImageBuffer, ImageEncoder, Rgba};
 use pixels::{
     CorsStatus, FilterQuality, Multiply, Snapshot, SnapshotAlphaMode, SnapshotPixelFormat,
-    flip_y_rgba8_image_inplace, load_from_memory, multiply_u8_color, rgba8_premultiply_inplace,
-    scale_rgba8_image, transform_inplace, unmultiply_inplace,
+    compute_rgba8_byte_length_if_within_limit, flip_y_rgba8_image_inplace, load_from_memory,
+    multiply_u8_color, rgba8_premultiply_inplace, scale_rgba8_image, transform_inplace,
+    unmultiply_inplace,
 };
+
+/// A size whose width times height overflows a u32 has no representable rgba8 buffer, so the guard
+/// the Canvas thread uses before it clears a buffer must reject it, however the product wraps. A
+/// context-less 65536 x 65536 canvas (product wraps to 0) once got past this and crashed the page.
+#[test]
+fn an_overflowing_rgba8_size_is_rejected() {
+    // 65536 * 65536 == 2^32, which wraps to 0 as a u32; * 4 would then look like a 0-byte buffer.
+    assert_eq!(65536u32.wrapping_mul(65536), 0);
+    assert_eq!(compute_rgba8_byte_length_if_within_limit(65536, 65536), None);
+    // 65536 * 65537 wraps to 65536: a small, non-zero buffer behind a huge size.
+    assert_eq!(65536u32.wrapping_mul(65537), 65536);
+    assert_eq!(compute_rgba8_byte_length_if_within_limit(65536, 65537), None);
+    assert_eq!(compute_rgba8_byte_length_if_within_limit(65537, 65536), None);
+    // Over the 2 GB cap, without any wrap.
+    assert_eq!(compute_rgba8_byte_length_if_within_limit(32768, 16384), None);
+    // A sane size is still allowed, as 4 * width * height bytes.
+    assert_eq!(compute_rgba8_byte_length_if_within_limit(300, 150), Some(180_000));
+    assert_eq!(compute_rgba8_byte_length_if_within_limit(0, 0), Some(0));
+}
 
 const RED: [u8; 4] = [255, 0, 0, 255];
 const GREEN: [u8; 4] = [0, 255, 0, 255];

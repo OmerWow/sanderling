@@ -649,7 +649,7 @@ enum Collecting {
     All,
     /// Everything, and keep nothing free for what comes next.
     Shrink,
-    /// Everything, while native functions wait that hold values.
+    /// Everything, while native functions wait that hold values, or before it is due.
     Beneath,
 }
 
@@ -2739,6 +2739,14 @@ impl Executor<'_> {
         } || !idle && self.collect_in_native(a, &mut [])
     }
 
+    /// Collects the heap before that is due, for an embedder that has nothing to do and keeps what it holds rooted. Returns false while anything runs.
+    pub fn collect_early(&self, a: &mut Scope<'_, '_>) -> bool {
+        self.is_idle() && {
+            a.stop.take_collect();
+            self.collect_at_safepoint(a, Collecting::Beneath)
+        }
+    }
+
     fn collect_at_safepoint<'scope>(&self, a: &mut Scope<'scope, '_>, what: Collecting) -> bool {
         let mut states: Vec<NonNull<State<'scope>>> = Vec::new();
         let mut at = self.active.0.get();
@@ -3256,18 +3264,17 @@ impl Executor<'_> {
                 Ok(ObjectData { kind: ObjectKind::Coroutine(Box::new(co)), proto: Some(proto), ..ObjectData::default() }.alloc(a.mc).into())
             }
             Intrinsic::AsyncFunctionEnter => {
-                let promise = a.new_promise();
-                let co = j8framework::Coroutine::new(arg(0), Some(promise), false);
-                Ok(ObjectData { kind: ObjectKind::Coroutine(Box::new(co)), proto: Some(a.context.object_proto), ..ObjectData::default() }.alloc(a.mc).into())
+                // The function's generator object: it is one from its first wait on.
+                Ok(a.new_async_promise(arg(0)).into())
             }
             Intrinsic::AsyncFunctionAwait => {
                 let Some(co) = arg(0).as_object() else { unreachable!("a generator object") };
+                a.prepare_to_wait(co);
                 a.await_value(arg(1), co)?;
-                Ok(Self::coroutine(co, |c| c.promise).map_or(Value::Undefined, Value::Object))
+                Ok(co.into())
             }
             Intrinsic::AsyncFunctionResolve | Intrinsic::AsyncFunctionReject => {
-                let Some(co) = arg(0).as_object() else { unreachable!("a generator object") };
-                let Some(promise) = Self::coroutine(co, |c| c.promise) else { unreachable!("an async function's promise") };
+                let Some(promise) = arg(0).as_object() else { unreachable!("an async function's promise") };
                 if i == Intrinsic::AsyncFunctionResolve {
                     a.resolve_promise(promise, arg(1))?;
                 } else {
@@ -3681,6 +3688,7 @@ impl Executor<'_> {
             Ok(v) => v,
             Err(e) => {
                 Self::coroutine_mut(a, co, |c| c.state = S::Completed);
+                a.done_waiting(co);
                 return Err(e);
             }
         };
@@ -3691,6 +3699,9 @@ impl Executor<'_> {
             }
             (suspended, c.waiting, core::mem::replace(&mut c.settlement, Settlement::Nothing))
         });
+        if !suspended {
+            a.done_waiting(co);
+        }
         match (suspended, waiting, settlement) {
             (true, W::Await(w) | W::Yield(w), _) => Ok(Step::Await(w)),
             (true, _, Settlement::Resolved(x)) => Ok(Step::Yield(x)),

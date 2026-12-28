@@ -11,6 +11,7 @@ mod tracing;
 
 mod broadcastchannel;
 mod browsingcontext;
+mod code_store;
 mod constellation;
 mod constellation_webview;
 mod embedder;
@@ -28,6 +29,9 @@ mod session_history;
 #[cfg(feature = "multiprocess")]
 mod style_settings;
 
+pub use crate::code_store::{
+    forget_machine_code, processes_with_stored_machine_code, turn_off_stored_machine_code,
+};
 pub use crate::constellation::{Constellation, InitialConstellationState};
 pub use crate::embedder::ConstellationToEmbedderMsg;
 pub use crate::event_loop::EventLoop;

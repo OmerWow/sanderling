@@ -15,7 +15,7 @@ use mozjs::jsval::UndefinedValue;
 use mozjs::realm::AutoRealm;
 use mozjs::rooted;
 use mozjs::rust::wrappers2::{JS_NewGlobalObject, JS_NewObject, JS_GC};
-use mozjs::rust::{evaluate_script, CompileOptionsWrapper};
+use mozjs::rust::{collect_early, evaluate_script, CompileOptionsWrapper};
 use mozjs::rust::{JSEngine, RealmOptions, Runtime, SIMPLE_GLOBAL_CLASS};
 
 thread_local! {
@@ -86,10 +86,17 @@ fn finalizers_find_the_heap_busy() {
         assert!(is_idle());
 
         make(&mut AutoRealm::new_from_handle(context, global.handle()));
+        assert!(collect_early(context));
+        let (early, idle) = FOUND.get();
+        assert!(early >= busy + OBJECTS - 1, "{early} finalizers ran, {busy} before");
+        assert_eq!(idle, 0);
+        assert!(is_idle());
+
+        make(&mut AutoRealm::new_from_handle(context, global.handle()));
         JS_GC(context, mozjs::jsapi::JS::GCReason::API);
     }
     let (busy, idle) = FOUND.get();
-    assert!(busy > OBJECTS, "{busy} finalizers ran");
+    assert!(busy > 2 * OBJECTS, "{busy} finalizers ran");
     assert_eq!(idle, 0);
     assert!(is_idle());
 }

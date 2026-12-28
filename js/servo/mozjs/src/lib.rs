@@ -71,6 +71,8 @@ pub mod typedarray;
 
 /// Keeps the machine code of scripts for the next run of the program.
 pub use j8::cranelift::keep as keep_machine_code;
+/// Machine code of the scripts of pages, from one process to the next: see there.
+pub use j8::cranelift::{give as give_machine_code, take_later as take_machine_code_later};
 
 pub use crate::consts::*;
 pub use crate::sys::glue;

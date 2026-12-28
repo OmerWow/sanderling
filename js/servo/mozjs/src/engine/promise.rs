@@ -29,6 +29,14 @@ pub(crate) struct Job {
     data: JSVal,
 }
 
+impl Job {
+    /// Whether the page that queued it is the one it runs in, and the embedder keeps nothing else with it.
+    fn is_at_home(&self) -> bool {
+        let incumbent = self.incumbent.to_object_or_null();
+        self.data.is_null() && !incumbent.is_null() && incumbent == from_object(self.realm.global())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Tasks {
     waiting: RefCell<VecDeque<Task>>,
@@ -88,6 +96,16 @@ impl Tasks {
             data: ObjectOrNullValue(data),
         };
         self.waiting.borrow_mut().push_back(Task::Job(job));
+    }
+
+    /// Takes the next task if it is a job of `realm`, at home there.
+    fn next_like(&self, realm: &Rc<RealmData>) -> Option<Job> {
+        let mut waiting = self.waiting.borrow_mut();
+        let like = matches!(waiting.front(), Some(Task::Job(j)) if Rc::ptr_eq(&j.realm, realm) && j.is_at_home());
+        match like.then(|| waiting.pop_front()).flatten() {
+            Some(Task::Job(job)) => Some(job),
+            _ => None,
+        }
     }
 
     /// Tells the embedder that a promise was rejected without a handler, or got one after that.
@@ -233,8 +251,15 @@ pub(crate) unsafe fn RunJSMicroTask(
 ) -> bool {
     let cx = Cx::from_raw(cx);
     let Some(job) = cx.tasks.taken.borrow_mut().take() else { return true };
+    let alone = !job.is_at_home();
+    let realm = Rc::clone(&job.realm);
     cx.enter(job.realm);
-    let r = cx.scope().run_job_safe(job.job);
+    let mut r = cx.scope().run_job_safe(job.job);
+    // What the embedder does around a job is the same for those of the same page that come right after it.
+    while !alone && r.is_ok() {
+        let Some(next) = cx.tasks.next_like(&realm) else { break };
+        r = cx.scope().run_job_safe(next.job);
+    }
     let ok = cx.checked(r).is_some();
     cx.leave();
     ok
