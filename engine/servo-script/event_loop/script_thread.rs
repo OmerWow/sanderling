@@ -1491,6 +1491,27 @@ impl ScriptThread {
         self.has_collected.set(true);
     }
 
+    /// Added for Sanderling: to be called when a page is left for another one, which waits for a
+    /// garbage collection now. So [`Self::tidy_up_after_load`] does it once that one has loaded, or
+    /// soon if it loads in another process. Only if much came together since the last collection,
+    /// or if pages are left one after the other before they are tidied up, does it have to be now:
+    /// the next one needs memory too.
+    pub(crate) fn tidy_up_left_page(&self, cx: &mut JSContext) {
+        const MUCH: usize = 128 * 1024 * 1024;
+
+        self.schedule_tidy_up_after_load();
+        let Some(memory) = servo_allocator::process_memory() else {
+            return;
+        };
+        if memory.saturating_sub(self.memory_after_collection.get()) < MUCH {
+            return;
+        }
+        // SAFETY: Pages are left between tasks, where all that is in use is rooted.
+        unsafe { JS_GC(cx, GCReason::API) };
+        self.memory_after_collection
+            .set(servo_allocator::process_memory().unwrap_or(usize::MAX));
+    }
+
     /// Whether a page that can be seen draws with `requestAnimationFrame`, as games do.
     fn is_animating(&self) -> bool {
         self.documents.borrow().iter().any(|(_, document)| {
@@ -4599,6 +4620,7 @@ impl ScriptThread {
         //   info's start time.
         document.set_navigation_start(incomplete.navigation_start);
         document.set_parent_place(incomplete.load_data.parent_place);
+        document.set_scroll_to(incomplete.load_data.scroll_to);
 
         let referrer_policy = metadata
             .headers

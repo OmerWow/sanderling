@@ -998,6 +998,11 @@ impl ServoInner {
                     webview.set_history(new_back_forward_list, current_list_index);
                 }
             },
+            ConstellationToEmbedderMsg::LeftPagesGone(webview_id) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.delegate().notify_left_pages_gone(webview.clone());
+                }
+            },
             ConstellationToEmbedderMsg::Panic(webview_id, reason, backtrace) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview
@@ -1274,6 +1279,15 @@ impl Servo {
     /// moment after a page has gone, but not while the visible page moves.
     pub fn release_memory(&self) {
         self.paint().release_memory();
+    }
+
+    /// Added for Sanderling: how long pages that were left stay in memory for going back. After
+    /// that they are loaded again, except those where the user has typed something. If this is
+    /// never called, only `session_history_max_length` decides.
+    pub fn keep_left_pages_for(&self, time: Duration) {
+        self.0
+            .constellation_proxy
+            .send(EmbedderToConstellationMessage::KeepLeftPagesFor(time));
     }
 
     /// Added for Sanderling: says which of Alt, Ctrl, Shift and the Windows key are down, for the

@@ -14,6 +14,7 @@ mod mcp;
 mod pages;
 mod requests;
 mod session;
+pub(crate) use session::{fence, json_of, parse, without_unseen};
 mod tools;
 mod window;
 
@@ -73,6 +74,7 @@ pub enum Job {
 /// How to tell an agent about this, for `--mcp-setup`.
 pub fn setup() -> String {
     let program = std::env::current_exe().unwrap_or_else(|_| "sanderling".into());
+    let program = appimage(&program).unwrap_or(program);
     let program = program.display().to_string();
     let settings = serde_json::json!({
         "mcpServers": { "sanderling": { "command": program, "args": ["--mcp"] } }
@@ -83,6 +85,15 @@ pub fn setup() -> String {
          Claude Desktop, Cursor and most others, in their settings for MCP servers:\n\n{settings:#}\n\n\
          Add \"--show\" after \"--mcp\" to watch the agent in a window.\n"
     )
+}
+
+/// The AppImage that this program runs from, if it does. The program inside is gone when it ends.
+fn appimage(program: &Path) -> Option<PathBuf> {
+    // Another AppImage, such as a terminal, passes these on to what it starts.
+    let folder = std::env::var_os("APPDIR").filter(|folder| !folder.is_empty())?;
+    let is_inside = program.starts_with(folder);
+    let file = std::env::var_os("APPIMAGE").filter(|_| is_inside)?;
+    Some(file.into())
 }
 
 pub fn run(options: Options) -> Result<(), Box<dyn Error>> {

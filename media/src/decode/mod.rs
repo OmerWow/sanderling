@@ -46,6 +46,23 @@ pub fn picture_size(width: u32, height: u32) -> usize {
     width * height + width.div_ceil(2) * 2 * height.div_ceil(2)
 }
 
+/// Where the pictures of a decoder go, one plane after the other.
+struct Pixels<'a>(&'a mut [u8]);
+
+impl Pixels<'_> {
+    /// Panics if there is more than the picture has.
+    fn put(&mut self, line: &[u8]) {
+        self.next(line.len()).copy_from_slice(line);
+    }
+
+    /// The place for so many bytes.
+    fn next(&mut self, length: usize) -> &mut [u8] {
+        let (start, rest) = std::mem::take(&mut self.0).split_at_mut(length);
+        self.0 = rest;
+        start
+    }
+}
+
 /// The rates of sound that are played. Buffers grow with the rate, and files can say anything.
 pub const RATES: std::ops::RangeInclusive<u32> = 3_000..=768_000;
 
@@ -277,6 +294,8 @@ pub fn avc_units(data: &[u8], length: usize, out: &mut Vec<u8>) {
 pub(crate) mod tests {
     use std::sync::{Mutex, MutexGuard};
 
+    use servo_base::generic_channel::GenericSharedMemoryPool;
+
     use super::*;
     use crate::demux::{Piece, StreamParser};
     use crate::format::Kind;
@@ -290,6 +309,29 @@ pub(crate) mod tests {
     }
 
     /// Every codec there is a file for, without the player around the decoders.
+    #[test]
+    fn memory_of_pictures_is_used_again() {
+        let mut pool = GenericSharedMemoryPool::default();
+        let mut next = |value: u8| {
+            pool.filled(9000, |bytes| {
+                bytes.fill(value);
+                Ok::<_, ()>(())
+            })
+            .unwrap()
+        };
+        let first = next(1);
+        let start = first.as_ptr();
+        // While somebody still looks at a picture, the next one goes elsewhere.
+        let second = next(2);
+        assert_ne!(second.as_ptr(), start);
+        assert!(first.iter().all(|byte| *byte == 1));
+        drop(first);
+        let third = next(3);
+        assert_eq!(third.as_ptr(), start);
+        assert!(second.iter().all(|byte| *byte == 2));
+        assert!(third.iter().all(|byte| *byte == 3));
+    }
+
     #[test]
     fn small_files() {
         let _alone = alone();

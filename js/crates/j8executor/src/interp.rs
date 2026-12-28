@@ -510,8 +510,8 @@ impl Executor<'_> {
                 st.regs[d] = Value::Bool(TYPE_NAMES.get(usize::from(w.b())).is_some_and(|want| *want == t));
             }
             Op::TestNull => st.regs[d] = Value::Bool(matches!(st.regs[x].kind(), ValueKind::Null)),
-            Op::TestUndefined => st.regs[d] = Value::Bool(matches!(st.regs[x].kind(), ValueKind::Undefined)),
-            Op::TestUndetectable => st.regs[d] = Value::Bool(st.regs[x].is_nullish()),
+            Op::TestUndefined => st.regs[d] = Value::Bool(st.regs[x].is_undefined()),
+            Op::TestUndetectable => st.regs[d] = Value::Bool(st.regs[x].is_undetectable()),
             Op::ToBoolean => st.regs[d] = Value::Bool(a.to_boolean(st.regs[x])),
             Op::LogicalNot => st.regs[d] = Value::Bool(!a.to_boolean(st.regs[x])),
             Op::ToNumber => {
@@ -542,8 +542,8 @@ impl Executor<'_> {
             // ---- branches on JS values ----
             Op::JumpIfTrue => branch(st, a.to_boolean(st.regs[x])),
             Op::JumpIfFalse => branch(st, !a.to_boolean(st.regs[x])),
-            Op::JumpIfUndefined => branch(st, matches!(st.regs[x].kind(), ValueKind::Undefined)),
-            Op::JumpIfNotUndefined => branch(st, !matches!(st.regs[x].kind(), ValueKind::Undefined)),
+            Op::JumpIfUndefined => branch(st, st.regs[x].is_undefined()),
+            Op::JumpIfNotUndefined => branch(st, !st.regs[x].is_undefined()),
             Op::JumpIfNull => branch(st, matches!(st.regs[x].kind(), ValueKind::Null)),
             Op::JumpIfNotNull => branch(st, !matches!(st.regs[x].kind(), ValueKind::Null)),
             Op::JumpIfNullish => branch(st, st.regs[x].is_nullish()),
@@ -1042,7 +1042,7 @@ impl Executor<'_> {
             Op::Sge => numbers(regs).map(|(x, y)| Value::Bool(x >= y)),
             Op::TypeOf => a.known_type(regs.get(x)),
             Op::TestNull => Some(Value::Bool(matches!(regs.get(x).kind(), ValueKind::Null))),
-            Op::TestUndefined => Some(Value::Bool(matches!(regs.get(x).kind(), ValueKind::Undefined))),
+            Op::TestUndefined => Some(Value::Bool(regs.get(x).is_undefined())),
             Op::LoadGlobal | Op::LoadGlobalTypeof => prepared.global_ic(insn).get_near(&a.context.script_scope),
             Op::LogicalNot => regs.get(x).plainly_true().map(|is| Value::Bool(!is)),
             Op::ContextOf => Some(regs.get(x).as_object().and_then(|o| o.closure()).and_then(|c| c.env).map_or(Value::Undefined, Value::context)),
@@ -1088,8 +1088,8 @@ impl Executor<'_> {
                     Op::Jump => Some(true),
                     Op::JumpIfTrue => regs.get(x).plainly_true(),
                     Op::JumpIfFalse => regs.get(x).plainly_true().map(|is| !is),
-                    Op::JumpIfUndefined => Some(matches!(regs.get(x).kind(), ValueKind::Undefined)),
-                    Op::JumpIfNotUndefined => Some(!matches!(regs.get(x).kind(), ValueKind::Undefined)),
+                    Op::JumpIfUndefined => Some(regs.get(x).is_undefined()),
+                    Op::JumpIfNotUndefined => Some(!regs.get(x).is_undefined()),
                     Op::JumpIfNull => Some(matches!(regs.get(x).kind(), ValueKind::Null)),
                     Op::JumpIfNotNull => Some(!matches!(regs.get(x).kind(), ValueKind::Null)),
                     Op::JumpIfNullish => Some(regs.get(x).is_nullish()),
@@ -1172,7 +1172,7 @@ impl Executor<'_> {
     #[expect(clippy::inline_always, reason = "as `step_short`")]
     #[inline(always)]
     fn nullish_equals(l: Value<'_>, r: Value<'_>) -> Option<bool> {
-        (l.is_nullish() || r.is_nullish()).then(|| l.is_nullish() == r.is_nullish())
+        (l.is_undetectable() || r.is_undetectable()).then(|| l.is_undetectable() == r.is_undetectable())
     }
 
     #[inline]

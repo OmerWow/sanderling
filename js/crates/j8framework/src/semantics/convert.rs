@@ -176,7 +176,7 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn to_object(&self, v: Value<'scope>) -> Result<JsObject<'scope>, Error> {
         match (v.kind(), self.proto_of(v)) {
-            (ValueKind::Object(o), _) => Ok(o),
+            (ValueKind::Object(o), _) | (ValueKind::Undefined, Some(o)) => Ok(o),
             (_, Some(proto)) => Ok(ObjectData { kind: ObjectKind::Primitive(v), proto: Some(proto), ..ObjectData::default() }.alloc(self.mc)),
             (_, None) => Err(self.throw(ErrorKind::Type, "Cannot convert undefined or null to object")),
         }

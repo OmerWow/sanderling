@@ -145,6 +145,8 @@ pub struct Context<'scope> {
     pub array_makers: Cow<'scope, Option<[JsObject<'scope>; 2]>>,
     /// `Date.prototype[Symbol.toPrimitive]` as it was made.
     pub date_primitive: Cow<'scope, Option<JsObject<'scope>>>,
+    /// The object behind `document.all` ([`Value::DocumentAll`]), once the embedder made it.
+    pub document_all: Cow<'scope, Option<JsObject<'scope>>>,
     /// `TypedArray.prototype[Symbol.iterator]` as it was made, and the getter `TypedArray[Symbol.species]`.
     pub typed_makers: Cow<'scope, Option<[JsObject<'scope>; 2]>>,
     /// What `callee` asks for in the arguments of strict functions, from the first of them on.
@@ -590,6 +592,7 @@ impl<'scope> Context<'scope> {
             twins: Cow::new(mc, None),
             array_makers: Cow::new(mc, None),
             date_primitive: Cow::new(mc, None),
+            document_all: Cow::new(mc, None),
             typed_makers: Cow::new(mc, None),
             thrower: Cow::new(mc, None),
             known_shapes: KnownShapes::default(),

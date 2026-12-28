@@ -36,9 +36,9 @@ pub struct Bookmarks {
 /// Reads the source's files. What is not there counts as empty.
 pub fn read(source: &Source) -> Found {
     let folder = source.folder();
-    let mut icons = icons::Icons::open(&folder.join("Favicons"));
+    let icons = icons::Icons::open(&folder.join("Favicons"));
     let bookmarks = read_json(&folder.join("Bookmarks"))
-        .map(|file| bookmarks(&file, &mut |url| icons.as_mut()?.of(url)))
+        .map(|file| bookmarks(&file, &mut |url| icons.as_ref()?.of(url)))
         .unwrap_or_default();
     let preferences = read_json(&folder.join("Preferences")).unwrap_or_default();
     let secure = read_json(&folder.join("Secure Preferences")).unwrap_or_default();

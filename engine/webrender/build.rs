@@ -4,6 +4,8 @@
 
 extern crate webrender_build;
 
+mod trim;
+
 use std::borrow::Cow;
 use std::env;
 use std::fs::{canonicalize, read_dir, File};
@@ -13,12 +15,6 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 use webrender_build::shader::*;
 use webrender_build::shader_features::{ShaderFeatureFlags, get_shader_features};
-
-// glsopt is known to leak, but we don't particularly care.
-#[no_mangle]
-pub extern "C" fn __lsan_default_options() -> *const u8 {
-    b"detect_leaks=0\0".as_ptr()
-}
 
 /// Compute the shader path for insertion into the include_str!() macro.
 /// This makes for more compact generated code than inserting the literal
@@ -103,18 +99,6 @@ struct ShaderOptimizationError {
     message: String,
 }
 
-/// Prepends the line number to each line of a shader source.
-fn enumerate_shader_source_lines(shader_src: &str) -> String {
-    // For some reason the glsl-opt errors are offset by 1 compared
-    // to the provided shader source string.
-    let mut out = format!("0\t|");
-    for (n, line) in shader_src.split('\n').enumerate() {
-        let line_number = n + 1;
-        out.push_str(&format!("{}\t|{}\n", line_number, line));
-    }
-    out
-}
-
 fn write_optimized_shaders(
     shader_dir: &Path,
     shader_file: &mut File,
@@ -152,7 +136,7 @@ fn write_optimized_shaders(
         ) {
             flags.remove(ShaderFeatureFlags::TEXTURE_EXTERNAL_ESSL1);
         }
-        // The optimizer cannot handle the required EXT_YUV_target extension
+        // These were never optimized, so they still are not.
         flags.remove(ShaderFeatureFlags::TEXTURE_EXTERNAL_BT709);
         flags.remove(ShaderFeatureFlags::DITHERING);
 
@@ -170,12 +154,6 @@ fn write_optimized_shaders(
     let outputs = build_parallel::compile_objects::<_, _, ShaderOptimizationError, _>(
         &|shader: &ShaderOptimizationInput| {
             println!("Optimizing shader {:?}", shader);
-            let target = match shader.gl_version {
-                ShaderVersion::Gl => glslopt::Target::OpenGl,
-                ShaderVersion::Gles => glslopt::Target::OpenGles30,
-            };
-            let glslopt_ctx = glslopt::Context::new(target);
-
             let features = shader
                 .config
                 .split(",")
@@ -201,18 +179,14 @@ fn write_optimized_shaders(
             let mut hasher = DefaultHasher::new();
 
             let [vert_file_path, frag_file_path] = [
-                (glslopt::ShaderType::Vertex, vert_src, "vert"),
-                (glslopt::ShaderType::Fragment, frag_src, "frag"),
+                (vert_src, "vert"),
+                (frag_src, "frag"),
             ]
-            .map(|(shader_type, shader_src, extension)| {
-                let output = glslopt_ctx.optimize(shader_type, shader_src.clone());
-                if !output.get_status() {
-                    let source = enumerate_shader_source_lines(&shader_src);
-                    return Err(ShaderOptimizationError {
-                        shader: shader.clone(),
-                        message: format!("{}\n{}", source, output.get_log()),
-                    });
-                }
+            .map(|(shader_src, extension)| {
+                let output = trim::trim(&shader_src).map_err(|message| ShaderOptimizationError {
+                    shader: shader.clone(),
+                    message: format!("{}: {}", extension, message),
+                })?;
 
                 let shader_path = Path::new(out_dir).join(format!(
                     "{}_{:?}.{}",
@@ -220,7 +194,7 @@ fn write_optimized_shaders(
                 ));
                 write_optimized_shader_file(
                     &shader_path,
-                    output.get_output().unwrap(),
+                    &output,
                     &shader.shader_name,
                     &features,
                     &mut hasher,
@@ -319,6 +293,8 @@ fn main() -> Result<(), std::io::Error> {
     let shaders_file_path = Path::new(&out_dir).join("shaders.rs");
     let mut glsl_files = vec![];
 
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=trim.rs");
     println!("cargo:rerun-if-changed=res");
     let res_dir = Path::new("res");
     for entry in read_dir(res_dir)? {

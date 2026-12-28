@@ -2191,18 +2191,14 @@ impl WebGLImpl {
     }
 }
 
-/// ANGLE adds a `_u` prefix to variable names:
-///
-/// <https://chromium.googlesource.com/angle/angle/+/855d964bd0d05f6b2cb303f625506cf53d37e94f>
-///
-/// To avoid hard-coding this we would need to use the `sh::GetAttributes` and `sh::GetUniforms`
-/// API to look up the `x.name` and `x.mappedName` members.
-const ANGLE_NAME_PREFIX: &str = "_u";
+/// `sanderling-glsl` puts this before each name that a page chose, so that none can be a word of the
+/// language or a name of ours.
+const NAME_PREFIX: &str = "_u";
 
 /// Adds `_u` prefix to variable names
 fn to_name_in_compiled_shader(s: &str) -> String {
     map_dot_separated(s, |s, mapped| {
-        mapped.push_str(ANGLE_NAME_PREFIX);
+        mapped.push_str(NAME_PREFIX);
         mapped.push_str(s);
     })
 }
@@ -2210,7 +2206,7 @@ fn to_name_in_compiled_shader(s: &str) -> String {
 /// Removes `_u` prefix from variable names
 fn from_name_in_compiled_shader(s: &str) -> String {
     map_dot_separated(s, |s, mapped| {
-        mapped.push_str(if let Some(stripped) = s.strip_prefix(ANGLE_NAME_PREFIX) {
+        mapped.push_str(if let Some(stripped) = s.strip_prefix(NAME_PREFIX) {
             stripped
         } else {
             s

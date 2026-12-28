@@ -6,6 +6,7 @@
 //! depend on is the function's bytecode, by whose digest it is found, and the program itself, for which the file is
 //! marked.
 
+use core::hash::Hasher as _;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,8 @@ use std::vec::Vec;
 
 use j8bytecode::{Code, Constant};
 use j8executor::{Machine, Nature, Shelf, Site, Source};
+use j8framework::ScriptText;
+use rustc_hash::FxHasher;
 use sha2::{Digest as _, Sha256};
 
 use crate::Executable;
@@ -43,8 +46,9 @@ pub fn keep(folder: PathBuf, scheme: &str) {
 /// second time it is kept, so that nothing is for a script that is loaded once.
 #[derive(Default)]
 struct Again {
-    /// By the address of the script and its length. A page has many scripts without an address of their own.
-    scripts: HashMap<(String, usize), Loads>,
+    /// By a hash of the text and its length: some addresses are another one each time. Two scripts under the same would only share a
+    /// shelf, on which each function is found by its bytecode.
+    scripts: HashMap<(u64, usize), Loads>,
     /// How many scripts were loaded.
     clock: u64,
 }
@@ -65,16 +69,14 @@ impl Again {
     /// Shorter ones hardly have functions that are worth it.
     const SHORT: usize = 1000;
 
-    fn load(&mut self, address: &str, length: usize) -> Option<Arc<Kept>> {
+    fn load(&mut self, key: (u64, usize)) -> Option<Arc<Kept>> {
         self.clock += 1;
         let last = self.clock;
-        let key = (address.to_string(), length);
         if let Some(loads) = self.scripts.get_mut(&key) {
             loads.last = last;
             let kept = Arc::clone(loads.kept.get_or_insert_with(|| Arc::new(Kept::for_now())));
             self.make_room(Self::KEPT, |loads| loads.kept.is_some());
-            let size = |all: &Self| all.scripts.values().filter_map(|loads| loads.kept.as_ref()).map(|kept| kept.functions().size).sum::<usize>();
-            while size(self) > Self::SIZE {
+            while self.size() > Self::SIZE {
                 self.make_room(0, |loads| loads.kept.as_ref().is_some_and(|kept| kept.functions().size > 0));
             }
             return Some(kept);
@@ -84,21 +86,35 @@ impl Again {
         None
     }
 
+    /// Of all memory with the code of these scripts. One function keeps what was made at the same time, for other scripts too.
+    fn size(&self) -> usize {
+        let mut memories = HashMap::new();
+        for kept in self.scripts.values().filter_map(|loads| loads.kept.as_ref()) {
+            memories.extend(&kept.functions().memories);
+        }
+        memories.values().sum()
+    }
+
     /// Leaves `most` of those that `counts` is so for.
     fn make_room(&mut self, most: usize, counts: impl Fn(&Loads) -> bool) {
         if self.scripts.values().filter(|loads| counts(loads)).count() > most
-            && let Some(oldest) = self.scripts.iter().filter(|(_, loads)| counts(loads)).min_by_key(|(_, loads)| loads.last).map(|(key, _)| key.clone())
+            && let Some(oldest) = self.scripts.iter().filter(|(_, loads)| counts(loads)).min_by_key(|(_, loads)| loads.last).map(|(&key, _)| key)
         {
             self.scripts.remove(&oldest);
         }
     }
 }
 
-/// The code of the scripts that belong together with the one from `address`, which is `length` bytes long, if it is to be kept.
-pub fn shelf(address: &str, length: usize) -> Option<Arc<Kept>> {
+/// The code of the scripts that belong together with `text` from `address`, if it is to be kept.
+pub fn shelf(address: &str, text: &ScriptText) -> Option<Arc<Kept>> {
     static AGAIN: OnceLock<Mutex<Again>> = OnceLock::new();
     if ["https://", "http://"].iter().any(|scheme| address.starts_with(scheme)) {
-        return (length >= Again::SHORT).then(|| AGAIN.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner).load(address, length))?;
+        if text.len() < Again::SHORT {
+            return None;
+        }
+        let mut hash = FxHasher::default();
+        hash.write(text.read().as_bytes());
+        return AGAIN.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner).load((hash.finish(), text.len()));
     }
     let library = LIBRARY.get()?;
     let host = address.strip_prefix(&library.scheme)?.split('/').next()?;
@@ -136,6 +152,8 @@ struct Functions {
     new: bool,
     /// Of the code that was made while the program runs.
     size: usize,
+    /// Where it is, and how much is there, if there is no file.
+    memories: HashMap<usize, usize>,
 }
 
 struct Function {
@@ -187,10 +205,13 @@ impl Kept {
         let merged = before.chain(merged.iter().map(|Merged { called, .. }| (called.pc, digest(&called.source.code, called.source.nature())))).collect();
         let digest = digest(&source.code, source.nature());
         let mut functions = self.functions();
-        let Functions { all: Some(all), new, size: sum } = &mut *functions else { return };
-        *sum += size;
-        if self.file.is_none() && *sum > Self::MOST_FOR_NOW {
-            return;
+        let Functions { all: Some(all), new, size: sum, memories } = &mut *functions else { return };
+        if self.file.is_none() {
+            if *sum + size > Self::MOST_FOR_NOW {
+                return;
+            }
+            *sum += size;
+            memories.insert(memory.base(), memory.bytes().len());
         }
         all.insert(digest, Function { memory: Arc::clone(memory), at, size, entries: entries.into(), merged, age: 0 });
         *new = true;

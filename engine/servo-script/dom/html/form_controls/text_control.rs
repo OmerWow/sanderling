@@ -155,6 +155,7 @@ pub(crate) trait TextControlElement {
     /// <https://w3c.github.io/uievents/#event-type-input>
     fn queue_input_event(&self, data: Option<String>, input_type: InputEventType) {
         let element = self.as_element();
+        element.owner_document().note_edit();
         let target = Trusted::new(element.upcast::<EventTarget>());
         element
             .owner_global()

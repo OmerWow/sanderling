@@ -127,7 +127,7 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn loose_equals(&mut self, a: Value<'scope>, b: Value<'scope>) -> Result<bool, Error> {
         Ok(match (a.kind(), b.kind()) {
-            _ if a.is_nullish() && b.is_nullish() => true,
+            _ if a.is_undetectable() && b.is_undetectable() => true,
             (ValueKind::Undefined | ValueKind::Null, _) | (_, ValueKind::Undefined | ValueKind::Null) => false,
             (ValueKind::Object(_), ValueKind::Object(_)) | (ValueKind::Symbol(_), ValueKind::Symbol(_)) => a == b,
             (ValueKind::Object(_), _) => {

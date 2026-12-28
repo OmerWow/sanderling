@@ -745,7 +745,10 @@ impl State {
 
         let (group_key, offsets, ranges) = self.find_uniforms(&linked)?;
         let feedback_group = if feedback {
-            Some(self.find_feedback(&linked, first, count, instances, mode)?)
+            let indices = call.indices.iter().map(|(buffer, _, _)| buffer);
+            let vertices = sources.iter().map(|source| &source.buffer);
+            let read: Vec<_> = vertices.chain(indices).chain(&ranges).collect();
+            Some(self.find_feedback(&linked, first, count, instances, mode, &read)?)
         } else {
             None
         };
@@ -959,7 +962,9 @@ impl State {
         Ok((key, offsets, buffers))
     }
 
-    /// The bind group for transform feedback, and the offset of its numbers.
+    /// The bind group for transform feedback, and the offset of its numbers. `read` are the
+    /// buffers that the same draw reads, which it must not write.
+    #[allow(clippy::too_many_arguments)]
     fn find_feedback(
         &mut self,
         linked: &Linked,
@@ -967,6 +972,7 @@ impl State {
         count: u32,
         instances: u32,
         mode: u32,
+        read: &[&wgpu::Buffer],
     ) -> Result<(wgpu::BindGroup, u32), u32> {
         let strides = &linked.program.feedback_strides;
         let feedback = self
@@ -987,10 +993,9 @@ impl State {
         for (range, stride) in feedback.buffers.iter().zip(strides) {
             let range = range.as_ref().ok_or(INVALID_OPERATION)?;
             let mut buffer = range.buffer.borrow_mut();
-            let size = range
-                .size
-                .unwrap_or(buffer.size.saturating_sub(range.offset))
-                & !3;
+            // The buffer can have shrunk since the range was bound.
+            let left = buffer.size.saturating_sub(range.offset);
+            let size = range.size.map_or(left, |size| size.min(left));
             let needed = feedback
                 .written
                 .saturating_add(vertices)
@@ -999,10 +1004,16 @@ impl State {
             if needed > size || !range.offset.is_multiple_of(storage) {
                 return Err(INVALID_OPERATION);
             }
-            self.recorder.uses(&buffer.in_use);
+            if needed > self.gpu.limits.max_storage_buffer_binding_size {
+                return Err(OUT_OF_MEMORY);
+            }
             let gpu = buffer.gpu.clone().ok_or(INVALID_OPERATION)?;
+            if read.contains(&&gpu) {
+                return Err(INVALID_OPERATION);
+            }
+            self.recorder.uses(&buffer.in_use);
             buffer.changed_there();
-            buffers.push((gpu, range.offset, size));
+            buffers.push((gpu, range.offset, needed));
         }
         if buffers.len() != strides.len() {
             return Err(INVALID_OPERATION);

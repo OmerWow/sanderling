@@ -827,6 +827,7 @@ impl Document {
         let name = if is_before {
             atom!("beforeinput")
         } else {
+            self.note_edit();
             atom!("input")
         };
         let event = InputEvent::new(

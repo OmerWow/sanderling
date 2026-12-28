@@ -2458,6 +2458,7 @@ impl HTMLInputElement {
     /// Shared function for the "fire `input`, then fire `change`" pair that several input
     /// types need after a user interaction changed this element's value.
     pub(crate) fn fire_value_change_events(&self, cx: &mut JSContext, events: ValueChangeEvents) {
+        self.owner_document().note_edit();
         let target = self.upcast::<EventTarget>();
 
         // Fire an event named input at the element with the bubbles and composed attributes

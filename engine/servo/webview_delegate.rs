@@ -974,6 +974,9 @@ pub trait WebViewDelegate {
     /// as a `Vec<Url>` and `_current` denotes the current index in the history. New navigations,
     /// back navigation, and forward navigation modify this index.
     fn notify_history_changed(&self, _webview: WebView, _entries: Vec<Url>, _current: usize) {}
+    /// Added for Sanderling: pages that this [`WebView`] has left are not kept any more, after the
+    /// time of [`Servo::keep_left_pages_for`](crate::Servo::keep_left_pages_for).
+    fn notify_left_pages_gone(&self, _webview: WebView) {}
     /// A history traversal operation is complete.
     fn notify_traversal_complete(&self, _webview: WebView, _traversal_id: TraversalId) {}
     /// Page content has closed this [`WebView`] via `window.close()`. It's the embedder's

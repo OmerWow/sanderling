@@ -426,6 +426,8 @@ pub fn create_tls_config(
     ignore_certificate_errors: bool,
     override_manager: CertificateErrorOverrideManager,
 ) -> TlsConfig {
+    // `ClientConfig::builder` needs the default provider.
+    LazyLock::force(&CRYPTO_PROVIDER_CACHE);
     let verifier = CertificateVerificationOverrideVerifier::new(
         ca_certificates,
         ignore_certificate_errors,
@@ -452,21 +454,11 @@ where
 }
 
 static CRYPTO_PROVIDER_CACHE: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
+    // The browser has done this already, most tests have not.
+    let _ = sanderling_crypto::provider().install_default();
     CryptoProvider::get_default()
         .cloned()
-        // The embedder should have initialized the default crypto provider before
-        // initializing servo, so this should never fail.
-        .unwrap_or_else(|| {
-            #[cfg(feature = "aws-lc-rs")]
-            {
-                warn!("Default crypto provider not initialized before first access in connector.");
-                Arc::new(rustls::crypto::aws_lc_rs::default_provider())
-            }
-            #[cfg(not(feature = "aws-lc-rs"))]
-            {
-                panic!("Default crypto provider not initialized before first access in connector.");
-            }
-        })
+        .expect("there is one now")
 });
 
 /// A cache for the default rustls platform verifier.
@@ -483,10 +475,8 @@ static RUSTLS_PLATFORM_VERIFIER_CACHE: LazyLock<Arc<rustls_platform_verifier::Ve
 
 /// Prewarm the TLS stack to speed up the first connection
 ///
-/// Currently, this force-seeds the crypto provider (from aws_lc_rs),
-/// which on my system takes around 30-50ms according to samply, spent in
-/// `tree_jitter_initialize_once`. If we don't call this function, then
-/// the initialization will happen much later, on a tokio runtime thread.
+/// Servo did this for aws_lc_rs, which gathered entropy for 30 to 50 ms first. Without this the
+/// provider would be set up much later, on a tokio runtime thread.
 #[inline]
 pub fn prewarm_tls() {
     #[servo_tracing::instrument]

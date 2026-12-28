@@ -48,6 +48,8 @@ enum OwnedFeature {
     Class(String),
     Id(String),
     Link(String),
+    Attribute(usize),
+    Element(usize),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -155,6 +157,8 @@ impl Pages {
                         OwnedFeature::Class(name) => Feature::Class(name),
                         OwnedFeature::Id(name) => Feature::Id(name),
                         OwnedFeature::Link(address) => Feature::Link(address),
+                        OwnedFeature::Attribute(place) => Feature::Attribute(*place),
+                        OwnedFeature::Element(place) => Feature::Element(*place),
                     };
                     self.pages[at]
                         .1
@@ -329,6 +333,8 @@ impl Hiding for RemoteHiding {
             Feature::Class(name) => OwnedFeature::Class(name.into()),
             Feature::Id(name) => OwnedFeature::Id(name.into()),
             Feature::Link(address) => OwnedFeature::Link(address.into()),
+            Feature::Attribute(place) => OwnedFeature::Attribute(place),
+            Feature::Element(place) => OwnedFeature::Element(place),
         };
         if let Some(Answer::SelectorsFor(selectors)) =
             ask(&self.connection, Question::SelectorsFor(self.id, feature))
@@ -373,7 +379,15 @@ mod tests {
     struct PageRules(Option<Arc<Names>>);
 
     fn names() -> Arc<Names> {
-        Arc::new(Names::new(["ad"], ["x"], ["https://ads.com/"], ["gpt-"]))
+        let elements = vec!["ad-box".into()];
+        Arc::new(Names::new(
+            ["ad"],
+            ["x"],
+            ["https://ads.com/"],
+            ["gpt-"],
+            Vec::new(),
+            elements,
+        ))
     }
 
     impl PageFilter for Filter {
@@ -401,6 +415,7 @@ mod tests {
             match feature {
                 Feature::Class("ad") => add(".ad"),
                 Feature::Link(_) => add("a[href]"),
+                Feature::Element(0) => add("ad-box"),
                 _ => {},
             }
         }
@@ -464,12 +479,15 @@ mod tests {
             found(&*first, Feature::Link("https://ads.com/1")),
             ["a[href]"]
         );
+        assert_eq!(found(&*first, Feature::Element(0)), ["ad-box"]);
+        assert_eq!(first.names().unwrap().elements(), &["ad-box".into()]);
         // Nobody is asked about these.
         let asked = ASKED.load(Ordering::Relaxed);
         for feature in [
             Feature::Class("x"),
             Feature::Id("ad"),
             Feature::Link("https://a.com/"),
+            Feature::Attribute(0),
         ] {
             assert!(found(&*first, feature).is_empty());
         }

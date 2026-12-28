@@ -7,7 +7,7 @@ use crate::{Shader, lower};
 
 /// Two linked shaders.
 ///
-/// Names are those of the source, so names of the page keep the prefix that ANGLE gave them.
+/// Names are those of the source, so names of the page keep the prefix that the checker gave them.
 /// Parts of structs read as in `lights[2].colour`, and arrays end in `[0]`.
 #[derive(Clone, Debug)]
 pub struct Program {

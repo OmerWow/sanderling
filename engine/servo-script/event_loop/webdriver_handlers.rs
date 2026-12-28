@@ -489,6 +489,9 @@ fn jsval_to_webdriver_inner(
     }
 }
 
+/// Sanderling: how deep objects in an answer may be nested.
+const MAX_CLONED_DEPTH: usize = 200;
+
 /// <https://w3c.github.io/webdriver/#dfn-clone-an-object>
 fn clone_an_object(
     cx: &mut CurrentRealm,
@@ -504,6 +507,13 @@ fn clone_an_object(
     {
         return Err(JavaScriptEvaluationError::SerializationError(
             JavaScriptEvaluationResultSerializationError::OtherJavaScriptError,
+        ));
+    }
+    // Sanderling: every level takes room on the stack, here and where the answer is read. About
+    // 10,000 levels ended the page.
+    if seen.len() >= MAX_CLONED_DEPTH {
+        return Err(JavaScriptEvaluationError::SerializationError(
+            JavaScriptEvaluationResultSerializationError::UnknownType,
         ));
     }
     // Step 2. Append value to `seen`.

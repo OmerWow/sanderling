@@ -233,12 +233,15 @@ impl DisplayListBuilder<'_> {
         moving_nodes: &MovingNodes,
         fading: &mut Vec<FadingFragment>,
         masks: &mut Masks,
+        // Sanderling: kept from frame to frame, as it makes room at once for as much as last time.
+        // Otherwise a long list is copied many times while it grows.
+        webrender_display_list_builder: &mut Option<wr::DisplayListBuilder>,
     ) -> BuiltDisplayList {
         // Build the rest of the display list which inclues all of the WebRender primitives.
         let paint_info = &mut stacking_context_tree.paint_info;
         let pipeline_id = paint_info.pipeline_id;
-        let mut webrender_display_list_builder =
-            webrender_api::DisplayListBuilder::new(pipeline_id);
+        let webrender_display_list_builder = webrender_display_list_builder
+            .get_or_insert_with(|| wr::DisplayListBuilder::new(pipeline_id));
         webrender_display_list_builder.begin();
 
         // `dump_serialized_display_list` doesn't actually print anything. It sets up
@@ -265,7 +268,7 @@ impl DisplayListBuilder<'_> {
         let mut builder = DisplayListBuilder {
             fragment_tree,
             current_reference_frame_scroll_node_id: paint_info.root_reference_frame_id,
-            webrender_display_list_builder: &mut webrender_display_list_builder,
+            webrender_display_list_builder,
             paint_info,
             inspector_highlight: highlighted_dom_node.map(InspectorHighlight::for_node),
             paint_body_background: true,

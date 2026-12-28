@@ -98,7 +98,7 @@ No extension is included. [You add the ones you want](docs/guide.md#extensions),
 | ✅ | Printing and PDF | With a preview of the sheets |
 | ✅ | The basics | Bookmarks, downloads, uploads, search on the page, zoom, your tabs back after a crash |
 | 🔨 | Protected video | Netflix and others need a licensed decoder |
-| 🔨 | Developer tools | Not started |
+| 🔨 | Developer tools | [F12 console, element picker and optional local chat](docs/guide.md#developer-tools-f12) |
 | | **For AI agents** | |
 | ✅ | A browser your agent can drive | An [MCP](https://modelcontextprotocol.io/) server is built in: pages as text, clicks, forms, screenshots. No port is opened, and the agent never sees your tabs or cookies |
 | | **Systems** | |
@@ -118,9 +118,10 @@ Get it from [Releases](../../releases) and compare its SHA-256 with the one in `
 | macOS 12 or later, Apple silicon | `.dmg` | Drag Sanderling to Applications |
 | Ubuntu 22.04, Debian 12, Mint and later | `.deb` | `sudo apt install ./FILE.deb` |
 | Fedora 36 and later | `.rpm` | `sudo dnf install ./FILE.rpm` |
-| Other Linux, glibc 2.35 or later | `.tar.xz` | Unpack it and run `./install.sh` |
+| Other Linux, glibc 2.35 or later | `.AppImage` | One file that runs without installing: `chmod +x FILE.AppImage`, then open it |
+| | `.tar.xz` | Unpack it and run `./install.sh`, which adds it to the menu |
 
-The Windows program is not signed, so Windows may say that it does not recognise it. Linux needs a 64-bit Intel or AMD processor, and uses your system's FFmpeg for most videos.
+The Windows program is not signed, so Windows may say that it does not recognise it. Linux needs a 64-bit Intel or AMD processor, and uses your system's FFmpeg for most videos. The AppImage needs FUSE, which most desktops have. Without it, take the `.tar.xz`.
 
 ## What does not work yet
 
@@ -139,9 +140,8 @@ The Windows program is not signed, so Windows may say that it does not recognise
 | Engine | Servo 0.9, with [our changes](engine/README.md) |
 | JavaScript and WebAssembly | [Our own](js/README.sanderling.md), in Rust, grown from [j8](https://github.com/0x00-Community/j8) |
 | WebGL | Our own, in Rust, on [wgpu](https://wgpu.rs/) |
+| Encryption of connections | [Graviola](https://github.com/ctz/graviola), in Rust with proven assembly inside; on older processors [RustCrypto](https://github.com/RustCrypto) |
 | Ad blocker, history search, media player, sandbox, updater, window | Our own, in Rust |
-
-Some C and C++ libraries remain, such as SQLite and ANGLE's shader compiler. We are replacing them with Rust.
 
 Most of the code was written by Claude, Anthropic's AI, under the direction of one person.
 
@@ -155,6 +155,6 @@ A sanderling is the little shorebird that sprints along the edge of the waves, a
 
 ## License
 
-Sanderling's own code is under the [MIT license](LICENSE). The JavaScript engine in `js/` is under the [BSD 3-Clause license](js/LICENSE). The Servo crates in `engine/`, with our changes to them, are under the [Mozilla Public License 2.0](engine/LICENSE). `vendor/surfman` is under MIT, Apache 2.0 or MPL 2.0, whichever you prefer, and `vendor/freetype-sys` under MIT. The filter lists have [their own license](lists/README.txt).
+Sanderling's own code is under the [MIT license](LICENSE). The JavaScript engine in `js/` is under the [BSD 3-Clause license](js/LICENSE). The Servo crates in `engine/`, with our changes to them, are under the [Mozilla Public License 2.0](engine/LICENSE). `vendor/surfman` is under MIT, Apache 2.0 or MPL 2.0, whichever you prefer, and `vendor/wayland-backend` under MIT. The filter lists have [their own license](lists/README.txt).
 
 <p align="center"><sub>Sanderling is not part of the Servo project, and neither Servo, Brave nor Google endorses it. The extensions named here belong to their makers.</sub></p>

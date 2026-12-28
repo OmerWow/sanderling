@@ -1,0 +1,11 @@
+[package]
+name = "sanderling-store"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Files that keep records: redb, and a reader for the SQLite files of earlier versions and other browsers"
+
+[dependencies]
+log = "0.4"
+redb = "5.0.1"

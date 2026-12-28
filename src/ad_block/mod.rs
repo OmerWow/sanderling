@@ -351,6 +351,12 @@ mod tests {
         }
         let each = started.elapsed() / (rounds * fine.len() as u32);
         println!("a request takes {each:?}");
+
+        // A page that has nothing to hide gets no stylesheet, which would cost it time.
+        let hiding = hiding::PageHiding::new(Arc::new(filters), "www.example-news.com", true);
+        servo::page_filter::Hiding::selectors(&hiding, &mut |selector| {
+            panic!("every page gets {selector}");
+        });
     }
 
     #[test]

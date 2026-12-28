@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::rc::Rc;
+use std::time::Instant;
 
 use embedder_traits::{AnimationState, FocusSequenceNumber};
 use layout_api::ScriptThreadFactory;
@@ -89,6 +90,12 @@ pub struct Pipeline {
     /// no active document, the [`Pipeline`] will never be unthrottled. Throttled pipelines do
     /// not update animations and their timers are slowed.
     has_active_document: bool,
+
+    /// Added for Sanderling: since when it has had none.
+    pub(crate) left_at: Option<Instant>,
+
+    /// Added for Sanderling: whether the user has typed or chosen something in it.
+    pub(crate) is_edited: bool,
 }
 
 impl Pipeline {
@@ -170,6 +177,8 @@ impl Pipeline {
             focus_sequence: FocusSequenceNumber::default(),
             // Assume that every new Pipeline has an active document until told otherwise.
             has_active_document: true,
+            left_at: None,
+            is_edited: false,
         };
 
         if webview_hidden {
@@ -247,6 +256,7 @@ impl Pipeline {
         }
 
         self.has_active_document = has_active_document;
+        self.left_at = (!has_active_document).then(Instant::now);
 
         // If the active document has gone away, throttle the WebView.
         if !self.has_active_document {

@@ -1,0 +1,34 @@
+[package]
+name = "sanderling-crypto"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Secure connections without C code"
+
+[features]
+# Lets a program outside of the browser compare the two.
+compare = []
+
+[dependencies]
+# For the choice between the two, see src/lib.rs.
+rustls-graviola = "0.4.6"
+# The versions that Servo uses for `crypto.subtle`.
+aes-gcm = "0.11"
+chacha20poly1305 = "0.11"
+ed25519-dalek = "3"
+getrandom = "0.3"
+hmac = "0.13"
+ml-kem = "0.3"
+p256 = { version = "0.14", features = ["ecdh", "ecdsa"] }
+p384 = { version = "0.14", features = ["ecdh", "ecdsa"] }
+p521 = { version = "0.14", features = ["ecdsa"] }
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+sha2 = "0.11"
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+
+[dev-dependencies]
+graviola = "0.4.6"
+# Without its own cryptography, which would be C.
+rcgen = { version = "0.14", default-features = false }

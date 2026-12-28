@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "Translates the shaders of WebGL pages, after ANGLE has checked them, for wgpu."
+description = "Translates the shaders of WebGL pages, after sanderling-glsl has checked them, for wgpu."
 
 [dependencies]
 naga = "31"

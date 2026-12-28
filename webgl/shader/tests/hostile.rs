@@ -1,4 +1,4 @@
-//! Pages can send anything that ANGLE lets through, and nothing of it may panic.
+//! Pages can send anything that the checker lets through, and nothing of it may panic.
 
 mod common;
 

@@ -773,6 +773,16 @@ impl TaffyContainer {
                     }
                     .map(Au::from_f32_px),
                 );
+                // Sanderling: the place and the size are rounded each on its own, so the end could
+                // be 1/60 of a pixel before the start of the next item, which it touches. On an
+                // enlarged display, that can become a whole pixel. The child has its layout already.
+                let missing = |start: f32, size: f32| {
+                    let end = Au::from_f32_px(start + size);
+                    (end - Au::from_f32_px(start) - Au::from_f32_px(size)).max(Au::zero())
+                };
+                let mut content_rect = content_rect;
+                content_rect.size.width += missing(layout.location.x, layout.size.width);
+                content_rect.size.height += missing(layout.location.y, layout.size.height);
 
                 let child_specific_layout_info: Option<SpecificLayoutInfo> =
                     std::mem::take(&mut container_ctx.child_specific_layout_infos[child_id]);

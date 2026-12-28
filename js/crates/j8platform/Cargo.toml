@@ -8,11 +8,11 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-# For programs whose allocator is mimalloc: `Held`
-held = ["dep:libmimalloc-sys", "dep:libc"]
+# For programs whose allocator is sanderling-memory: `Held`
+held = ["dep:sanderling-memory", "dep:libc"]
 
 [dependencies]
-libmimalloc-sys = { version = "0.1", features = ["extended"], optional = true }
+sanderling-memory = { version = "0.1", path = "../../../memory", optional = true }
 dunce.workspace = true
 j8framework.workspace = true
 functable.workspace = true

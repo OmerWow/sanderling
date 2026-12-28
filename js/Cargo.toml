@@ -53,7 +53,7 @@ builtins = ["dep:j8builtins"]
 intl = ["builtins", "j8builtins/intl"]
 # j8::platform: the standard-library Platform
 platform = ["dep:j8platform"]
-# The collector runs beneath native functions, in a program whose allocator is mimalloc
+# The collector runs beneath native functions, in a program whose allocator is sanderling-memory
 held = ["platform", "j8platform/held"]
 # j8::taskqueue: lock-free dataflow task queue
 taskqueue = ["dep:j8taskqueue"]
@@ -84,7 +84,7 @@ j8jit.workspace = true
 j8cranelift.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
-mimalloc = "0.1.52"
+sanderling-memory = { path = "../memory" }
 wast = "263"
 
 # test262 conformance (`harness = false`): `cargo test --release --test test262`
@@ -432,3 +432,7 @@ path = "tests/collections.rs"
 [[test]]
 name = "lazy"
 path = "tests/lazy.rs"
+
+[patch.crates-io]
+# regalloc2 0.15.4, which Cranelift uses, changed so that large functions with thousands of ranges to spill compile sooner.
+regalloc2 = { path = "vendor/regalloc2" }

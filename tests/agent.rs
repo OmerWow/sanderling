@@ -231,6 +231,38 @@ fn has(text: &str, parts: &[&str]) {
 }
 
 #[test]
+fn devtools_layout_reports() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let mut evaluate = |script: &str| agent.call("evaluate", json!({ "script": script })).unwrap();
+    let overflow = include_str!("../src/browser/devtools/overflow.js");
+    let inspect = include_str!("../src/browser/devtools/inspect.js");
+    has(&evaluate(overflow), &["No horizontal overflow", "Viewport"]);
+    evaluate("const box = document.querySelector('p'); box.id = 'wide'; box.style.width = '200vw'");
+    has(&evaluate(overflow), &["Horizontal overflow", "p#wide"]);
+    has(&evaluate(&format!("{inspect}('#wide')")), &["p#wide", "Size", "Padding"]);
+    has(&evaluate(&format!("{inspect}({{x: 5, y: 30}})")), &["p#wide"]);
+    evaluate("document.querySelector('p').style.width = '50%'");
+    has(&evaluate(overflow), &["No horizontal overflow"]);
+}
+
+#[test]
+fn deep_answers_do_not_end_the_browser() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let mut nested = |depth: usize| {
+        let script = format!("(() => {{ let a = []; for (let i = 0; i < {depth}; i++) a = [a]; return a; }})()");
+        agent.call("evaluate", json!({ "script": script }))
+    };
+    assert!(nested(100).is_ok());
+    assert!(nested(3000).is_err());
+    assert!(nested(100_000).is_err());
+    assert!(nested(1).is_ok());
+}
+
+#[test]
 fn an_agent_uses_pages() {
     let foreign = serve(None);
     let site = serve(Some(foreign.address.replace("127.0.0.1", "localhost")));

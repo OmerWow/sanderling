@@ -34,10 +34,7 @@ allocation-tracking = [
     "dep:rustc-hash",
     "log",
 ]
-use-mimalloc = [
-    "dep:libmimalloc-sys",
-    "dep:mimalloc",
-]
+use-sanderling-memory = ["dep:sanderling-memory"]
 use-jemalloc = [
     "dep:tikv-jemalloc-sys",
     "dep:tikv-jemallocator",
@@ -51,14 +48,9 @@ path = "lib.rs"
 version = "0.3"
 optional = true
 
-[dependencies.libmimalloc-sys]
+[dependencies.sanderling-memory]
 version = "0.1"
-features = ["extended"]
-optional = true
-
-[dependencies.mimalloc]
-version = "0.1"
-default-features = false
+path = "../../memory"
 optional = true
 
 [dependencies.log]

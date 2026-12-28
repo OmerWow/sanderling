@@ -38,14 +38,29 @@ impl<'scope> Scope<'scope, '_> {
             ValueKind::Symbol(_) => Some(self.context.symbol_proto),
             ValueKind::BigInt(_) => Some(self.context.bigint_proto),
             ValueKind::Object(o) => Some(o),
-            ValueKind::Undefined | ValueKind::Null | ValueKind::Uninit => None,
+            ValueKind::Undefined => self.document_all(v),
+            ValueKind::Null | ValueKind::Uninit => None,
         }
+    }
+
+    /// The object behind `v` if that is `document.all`.
+    #[inline]
+    pub fn document_all(&self, v: Value<'scope>) -> Option<JsObject<'scope>> {
+        if v.is_document_all() { *self.context.document_all.get() } else { None }
+    }
+
+    /// Makes `o` the object behind `document.all` in this realm.
+    pub fn set_document_all(&self, o: JsObject<'scope>) {
+        self.context.document_all.set(self.mc, Some(o));
     }
 
     pub fn get_key(&mut self, holder: Value<'scope>, key: Key<'_, 'scope>, receiver: Value<'scope>) -> Result<Value<'scope>, Error> {
         if holder.is_nullish() {
             let k = self.key_text(key);
             return Err(self.nullish_error(holder, "read", &k));
+        }
+        if let Some(all) = self.document_all(holder) {
+            return self.object_get(all, key, if receiver == holder { all.into() } else { receiver });
         }
         if let (ValueKind::String(s), Key::Str(k)) = (holder.kind(), key) {
             if k == "length" {
@@ -176,6 +191,7 @@ impl<'scope> Scope<'scope, '_> {
             return Err(self.nullish_error(target, "set", &k));
         }
         match self.proto_of(target) {
+            Some(o) if target.is_document_all() => self.object_set(o, key, value, o.into()),
             Some(o) => self.object_set(o, key, value, receiver),
             None => Ok(false),
         }

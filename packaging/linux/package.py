@@ -1,11 +1,11 @@
 """Makes the Linux packages from a finished build with the profile `preview`: an archive for
-every distribution, a .deb and an .rpm.
+every distribution, an AppImage, a .deb and an .rpm.
 
     python3 packaging/linux/package.py VERSION
 
 Build and run this on the oldest distribution to support, which is Ubuntu 22.04, because a
 program does not start with an older glibc than the one it was linked with. Needs cargo-about,
-readelf, dpkg-deb and rpmbuild. Writes to package/linux in the target folder.
+readelf, dpkg-deb, rpmbuild and mksquashfs. Writes to package/linux in the target folder.
 """
 
 import hashlib
@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -29,6 +30,11 @@ OUT = BUILT / "package" / "linux"
 TARGET = "x86_64-unknown-linux-gnu"
 OLDEST_GLIBC = (2, 35)
 OLDEST_CXX = (3, 4, 30)
+
+# What an AppImage starts with: a program that mounts the rest of the file. It needs no library of
+# the system, only `fusermount` or `fusermount3`. See appimage-runtime.txt for what is in it.
+APPIMAGE_RUNTIME = "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64"
+APPIMAGE_RUNTIME_SHA256 = "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
 
 SUMMARY = "Web browser on the Servo engine (preview)"
 DESCRIPTION = """\
@@ -48,15 +54,14 @@ LIBRARIES = {
     "libpthread.so.0": "libc6",
     "libgcc_s.so.1": "libgcc-s1",
     "libstdc++.so.6": "libstdc++6",
-    "libfontconfig.so.1": "libfontconfig1",
-    "libfreetype.so.6": "libfreetype6",
-    "libz.so.1": "zlib1g",
 }
 # What it opens while it runs. Not seen by any tool.
 DEB_OPENED = [
     "libegl1", "libgl1", "libwayland-client0", "libwayland-egl1", "libwayland-cursor0",
     "libx11-6", "libx11-xcb1", "libxcursor1", "libxi6", "libxkbcommon0", "libxkbcommon-x11-0",
     "ca-certificates", "xdg-utils",
+    # Which fonts stand for the general families. Without it, any is taken.
+    "fontconfig-config",
 ]
 RPM_OPENED = [
     "libEGL.so.1", "libGL.so.1", "libwayland-client.so.0", "libwayland-egl.so.1",
@@ -86,8 +91,6 @@ def linked(program):
     unknown = set(names) - set(LIBRARIES)
     if unknown:
         sys.exit(f"the program links to {', '.join(sorted(unknown))}, which no package asks for")
-    if "libfreetype.so.6" not in names:
-        sys.exit("the program has its own FreeType, which gets no security updates (see `servo` in Cargo.toml)")
     versions = run("readelf", "--version-info", "--wide", str(program))
     for prefix, oldest in ("GLIBC", OLDEST_GLIBC), ("GLIBCXX", OLDEST_CXX):
         found = [tuple(map(int, number.split("."))) for number in re.findall(rf"\b{prefix}_([\d.]+)", versions)]
@@ -135,7 +138,12 @@ def program_folder(folder, version):
     write(
         folder / "THIRD-PARTY-LICENSES.txt",
         "The filter lists are not part of the program. See lists/README.txt for theirs.\n\n"
-        f"{licenses}\n{native_licenses(TARGET)}",
+        f"{licenses}\n{native_licenses(TARGET)}\n{'=' * 80}\n"
+        "The languages that fonts can write are from Fontconfig:\n\n"
+        f"{(ROOT / 'installed-fonts' / 'LICENSE-fontconfig').read_text(encoding='utf-8')}\n{'=' * 80}\n"
+        "Portions of this software are copyright © 1996-2023 The FreeType Project (https://www.freetype.org).\n"
+        "All rights reserved. The way that glyphs are drawn is from there:\n\n"
+        f"{(ROOT / 'engine' / 'font-glyphs' / 'LICENSE-FreeType').read_text(encoding='utf-8')}",
     )
     write(folder / "SOURCE.txt", source_note(version, f"sanderling-{version}-source.tar.gz"))
 
@@ -161,6 +169,46 @@ def make_archive(files, name):
         output.add(folder, name, filter=without_owner)
     shutil.rmtree(folder)
     return archive
+
+
+def appimage_runtime():
+    path = BUILT / "appimage-runtime" / APPIMAGE_RUNTIME_SHA256
+    if not path.is_file():
+        with urllib.request.urlopen(APPIMAGE_RUNTIME, timeout=60) as answer:
+            data = answer.read()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != APPIMAGE_RUNTIME_SHA256:
+        path.unlink()
+        sys.exit(f"{APPIMAGE_RUNTIME} is not the file that it was")
+    return data
+
+
+def make_appimage(root, version):
+    """One file that runs where it is. It uses the libraries of the system, as the others do."""
+    folder = OUT / "appimage"
+    shutil.copytree(root, folder, symlinks=True)
+    shutil.copyfile(
+        HERE / "appimage-runtime.txt", folder / "usr" / "share" / "doc" / "sanderling" / "appimage-runtime.txt"
+    )
+    # The format wants these at the top.
+    (folder / "AppRun").symlink_to("usr/lib/sanderling/sanderling")
+    entry = (HERE / "sanderling.desktop").read_text(encoding="utf-8")
+    write(folder / "sanderling.desktop", f"{entry.rstrip()}\nX-AppImage-Version={version}\n")
+    picture = Path("usr/share/icons/hicolor/256x256/apps/sanderling.png")
+    (folder / "sanderling.png").symlink_to(picture)
+    (folder / ".DirIcon").symlink_to(picture)
+    content = OUT / "appimage.squashfs"
+    run(
+        "mksquashfs", str(folder), str(content), "-root-owned", "-noappend", "-no-xattrs", "-quiet", "-no-progress",
+        "-comp", "zstd", "-Xcompression-level", "22", "-b", "128K",
+    )
+    package = OUT / f"sanderling-{version}-x86_64.AppImage"
+    package.write_bytes(appimage_runtime() + content.read_bytes())
+    content.unlink()
+    shutil.rmtree(folder)
+    return package
 
 
 def make_root(files):
@@ -239,7 +287,7 @@ def make_rpm(root, version):
         f"Name: sanderling\nVersion: {name}\nRelease: 1\nSummary: {SUMMARY}\n"
         "License: MIT AND MPL-2.0 AND BSD-3-Clause AND Apache-2.0\n"
         f"URL: {WEBSITE}\nBuildArch: x86_64\nProvides: webclient\n"
-        f"{requires}Requires: ca-certificates\nRequires: xdg-utils\n{recommends}"
+        f"{requires}Requires: ca-certificates\nRequires: xdg-utils\nRequires: fontconfig\n{recommends}"
         # The program is stripped already, and has no parts for debugging.
         "%global debug_package %{nil}\n%global __strip /bin/true\n%global _build_id_links none\n"
         "%global _binary_payload w19T8.zstdio\n"
@@ -267,6 +315,7 @@ def main(version):
     root = make_root(files)
     packages = [
         make_archive(files, f"sanderling-{version}-linux-x64"),
+        make_appimage(root, version),
         make_deb(root, version, libraries),
         make_rpm(root, version),
     ]
@@ -280,7 +329,7 @@ def main(version):
     packages.append(source_archive)
     sums = ""
     for path in packages:
-        path.chmod(0o644)
+        path.chmod(0o755 if path.suffix == ".AppImage" else 0o644)
         sums += f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
         print(f"{path.stat().st_size:>12,}  {path.name}")
     (OUT / "SHA256SUMS-linux.txt").write_text(sums, encoding="utf-8")

@@ -312,7 +312,18 @@ impl SystemFontService {
     ) -> Vec<FontTemplateRef> {
         // TODO(Issue #188): look up localized font family names if canonical name not found
         // look up canonical name
-        let family_name = self.family_name_for_single_font_family(family);
+        #[allow(unused_mut)]
+        let mut family_name = self.family_name_for_single_font_family(family);
+        // Sanderling: Linux has fonts of the same size in place of Arial and others.
+        #[cfg(all(
+            any(target_os = "linux", target_os = "freebsd"),
+            not(target_env = "ohos")
+        ))]
+        if !self.local_families.families.contains_key(&family_name) &&
+            let Some(replacement) = crate::platform::font_list::replacement(&family_name)
+        {
+            family_name = replacement;
+        }
         self.local_families
             .families
             .get_mut(&family_name)

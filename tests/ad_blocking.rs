@@ -34,6 +34,10 @@ const LIST: &str = r#"
 ##div[id^="ad-slot-"]
 ##a[href^="https://ads.example/"]
 ##ad-box
+##ad-late
+##[data-ad-place]
+##div[class^="Ad__"]
+##a[href*="/click/me"]
 ##.fine
 #@#.fine
 127.0.0.1##.only-here
@@ -56,6 +60,7 @@ other.example##.only-there
 127.0.0.1##+js(rmnt, script, /^[a-z]+\(['"]removed/)
 127.0.0.1##+js(unknown, 1)
 127.0.0.1##+js(youtube)
+127.0.0.1##+js(yahoo)
 other.example##+js(set, notHere, 1)
 "#;
 
@@ -118,6 +123,34 @@ const VIDEOS: &str = r#"<!DOCTYPE html><title>videos</title>
     video.dispatchEvent(new Event("timeupdate"));
 </script>"#;
 
+/// A slide show like the one at the top of Yahoo's front page. The third and the last slide are for
+/// ads, and stay empty.
+const SLIDES: &str = r#"<!DOCTYPE html><title>slides</title>
+<body><section aria-roledescription="carousel"><button>Pause</button><div id="slides"></div>
+<button onclick="turn(-1)">Previous</button><button onclick="turn(1)">Next</button></section>
+<script>
+    let current = 0;
+    for (const what of ["<img>", "<img>", "", "<img>", ""]) {
+        slides.insertAdjacentHTML("beforeend", `<article aria-roledescription="slide"
+            aria-hidden="true"><div data-ntk-module>${what}<button>More</button></div></article>`);
+    }
+    const show = () => [...slides.children].forEach((slide, index) =>
+        slide.setAttribute("aria-hidden", index !== current));
+    const turn = (by) => { current = (current + by + 5) % 5; show(); };
+    const results = [];
+    const wait = () => new Promise((done) => setTimeout(done));
+    (async () => {
+        show();
+        await wait();
+        for (const by of [1, 1, 1, 1, -1, -1, -1]) {
+            turn(by);
+            await wait();
+            results.push(current + 1);
+        }
+        window.isDone = true;
+    })();
+</script>"#;
+
 const PAGE: &str = r#"<!DOCTYPE html><title>page</title>
 <script>const events = [];</script>
 <p class="text" id="text">Text</p>
@@ -127,6 +160,9 @@ const PAGE: &str = r#"<!DOCTYPE html><title>page</title>
 <a href="https://ads.example/click" id="by-link">Ad</a>
 <a href="https://example.com/" id="link">Link</a>
 <ad-box id="by-name">Ad</ad-box>
+<div data-ad-place="1" id="by-attribute">Ad</div>
+<div class="Ad__box-7" id="by-start">Ad</div>
+<p class="Ad__box-7" id="not-by-start">Not an ad</p>
 <div class="fine" id="fine">Not an ad</div>
 <div class="only-here" id="here">Ad</div>
 <div class="only-there" id="there">Not an ad</div>
@@ -182,6 +218,7 @@ fn answer(mut stream: TcpStream, log: &Log) -> std::io::Result<()> {
     let (kind, body) = match path {
         "/" => ("text/html", PAGE.as_bytes()),
         "/watch" => ("text/html", VIDEOS.as_bytes()),
+        "/slides" => ("text/html", SLIDES.as_bytes()),
         "/tests" => ("text/html", TESTS.as_bytes()),
         _ if path.ends_with(".html") => ("text/html", &b"<p>frame"[..]),
         _ if path.ends_with(".js") => (
@@ -317,7 +354,7 @@ fn ads_are_blocked_and_hidden() {
     let expect_ads_gone = || {
         assert_eq!(
             browser.hidden(),
-            "by-class top-banner ad-slot-3 by-link by-name here image frame"
+            "by-class top-banner ad-slot-3 by-link by-name by-attribute by-start here image frame"
         );
         assert_eq!(
             browser.evaluate("getComputedStyle(document.querySelector('#text')).marginTop"),
@@ -338,6 +375,15 @@ fn ads_are_blocked_and_hidden() {
         "document.body.insertAdjacentHTML('beforeend', '<b class=advert id=later>Ad</b>')",
     );
     assert!(browser.hidden().ends_with(" later"));
+    // By an element and an attribute that this page did not have before.
+    browser.evaluate(
+        "document.body.append(Object.assign(document.createElement('ad-late'), { id: 'late' }))",
+    );
+    assert!(browser.hidden().ends_with(" later late"));
+    browser.evaluate("document.querySelector('#link').href = '/click/me'");
+    assert!(browser.hidden().contains(" link "));
+    browser.evaluate("document.querySelector('#link').href = '/'");
+    assert!(!browser.hidden().contains(" link "));
     browser.evaluate("document.querySelector('#link').id = 'ad-slot-9'");
     // Only a `div` is hidden by that name.
     assert!(!browser.hidden().contains("ad-slot-9"));
@@ -436,6 +482,15 @@ fn ads_are_blocked_and_hidden() {
         "1,false,1,3,0",
     ];
     assert_eq!(browser.evaluate("results.join('|')"), expected.join("|"));
+
+    // Empty slides are stepped over, in both directions and around the end.
+    browser.page.is_loaded.set(false);
+    browser.webview.load(url.join("/slides").unwrap());
+    browser.wait_until("the slides", || browser.page.is_loaded.get());
+    browser.wait_until("their turns", || {
+        browser.evaluate("window.isDone === true") == "true"
+    });
+    assert_eq!(browser.evaluate("results.join('|')"), "2|4|1|2|1|4|2");
 
     browser.page.is_loaded.set(false);
     browser.webview.load(url);

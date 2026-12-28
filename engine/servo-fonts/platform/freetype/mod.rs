@@ -3,7 +3,6 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 pub mod font;
-mod freetype_face;
 
 #[cfg(any(
     all(target_os = "linux", not(target_env = "ohos"), not(ohos_mock)),
@@ -26,5 +25,3 @@ mod ohos {
 }
 #[cfg(any(target_env = "ohos", ohos_mock))]
 pub use self::ohos::font_list;
-
-mod library_handle;

@@ -124,3 +124,14 @@ pub(crate) unsafe fn ToObjectSlow(
     let r = cx.scope().to_object(to_value(*v.ptr));
     cx.checked(r).map_or(ptr::null_mut(), from_object)
 }
+
+/// The value of `document.all`, which has `obj` behind it from now on in this realm. To scripts it
+/// is falsy, `== null` and of the type "undefined", but not `=== undefined`.
+pub(crate) unsafe fn document_all(
+    cx: *mut root::JSContext,
+    obj: HandleObject,
+) -> JSVal {
+    let a = Cx::from_raw(cx).scope();
+    a.set_document_all(to_object(*obj.ptr));
+    from_value(f::Value::DocumentAll)
+}

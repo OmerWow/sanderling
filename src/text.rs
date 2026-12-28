@@ -113,6 +113,17 @@ impl Line {
 }
 
 impl Fonts {
+    /// Only the developer panel opens a code font.
+    pub fn code() -> Self {
+        #[allow(unused_mut)]
+        let mut fonts = Self::new();
+        #[cfg(windows)]
+        fonts.candidates.insert(0, Candidate::new(in_system_folder("consola.ttf"), 0, false));
+        #[cfg(target_os = "macos")]
+        fonts.candidates.insert(0, Candidate::new(in_system_folder("/System/Library/Fonts/Menlo.ttc"), 0, false));
+        fonts
+    }
+
     pub fn new() -> Self {
         #[cfg(any(windows, target_os = "macos"))]
         let candidates = FILES
@@ -319,91 +330,33 @@ fn open(file: &Path, index: u32) -> Option<Face> {
     })
 }
 
-/// The fonts that Fontconfig knows. Every distribution has others, in other places.
+/// The fonts that are installed. Every distribution has others, in other places.
 #[cfg(not(any(windows, target_os = "macos")))]
 mod installed {
-    use std::ffi::{CStr, OsStr, c_int};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::PathBuf;
-    use std::ptr;
-
-    use fontconfig_sys::constants::{FC_COLOR, FC_FILE, FC_FONTFORMAT, FC_INDEX};
-    use fontconfig_sys::*;
+    use sanderling_installed_fonts::{Font, Installed, Wish};
 
     use super::Candidate;
 
+    const WISH: Wish = Wish {
+        families: &["system-ui", "sans-serif"],
+        character: None,
+        language: None,
+        color: false,
+    };
+
     /// The one that the desktop uses.
     pub fn first() -> Option<Candidate> {
-        // SAFETY: `pattern` and what is found are only used before they are freed.
-        unsafe {
-            let pattern = pattern()?;
-            let mut result = 0;
-            let found = FcFontMatch(ptr::null_mut(), pattern, &mut result);
-            FcPatternDestroy(pattern);
-            if found.is_null() {
-                return None;
-            }
-            let candidate = candidate(found);
-            FcPatternDestroy(found);
-            candidate
-        }
+        Installed::get().best(WISH).map(candidate)
     }
 
     /// Those that have characters that no earlier one has. This looks into all fonts, which takes
     /// a while.
     pub fn all() -> Vec<Candidate> {
-        // SAFETY: as above.
-        unsafe {
-            let Some(pattern) = pattern() else {
-                return Vec::new();
-            };
-            let mut result = 0;
-            let found = FcFontSort(ptr::null_mut(), pattern, 1, ptr::null_mut(), &mut result);
-            FcPatternDestroy(pattern);
-            if found.is_null() {
-                return Vec::new();
-            }
-            let candidates = (0..(*found).nfont as usize)
-                .filter_map(|index| candidate(*(*found).fonts.add(index)))
-                .collect();
-            FcFontSetDestroy(found);
-            candidates
-        }
+        Installed::get().all(WISH).into_iter().map(candidate).collect()
     }
 
-    /// SAFETY: the caller has to free it.
-    unsafe fn pattern() -> Option<*mut FcPattern> {
-        unsafe {
-            let pattern = FcNameParse(c"system-ui,sans-serif".as_ptr().cast());
-            if pattern.is_null() {
-                return None;
-            }
-            FcConfigSubstitute(ptr::null_mut(), pattern, FcMatchPattern);
-            FcDefaultSubstitute(pattern);
-            Some(pattern)
-        }
-    }
-
-    /// SAFETY: the pattern must exist.
-    unsafe fn candidate(font: *mut FcPattern) -> Option<Candidate> {
-        // SAFETY: the texts belong to the pattern, and end with a zero.
-        unsafe {
-            let text = |name: &CStr| {
-                let mut text = ptr::null_mut();
-                let result = FcPatternGetString(font, name.as_ptr(), 0, &mut text);
-                (result == FcResultMatch).then(|| CStr::from_ptr(text.cast()))
-            };
-            // The rest are bitmaps and other old kinds.
-            if !matches!(text(FC_FONTFORMAT)?.to_bytes(), b"TrueType" | b"CFF") {
-                return None;
-            }
-            let file = PathBuf::from(OsStr::from_bytes(text(FC_FILE)?.to_bytes()));
-            let (mut index, mut has_colors): (c_int, FcBool) = (0, 0);
-            FcPatternGetInteger(font, FC_INDEX.as_ptr(), 0, &mut index);
-            FcPatternGetBool(font, FC_COLOR.as_ptr(), 0, &mut has_colors);
-            // The upper half says which style of a variable font it is.
-            Some(Candidate::new(file, index as u32 & 0xffff, has_colors != 0))
-        }
+    fn candidate(font: Font) -> Candidate {
+        Candidate::new(font.path().into(), u32::from(font.face()), font.has_colors())
     }
 }
 

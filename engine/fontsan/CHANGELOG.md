@@ -1,3 +1,7 @@
+# 0.7.0, changed by Sanderling
+
+- Translate the OpenType Sanitizer to Rust
+- Remove the C++ and C code, zlib, LZ4 and the features that chose between them
 
 # 0.7.0
 

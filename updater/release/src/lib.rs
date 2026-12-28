@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use minisign::{KeyPair, SecretKey};
+use mzstd::{Compressor, EncoderConfig, LdmParams, Level, LongDistanceMatching, StreamConfig};
 use sanderling_updater::announcement::{Announcement, CHANNEL, PRODUCT, Package, now, sha256};
 use semver::Version;
 use tar::{Builder, EntryType, Header};
@@ -23,12 +24,19 @@ pub const LIFETIME: Duration = Duration::from_secs(90 * 24 * 3600);
 /// Packs a folder. The same files always give the same package, so that others can check that it
 /// was made from this source.
 pub fn pack(folder: &Path, to: &Path) -> io::Result<()> {
-    let mut compressed = zstd::Encoder::new(File::create(to)?, LEVEL)?;
-    compressed.include_checksum(true)?;
-    compressed.long_distance_matching(true)?;
+    let config = EncoderConfig::new()
+        .with_level(Level::try_from(LEVEL).map_err(io::Error::other)?)
+        .with_checksum(true)
+        .with_long_distance_matching(LongDistanceMatching::Enabled(LdmParams::default()));
+    let mut compressor = Compressor::new(config).map_err(io::Error::other)?;
+    let compressed = compressor.writer(File::create(to)?, StreamConfig::default());
     let mut archive = Builder::new(compressed);
     add(&mut archive, folder, "")?;
-    archive.into_inner()?.finish()?.sync_all()
+    let compressed = archive.into_inner()?;
+    compressed
+        .finish()
+        .map_err(|error| error.into_error())?
+        .sync_all()
 }
 
 fn add(archive: &mut Builder<impl Write>, folder: &Path, name: &str) -> io::Result<()> {

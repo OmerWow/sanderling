@@ -29,10 +29,6 @@ repository = "https://github.com/servo/servo"
 resolver = "2"
 
 [features]
-aws-lc-rs = [
-    "dep:aws-lc-rs",
-    "rustls/aws-lc-rs",
-]
 devtools = ["dep:devtools_traits"]
 test-util = [
     "hyper-util/server-graceful",
@@ -59,7 +55,6 @@ features = [
     "gzip",
     "tokio",
     "zlib",
-    "zstd",
 ]
 default-features = false
 
@@ -69,12 +64,6 @@ version = "1.1"
 [dependencies.async-tungstenite]
 version = "0.35"
 features = ["tokio-rustls-webpki-roots"]
-
-[dependencies.aws-lc-rs]
-version = "1.17"
-features = ["aws-lc-sys"]
-optional = true
-default-features = false
 
 [dependencies.base64]
 version = "0.23.0"
@@ -194,6 +183,14 @@ version = "0.3.13"
 [dependencies.mime_guess]
 version = "2.0.5"
 
+[dependencies.mzstd]
+version = "0.2.19"
+features = [
+    "decompression",
+    "std",
+]
+default-features = false
+
 [dependencies.net_traits]
 version = "=0.9.0"
 package = "servo-net-traits"
@@ -236,10 +233,6 @@ version = "1"
 [dependencies.resvg]
 version = "0.50.0"
 
-[dependencies.rusqlite]
-version = "0.38"
-features = ["bundled"]
-
 [dependencies.rustc-hash]
 version = "2.1.2"
 
@@ -258,16 +251,12 @@ version = "1.14"
 [dependencies.rustls-platform-verifier]
 version = "0.7.0"
 
-[dependencies.sea-query]
-version = "1.0.1"
-features = [
-    "backend-sqlite",
-    "derive",
-]
-default-features = false
+[dependencies.sanderling-crypto]
+path = "../../crypto"
 
-[dependencies.sea-query-rusqlite]
-version = "0.8.0"
+# Sanderling: the file of the cache, in place of SQLite.
+[dependencies.sanderling-store]
+path = "../../store"
 
 [dependencies.serde]
 version = "1.0.228"
@@ -410,7 +399,6 @@ features = [
     "logging",
     "std",
     "tls12",
-    "aws-lc-rs",
 ]
 default-features = false
 

@@ -36,9 +36,11 @@ use hyper_serde::Serde;
 use indexmap::IndexSet;
 use jiff::ZonedDateTime;
 use js::context::{JSContext, NoGC};
+use js::conversions::ToJSValConvertible;
 use js::jsapi::{JSObject, NotifyAnimationActivity};
+use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
-use js::rust::{HandleObject, HandleValue};
+use js::rust::{HandleObject, HandleValue, MutableHandleValue, document_all_value};
 use layout_api::{
     ContainerTimingRecord, LCPCandidate, PendingRestyle, ReflowGoal, ReflowPhasesRun,
     ReflowStatistics, RestyleReason, ScrollContainerQueryFlags, TrustedNodeAddress,
@@ -229,6 +231,7 @@ use crate::dom::servoparser::ServoParser;
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
 use crate::dom::storageevent::StorageEvent;
 use crate::dom::svg::sprite::SpriteFiles;
+use crate::dom::svg::svgsvgelement::SVGSVGElement;
 use crate::dom::text::Text;
 use crate::dom::textevent::TextEvent;
 use crate::dom::touchevent::TouchEvent as DomTouchEvent;
@@ -499,6 +502,8 @@ pub(crate) struct Document {
     tag_map: DomRefCell<HashMapTracedValues<LocalName, Dom<HTMLCollection>, FxBuildHasher>>,
     tagns_map: DomRefCell<HashMapTracedValues<QualName, Dom<HTMLCollection>, FxBuildHasher>>,
     classes_map: DomRefCell<HashMapTracedValues<Vec<Atom>, Dom<HTMLCollection>>>,
+    /// Sanderling: what is behind `document.all`.
+    all: MutNullableDom<HTMLCollection>,
     images: MutNullableDom<HTMLCollection>,
     embeds: MutNullableDom<HTMLCollection>,
     links: MutNullableDom<HTMLCollection>,
@@ -659,6 +664,8 @@ pub(crate) struct Document {
     dirty_canvases: DomRefCell<Vec<Dom<HTMLCanvasElement>>>,
     /// Whether an inline `<svg>` was drawn again since the last frame.
     has_redrawn_inline_svg: Cell<bool>,
+    /// Sanderling: inline `<svg>` elements that changed, to be drawn when the rendering is updated.
+    undrawn_inline_svgs: DomRefCell<Vec<Dom<SVGSVGElement>>>,
     /// Whether or not animated images need to have their contents updated.
     has_pending_animated_image_update: Cell<bool>,
     /// <https://w3c.github.io/slection-api/#dfn-selection>
@@ -877,6 +884,10 @@ pub(crate) struct Document {
     /// Added for Sanderling: where the page around this one is, if this is in a frame.
     #[no_trace]
     parent_place: RefCell<Option<FramePlace>>,
+    /// Added for Sanderling: whether the user has typed or chosen something here.
+    is_edited: Cell<bool>,
+    /// Added for Sanderling: how far to scroll once it is loaded, if the user has come back to it.
+    scroll_to: Cell<Option<(f32, f32)>>,
 
     /// A vector of weak references to Range instances that are live on
     /// this document.
@@ -2751,6 +2762,13 @@ impl Document {
             return;
         }
 
+        // Added for Sanderling: for when the page is not kept until the user comes back.
+        if self.window.is_top_level() && !recursive_flag {
+            let position = self.window.scroll_offset_without_reflow();
+            let _ = (self.window.as_global_scope().script_to_constellation_chan())
+                .send(ScriptToConstellationMessage::LeftAt(position.x, position.y));
+        }
+
         // TODO: Step 1, increase the event loop's termination nesting level by 1.
         // Step 2
         self.incr_ignore_opens_during_unload_counter();
@@ -2961,7 +2979,9 @@ impl Document {
                 // Step 9.13. Queue the navigation timing entry for the Document.
                 document.global().performance(cx).queue_navigation_entry();
 
-                if let Some(fragment) = document.url().fragment() {
+                if document.return_to_scroll_position(cx, true) {
+                    // The user was there last, and not at the fragment.
+                } else if let Some(fragment) = document.url().fragment() {
                     document.scroll_to_the_fragment(cx, fragment);
                 }
             }));
@@ -3187,6 +3207,7 @@ impl Document {
                 update_with_current_instant(&document.navigation_timing.dom_content_loaded_event_start);
                 // Step 6.2. Fire an event named DOMContentLoaded at the Document object, with its bubbles attribute initialized to true.
                 document.upcast::<EventTarget>().fire_bubbling_event(cx, atom!("DOMContentLoaded"));
+                document.return_to_scroll_position(cx, false);
                 // Sanderling: content scripts for `document_end`, then those for `document_idle`.
                 let window = DomRoot::from_ref(document.window());
                 window.run_user_scripts(cx, UserScriptRunAt::DocumentEnd);
@@ -3541,6 +3562,40 @@ impl Document {
         self.internal_ancestor_origin_objects_list.borrow()
     }
 
+    /// Added for Sanderling: the user has typed or chosen something, so this page is not dropped
+    /// from the history after a while.
+    pub(crate) fn note_edit(&self) {
+        if !self.is_edited.replace(true) && !self.window_detached() {
+            let _ = (self.window.as_global_scope().script_to_constellation_chan())
+                .send(ScriptToConstellationMessage::EditedByUser);
+        }
+    }
+
+    pub(crate) fn set_scroll_to(&self, position: Option<(f32, f32)>) {
+        self.scroll_to.set(position);
+    }
+
+    /// Added for Sanderling: scrolls to where the user has left this page, unless they or a script
+    /// have scrolled already. Before the page is loaded, it does that only if it is long enough.
+    fn return_to_scroll_position(&self, cx: &mut JSContext, is_loaded: bool) -> bool {
+        let Some((x, y)) = self.scroll_to.get() else {
+            return false;
+        };
+        let window = DomRoot::from_ref(self.window());
+        let is_moved = window.scroll_offset(cx) != Default::default();
+        if !is_moved && !is_loaded {
+            let bottom = y + window.viewport_details().size.height;
+            if (window.scrolling_area_query(cx, None).size.height as f32) < bottom.floor() {
+                return false;
+            }
+        }
+        self.scroll_to.set(None);
+        if !is_moved {
+            window.scroll(cx, x, y, ScrollBehavior::Instant);
+        }
+        true
+    }
+
     /// Added for Sanderling.
     pub(crate) fn set_parent_place(&self, place: Option<FramePlace>) {
         *self.parent_place.borrow_mut() = place;
@@ -3691,6 +3746,29 @@ impl Document {
         self.has_redrawn_inline_svg.set(value);
     }
 
+    /// Sanderling: these inline `<svg>` elements have changed, and only have to be drawn for the
+    /// next frame.
+    pub(crate) fn draw_inline_svgs_later(&self, svgs: Vec<DomRoot<SVGSVGElement>>) {
+        let mut undrawn = self.undrawn_inline_svgs.borrow_mut();
+        for svg in svgs {
+            if !svg.is_undrawn().replace(true) {
+                undrawn.push(svg.as_traced());
+            }
+        }
+    }
+
+    /// Sanderling: those that are still in this document. If others come back, layout asks for them
+    /// again.
+    pub(crate) fn take_undrawn_inline_svgs(&self) -> Vec<DomRoot<SVGSVGElement>> {
+        let undrawn = self.undrawn_inline_svgs.take();
+        undrawn
+            .iter()
+            .inspect(|svg| svg.is_undrawn().set(false))
+            .filter(|svg| svg.is_still_in(self))
+            .map(|svg| svg.as_rooted())
+            .collect()
+    }
+
     pub(crate) fn mark_canvas_as_dirty(&self, canvas: &Dom<HTMLCanvasElement>) {
         let mut dirty_canvases = self.dirty_canvases.borrow_mut();
         if dirty_canvases
@@ -3710,7 +3788,8 @@ impl Document {
             return false;
         }
         if !self.window().layout_blocked() &&
-            (!self.restyle_reason(no_gc).is_empty() ||
+            (!self.undrawn_inline_svgs.borrow().is_empty() ||
+                !self.restyle_reason(no_gc).is_empty() ||
                 self.window().layout().needs_new_display_list() ||
                 self.window().layout().needs_accessibility_update())
         {
@@ -4766,6 +4845,7 @@ impl Document {
             tag_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             tagns_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             classes_map: DomRefCell::new(HashMapTracedValues::new()),
+            all: Default::default(),
             images: Default::default(),
             embeds: Default::default(),
             links: Default::default(),
@@ -4799,6 +4879,8 @@ impl Document {
             ancestor_origins_list: Default::default(),
             internal_ancestor_origin_objects_list: Default::default(),
             parent_place: Default::default(),
+            is_edited: Cell::default(),
+            scroll_to: Cell::default(),
             appropriate_template_contents_owner_document: Default::default(),
             pending_restyles: DomRefCell::new(FxHashMap::default()),
             late_shadow_trees: Default::default(),
@@ -4833,6 +4915,7 @@ impl Document {
             media_controls: DomRefCell::new(HashMap::new()),
             dirty_canvases: DomRefCell::new(Default::default()),
             has_redrawn_inline_svg: Cell::new(false),
+            undrawn_inline_svgs: Default::default(),
             has_pending_animated_image_update: Cell::new(false),
             selection: MutNullableDom::new(None),
             timeline: Dom::from_ref(timeline),
@@ -7275,6 +7358,22 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     /// <https://html.spec.whatwg.org/multipage/#dom-document-getelementsbyname>
     fn GetElementsByName(&self, cx: &mut JSContext, name: DOMString) -> DomRoot<NodeList> {
         NodeList::new_elements_by_name_list(cx, self.window(), self, name)
+    }
+
+    /// Sanderling: <https://html.spec.whatwg.org/multipage/#dom-document-all>
+    ///
+    /// Servo has none. Pages that compare a value with `document.all`, as YouTube's do with
+    /// everything they show, then took every undefined value for it.
+    #[expect(unsafe_code)]
+    fn All(&self, cx: &mut JSContext, mut retval: MutableHandleValue) {
+        let all = self.all.or_init(|| {
+            HTMLCollection::new_with_filter_fn(cx, &self.window, self.upcast(), |_, _| true)
+        });
+        rooted!(&in(cx) let mut value = UndefinedValue());
+        all.to_jsval(cx, value.handle_mut());
+        rooted!(&in(cx) let object = value.to_object());
+        // SAFETY: the object is of the current realm.
+        retval.set(unsafe { document_all_value(cx, object.handle()) });
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-images>

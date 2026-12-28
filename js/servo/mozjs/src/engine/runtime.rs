@@ -141,7 +141,7 @@ pub(crate) unsafe fn JS_NewContext(
     let tier = j8::cranelift::Cranelift::default();
     let tier = if parentRuntime.is_null() { tier } else { tier.behind() };
     let executor = Box::into_raw(Box::new(Executor::default().with_wasm_tier(tier)));
-    // Servo's allocator is mimalloc, on Linux, Windows and macOS.
+    // Servo's allocator is sanderling-memory, on Linux, Windows and macOS.
     (*executor).held_words.set(Some(j8::platform::Held::words));
     let context = (*isolate).create_context(&intrinsics());
     let scope = f::Isolate::open(isolate, &context, &*executor);
@@ -199,8 +199,8 @@ pub(crate) unsafe fn JS_GetRuntime(cx: *mut root::JSContext) -> *mut root::JSRun
     cx.cast()
 }
 
-/// `JSGC_MAX_NURSERY_BYTES` is how much scripts can make at least before a collection is due. The
-/// size of the heap decides whether it is more.
+/// `JSGC_MAX_NURSERY_BYTES` is how much scripts can make at least from now on before a collection is
+/// due. The size of the heap decides whether it is more.
 pub(crate) unsafe fn JS_SetGCParameter(
     cx: *mut root::JSContext,
     key: root::JSGCParamKey,
@@ -208,7 +208,12 @@ pub(crate) unsafe fn JS_SetGCParameter(
 ) {
     if key == root::JSGCParamKey::JSGC_MAX_NURSERY_BYTES {
         let gc = Cx::from_raw(cx).scope().mc.gc_scope();
-        gc.set_least_collect_threshold(value as usize);
+        // What was made up to now would otherwise be taken from it.
+        let least = match value as usize {
+            0 => 0,
+            room => gc.taken_since_collection() + room,
+        };
+        gc.set_least_collect_threshold(least);
     }
 }
 

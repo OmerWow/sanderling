@@ -1812,6 +1812,17 @@ impl OsIpcSelectionResult {
     }
 }
 
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryObject(
+        handle: *mut std::ffi::c_void,
+        class: i32,
+        information: *mut std::ffi::c_void,
+        length: u32,
+        needed: *mut u32,
+    ) -> i32;
+}
+
 #[derive(Debug)]
 pub struct OsIpcSharedMemory {
     handle: WinHandle,
@@ -1873,6 +1884,24 @@ impl OsIpcSharedMemory {
 }
 
 impl OsIpcSharedMemory {
+    /// Sanderling: whether nobody else has it, in any process or in a message on its way. All of
+    /// them have a handle of their own.
+    pub fn is_only_one(&self) -> bool {
+        // PUBLIC_OBJECT_BASIC_INFORMATION: attributes, access, handles, pointers, 10 reserved.
+        let mut information = [0u32; 14];
+        // SAFETY: the buffer is as large as is said, and what 0 asks for is that structure.
+        let status = unsafe {
+            NtQueryObject(
+                self.handle.as_raw().0,
+                0,
+                information.as_mut_ptr().cast(),
+                mem::size_of_val(&information) as u32,
+                ptr::null_mut(),
+            )
+        };
+        status == 0 && information[2] == 1
+    }
+
     /// Sanderling: a copy if a content process could change this one.
     pub fn into_unchanging(self) -> OsIpcSharedMemory {
         if self.can_change {
@@ -1973,6 +2002,10 @@ impl OsIpcSharedMemory {
         unsafe {
             // panic if we can't create it
             let mem = OsIpcSharedMemory::new(length).unwrap();
+            // Sanderling: new memory is 0 already.
+            if byte == 0 {
+                return mem;
+            }
             for element in slice::from_raw_parts_mut(mem.view_handle.Value as _, mem.length) {
                 *element = byte;
             }

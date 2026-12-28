@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use servo::{
     AuthenticationRequest, DeviceIntPoint, DeviceIntRect, DeviceIntSize, DevicePoint, InputEvent,
-    MouseButton, MouseButtonAction, MouseButtonEvent, Preferences, RenderingContext, Servo,
-    ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate,
+    MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, Preferences,
+    RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder,
+    WebViewDelegate,
 };
 use url::Url;
 use winit::dpi::PhysicalSize;
@@ -31,6 +32,12 @@ const LINKS: &str = "<!DOCTYPE html><title>links</title><style>
     <a href='/used' target='_blank'>4</a>
     <a href='/script' onclick='event.preventDefault()'>5</a>
     <a href='/private'>6</a>";
+
+/// The last row is no link.
+const MORE_LINKS: &str = "<!DOCTYPE html><title>more links</title><style>
+    body { margin: 0 } a { display: block; height: 50px }
+    </style><a href='/page'>1</a><a href='/account/sign-out'>2</a><a href='/item?hide'>3</a>";
+const NO_LINK: usize = 5;
 
 /// Its script keeps the thread busy right after the first layout.
 const ICON: &str = "<!DOCTYPE html><title>icon</title><body style='margin: 0; background: green'>
@@ -113,6 +120,7 @@ fn answer(mut stream: TcpStream, log: &Log) -> std::io::Result<()> {
     let mut headers = "";
     let (kind, body) = match path {
         "/links" => ("text/html", LINKS.as_bytes().to_vec()),
+        "/more-links" => ("text/html", MORE_LINKS.as_bytes().to_vec()),
         "/icon" => ("text/html", ICON.as_bytes().to_vec()),
         "/lazy" => ("text/html", LAZY.as_bytes().to_vec()),
         "/font" => ("text/html", FONT.as_bytes().to_vec()),
@@ -224,6 +232,20 @@ impl Browser {
         self.webview
             .notify_input_event(InputEvent::MouseButton(event));
         self.run_for(Duration::from_millis(300));
+    }
+
+    fn hover(&self, row: usize, time: Duration) {
+        let point = DevicePoint::new(5.0, row as f32 * 50.0 - 25.0);
+        let event = MouseMoveEvent::new(point.into());
+        self.webview
+            .notify_input_event(InputEvent::MouseMove(event));
+        self.run_for(time);
+    }
+
+    fn open_more_links(&self) {
+        self.open("/more-links", "more links");
+        self.run_for(Duration::from_millis(300));
+        self.log.lock().unwrap().clear();
     }
 
     fn open_links(&self) {
@@ -420,4 +442,33 @@ fn pages_come_at_once() {
         browser.mouse(MouseButtonAction::Up, 5);
     }
     assert_eq!(browser.asked(), ["/script", "/script"]);
+
+    // The mouse only passes a link, or stays over some that may do something.
+    let long = Duration::from_millis(600);
+    browser.open_more_links();
+    browser.hover(1, Duration::from_millis(20));
+    browser.hover(NO_LINK, long);
+    browser.hover(2, long);
+    browser.hover(3, long);
+    browser.hover(NO_LINK, long);
+    assert!(browser.asked().is_empty(), "{:?}", browser.asked());
+
+    // It stays over a page, which is there before the button is down.
+    browser.hover(1, long);
+    assert_eq!(browser.asked(), ["/page"]);
+    browser.mouse(MouseButtonAction::Down, 1);
+    browser.mouse(MouseButtonAction::Up, 1);
+    browser.wait_for_title("/page");
+    assert_eq!(browser.asked(), ["/page"]);
+
+    // Somebody who reads with the mouse and opens nothing is not guessed about for long.
+    browser.open_more_links();
+    for _ in 0..8 {
+        browser.hover(1, long);
+        browser.hover(NO_LINK, Duration::from_millis(50));
+    }
+    let guesses = browser.asked().len();
+    assert!((1..8).contains(&guesses), "{guesses}");
+    browser.hover(1, long);
+    assert_eq!(browser.asked().len(), guesses);
 }

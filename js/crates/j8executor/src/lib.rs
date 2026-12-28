@@ -1355,8 +1355,8 @@ impl Executor<'_> {
     pub fn load(&self, mc: &j8framework::Mutation<'_>, unit: CodeUnit, file: &str, text: ScriptText) -> FuncId {
         let base = self.next_function();
         let waiting = unit.functions.iter().find(|f| f.waits()).and_then(|f| f.deferred.clone());
-        let length = text.len();
-        self.load_functions(mc, base, base, unit.functions, Arc::new(source::Script::new(text, self.wasm_tier.as_ref().and_then(|t| t.shelf(file, length)))));
+        let shelf = self.wasm_tier.as_ref().and_then(|t| t.shelf(file, &text));
+        self.load_functions(mc, base, base, unit.functions, Arc::new(source::Script::new(text, shelf)));
         let main = FuncId(base + CodeUnit::MAIN);
         if let Some(deferred) = waiting {
             self.fresh.borrow_mut().push((main, deferred));
@@ -1515,7 +1515,7 @@ impl Executor<'_> {
         let receiver = match this.kind() {
             _ if let Opening::Construct(target) = how && loaded.derived => target,
             _ if !loaded.wraps_this.get() => this,
-            ValueKind::Undefined | ValueKind::Null => Value::Object(a.context.global_this()),
+            ValueKind::Undefined | ValueKind::Null => Value::Object(a.document_all(this).unwrap_or_else(|| a.context.global_this())),
             ValueKind::Object(_) | ValueKind::Uninit => this,
             prim => a.to_object(Value::from(prim)).map_or(Value::from(prim), Value::Object),
         };

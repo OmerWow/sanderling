@@ -892,6 +892,12 @@ pub struct FontGroup {
     /// It's unclear if this is the right thing to do. Perhaps fallbacks should
     /// always be stored here as it's quite likely that they will be used again.
     fallbacks: RwLock<HashMap<FallbackKey, FontRef>>,
+    /// Added for Sanderling: the font of most of the text, and the ASCII characters that are known
+    /// to be drawn with it, one bit for each. Fonts of a group never change once they are loaded.
+    #[ignore_malloc_size_of = "This measured in the FontContext font cache."]
+    ascii_font: OnceLock<FontRef>,
+    #[ignore_malloc_size_of = "No allocation"]
+    ascii_characters: [AtomicU64; 2],
 }
 
 impl FontGroup {
@@ -907,7 +913,15 @@ impl FontGroup {
             descriptor,
             families,
             fallbacks: Default::default(),
+            ascii_font: Default::default(),
+            ascii_characters: Default::default(),
         }
+    }
+
+    /// Added for Sanderling: where `ascii_characters` has this character, and which bit it is.
+    fn ascii_bit(&self, character: char) -> Option<(&AtomicU64, u64)> {
+        let bits = self.ascii_characters.get(character as usize / 64)?;
+        Some((bits, 1 << (character as usize % 64)))
     }
 
     /// Finds the first font, or else the first fallback font, which contains a glyph for
@@ -928,6 +942,16 @@ impl FontGroup {
             '\t' => ' ',
             _ => codepoint,
         };
+
+        // An ASCII character can only become an emoji because of what follows it.
+        let ascii_bit = self
+            .ascii_bit(codepoint)
+            .filter(|_| next_codepoint.is_none_or(|next| next.is_ascii()));
+        if let Some((bits, bit)) = ascii_bit &&
+            bits.load(Ordering::Acquire) & bit != 0
+        {
+            return self.ascii_font.get().cloned();
+        }
 
         let options = FallbackFontSelectionOptions::new(codepoint, next_codepoint, language);
 
@@ -963,6 +987,12 @@ impl FontGroup {
             &font_has_glyph_and_presentation,
             Some(options.character),
         ) {
+            if let Some((bits, bit)) = ascii_bit &&
+                !should_look_for_small_caps &&
+                self.ascii_font.get_or_init(|| font.clone()) == &font
+            {
+                bits.fetch_or(bit, Ordering::Release);
+            }
             return font_or_synthesized_small_caps(font);
         }
 

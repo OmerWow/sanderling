@@ -34,7 +34,7 @@ pub fn read(text: &str) -> Result<Source<'_>, String> {
             break;
         };
         let length = match first {
-            // The code that ANGLE adds chooses a precision in this way, which means nothing here.
+            // The extension for several outputs is all that counts here.
             b'#' => {
                 let line = rest.lines().next().unwrap_or_default();
                 read_directive(line, &mut source);

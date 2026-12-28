@@ -193,7 +193,8 @@ partial interface Document {
   undefined releaseEvents();
 
   // Tracking issue for document.all: https://github.com/servo/servo/issues/7396
-  // readonly attribute HTMLAllCollection all;
+  // Sanderling: `any`, as the value is one of its own kind to scripts: falsy, but not undefined.
+  readonly attribute any all;
 };
 
 // https://fullscreen.spec.whatwg.org/#api

@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 // TODO Box<dyn Error> is not serializable, fix needs to be found
 pub type DbError = String;
-/// A DbResult wraps any part of a call that has to reach into the backend (in this case sqlite.rs)
+/// A DbResult wraps any part of a call that has to reach into the backend (in this case redb.rs)
 /// These errors could be anything, depending on the backend
 pub type DbResult<T> = Result<T, DbError>;
 

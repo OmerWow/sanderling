@@ -54,9 +54,10 @@ The files have the format of [minisign](https://jedisct1.github.io/minisign/), w
    `https://github.com/OWNER/REPOSITORY/releases/download/vVERSION`. Add `--urgent` in front of the
    version if it closes a hole, and set `OLDEST_SAFE` to the first version without it.
 3. Publish the packages with the release.
-4. On the computer with the key, `packaging/sign-update.cmd` does the rest. Fill in the version and the
-   hash of the package from the build's `SHA256SUMS.txt`, and double-click it. It fetches the package
-   from the release, stops if that is not the one that was built, and writes `preview.txt`. By hand:
+4. On the computer with the key, `packaging/sign-update.cmd.template` does the rest. Copy it next to the
+   key as `sign-update.cmd`, fill in the version and the hash of the package from the build's
+   `SHA256SUMS.txt`, and double-click the copy. It fetches the package from the release, stops if that
+   is not the one that was built, and writes `preview.txt`. By hand:
 
        sanderling-release sign update.key announcement.json
 

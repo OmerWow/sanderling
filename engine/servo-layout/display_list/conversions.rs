@@ -103,10 +103,10 @@ impl ToWebRender for PhysicalSize<Au> {
 impl ToWebRender for PhysicalRect<Au> {
     type Type = units::LayoutRect;
     fn to_webrender(&self) -> Self::Type {
-        units::LayoutRect::from_origin_and_size(
-            self.origin.to_webrender(),
-            self.size.to_webrender(),
-        )
+        // Sanderling: the end is not the start plus the size as floating-point numbers. That is
+        // often a bit less than where the next box starts, and at half a pixel of the display, one
+        // was rounded down and the other up.
+        units::LayoutRect::new(self.origin.to_webrender(), self.max().to_webrender())
     }
 }
 

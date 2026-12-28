@@ -177,9 +177,8 @@ impl ScriptWindowProxies {
         senders
             .pipeline_to_constellation_sender
             .send((webview_id, pipeline_id, msg))
-            .expect("Failed to send to constellation.");
-        result_receiver
-            .recv()
-            .expect("Failed to get browsing context info from constellation.")
+            .ok()?;
+        // Sanderling: there is no answer while the browser closes.
+        result_receiver.recv().ok()?
     }
 }

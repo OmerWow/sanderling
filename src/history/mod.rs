@@ -1,5 +1,5 @@
 //! The pages that the user has been to, for finding them again from the address bar. They stay on
-//! this computer, in `history.sqlite3` in the data folder.
+//! this computer, in `history.redb` in the data folder.
 //!
 //! What is needed for searching is in memory (`index.rs`), so that it takes less than a picture
 //! on the screen does. The file is only read when the browser starts, and written on a thread of
@@ -417,8 +417,6 @@ fn now() -> i64 {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use rusqlite::Connection;
-
     use super::*;
 
     fn folder(name: &str) -> PathBuf {
@@ -430,7 +428,7 @@ mod tests {
     }
 
     fn open(folder: &Path) -> History {
-        let mut history = History::open(folder.join("history.sqlite3"), || {});
+        let mut history = History::open(folder.join("history.redb"), || {});
         history.wait(|answer| matches!(answer, Answer::Loaded(_)));
         history
     }
@@ -483,7 +481,7 @@ mod tests {
         assert!(history.urls("never").is_empty());
         assert!(history.urls("nothing").is_empty());
         assert_eq!(history.complete("mai").unwrap().rest, "l.example");
-        let file = std::fs::read(folder.join("history.sqlite3")).unwrap();
+        let file = std::fs::read(folder.join("history.redb")).unwrap();
         assert!(!file.windows(6).any(|part| part == b"secret"));
 
         history.forget("https://mail.example/");
@@ -493,7 +491,7 @@ mod tests {
         assert!(history.urls("").is_empty());
         drop(history);
         // Nothing of it is left in the file.
-        let file = std::fs::read(folder.join("history.sqlite3")).unwrap();
+        let file = std::fs::read(folder.join("history.redb")).unwrap();
         assert!(!file.windows(7).any(|part| part == b"example"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
@@ -525,7 +523,7 @@ mod tests {
         let folder = folder("reading");
         drop(open(&folder));
         // Before the file has been read.
-        let mut history = History::open(folder.join("history.sqlite3"), || {});
+        let mut history = History::open(folder.join("history.redb"), || {});
         history.visit(&url("https://early.example/"), "Early", "", false);
         assert_eq!(history.urls("early").len(), 1);
         history.wait(|answer| matches!(answer, Answer::Loaded(_)));
@@ -569,13 +567,7 @@ mod tests {
             }
         }
         drop(windows);
-        let file = Connection::open(folder.join("history.sqlite3")).unwrap();
-        for table in ["pages", "visits"] {
-            let count = format!("SELECT count(*) FROM {table}");
-            let count: i64 = file.query_row(&count, [], |row| row.get(0)).unwrap();
-            assert_eq!(count, 2 * PAGES);
-        }
-        drop(file);
+        assert_eq!(open(&folder).index.len(), 2 * PAGES as usize);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -583,17 +575,16 @@ mod tests {
     fn waits_for_a_slow_window() {
         let folder = folder("slow");
         let mut history = open(&folder);
-        let other = Connection::open(folder.join("history.sqlite3")).unwrap();
-        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let other = std::fs::File::open(folder.join("history.lock")).unwrap();
+        other.lock().unwrap();
         for page in 0..3 {
             let address = format!("https://a.example/{page}");
             history.visit(&url(&address), "", "", false);
         }
         std::thread::sleep(Duration::from_secs(6));
-        other.execute_batch("COMMIT").unwrap();
+        drop(other);
         drop(history);
         assert_eq!(open(&folder).urls("example").len(), 3);
-        drop(other);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -633,46 +624,50 @@ mod tests {
         assert_eq!(matches("日本語", "本"), ["本"]);
     }
 
+    fn files(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/history/files")
+            .join(name)
+    }
+
+    /// The first preview kept the history in SQLite.
+    #[test]
+    fn carried_over() {
+        let folder = folder("carried");
+        let old = folder.join("history.sqlite3");
+        std::fs::copy(files("earlier/history.sqlite3"), &old).unwrap();
+        for _ in 0..2 {
+            let mut history = open(&folder);
+            assert_eq!(history.urls("today"), ["news.example/one"]);
+            // It has been visited more often, but the other one was chosen.
+            assert_eq!(history.urls("news")[0], "news.example/one");
+            assert_eq!(history.urls("new")[0], "news.example/two");
+            history.find_icons(vec!["news.example".into()]);
+            history.wait(|answer| match answer {
+                Answer::Icons(icons) => {
+                    assert_eq!(icons[0].1.as_deref(), Some("aWNvbg=="));
+                    true
+                }
+                _ => false,
+            });
+        }
+        // An update that does not start is taken back. Then the old file is still needed.
+        assert!(old.is_file());
+        let mut history = open(&folder);
+        history.forget("https://news.example/one");
+        drop(history);
+        assert!(!old.exists());
+        assert_eq!(open(&folder).urls("news"), ["news.example/two"]);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     #[test]
     fn importing() {
         let folder = folder("importing");
-        let chromium = Connection::open(folder.join("History")).unwrap();
-        chromium
-            .execute_batch(
-                "CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT,
-                     visit_count INTEGER, typed_count INTEGER, last_visit_time INTEGER,
-                     hidden INTEGER);
-                 CREATE TABLE visits (id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER,
-                     transition INTEGER);
-                 INSERT INTO urls VALUES
-                     (1, 'https://typed.example/', 'Typed', 2, 1, 0, 0),
-                     (2, 'https://link.example/x', 'Link', 1, 0, 0, 0),
-                     (3, 'https://hidden.example/', 'Hidden', 1, 0, 0, 1),
-                     (4, 'chrome://settings/', 'Settings', 1, 1, 0, 0),
-                     (5, 'https://redirect.example/', 'Redirect', 1, 0, 0, 0);",
-            )
-            .unwrap();
-        let time = (now() + 11_644_473_600_000) * 1000;
-        for (url, ago, transition) in [
-            (1, 0, 0x3000_0001),
-            (1, 5_000_000, 0x3000_0000),
-            (2, 0, 0x3000_0000),
-            (3, 0, 0x3000_0000),
-            (4, 0, 0x3000_0001),
-            (5, 0, 0x1000_0000),
-        ] {
-            chromium
-                .execute(
-                    "INSERT INTO visits (url, visit_time, transition) VALUES (?1, ?2, ?3)",
-                    rusqlite::params![url, time - ago, transition],
-                )
-                .unwrap();
-        }
-        drop(chromium);
-
+        let chromium = files("chromium");
         let mut history = open(&folder);
         for wanted in [2, 0] {
-            history.import(&folder);
+            history.import(&chromium);
             history.wait(|answer| match answer {
                 Answer::Imported(added) => {
                     assert_eq!(*added, Ok(wanted));
@@ -685,6 +680,16 @@ mod tests {
         }
         assert_eq!(history.complete("ty").unwrap().rest, "ped.example");
         assert!(history.complete("li").is_none());
+        history.find_icons(vec!["typed.example".into(), "link.example".into()]);
+        history.wait(|answer| match answer {
+            Answer::Icons(icons) => {
+                // The one with 32 pixels.
+                assert!(icons[0].1.as_ref().unwrap().starts_with("iVBORzMy"));
+                assert_eq!(icons[1].1, None);
+                true
+            }
+            _ => false,
+        });
         history.import(Path::new("/nowhere"));
         history.wait(|answer| matches!(answer, Answer::Imported(Err(_))));
         drop(history);
@@ -694,7 +699,7 @@ mod tests {
     #[test]
     fn a_damaged_file_is_put_aside() {
         let folder = folder("damaged");
-        let path = folder.join("history.sqlite3");
+        let path = folder.join("history.redb");
         std::fs::write(
             &path,
             "not a database, but long enough to look at ".repeat(50),
@@ -703,7 +708,7 @@ mod tests {
         let mut history = open(&folder);
         history.visit(&url("https://a.example/"), "Alpha", "", false);
         drop(history);
-        assert!(folder.join("history.damaged.sqlite3").is_file());
+        assert!(folder.join("history.damaged.redb").is_file());
         assert_eq!(open(&folder).urls("alpha").len(), 1);
         std::fs::remove_dir_all(&folder).unwrap();
     }

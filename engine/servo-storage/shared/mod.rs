@@ -2,119 +2,122 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::error::Error as StdError;
+//! Sanderling: what the kinds of storage have in common. They used SQLite before.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use libc::ENOSPC;
-use rusqlite::{Error as RusqliteError, ffi};
+use sanderling_store::redb::{self, CommitError, StorageError, TableError, TransactionError};
+use sanderling_store::{Store, sqlite};
 
-// These pragmas need to be set once
-pub const DB_INIT_PRAGMAS: [&str; 2] =
-    ["PRAGMA journal_mode = WAL;", "PRAGMA encoding = 'UTF-16';"];
-
-// These pragmas need to be set once for in memory databases
-pub const DB_IN_MEMORY_INIT_PRAGMAS: [&str; 1] = ["PRAGMA encoding = 'UTF-16';"];
-
-// These pragmas need to be run once per connection.
-pub const DB_PRAGMAS: [&str; 4] = [
-    "PRAGMA synchronous = NORMAL;",
-    "PRAGMA journal_size_limit = 67108864 -- 64 megabytes;",
-    "PRAGMA mmap_size = 67108864 -- 64 megabytes;",
-    "PRAGMA cache_size = 2000;",
-];
-
-// These pragmas need to be run once per connection for in memory databases.
-pub const DB_IN_MEMORY_PRAGMAS: [&str; 2] = [
-    "PRAGMA cache_size = 2000;",
-    // Sanderling: large sorts would go to a file otherwise.
-    "PRAGMA temp_store = MEMORY;",
-];
-
-/// Sanderling: the name of a new database that is only in the memory of this process, for a browser
-/// without a configuration folder. Like a file, all connections with the same name share it. It is
-/// gone with the last of them.
-pub(crate) fn name_in_memory() -> PathBuf {
-    format!("file:/{}?{MEMDB_MARKER}", uuid::Uuid::new_v4()).into()
+#[derive(Debug)]
+pub enum StoreError {
+    Redb(Box<redb::Error>),
+    /// From the file of an earlier version.
+    Earlier(sqlite::Error),
+    /// The object store or the like is not there.
+    NotFound,
+    /// What is stored makes no sense.
+    Damaged(&'static str),
 }
 
-/// The query marker that selects SQLite's in-memory `memdb` VFS. A path is
-/// treated as in-memory only when it carries this marker — see `is_in_memory`.
-const MEMDB_MARKER: &str = "vfs=memdb";
-
-/// Sanderling: whether `path` is one of our in-memory databases.
-///
-/// Only a path produced by `name_in_memory` (which carries the `vfs=memdb`
-/// marker) is in-memory. A persistent database is a real directory under the
-/// profile, so it never carries the marker.
-pub(crate) fn is_in_memory(path: &Path) -> bool {
-    path.to_str().is_some_and(|path| path.contains(MEMDB_MARKER))
-}
-
-pub(crate) fn is_sqlite_disk_full_error(error: &RusqliteError) -> bool {
-    fn has_enospc(mut source: Option<&(dyn StdError + 'static)>) -> bool {
-        while let Some(err) = source {
-            if let Some(io_err) = err.downcast_ref::<std::io::Error>() &&
-                io_err.raw_os_error() == Some(ENOSPC)
-            {
-                return true;
-            }
-            source = err.source();
+impl fmt::Display for StoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Redb(error) => write!(formatter, "{error}"),
+            Self::Earlier(error) => write!(formatter, "{error}"),
+            Self::NotFound => write!(formatter, "Not found"),
+            Self::Damaged(what) => write!(formatter, "Damaged: {what}"),
         }
-        false
-    }
-
-    // Walk the full chain (including `error` itself).
-    let saw_enospc = has_enospc(Some(error as &(dyn StdError + 'static)));
-
-    match error {
-        RusqliteError::SqliteFailure(sqlite_err, _) => {
-            // High confidence "database or disk is full".
-            if sqlite_err.code == ffi::ErrorCode::DiskFull ||
-                sqlite_err.extended_code == ffi::SQLITE_FULL
-            {
-                return true;
-            }
-
-            // Only treat IO errors as quota-related if ENOSPC is present.
-            if saw_enospc &&
-                matches!(
-                    sqlite_err.extended_code,
-                    ffi::SQLITE_IOERR |
-                        ffi::SQLITE_IOERR_WRITE |
-                        ffi::SQLITE_IOERR_FSYNC |
-                        ffi::SQLITE_IOERR_DIR_FSYNC |
-                        ffi::SQLITE_IOERR_TRUNCATE |
-                        ffi::SQLITE_IOERR_MMAP
-                )
-            {
-                return true;
-            }
-
-            false
-        },
-        _ => saw_enospc,
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
+impl std::error::Error for StoreError {}
 
-    use super::{is_in_memory, name_in_memory};
+macro_rules! from_errors_of_redb {
+    ($($error:ty),*) => {
+        $(impl From<$error> for StoreError {
+            fn from(error: $error) -> Self {
+                Self::Redb(Box::new(error.into()))
+            }
+        })*
+    };
+}
 
-    #[test]
-    fn only_the_memdb_marker_counts_as_in_memory() {
-        // The in-memory form (name_in_memory) carries the vfs=memdb marker.
-        assert!(is_in_memory(&name_in_memory()));
+from_errors_of_redb!(
+    redb::Error,
+    CommitError,
+    StorageError,
+    TableError,
+    TransactionError
+);
 
-        // A persistent database path is a real directory under the profile; it is not
-        // in-memory, so the engine appends the fixed indexeddb.sqlite filename to it.
-        assert!(!is_in_memory(&PathBuf::from(
-            "/home/someone/.local/share/sanderling/bottles/a/abc123"
-        )));
-
-        // Other addresses of files are not in memory.
-        assert!(!is_in_memory(&PathBuf::from("file:/etc/passwd")));
-        assert!(!is_in_memory(&PathBuf::from("file:/home/someone/other.db")));
+impl From<sqlite::Error> for StoreError {
+    fn from(error: sqlite::Error) -> Self {
+        Self::Earlier(error)
     }
+}
+
+impl StoreError {
+    pub(crate) fn is_disk_full(&self) -> bool {
+        let is_full = |error: &IoError| {
+            matches!(
+                error.kind(),
+                ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+            )
+        };
+        match self {
+            Self::Redb(error) => match &**error {
+                redb::Error::Io(error) => is_full(error),
+                _ => false,
+            },
+            Self::Earlier(sqlite::Error::Io(error)) => is_full(error),
+            _ => false,
+        }
+    }
+
+    /// Whether trying again cannot help.
+    pub(crate) fn is_damage(&self) -> bool {
+        match self {
+            Self::Damaged(_) => true,
+            Self::Earlier(error) => !matches!(error, sqlite::Error::Io(_)),
+            _ => false,
+        }
+    }
+}
+
+/// The databases that are only in the memory of this process, for a browser without a
+/// configuration folder. They last until they are deleted or the storage thread that made them
+/// ends.
+static IN_MEMORY: LazyLock<Mutex<HashMap<PathBuf, Arc<Store>>>> = LazyLock::new(Mutex::default);
+
+const IN_MEMORY_FOLDER: &str = "in-memory:";
+
+/// Makes a database in memory, and returns the path that it is known by.
+pub(crate) fn make_in_memory() -> Result<PathBuf, StoreError> {
+    let path = Path::new(IN_MEMORY_FOLDER).join(uuid::Uuid::new_v4().to_string());
+    let mut all = IN_MEMORY.lock().unwrap_or_else(PoisonError::into_inner);
+    all.insert(path.clone(), Store::in_memory()?);
+    Ok(path)
+}
+
+pub(crate) fn delete_in_memory(path: &Path) {
+    let mut all = IN_MEMORY.lock().unwrap_or_else(PoisonError::into_inner);
+    all.remove(path);
+}
+
+/// None if the path is one of a file.
+pub(crate) fn open_in_memory(path: &Path) -> Option<Result<Arc<Store>, StoreError>> {
+    if !path.starts_with(IN_MEMORY_FOLDER) {
+        return None;
+    }
+    let all = IN_MEMORY.lock().unwrap_or_else(PoisonError::into_inner);
+    Some(match all.get(path) {
+        Some(store) => Ok(store.clone()),
+        // It has been deleted, while a page was about to open it.
+        None => Store::in_memory().map_err(StoreError::from),
+    })
 }

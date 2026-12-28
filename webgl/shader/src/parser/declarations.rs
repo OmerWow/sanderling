@@ -58,8 +58,7 @@ impl<'a> Parser<'a> {
                 "lowp" => found.precision = Precision::Low,
                 "mediump" => found.precision = Precision::Medium,
                 "highp" => found.precision = Precision::High,
-                // The last is a macro in the code that ANGLE adds.
-                "smooth" | "precise" | "emu_precision" => {}
+                "smooth" | "precise" => {}
                 "layout" => {
                     self.position += 1;
                     self.layout_qualifier(&mut found)?;
@@ -285,7 +284,7 @@ impl<'a> Parser<'a> {
             return self.expect(";");
         }
         if self.eat(";") {
-            // Defaults for the blocks that follow, which ANGLE writes out for each.
+            // Defaults for the blocks that follow, which the checker writes out for each.
             return Ok(());
         }
         if qualifiers.uniform

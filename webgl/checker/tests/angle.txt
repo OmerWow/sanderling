@@ -1,0 +1,795 @@
+# What ANGLE made of each shader, one in a line: `+` if it took it, then the context and the
+# stage, then the source. `\n` stands for a new line, F and G for these beginnings:
+# F: precision mediump float;
+# G: #version 300 es\nprecision mediump float;out vec4 o;
++- F uniform float a;varying vec2 v;uniform sampler2D t;float g;const float k=2.;struct U{float a;};uniform U uu;void main(){gl_FragColor=vec4(k);}
++v - attribute vec4 a;varying vec2 v;varying vec3 w;invariant varying vec4 z;void main(){w=vec3(1);}
++2 G uniform B{float a;};layout(std140) uniform C{mat2 b;} c;uniform float q;in vec3 un;flat in int fl;void main(){}
++- F float sin;void main(){}
++2 G float sin;void main(){}
+-- F float sin;void main(){float x=sin(1.);}
+-2 G float sin;void main(){float x=sin(1.);}
+-- F float sin(float x){return x;}void main(){}
+-2 G float sin(float x){return x;}void main(){}
++- F float sin(int x){return 1.;}void main(){float y=sin(1);}
+-2 G float sin(int x){return 1.;}void main(){float y=sin(1);}
+-- F float f(){return 1.;}float f;void main(){}
+-2 G float f(){return 1.;}float f;void main(){}
+-- F float f;float f(){return 1.;}void main(){}
+-2 G float f;float f(){return 1.;}void main(){}
+-- F void main(){float x;{float x=1.;}for(int i=0;i<2;i++){int i=1;}}
+-2 G void main(){float x;{float x=1.;}for(int i=0;i<2;i++){int i=1;}}
+-- F void main(){for(int i=0;i<2;i++)int i=1;}
+-2 G void main(){for(int i=0;i<2;i++)int i=1;}
+-- F float f(float a){float a;return 1.;}void main(){}
+-2 G float f(float a){float a;return 1.;}void main(){}
+-- F struct f{float a;};float f(){return 1.;}void main(){}
+-2 G struct f{float a;};float f(){return 1.;}void main(){}
+-- F void main(){float x=x;}
+-2 G void main(){float x=x;}
++- F void main(){int a=1;{int a=a;}}
++2 G void main(){int a=1;{int a=a;}}
++- F void main(){if(true)float a=1.;}
++2 G void main(){if(true)float a=1.;}
++- F void main(){;;}
++2 G void main(){;;}
+-- F ;void main(){}
+-2 G ;void main(){}
++- F precision highp int;void main(){precision lowp float;}
++2 G precision highp int;void main(){precision lowp float;}
+-- F float a[2];void main(){float b[2]=a;}
++2 G float a[2];void main(){float b[2]=a;}
++- F void main(){int i=0;i++;++i;(i)++;(i)=2;}
++2 G void main(){int i=0;i++;++i;(i)++;(i)=2;}
+-- F void main(){float f=1.;f.x;}
+-2 G void main(){float f=1.;f.x;}
++- F void main(){vec4 v;v.xyx;v.rgba.st;}
++2 G void main(){vec4 v;v.xyx;v.rgba.st;}
+-- F void main(){vec4 v;v.xg;}
+-2 G void main(){vec4 v;v.xg;}
++- F struct S{float a;}s;void main(){s.a=1.;}
++2 G struct S{float a;}s;void main(){s.a=1.;}
+-- F struct S{float a;};S f(){return S(1.);}void main(){f().a;f().a=1.;}
+-2 G struct S{float a;};S f(){return S(1.);}void main(){f().a;f().a=1.;}
++- F void main(){struct S{float a;};S s=S(1.);}
++2 G void main(){struct S{float a;};S s=S(1.);}
++- F struct{float a;}s;void main(){}
++2 G struct{float a;}s;void main(){}
++- F const struct S{float a;}s=S(1.);void main(){}
++2 G const struct S{float a;}s=S(1.);void main(){}
++- F uniform struct S{float a;sampler2D t;}s;void main(){texture2D(s.t,vec2(0));}
+-2 G uniform struct S{float a;sampler2D t;}s;void main(){texture2D(s.t,vec2(0));}
+-- F struct S{sampler2D t;};void main(){S s;}
+-2 G struct S{sampler2D t;};void main(){S s;}
+-- F void main(){return 1;}
+-2 G void main(){return 1;}
+-- F int f(){return;}void main(){}
+-2 G int f(){return;}void main(){}
+-- F int f(){}void main(){}
+-2 G int f(){}void main(){}
++- F int f(){if(true)return 1;}void main(){}
++2 G int f(){if(true)return 1;}void main(){}
+-- F void f(){return f();}void main(){}
+-2 G void f(){return f();}void main(){}
+-- F void main(){break;}
+-2 G void main(){break;}
+-- F void main(){continue;}
+-2 G void main(){continue;}
+-- F void main(){main();}
+-2 G void main(){main();}
+-- F void main(int a){}
+-2 G void main(int a){}
+-- F int main(){return 1;}
+-2 G int main(){return 1;}
+-- F void main(){}void main(){}
+-2 G void main(){}void main(){}
+-- F void f(void a){}void main(){}
+-2 G void f(void a){}void main(){}
++- F void f(void){}void main(){f(void);}
++2 G void f(void){}void main(){f(void);}
++- F void f(int,float b){}void main(){f(1,1.);}
++2 G void f(int,float b){}void main(){f(1,1.);}
++- F void f(const int a){}void main(){}
++2 G void f(const int a){}void main(){}
++- F void f(const in int a){}void main(){}
++2 G void f(const in int a){}void main(){}
+-- F void f(in const int a){}void main(){}
+-2 G void f(in const int a){}void main(){}
+-- F void f(const out int a){}void main(){}
+-2 G void f(const out int a){}void main(){}
++- F void f(int a[2]){}void main(){}
++2 G void f(int a[2]){}void main(){}
++- F void f(int[2] a){}void main(){}
++2 G void f(int[2] a){}void main(){}
+-- F void main(){float a=1.0f;}
++2 G void main(){float a=1.0f;}
+-- F void main(){int x=08;}
+-2 G void main(){int x=08;}
+-- F void main(){int x=0x;}
+-2 G void main(){int x=0x;}
++- F void main(){int x=99999999999;}
+-2 G void main(){int x=99999999999;}
+-- F void main(){int x=1u;}
+-2 G void main(){int x=1u;}
++- F void main(){float x=1e50;}
++2 G void main(){float x=1e50;}
+-- F void main(){gl_FragColor.x=1.;gl_FragData[0].x=1.;}
+-2 G void main(){gl_FragColor.x=1.;gl_FragData[0].x=1.;}
+-- F void main(){gl_FragData[1].x=1.;}
+-2 G void main(){gl_FragData[1].x=1.;}
++- F void main(){gl_FragColor.x=float(gl_MaxDrawBuffers+gl_MaxVaryingVectors);}
+-2 G void main(){gl_FragColor.x=float(gl_MaxDrawBuffers+gl_MaxVaryingVectors);}
+-- F void main(){vec3 a=vec3(1.,2.);}
+-2 G void main(){vec3 a=vec3(1.,2.);}
+-- F void main(){vec3 a=vec3(vec4(1.),1.);}
+-2 G void main(){vec3 a=vec3(vec4(1.),1.);}
++- F void main(){vec2 a=vec2(vec4(1.));}
++2 G void main(){vec2 a=vec2(vec4(1.));}
++- F void main(){mat2 a=mat2(mat3(1.));}
++2 G void main(){mat2 a=mat2(mat3(1.));}
++- F void main(){mat2 a=mat2(vec4(1.));}
++2 G void main(){mat2 a=mat2(vec4(1.));}
++- F void main(){vec4 a=vec4(mat2(1.));}
++2 G void main(){vec4 a=vec4(mat2(1.));}
++- F void main(){float a=float(vec3(1.));}
++2 G void main(){float a=float(vec3(1.));}
+-- F void main(){mat2 a=mat2(mat3(1.),1.);}
+-2 G void main(){mat2 a=mat2(mat3(1.),1.);}
+-- F void main(){float a=float();}
+-2 G void main(){float a=float();}
+-- F void u(){int i=0;while(i<3)i++;}void main(){}
++2 G void u(){int i=0;while(i<3)i++;}void main(){}
+-- F uniform int k;uniform float a[3];void u(){float x=a[k];}void main(){}
++2 G uniform int k;uniform float a[3];void u(){float x=a[k];}void main(){}
+-- F void u(){u();}void main(){}
+-2 G void u(){u();}void main(){}
+-- F void a();void b(){a();}void a(){b();}void main(){}
+-2 G void a();void b(){a();}void a(){b();}void main(){}
+-- F void u();void w(){u();}void main(){}
+-2 G void u();void w(){u();}void main(){}
+-- F void u(){float a[70000];a[0]=1.;}void main(){}
+-2 G void u(){float a[70000];a[0]=1.;}void main(){}
+-- F uniform vec4 big[1000],b2[30];void u(){big[0];b2[0];}void main(){}
+-2 G uniform vec4 big[1000],b2[30];void u(){big[0];b2[0];}void main(){}
+-- F uniform vec4 big[1000],b2[30];void main(){}
+-2 G uniform vec4 big[1000],b2[30];void main(){}
+-- F void u(){gl_FragColor.x=1.;}void w(){gl_FragData[0].x=1.;}void main(){}
++- F float g=sin(1.);void main(){}
++2 G float g=sin(1.);void main(){}
++- F uniform float q;float g=q;void main(){}
+-2 G uniform float q;float g=q;void main(){}
+-- F float f(){return 1.;}float g=f();void main(){}
+-2 G float f(){return 1.;}float g=f();void main(){}
++- F float h;float g=h;void main(){}
+-2 G float h;float g=h;void main(){}
++- F const float h=1.;float g=h;void main(){}
++2 G const float h=1.;float g=h;void main(){}
+-- F void u(){int k=0;float a[3];a[k];const vec3 v=vec3(1);float z=v[k];}void main(){}
++2 G void u(){int k=0;float a[3];a[k];const vec3 v=vec3(1);float z=v[k];}void main(){}
+-- F void main(){int i;for(i=0;i<3;i++);}
+-- F void main(){for(int i=0;i<3;)i++;}
+-- F void main(){for(int i=0;i<3;i++)i=2;}
++- F void main(){for(int i=0;i<3;i+=2);}
+-- F void main(){for(int i=0;3>i;i++);}
+-- F void main(){for(int i=0;i<3;i=i+1);}
+-- F void main(){for(int i=0,j=0;i<3;i++);}
++- F void main(){for(float i=0.;i<3.;i+=.5);}
++- F void main(){for(int i=0;i!=3;--i);}
+-- F void main(){float a[3];int k=0;a[k];}
++- F void main(){float a[3];for(int i=0;i<3;i++)a[i+1-1]=1.;}
+-- F void main(){vec3 v;int k=1;v[k];}
+-- F void main(){float a[3];a[3];}
+-- F void main(){float a[3];a[-1];}
+-- F void main(){vec3 v;v[3];}
+-- F void main(){mat3 v;v[1][2];v[3];}
+-- F void main(){const int k=5;float a[3];a[k];}
+-- F void main(){int k=1%2;}
+-- F void main(){int k=1<<2;}
+-- F void main(){int k=~1;}
+-- F void main(){int k=1&1;}
+-- F void main(){int k=1;k%=2;}
+-- F void main(){switch(1){case 1:;}}
+-- F void main(){mat2x3 a;}
++- F void main(){int uint=1;}
++- F void main(){int smooth=1;}
++- F void main(){int texture=1;}
++- F void main(){int layout=1;}
+-- F void main(){int flat=1;}
+-- F void main(){int asm=1;}
++- F void main(){int common=1;}
+-- F void main(){int gl_x=1;}
+-- F void main(){int webgl_x=1;}
+-- F void main(){int _webgl_x=1;}
+-- F void main(){int a__b=1;}
+-- F void main(){int __a=1;}
+-- F void main(){int hvec2=1;}
+-- F void main(){int input=1;}
+-- F void main(){float a=1;}
+-- F void main(){float a=1.+1;}
+-- F void main(){bool a=1;}
++- F void main(){int a=int(1.5);}
+-- F void main(){uint a;}
++- F void main(){ivec2 a=ivec2(1.5,true);}
+-- F void main(){bool a=!1;}
++- F void main(){bool a=true==false;}
++- F void main(){bool a=vec2(1)==vec2(1);}
+-- F void main(){bool a=vec2(1)<vec2(1);}
+-- F void main(){float a=-true;}
+-- F void main(){if(1);}
+-- F void main(){float a=true?1:2.;}
++- F void main(){float a=true?1.:2.;}
+-- F void main(){int a;a=true;}
++- F void main(){vec2 a;a*=2.;a*=mat2(1);}
+-- F void main(){vec2 a;a+=vec3(1);}
+-- F void main(){float a;a+=vec2(1);}
+-- F void main(){mat2 a;a*=vec2(1);}
++- F void main(){vec2 a=mat2(1)*vec2(1)+1.;}
++- F void main(){mat2 a=mat2(1)+1.;}
++- F void main(){mat2 a=1./mat2(1);}
++- F void main(){vec2 a=vec2(1)*mat2(1);}
+-- F void main(){int a=1;a++ ++;}
+-- F void main(){1=2;}
++- F void main(){float a=(1.,2.);}
++- F void main(){const float a=(1.,2.);}
+-- F void main(){float x;const float a=x;}
+-- F void main(){const float a;}
++- F void main(){const float a=sin(1.);}
++- F void main(){const vec2 v=vec2(1);float a[int(v.x)+1];}
+-- F void main(){float a[0];}
+-- F void main(){float a[-1];}
+-- F void main(){float a[1.];}
+-- F void main(){float a[];}
+-- F void main(){float[2] a;}
+-- F void main(){float a[2][2];}
+-- F void main(){float a[2]=float[2](1.,2.);}
+-- F void main(){int n=2;float a[n];}
+-- F void main(){a;}
+-- F void main(){f();}
++- F void main(){float(1.);}
+-- F void main(){vec2(1.).x=1.;}
+-- F void main(){vec2 v;v.xx=v;}
++- F void main(){vec2 v;v.xy.yx=v;}
++- F void main(){vec2 v;(v.x)++;}
+-- F void main(){struct A{struct B{int x;} b;};}
+-- F void main(){struct A{int a,b;float c[2];};A a;A b;a=b;}
++- F void main(){struct A{int a;};A a;A b;a=b;bool c=a==b;}
+-- F void main(){struct A{int a;int a;};}
+-- F void main(){struct A{};}
+-- F void main(){struct A{int a=1;};}
+-- F void main(){struct A{const int a;};}
++- F void main(){struct A{highp int a;};}
++- F void main(){struct A{int a;}x=A(1),y;}
+-- F void main(){A x;}
+-- F void main(){struct A{int a;};A A;}
+-- F void main(){struct A{int a;};int A;A b;}
+-- F void main(){void v;}
+-- F void main(){void v[2];}
+-- F void main(){float a=1.,a=2.;}
+-- F void main(){lowp a;}
+-- F void main(){lowp bool a;}
+-- F void main(){lowp vec2 a;highp mat2 b;lowp highp float c;}
+-- F void main(){sampler2D s;}
+-- F void main(){uniform float u;}
+-- F void main(){varying float u;}
+-- F void main(){attribute float u;}
+-- F void main(){in float u;}
+-- F void main(){precision mediump bool;}
+-- F void main(){precision mediump vec2;}
++- F void main(){precision mediump sampler2D;}
+-- F void main(){precision lowp sampler2DArray;}
++- F void main(){discard;}
++- F void main(){return;int x;}
++- F void main(){if(true){}else if(false){}else{}}
+-- F void main(){do{}while(false);}
+-- F void main(){{int a;}a;}
+-- F void main(){float a[2];a.length();}
++- F void main(){int x=true?1:0;}
++- F void main(){int x=int(true);}
+-- F void main(){float f(float);}
+-- F void main(){float f(){}}
+-- F void main(){bool b=true&&1;}
++- F void main(){bool b=true^^false||true&&!false;}
++- F void main(){1.;}
++- F void main(){+1.;}
+-- F void main(){int a=+true;}
+-- F void main(){int a;a.x;}
+-- F void main(){vec2 a;a.xyzw;}
+-- F void main(){vec2 a;a.z;}
+-- F void main(){vec4 a;a.xyzwx;}
+-- F void main(){int a=.5;}
+-- F void main(){float a=1.5.x;}
++- F void main(){float a=1e5;}
++- F void main(){float a=1.e+5;}
+-- F void main(){float a=.e5;}
++- F void main(){int a=0xFFFFFFFF;}
++- F void main(){int a=4294967295;}
++- F void main(){int a=4294967296;}
++- F void main(){int a=2147483648;}
++- F void main(){int a=037777777777;}
+-- F void main(){int a=1 2;}
++- F void main(){int a=1//;\n;}
++- F void main(){int a=1/**/;}
+-- F void main(){int a=1/*}
+-- F void main(){int a=1;@}
+-- F void main(){int a=1;$}
+-- F void main(){int a="1";}
+-- F void main(){int a='1';}
+-- F void main(){int a=1;`}
+-- F void main(){int a=1;#}
++- F void main(){int a=1\\n;}
+-2 G in bool b;void main(){}
+-2 G in int b;void main(){}
++2 G flat in int b;void main(){}
++2 G in mat2 b;void main(){}
++2 G in float b[2];void main(){}
++2 G struct S{float a;};in S s;void main(){}
+-2 G struct S{float a[2];};in S s;void main(){}
++2 G struct S{int a;};flat in S s;void main(){}
+-2 G struct S{int a;};in S s;void main(){}
+-2 G struct S{vec2 a;};in S s[2];void main(){}
++2 - #version 300 es\nprecision mediump float;out int p;void main(){}
+-2 - #version 300 es\nprecision mediump float;out mat2 p;void main(){}
++2 - #version 300 es\nprecision mediump float;out float p[2];void main(){}
++2 - #version 300 es\nprecision mediump float;out float p;void main(){}
++2 - #version 300 es\nprecision mediump float;layout(location=0) out vec4 p;layout(location=1) out vec4 q;void main(){}
+-2 - #version 300 es\nprecision mediump float;layout(location=0) out vec4 p;layout(location=0) out vec4 q;void main(){}
+-2 - #version 300 es\nprecision mediump float;layout(location=8) out vec4 p;void main(){}
+-2 - #version 300 es\nprecision mediump float;layout(location=7) out vec4 p[2];void main(){}
++2 - #version 300 es\nprecision mediump float;layout(location=0u) out vec4 p;void main(){}
+-2 - #version 300 es\nprecision mediump float;layout(location=-1) out vec4 p;void main(){}
+-2 G layout(location=0) in vec4 p;void main(){}
+-2 G layout(location=0) uniform vec4 p;void main(){}
+-2 - #version 300 es\nprecision mediump float;layout(location=0,location=1) out vec4 p;void main(){}
+-2 - #version 300 es\nprecision mediump float;layout(location=0) layout(location=1) out vec4 p;void main(){}
+-2 G layout(binding=0) uniform vec4 p;void main(){}
+-2 G layout(foo) uniform;void main(){}
++2 G layout(std140) uniform;void main(){}
++2 G layout(std140,column_major) uniform;layout(row_major) uniform;void main(){}
+-2 G layout(shared) uniform;void main(){}
+-2 G layout(packed) uniform;void main(){}
+-2 - #version 300 es\nprecision mediump float;layout(row_major) out vec4 p;void main(){}
+-2 G layout(std140) uniform vec4 p;void main(){}
+-2 G layout(row_major) uniform mat4 p;void main(){}
++2 G centroid in vec2 c;void main(){}
+-2 - #version 300 es\nprecision mediump float;centroid out vec2 c;void main(){}
++2 G smooth in vec2 c;void main(){}
+-2 G flat smooth in vec2 c;void main(){}
++2 G smooth centroid in vec2 c;void main(){}
+-2 G centroid smooth in vec2 c;void main(){}
+-2 G in centroid vec2 c;void main(){}
+-2 G highp in vec2 c;void main(){}
++2 G in highp vec2 c;void main(){}
+-2 G const in vec2 c;void main(){}
+-2 G invariant in vec2 c;void main(){}
++2 - #version 300 es\nprecision mediump float;invariant out vec4 p;void main(){}
+-2 G smooth uniform float x;void main(){}
+-2 G uniform float u=1.;void main(){}
++2 G uniform bool u;void main(){}
++2 G uniform uint u;void main(){}
++2 G uniform float u,v[3];void main(){}
+-2 G uniform float u[];void main(){}
+-2 G float u[];void main(){}
++2 G float u[]=float[](1.,2.);void main(){}
+-2 G float u[3]=float[](1.,2.);void main(){}
++2 G float[] u=float[3](1.,2.,3.);void main(){}
+-2 G float[2] u[3];void main(){}
++2 G const float u[]=float[](1.,2.);void main(){}
++2 G uniform sampler2D s;void main(){}
+-2 G uniform sampler3D s;void main(){}
++2 G uniform highp sampler3D s;void main(){}
+-2 G uniform isampler2D s;void main(){}
++2 G precision highp sampler3D;uniform sampler3D s;void main(){}
+-2 G uniform sampler2DShadow s;void main(){}
+-2 G sampler2D s;void main(){}
+-2 G uniform;void main(){}
+-2 G in;void main(){}
+-2 G out;void main(){}
+-2 G const;void main(){}
+-2 G highp;void main(){}
++2 G uniform B{float a;};void main(){}
++2 G uniform B{float a;} b;void main(){}
++2 G uniform B{float a;} b[2];void main(){}
+-2 G uniform B{float a;float a;} b;void main(){}
+-2 G uniform B{float a;};float a;void main(){}
+-2 G float a;uniform B{float a;};void main(){}
++2 G uniform B{float a;} b;float a;void main(){}
+-2 G uniform B{float a;} b;float B;void main(){}
+-2 G uniform B{float a;} b;uniform B{float c;} d;void main(){}
+-2 G uniform B{float a;} B;void main(){}
+-2 G uniform B{sampler2D s;};void main(){}
++2 G uniform B{bool s;};void main(){}
+-2 G uniform B{struct S{int a;} s;};void main(){}
++2 G struct S{int a;};uniform B{S s;};void main(){}
++2 G struct S{sampler2D a;};uniform B{S s;};void main(){}
++2 G uniform B{float a[2],b;};void main(){}
++2 G uniform B{layout(row_major) mat2 a;layout(column_major) mat2 b;};void main(){}
++2 G uniform B{layout(row_major) float a;};void main(){}
+-2 G uniform B{layout(std140) float a;};void main(){}
++2 G uniform B{uniform float a;};void main(){}
+-2 G uniform B{in float a;};void main(){}
+-2 G uniform B{const float a;};void main(){}
++2 G uniform B{highp float a;};void main(){}
+-2 G uniform B{centroid float a;};void main(){}
+-2 G uniform B{invariant float a;};void main(){}
+-2 G uniform B{};void main(){}
+-2 G in B{float a;};void main(){}
+-2 - #version 300 es\nprecision mediump float;out B{float a;};void main(){}
+-2 G B{float a;};void main(){}
++2 G uniform highp B{float a;};void main(){}
++2 G layout(row_major) uniform B{mat2 a;float c;};void main(){}
++2 G struct S{mat2 m;};layout(row_major) uniform B{S a;};void main(){}
++2 G struct S{mat2 m;};uniform B{layout(row_major) S a;};void main(){}
+-2 G uniform B{float a;} gl_b;void main(){}
+-2 G uniform gl_B{float a;};void main(){}
++2 G invariant o;void main(){}
++2 G highp float x,y;void main(){}
++2 G int x,y;void main(){}
++2 G uint x;void main(){}
++2 G uvec2 x;void main(){}
++2 G mat2x3 a;mat3x2 b;void main(){}
++2 G vec2 a,b[2],c;void main(){}
++2 G float f(float a){return a;}float f(vec2 a){return a.x;}void main(){}
+-2 G float f(float a){return a;}int f(float a){return 1;}void main(){}
++2 G float f(float a);float f(float b);void main(){}
+-2 - #version 300 es\nprecision mediump float;float f(in float a);float f(inout float b);void main(){}
++2 G float f(float a);void main(){}
+-2 G float f[2](){}void main(){}
++2 G float[2] f(){return float[2](1.,2.);}void main(){}
+-2 G sampler2D f(){}void main(){}
++2 G void f(sampler2D s){}void main(){}
+-2 - #version 300 es\nprecision mediump float;void f(out sampler2D s){}void main(){}
+-2 - #version 300 es\nprecision mediump float;void f(inout sampler2D s){}void main(){}
+-2 G void f(uniform float s){}void main(){}
++2 G void f(highp float s){}void main(){}
+-2 G void f(highp in float s){}void main(){}
++2 G void f(in highp float s){}void main(){}
+-2 G void f(lowp highp float s){}void main(){}
+-2 G void f(void,int a){}void main(){}
+-2 G void f(int a,void){}void main(){}
+-2 G void f(int a,int a){}void main(){}
+-2 G void f(struct S{int a;} s){}void main(){}
++2 G struct S{int a;} f(){return S(1);}void main(){}
++2 G highp float f(){return 1.;}void main(){}
+-2 G const float f(){return 1.;}void main(){}
+-2 G in float f(){return 1.;}void main(){}
+-2 G invariant float f(){return 1.;}void main(){}
+-2 G precise float x;void main(){}
+-2 G float x=1.,y=x;void main(){}
++2 G const float x=1.,y=x;void main(){}
++2 G const float x=1.;float z[int(x)];void main(){}
++2 G const vec4 c=vec4(1);const float d=c.x+c[1];float z[int(d)];void main(){}
++2 G const int i=3;const float a[3]=float[3](1.,2.,3.);const float b=a[1];float z[int(b)];float y[a.length()];void main(){}
++2 G struct S{float a;vec2 b;};const S s=S(1.,vec2(2.,3.));float z[int(s.b.y)];void main(){}
++2 G struct S{float a[2];};const S s=S(float[2](1.,2.));float z[int(s.a[1])];void main(){}
+-2 G float precision;void main(){}
+-2 G float a;{}void main(){}
+-2 G int a=1,b=a;void main(){}
+-2 - #version 300 es\nprecision mediump float;layout(location=0) out vec4 a1,a2;void main(){}
+-2 G volatile float x;void main(){}
+-2 - #version 300 es\nprecision mediump float;flat out ivec2 c;void main(){}
++2 - #version 300 es\nprecision mediump float;layout(location=1) out highp uvec4 z;void main(){}
+-2 G in sampler2D s;void main(){}
+-2 - #version 300 es\nprecision mediump float;out bool b;void main(){}
++2 - #version 300 es\nprecision mediump float;layout(location=0) invariant out vec4 r;void main(){}
+-2 - #version 300 es\nprecision mediump float;out invariant vec4 r;void main(){}
+-2 G invariant const float x=1.;void main(){}
+-2 G invariant uniform float x;void main(){}
+-2 G float gl_FragDepth;void main(){}
+-2 - #version 300 es\nprecision mediump float;out float gl_FragDepth;void main(){}
++2 G invariant gl_FragDepth;void main(){}
+-2 G struct gl_X{int a;};void main(){}
+-2 G struct X{int gl_a;};void main(){}
+-2 G void gl_f(){}void main(){}
++2 G struct S{int a;}[2] s;void main(){}
++2 G uniform struct{float a;} s;void main(){}
+-2 G uniform U{float a;} u, v;void main(){}
+-2 G precision highp float,int;void main(){}
++2 G const float a[2]=float[2](1.,2.),b[2]=a;void main(){}
++2 G in vec2 a,b;void main(){}
++2 G in struct Q{float a;} q;void main(){}
++- - #line 5\nprecision mediump float;void main(){}
++2 G \n#line 5\nvoid main(){}
+-- - #line 5 2\nfloat a=;precision mediump float;void main(){}
+-2 G \n#line 5 2\nfloat a=;void main(){}
+-- - #line\nprecision mediump float;void main(){}
+-2 G \n#line\nvoid main(){}
+-- - #line a\nprecision mediump float;void main(){}
+-2 G \n#line a\nvoid main(){}
+-- - #define L 7\n#line L\nxprecision mediump float;void main(){}
+-2 G \n#define L 7\n#line L\nxvoid main(){}
++- - #extension GL_FOO:enable\nprecision mediump float;void main(){}
+-2 G \n#extension GL_FOO:enable\nvoid main(){}
+-- - #extension GL_FOO:require\nprecision mediump float;void main(){}
+-2 G \n#extension GL_FOO:require\nvoid main(){}
++- - #extension GL_FOO:warn\nprecision mediump float;void main(){}
+-2 G \n#extension GL_FOO:warn\nvoid main(){}
+-- - #extension all:enable\nprecision mediump float;void main(){}
+-2 G \n#extension all:enable\nvoid main(){}
++- - #extension all:disable\nprecision mediump float;void main(){}
+-2 G \n#extension all:disable\nvoid main(){}
++- - #extension GL_OES_standard_derivatives:enable\nprecision mediump float;void main(){}
+-2 G \n#extension GL_OES_standard_derivatives:enable\nvoid main(){}
+-- - #extension GL_OES_standard_derivatives:foo\nprecision mediump float;void main(){}
+-2 G \n#extension GL_OES_standard_derivatives:foo\nvoid main(){}
+-- - #extension GL_OES_standard_derivatives enable\nprecision mediump float;void main(){}
+-2 G \n#extension GL_OES_standard_derivatives enable\nvoid main(){}
++- - #extension GL_EXT_frag_depth:enable\nprecision mediump float;void main(){}
+-2 G \n#extension GL_EXT_frag_depth:enable\nvoid main(){}
++- - #extension GL_EXT_shader_texture_lod:enable\nprecision mediump float;void main(){}
+-2 G \n#extension GL_EXT_shader_texture_lod:enable\nvoid main(){}
++- - #extension GL_EXT_draw_buffers:enable\nprecision mediump float;void main(){}
+-2 G \n#extension GL_EXT_draw_buffers:enable\nvoid main(){}
+-- - #extension GL_EXT_draw_buffers:require\nprecision mediump float;void main(){}
+-2 G \n#extension GL_EXT_draw_buffers:require\nvoid main(){}
++- - #if 1\n#else\n#endif\nprecision mediump float;void main(){}
++2 G \n#if 1\n#else\n#endif\nvoid main(){}
++- - #if 0\n@@@ "\n#endif\nprecision mediump float;void main(){}
++2 G \n#if 0\n@@@ "\n#endif\nvoid main(){}
+-- - #if\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if\n#endif\nvoid main(){}
+-- - #if 1\nprecision mediump float;void main(){}
+-2 G \n#if 1\nvoid main(){}
+-- - #endif\nprecision mediump float;void main(){}
+-2 G \n#endif\nvoid main(){}
+-- - #else\nprecision mediump float;void main(){}
+-2 G \n#else\nvoid main(){}
+-- - #if 1\n#else\n#else\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if 1\n#else\n#else\n#endif\nvoid main(){}
+-- - #if 1\n#else\n#elif 1\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if 1\n#else\n#elif 1\n#endif\nvoid main(){}
+-- - #ifdef\n#endif\nprecision mediump float;void main(){}
+-2 G \n#ifdef\n#endif\nvoid main(){}
+-- - #ifdef A B\n#endif\nprecision mediump float;void main(){}
+-2 G \n#ifdef A B\n#endif\nvoid main(){}
+-- - #ifdef 3\n#endif\nprecision mediump float;void main(){}
+-2 G \n#ifdef 3\n#endif\nvoid main(){}
++- - #ifndef GL_ES\n#error a\n#endif\nprecision mediump float;void main(){}
++2 G \n#ifndef GL_ES\n#error a\n#endif\nvoid main(){}
++- - #if defined(GL_ES)&&defined GL_ES\n#else\n#error a\n#endif\nprecision mediump float;void main(){}
++2 G \n#if defined(GL_ES)&&defined GL_ES\n#else\n#error a\n#endif\nvoid main(){}
+-- - #if A\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if A\n#endif\nvoid main(){}
+-- - #if A==0\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if A==0\n#endif\nvoid main(){}
+-- - #if 1/0\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if 1/0\n#endif\nvoid main(){}
+-- - #if 1%0\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if 1%0\n#endif\nvoid main(){}
++- - #if 0&&(1/0)\n#endif\nprecision mediump float;void main(){}
++2 G \n#if 0&&(1/0)\n#endif\nvoid main(){}
++- - #if 1||A\n#endif\nprecision mediump float;void main(){}
++2 G \n#if 1||A\n#endif\nvoid main(){}
+-- - #if (1\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if (1\n#endif\nvoid main(){}
+-- - #if 1 2\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if 1 2\n#endif\nvoid main(){}
+-- - #if 1.0\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if 1.0\n#endif\nvoid main(){}
+-- - #if 1<<33\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if 1<<33\n#endif\nvoid main(){}
+-- - #if 1<<-1\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if 1<<-1\n#endif\nvoid main(){}
++- - #if -1>>1\n#endif\nprecision mediump float;void main(){}
++2 G \n#if -1>>1\n#endif\nvoid main(){}
++- - #if ~0==-1\n#else\n#error a\n#endif\nprecision mediump float;void main(){}
++2 G \n#if ~0==-1\n#else\n#error a\n#endif\nvoid main(){}
++- - #if 0x10==16\n#else\n#error\n#endif\nprecision mediump float;void main(){}
++2 G \n#if 0x10==16\n#else\n#error\n#endif\nvoid main(){}
+-- - #if 08\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if 08\n#endif\nvoid main(){}
+-- - #if 99999999999\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if 99999999999\n#endif\nvoid main(){}
++- - #if __LINE__\n#endif\nprecision mediump float;void main(){}
++2 G \n#if __LINE__\n#endif\nvoid main(){}
+-- - #if __VERSION__==100\n#error old\n#endif\nprecision mediump float;void main(){}
++2 G \n#if __VERSION__==100\n#error old\n#endif\nvoid main(){}
++- - #if __VERSION__==300\n#error new\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if __VERSION__==300\n#error new\n#endif\nvoid main(){}
++- - #if __FILE__\n#error f\n#endif\nprecision mediump float;void main(){}
++2 G \n#if __FILE__\n#error f\n#endif\nvoid main(){}
+-- - #if defined\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if defined\n#endif\nvoid main(){}
+-- - #if defined(\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if defined(\n#endif\nvoid main(){}
+-- - #if defined(A\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if defined(A\n#endif\nvoid main(){}
+-- - #if 0\n#elif\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if 0\n#elif\n#endif\nvoid main(){}
++- - #if 1\n#elif\n#endif\nprecision mediump float;void main(){}
++2 G \n#if 1\n#elif\n#endif\nvoid main(){}
++- - #if 1\n#elif 1/0\n#endif\nprecision mediump float;void main(){}
++2 G \n#if 1\n#elif 1/0\n#endif\nvoid main(){}
++- - #if 0\n#if\n#endif\n#endif\nprecision mediump float;void main(){}
++2 G \n#if 0\n#if\n#endif\n#endif\nvoid main(){}
++- - #if 0\n#foo\n#endif\nprecision mediump float;void main(){}
++2 G \n#if 0\n#foo\n#endif\nvoid main(){}
+-- - #foo\nprecision mediump float;void main(){}
+-2 G \n#foo\nvoid main(){}
++- - #\nprecision mediump float;void main(){}
++2 G \n#\nvoid main(){}
++- - # define A 1\nprecision mediump float;void main(){}
++2 G \n# define A 1\nvoid main(){}
+-- - #define\nprecision mediump float;void main(){}
+-2 G \n#define\nvoid main(){}
+-- - #define 3\nprecision mediump float;void main(){}
+-2 G \n#define 3\nvoid main(){}
++- - #define A\n#define A\nprecision mediump float;void main(){}
++2 G \n#define A\n#define A\nvoid main(){}
+-- - #define A 1\n#define A 2\nprecision mediump float;void main(){}
+-2 G \n#define A 1\n#define A 2\nvoid main(){}
++- - #define A 1\n#define A  1\nprecision mediump float;void main(){}
++2 G \n#define A 1\n#define A  1\nvoid main(){}
++- - #define A 1 2\n#define A 1  2\nprecision mediump float;void main(){}
++2 G \n#define A 1 2\n#define A 1  2\nvoid main(){}
+-- - #define A(x) x\n#define A(y) y\nprecision mediump float;void main(){}
+-2 G \n#define A(x) x\n#define A(y) y\nvoid main(){}
++- - #define A(x) x\n#define A(x) x\nprecision mediump float;void main(){}
++2 G \n#define A(x) x\n#define A(x) x\nvoid main(){}
+-- - #define A(x,x) x\nprecision mediump float;void main(){}
+-2 G \n#define A(x,x) x\nvoid main(){}
+-- - #define A(x\nprecision mediump float;void main(){}
+-2 G \n#define A(x\nvoid main(){}
+-- - #define A(1) x\nprecision mediump float;void main(){}
+-2 G \n#define A(1) x\nvoid main(){}
++- - #define A(x,) x\nprecision mediump float;void main(){}
++2 G \n#define A(x,) x\nvoid main(){}
+-- - #define A() 1.\nfloat b=A();precision mediump float;void main(){}
++2 G \n#define A() 1.\nfloat b=A();void main(){}
+-- - #define A(x) x\nfloat b=A();precision mediump float;void main(){}
+-2 G \n#define A(x) x\nfloat b=A();void main(){}
+-- - #define A(x) x\nfloat b=A(1.,2.);precision mediump float;void main(){}
+-2 G \n#define A(x) x\nfloat b=A(1.,2.);void main(){}
+-- - #define A(x) x\nfloat b=A(1.;precision mediump float;void main(){}
+-2 G \n#define A(x) x\nfloat b=A(1.;void main(){}
+-- - #define A(x,y) x*y\nfloat b=A((1.,2.),3.);precision mediump float;void main(){}
+-- - #define A(x) x\nfloat A=1.;precision mediump float;void main(){}
++2 G \n#define A(x) x\nfloat A=1.;void main(){}
+-- - #define A B\n#define B A\nfloat A=1.;precision mediump float;void main(){}
++2 G \n#define A B\n#define B A\nfloat A=1.;void main(){}
+-- - #define A A\nfloat A=1.;precision mediump float;void main(){}
++2 G \n#define A A\nfloat A=1.;void main(){}
+-- - #define GL_ES 2\nprecision mediump float;void main(){}
+-2 G \n#define GL_ES 2\nvoid main(){}
+-- - #undef GL_ES\nprecision mediump float;void main(){}
+-2 G \n#undef GL_ES\nvoid main(){}
+-- - #undef __LINE__\nprecision mediump float;void main(){}
+-2 G \n#undef __LINE__\nvoid main(){}
+-- - #undef __FILE__\nprecision mediump float;void main(){}
+-2 G \n#undef __FILE__\nvoid main(){}
+-- - #undef\nprecision mediump float;void main(){}
+-2 G \n#undef\nvoid main(){}
++- - #undef A\nprecision mediump float;void main(){}
++2 G \n#undef A\nvoid main(){}
+-- - #undef A B\nprecision mediump float;void main(){}
+-2 G \n#undef A B\nvoid main(){}
++- - #define __A 1\nprecision mediump float;void main(){}
++2 G \n#define __A 1\nvoid main(){}
++- - #define A__B 1\nprecision mediump float;void main(){}
++2 G \n#define A__B 1\nvoid main(){}
+-- - #define GL_A 1\nprecision mediump float;void main(){}
+-2 G \n#define GL_A 1\nvoid main(){}
+-- - #define defined 1\nprecision mediump float;void main(){}
+-2 G \n#define defined 1\nvoid main(){}
++- - #define main xx\n#undef main\nprecision mediump float;void main(){}
++2 G \n#define main xx\n#undef main\nvoid main(){}
+-- - #define F float\nF x;precision mediump float;void main(){}
++2 G \n#define F float\nF x;void main(){}
+-- - #define X(a) a##b\nfloat X(1);precision mediump float;void main(){}
+-2 G \n#define X(a) a##b\nfloat X(1);void main(){}
++- - #define X(a) #a\nprecision mediump float;void main(){}
++2 G \n#define X(a) #a\nvoid main(){}
+-- - #error\nprecision mediump float;void main(){}
+-2 G \n#error\nvoid main(){}
+-- - #error foo\nprecision mediump float;void main(){}
+-2 G \n#error foo\nvoid main(){}
++- - #pragma\nprecision mediump float;void main(){}
++2 G \n#pragma\nvoid main(){}
++- - #pragma foo\nprecision mediump float;void main(){}
++2 G \n#pragma foo\nvoid main(){}
++- - #pragma optimize(on)\nprecision mediump float;void main(){}
++2 G \n#pragma optimize(on)\nvoid main(){}
+-- - #pragma optimize(x)\nprecision mediump float;void main(){}
+-2 G \n#pragma optimize(x)\nvoid main(){}
+-- - #pragma optimize\nprecision mediump float;void main(){}
+-2 G \n#pragma optimize\nvoid main(){}
++- - #pragma debug(off)\nprecision mediump float;void main(){}
++2 G \n#pragma debug(off)\nvoid main(){}
++- - #pragma STDGL invariant(all)\nprecision mediump float;void main(){}
+-2 G \n#pragma STDGL invariant(all)\nvoid main(){}
++- - #pragma STDGL invariant(foo)\nprecision mediump float;void main(){}
++2 G \n#pragma STDGL invariant(foo)\nvoid main(){}
++- - #pragma STDGL foo\nprecision mediump float;void main(){}
++2 G \n#pragma STDGL foo\nvoid main(){}
++- - #pragma STDGL invariant(all) x\nprecision mediump float;void main(){}
++2 G \n#pragma STDGL invariant(all) x\nvoid main(){}
++2 G \n/* a */void main(){}
+-2 G \n/* avoid main(){}
++2 G \n// a\\nb\nvoid main(){}
++2 G \nflo\\nat x;void main(){}
++2 G \nfloat x;/**/float y;void main(){}
++2 G \nfloat/**/x;void main(){}
++2 G \nfloat x=1./**/;void main(){}
++- - /*\n*/#define A\nprecision mediump float;void main(){}
++2 G \n/*\n*/#define A\nvoid main(){}
+-- - float a = 1.;#define A\nprecision mediump float;void main(){}
+-2 G \nfloat a = 1.;#define A\nvoid main(){}
++- -   #define A 1\nint x=A;precision mediump float;void main(){}
++2 G \n  #define A 1\nint x=A;void main(){}
+-- - #define A(x) x\nfloat x=A\n(1.);precision mediump float;void main(){}
++2 G \n#define A(x) x\nfloat x=A\n(1.);void main(){}
+-- - #define A(x) x\nfloat x=A\n#undef B\n(1.);precision mediump float;void main(){}
++2 G \n#define A(x) x\nfloat x=A\n#undef B\n(1.);void main(){}
+-- - #define f(x) x+f\nfloat x=f(1.)(2.);precision mediump float;void main(){}
+-2 G \n#define f(x) x+f\nfloat x=f(1.)(2.);void main(){}
+-- - #define EMPTY\nEMPTY float EMPTY x EMPTY;precision mediump float;void main(){}
++2 G \n#define EMPTY\nEMPTY float EMPTY x EMPTY;void main(){}
++2 G \nint x=__LINE__;void main(){}
++2 G \nint x=__VERSION__;void main(){}
++2 G \nint x=__FILE__;void main(){}
+-- - #define DEF defined(A)\n#if DEF\n#endif\nprecision mediump float;void main(){}
+-2 G \n#define DEF defined(A)\n#if DEF\n#endif\nvoid main(){}
++- - #version 100\nprecision mediump float;void main(){}
+-2 G \n#version 100\nvoid main(){}
+-- - #version 300 es\nprecision mediump float;void main(){}
+-2 G \n#version 300 es\nvoid main(){}
+-- - #version 200\nprecision mediump float;void main(){}
+-2 G \n#version 200\nvoid main(){}
++- -  #version 100\nprecision mediump float;void main(){}
+-2 G \n #version 100\nvoid main(){}
++- - \n#version 100\nprecision mediump float;void main(){}
+-2 G \n\n#version 100\nvoid main(){}
+-- - #version\nprecision mediump float;void main(){}
+-2 G \n#version\nvoid main(){}
+-- - #version 100 es\nprecision mediump float;void main(){}
+-2 G \n#version 100 es\nvoid main(){}
+-- - #version 300\nprecision mediump float;void main(){}
+-2 G \n#version 300\nvoid main(){}
+-- - #version 300 es x\nprecision mediump float;void main(){}
+-2 G \n#version 300 es x\nvoid main(){}
++- - #define A \\n1\nint x=A;precision mediump float;void main(){}
++2 G \n#define A \\n1\nint x=A;void main(){}
++- - #if 1 //x\n#endif //y\nprecision mediump float;void main(){}
++2 G \n#if 1 //x\n#endif //y\nvoid main(){}
++- - #ifdef GL_ES //x\n#endif\nprecision mediump float;void main(){}
++2 G \n#ifdef GL_ES //x\n#endif\nvoid main(){}
+-- - #else /* */\nprecision mediump float;void main(){}
+-2 G \n#else /* */\nvoid main(){}
++- - #if 1 /* a\nb */\n#endif\nprecision mediump float;void main(){}
++2 G \n#if 1 /* a\nb */\n#endif\nvoid main(){}
++2 G \nint x;\nint y;void main(){}
++- - #define A 1\nint x=A;precision mediump float;void main(){}
++2 G \n#define A 1\nint x=A;void main(){}
++- - #define A(a,b,c,d,e,f,g) a\nint x=A(1,2,3,4,5,6,7);precision mediump float;void main(){}
++2 G \n#define A(a,b,c,d,e,f,g) a\nint x=A(1,2,3,4,5,6,7);void main(){}
+-- - #define A(x) x x\nA(int) a;precision mediump float;void main(){}
+-2 G \n#define A(x) x x\nA(int) a;void main(){}
+-- - #define max(a,b) a\nfloat x=max(1.,2.);precision mediump float;void main(){}
++2 G \n#define max(a,b) a\nfloat x=max(1.,2.);void main(){}
++- - #define a.b c\nprecision mediump float;void main(){}
++2 G \n#define a.b c\nvoid main(){}
++- - #define a(b)c\nprecision mediump float;void main(){}
++2 G \n#define a(b)c\nvoid main(){}
+-- - #if 1 ? 1 : 0\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if 1 ? 1 : 0\n#endif\nvoid main(){}
+-- - #if (1,2)\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if (1,2)\n#endif\nvoid main(){}
++- - #if 1==1u\n#endif\nprecision mediump float;void main(){}
++2 G \n#if 1==1u\n#endif\nvoid main(){}
++- - #if !defined(X) && !0 || 0\n#endif\nprecision mediump float;void main(){}
++2 G \n#if !defined(X) && !0 || 0\n#endif\nvoid main(){}
+-- - #if 'a'\n#endif\nprecision mediump float;void main(){}
+-2 G \n#if 'a'\n#endif\nvoid main(){}
++- - #ifdef GL_FRAGMENT_PRECISION_HIGH\n#else\n#error\n#endif\nprecision mediump float;void main(){}
++2 G \n#ifdef GL_FRAGMENT_PRECISION_HIGH\n#else\n#error\n#endif\nvoid main(){}
++- - #ifdef GL_OES_standard_derivatives\n#error has\n#endif\nprecision mediump float;void main(){}
++2 G \n#ifdef GL_OES_standard_derivatives\n#error has\n#endif\nvoid main(){}
++- - #ifdef GL_EXT_frag_depth\n#error has\n#endif\nprecision mediump float;void main(){}
++2 G \n#ifdef GL_EXT_frag_depth\n#error has\n#endif\nvoid main(){}
++- - #ifdef GL_EXT_draw_buffers\n#error has\n#endif\nprecision mediump float;void main(){}
++2 G \n#ifdef GL_EXT_draw_buffers\n#error has\n#endif\nvoid main(){}
++- - #ifdef GL_EXT_shader_texture_lod\n#error has\n#endif\nprecision mediump float;void main(){}
++2 G \n#ifdef GL_EXT_shader_texture_lod\n#error has\n#endif\nvoid main(){}
++- - #ifdef GL_OES_texture_3D\n#error has\n#endif\nprecision mediump float;void main(){}
++2 G \n#ifdef GL_OES_texture_3D\n#error has\n#endif\nvoid main(){}
++- - #ifdef GL_OES_EGL_image_external\n#error has\n#endif\nprecision mediump float;void main(){}
++2 G \n#ifdef GL_OES_EGL_image_external\n#error has\n#endif\nvoid main(){}

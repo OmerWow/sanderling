@@ -5,10 +5,9 @@
 You need:
 
 - [rustup](https://rustup.rs/), which installs the right Rust version by itself
-- Visual Studio Build Tools with the C++ x64 tools, C++ ATL and a Windows SDK (10.0.19041 or later)
-- LLVM (for `libclang`) and CMake
+- Visual Studio Build Tools with the C++ x64 tools and a Windows SDK (10.0.19041 or later)
 
-Sanderling, Servo and our JavaScript engine are Rust. These tools are for the C and C++ libraries that remain, such as ANGLE's shader compiler and SQLite.
+Nothing but Rust is compiled, which `python packaging/rust_only.py` checks. Rust uses Microsoft's linker, and the names of Windows' own functions come from the SDK.
 
 ```
 cargo run --release -- https://servo.org
@@ -21,11 +20,11 @@ The first build compiles all of Servo and is slow. Later ones are quick.
 On Ubuntu or Debian:
 
 ```
-sudo apt install build-essential clang libclang-dev lld llvm cmake pkg-config python3 m4 nasm libfontconfig-dev libfreetype-dev libegl1-mesa-dev libgl1-mesa-dev libx11-dev libxkbcommon-x11-dev libwayland-dev
+sudo apt install build-essential pkg-config python3 libegl1-mesa-dev libgl1-mesa-dev libx11-dev libxkbcommon-x11-dev libwayland-dev
 cargo run --release -- https://servo.org
 ```
 
-`packaging/linux/package.py` makes a `.deb`, an `.rpm` and a plain archive, and says how. The program needs at least the glibc of the system it was built on, so packages for others are built on Ubuntu 22.04.
+`packaging/linux/package.py` makes an AppImage, a `.deb`, an `.rpm` and a plain archive, and says how. The program needs at least the glibc of the system it was built on, so packages for others are built on Ubuntu 22.04.
 
 Sanderling runs on Wayland and X11. When it is started again, the window that is open gets a new tab. Two things differ from Windows: cookies are not encrypted on disk, and extensions also load from the folder `extensions` in the data folder, `~/.local/share/sanderling`.
 

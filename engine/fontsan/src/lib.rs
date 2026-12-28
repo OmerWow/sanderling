@@ -4,33 +4,19 @@
 // that can be found in the LICENSE file.
 //! fontsan - a sanitizer for untrusted font files.
 //!
-//! Currently, this is just a wrapper around
-//! [ots](https://github.com/khaledhosny/ots), which it builds a copy of.
+//! It does what the [OpenType Sanitizer](https://github.com/khaledhosny/ots) does. The published
+//! crate builds that from C++, and this one is written in Rust.
 
-extern crate libc;
-#[cfg(feature = "libz-rs")]
-extern crate libz_rs_sys;
-#[cfg(feature = "libz-sys")]
-extern crate libz_sys;
+#![forbid(unsafe_code)]
 
-#[cfg(feature = "woff2")]
-extern crate fontsan_woff2;
-#[cfg(feature = "wuff")]
-extern crate wuff_capi;
-
-use libc::size_t;
 use std::{convert, fmt, io};
 
-#[cfg(not(test))]
-#[link(name = "ots_glue", kind = "static")]
-extern "C" {}
+mod ots;
 
 /// Errors that can occur when sanitising a font.
 #[derive(Debug)]
 pub enum Error {
     /// The font data is invalid and cannot safely be sanitised.
-    ///
-    /// Some data may have been written to the output stream!
     InvalidFont,
 
     /// An error occurred while writing the sanitised output.
@@ -55,33 +41,14 @@ impl convert::From<io::Error> for Error {
 #[inline]
 pub fn process_and_write<W>(output: &mut W, font_data: &[u8]) -> Result<(), Error>
 where
-    W: io::Write + io::Seek,
+    W: io::Write,
 {
-    let mut stream = ffi::RustOTSStream {
-        wr: output,
-        error: None,
-    };
-    unsafe {
-        if 0 == ffi::RustOTS_Process(&mut stream, font_data.as_ptr(), font_data.len() as size_t) {
-            return Err(Error::InvalidFont);
-        }
-    }
-    match stream.error.take() {
-        Some(e) => Err(Error::IoError(e)),
-        None => Ok(()),
-    }
+    output.write_all(&process(font_data)?)?;
+    Ok(())
 }
 
-/// Convenience wrapper for `process_and_write` which writes the result to memory.
+/// Sanitise a font file, keeping the result in memory.
 #[inline]
 pub fn process(font_data: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut out = io::Cursor::new(vec![]);
-    process_and_write(&mut out, font_data)?;
-    Ok(out.into_inner())
+    ots::process(font_data).map_err(|_| Error::InvalidFont)
 }
-
-/// Implementation details.
-///
-/// This is only public so that the linker will keep it.
-#[allow(non_snake_case)]
-pub mod ffi;

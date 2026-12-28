@@ -32,7 +32,7 @@ use servo_canvas_traits::webgl::{
     AlphaTreatment, GLContextAttributes, GLLimits, GlType, Parameter, ParameterString,
     SizedDataType, TexComponentType, TexDataType, TexFormat, TexParameter, WebGLCommand,
     WebGLCommandBacktrace, WebGLContextId, WebGLError, WebGLFramebufferBindingRequest, WebGLMsg,
-    WebGLMsgSender, WebGLProgramId, WebGLResult, WebGLSLVersion, WebGLVersion,
+    WebGLMsgSender, WebGLProgramId, WebGLResult, WebGLVersion,
     WebGLVertexArrayId, YAxisTreatment,
     webgl_channel,
 };
@@ -182,8 +182,6 @@ pub(crate) struct WebGLRenderingContext {
     reflector_: Reflector<AssociatedMemory>,
     #[no_trace]
     webgl_version: WebGLVersion,
-    #[no_trace]
-    glsl_version: WebGLSLVersion,
     #[ignore_malloc_size_of = "Defined in surfman"]
     #[no_trace]
     limits: GLLimits,
@@ -263,7 +261,6 @@ impl WebGLRenderingContext {
             Self {
                 reflector_: Reflector::new(),
                 webgl_version,
-                glsl_version: ctx_data.glsl_version,
                 limits: ctx_data.limits,
                 canvas,
                 last_error: Cell::new(None),
@@ -3352,9 +3349,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             return self.webgl_error(error);
         }
         if let Err(error) = shader.compile(
-            self.api_type,
             self.webgl_version,
-            self.glsl_version,
             &self.limits,
             &self.extension_manager,
         ) {

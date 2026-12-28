@@ -231,3 +231,17 @@ fn what_nobody_has_read_after_many_messages_is_closed() {
         drop(receiver);
     }));
 }
+
+#[test]
+fn who_else_has_it() {
+    let (sender, receiver) = channel().unwrap();
+    let memory = OsIpcSharedMemory::from_bytes(&[7; 5000]);
+    assert!(memory.is_only_one());
+    sender.send(&[1], vec![], vec![memory.clone()]).unwrap();
+    // It is on its way, then with the receiver, and then nowhere else.
+    assert!(!memory.is_only_one());
+    let message = receiver.recv().unwrap();
+    assert!(!memory.is_only_one());
+    drop(message);
+    assert!(memory.is_only_one());
+}

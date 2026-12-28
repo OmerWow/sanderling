@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::path::Path;
+
 use profile::mem as profile_mem;
 use servo_base::generic_channel as base_channel;
 use servo_base::generic_channel::GenericSend;
@@ -28,6 +30,17 @@ impl WebStorageTest {
             tmp_dir: Some(tmp_dir),
             threads: threads.0,
         }
+    }
+
+    /// With what the first preview, which used SQLite, has written for a page.
+    fn first_preview() -> Self {
+        let test = Self::new();
+        let name = "webstorage/1905efa3-b663-582e-b6be-5660f0efc009/webstorage.sqlite";
+        let to = test.tmp_dir.as_ref().unwrap().path().join(name);
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files/first-preview");
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(from.join(name), to).unwrap();
+        test
     }
 
     pub(crate) fn new_in_memory() -> Self {
@@ -419,28 +432,39 @@ fn no_storage_type_conflict() {
 }
 
 #[test]
-fn only_storing_makes_a_file() {
+fn first_preview_is_carried_over() {
+    let mut test = WebStorageTest::first_preview();
+    let origin = ServoUrl::parse("http://127.0.0.1:8123").unwrap().origin();
+    let get = |test: &WebStorageTest, key| test.get_item(WebStorageType::Local, &origin, key);
+    assert_eq!(get(&test, "näme"), Some("välue".into()));
+    assert_eq!(get(&test, "long"), Some("x".repeat(5000)));
+    assert_eq!(get(&test, "gone"), None);
+    // The old file stays for a while, but what is newer counts.
+    test.set_item(WebStorageType::Local, &origin, "näme", "new")
+        .unwrap();
+    test = test.restart();
+    assert_eq!(get(&test, "näme"), Some("new".into()));
+    assert_eq!(test.length(WebStorageType::Local, &origin), 2);
+}
+
+#[test]
+fn only_storing_counts_as_data() {
     let test = WebStorageTest::new();
     let origin = ServoUrl::parse("https://example.com").unwrap().origin();
-    let folder = test
-        .tmp_dir
-        .as_ref()
-        .unwrap()
-        .path()
-        .join("webstorage");
     let local = WebStorageType::Local;
+    let count = |test: &WebStorageTest| test.threads.webstorage_origins(local).len();
 
     assert_eq!(test.get_item(local, &origin, "foo"), None);
     assert_eq!(test.remove_item(local, &origin, "foo"), None);
     assert!(!test.clear(local, &origin));
-    assert!(!folder.exists());
+    assert_eq!(count(&test), 0);
 
     let _ = test.set_item(local, &origin, "foo", "1");
     let _ = test.set_item(local, &origin, "bar", "2");
     let _ = test.set_item(local, &origin, "foo", "3");
     let _ = test.remove_item(local, &origin, "bar");
     let test = test.restart();
-    assert!(folder.exists());
+    assert_eq!(count(&test), 1);
     assert_eq!(test.get_item(local, &origin, "foo"), Some("3".into()));
     assert_eq!(test.keys(local, &origin), ["foo"]);
 }
