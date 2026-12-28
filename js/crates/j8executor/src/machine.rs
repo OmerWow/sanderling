@@ -2034,6 +2034,9 @@ impl Executor<'_> {
             /// So often a function runs before it gets the machine code that was kept, for what better one is to go by.
             const LEARN: u32 = 16;
             let found = machine.is_some();
+            if found {
+                self.jit_policy.event("cache_hit", loaded.bytecode().insns.len(), heat.waits.get());
+            }
             let made = Arc::new(OnceBox::default());
             made.get_or_init(|| machine);
             heat.stage.replace(if found { Stage::Asked(made) } else { Stage::Interpreted });
@@ -2052,9 +2055,19 @@ impl Executor<'_> {
                 return heat.seen.set(heat.count.get());
             }
         } else if let Some(left) = self.patience.get().checked_sub(1).filter(|_| heat.waits.get() < Self::ENOUGH && !self.lasts(loaded)) {
-            heat.count.set(0);
-            heat.waits.set(heat.waits.get() + 1);
-            return self.patience.set(left);
+            let size = loaded.bytecode().insns.len();
+            let waits = heat.waits.get();
+            // Check only at the existing threshold. Keep the normal call feedback window,
+            // and let a pending job poll at its usual cadence once promoted.
+            if self.debug.is_some() || !self.jit_policy.promote(self.machine_threshold.0, waits, size, &prepared.loops) {
+                self.jit_policy.event("defer", size, waits);
+                heat.count.set(0);
+                heat.waits.set(waits + 1);
+                return self.patience.set(left);
+            }
+            if matches!(*heat.stage.borrow(), Stage::Interpreted) && prepared.calls.get().is_none() {
+                self.jit_policy.event("promote", size, waits);
+            }
         }
         heat.count.set(0);
         if matches!(*heat.stage.borrow(), Stage::Interpreted) {
@@ -2137,7 +2150,10 @@ impl Executor<'_> {
         let (places, changes) = if source.guesses() { (core::ptr::from_ref(self.lookups.places()).expose_provenance(), Places::changes().expose_provenance()) } else { (0, 0) };
         let job = MachineJob { shelf: shelf.cloned(), source, callees, sites, reaches, places, changes, calls, again: heat.is_made(), made: Arc::clone(&made) };
         heat.stage.replace(match self.wasm_tier.as_ref().filter(|_| self.debug.is_none()) {
-            Some(t) if t.script(job) => Stage::Asked(made),
+            Some(t) if t.script(job) => {
+                self.jit_policy.event(if first { "request" } else { "recompile" }, loaded.bytecode().insns.len(), heat.waits.get());
+                Stage::Asked(made)
+            },
             _ => Stage::Never,
         });
     }
@@ -2158,8 +2174,12 @@ impl Executor<'_> {
                 }
                 return;
             }
-            Some(None) => Stage::Never,
+            Some(None) => {
+                self.jit_policy.event("failed", loaded.bytecode().insns.len(), heat.waits.get());
+                Stage::Never
+            },
             Some(Some(machine)) => {
+                self.jit_policy.event("install", loaded.bytecode().insns.len(), heat.waits.get());
                 let entries = machine.entries.iter().copied().chain(core::iter::repeat(Machine::NO_ENTRY));
                 for ((handler, entry), &w) in prepared.handlers.iter().zip(entries).zip(&loaded.bytecode().insns) {
                     if entry != Machine::NO_ENTRY {

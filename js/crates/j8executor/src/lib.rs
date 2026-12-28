@@ -30,6 +30,7 @@ mod interrupt;
 mod jit;
 mod lookups;
 mod machine;
+mod policy;
 mod meter;
 mod module;
 mod naming;
@@ -1207,6 +1208,7 @@ pub struct Executor<'p> {
     wasm_tier: Option<Box<dyn Tier + Send>>,
     /// The calls and back edges after which `wasm_tier` compiles a function of JavaScript.
     machine_threshold: machine::Threshold,
+    jit_policy: policy::Policy,
     /// How many times more a function has to get hot before any is compiled (see `Tier::patience`).
     patience: Cell<u32>,
     callees: machine::Callees,
@@ -1291,6 +1293,7 @@ impl Executor<'_> {
     pub fn with_wasm_tier(mut self, tier: impl Tier + Send + 'static) -> Self {
         self.machine_threshold = machine::Threshold(tier.threshold().max(1));
         self.patience = Cell::new(tier.patience());
+        self.jit_policy = policy::Policy::from_env();
         self.wasm_tier = Some(Box::new(tier));
         self
     }
