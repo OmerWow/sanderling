@@ -49,5 +49,28 @@
   if (mix(0, 0, bound)[1] !== 200 || reads !== 201) return "limit coercion";
   if (mix(0, 0, 200.25)[1] !== 201 || mix(0, 0, NaN)[1] !== 0) return "fractional limit";
   if (!Object.is(mix(-0, -0, 0)[0], -0)) return "empty loop";
+  // Repeated JSON records must have fresh values and the original key order.
+  const sample = '{"a":1,"b":{"value":2},"__proto__":3}';
+  const a = JSON.parse(sample);
+  Object.defineProperty(a, "a", { get() { throw Error("stale getter"); } });
+  a.b.value = 90;
+  Object.setPrototypeOf(a, null);
+  const b = JSON.parse('{"a":4,"b":{"value":5},"__proto__":6}');
+  if (b.a !== 4 || b.b.value !== 5 || b.__proto__ !== 6 ||
+      Object.getPrototypeOf(b) !== Object.prototype) return "fresh record";
+  const d = Object.getOwnPropertyDescriptor(b, "a");
+  if (!d.writable || !d.configurable || !d.enumerable) return "descriptor";
+  if (Object.keys(JSON.parse('{"b":0,"a":0,"__proto__":1}')).join() !== "b,a,__proto__") return "order";
+  const dup = JSON.parse('{"a":0,"\\u0061":1,"a":2}');
+  if (dup.a !== 2 || Object.keys(dup).length !== 1) return "duplicate";
+  const indexed = '{"9":1,"2":2,"01":3,"":4}';
+  for (let i = 0; i < 2; ++i) {
+    const obj = JSON.parse(indexed);
+    if (Object.keys(obj).join() !== "2,9,01," || obj[9] !== 1 || obj[""] !== 4) return "indices";
+  }
+  const revived = JSON.parse(sample, (key, value) => key === "a" ? undefined : value);
+  if ("a" in revived || JSON.parse(sample).a !== 1) return "reviver";
+  try { JSON.parse(sample + "!"); return "trailing input"; }
+  catch (e) { if (!(e instanceof SyntaxError)) throw e; }
   return total;
 })()

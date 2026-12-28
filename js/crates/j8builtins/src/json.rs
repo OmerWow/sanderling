@@ -132,7 +132,7 @@ struct Parser<'s, 'a, 'scope, 'x> {
     a: &'a mut Scope<'scope, 'x>,
     text: &'s str,
     pos: usize,
-    shapes: Vec<(Vec<String>, ShapeRef<'scope>)>,
+    shapes: Vec<ShapeRef<'scope>>,
     spare_pairs: Vec<Vec<(Cow<'s, str>, Value<'scope>)>>,
     spare_items: Vec<Vec<Value<'scope>>>,
     scratch: String,
@@ -228,13 +228,22 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
 
     fn build(&mut self, pairs: &[(Cow<'s, str>, Value<'scope>)]) -> JsObject<'scope> {
         let n = pairs.len();
-        if let Some(hit) = self.shapes.iter().rposition(|(keys, shape)| shape.len() == n && keys.len() == n && keys.iter().zip(pairs).all(|(k, (p, _))| k.as_str() == p.as_ref())) {
-            let last = self.shapes.len() - 1;
-            if hit != last {
-                self.shapes.swap(hit, last);
-            }
+        // Shape keys are immutable and ordered. Reuse a layout only after an
+        // exact match, including order. Duplicate keys must go through define.
+        let matches = |shape: &ShapeRef<'scope>| {
+            shape.len() == n && pairs.iter().enumerate().all(|(i, (key, _))| shape.key(i) == key.as_ref())
+        };
+        let last = &self.a.context.json_shape;
+        let hit = if let Some(i) = self.shapes.iter().rposition(matches) {
+            let end = self.shapes.len() - 1;
+            self.shapes.swap(i, end);
+            Some(self.shapes[end])
+        } else {
+            last.get().filter(matches)
+        };
+        if let Some(shape) = hit {
             let o = self.a.object_with(n);
-            o.fill(self.a.mc, self.shapes[last].1, pairs.iter().map(|&(_, v)| Slot::Data(v)));
+            o.fill(self.a.mc, shape, pairs.iter().map(|&(_, v)| Slot::Data(v)));
             return o;
         }
         let o = self.a.object_with(n);
@@ -244,7 +253,11 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
         if self.shapes.len() < SHAPES_CACHED
             && let Some(shape) = o.get().props().shape().filter(|s| s.len() == n)
         {
-            self.shapes.push((pairs.iter().map(|(k, _)| String::from(k.as_ref())).collect(), shape));
+            self.shapes.push(shape);
+            // Bound the names kept beyond this parse, even for large user input.
+            if n <= 16 && pairs.iter().all(|(key, _)| key.len() <= 64) {
+                last.set(Some(shape));
+            }
         }
         o
     }
