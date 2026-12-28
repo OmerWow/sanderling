@@ -14,6 +14,7 @@ mod mcp;
 mod pages;
 mod requests;
 mod session;
+pub(crate) use session::{json_of, parse};
 mod tools;
 mod window;
 

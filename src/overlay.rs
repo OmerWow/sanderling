@@ -49,6 +49,7 @@ pub struct Room {
 
 /// What a click or a key did.
 pub enum Outcome {
+    Inspect(DevicePoint),
     /// It is still open.
     Stays,
     Closed,
@@ -86,6 +87,7 @@ enum Sign {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
+    Inspect,
     Option(usize),
     Menu(ContextMenuAction),
     /// Opens the link in a new window, which can be a private one.
@@ -200,6 +202,13 @@ impl Overlay {
                     let kinds = kinds.iter().map(|(label, is_private)| row(label, *is_private));
                     rows.splice(index + 1..index + 1, kinds);
                 }
+                rows.push(menu_row(&ContextMenuItem::Separator));
+                rows.push(Row {
+                    label: "Inspect element".into(),
+                    action: Action::Inspect,
+                    is_indented: false,
+                    sign: None,
+                });
                 if !entries.is_empty() {
                     rows.push(menu_row(&ContextMenuItem::Separator));
                 }
@@ -412,6 +421,11 @@ impl Overlay {
             return Outcome::Stays;
         }
         match (self.content.take(), action) {
+            (Some(Content::Menu { menu, .. }), Some(Action::Inspect)) => {
+                let point = menu.position().min.to_f32();
+                menu.dismiss();
+                return Outcome::Inspect(point);
+            }
             (Some(Content::Menu { menu, entries, .. }), Some(Action::Extension(index))) => {
                 let entry = &entries[index];
                 if let MenuKind::Item { id, .. } = &entry.kind {

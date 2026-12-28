@@ -113,6 +113,17 @@ impl Line {
 }
 
 impl Fonts {
+    /// Only the developer panel opens a code font.
+    pub fn code() -> Self {
+        #[allow(unused_mut)]
+        let mut fonts = Self::new();
+        #[cfg(windows)]
+        fonts.candidates.insert(0, Candidate::new(in_system_folder("consola.ttf"), 0, false));
+        #[cfg(target_os = "macos")]
+        fonts.candidates.insert(0, Candidate::new(in_system_folder("/System/Library/Fonts/Menlo.ttc"), 0, false));
+        fonts
+    }
+
     pub fn new() -> Self {
         #[cfg(any(windows, target_os = "macos"))]
         let candidates = FILES
