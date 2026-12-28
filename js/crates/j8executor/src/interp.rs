@@ -1786,6 +1786,12 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
             // SAFETY: as for JumpLoop, this is still the running frame.
             if !taken || core.exe.loop_short(prepared, unsafe { f.as_mut() }, w) {
                 window.set(w.a(), Value::Number(next));
+                // Sample occasionally so other loops pay little for the check.
+                if taken && prepared.heat.count.get() % 64 == 1 && !core.a.profiler.is_enabled() {
+                    // SAFETY: loop_short only updated this frame's PC and the counters.
+                    let at = unsafe { f.as_ref() }.insn;
+                    core.exe.batch_counted(prepared, at, &window, core.budget);
+                }
                 next_in!(core, st, prepared, f, window, insns);
                 return Ok(Flow::Next);
             }

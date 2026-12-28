@@ -25,6 +25,8 @@ mod event_loop;
 mod evals;
 mod given;
 mod ic;
+#[cfg(tail_calls)]
+mod counted;
 mod interp;
 mod interrupt;
 mod jit;
