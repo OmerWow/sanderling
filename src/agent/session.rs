@@ -1040,7 +1040,7 @@ fn parse_key(text: &str) -> Result<(Key, Modifiers), String> {
     }
 }
 
-fn json_of(value: JSValue) -> Value {
+pub(crate) fn json_of(value: JSValue) -> Value {
     match value {
         JSValue::Undefined | JSValue::Null => Value::Null,
         JSValue::Boolean(value) => value.into(),
