@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::sync::PoisonError;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use sanderling::ad_block::site;
@@ -19,10 +20,13 @@ use super::{App, Browser};
 use crate::appearance::Appearance;
 use crate::settings_page::{Question, address, is_own};
 use crate::updates::{Status, name_of_this_version};
-use crate::{address as addresses, files, private};
+use crate::{address as addresses, default_browser, files, private};
 
 /// Has the page ask for everything again. Does nothing in one that is still loading.
 const REFRESH: &str = "window.refresh && window.refresh()";
+
+/// Whether it was found out that this is the default browser now, or not any more.
+static IS_DEFAULT_BROWSER_NEWS: AtomicBool = AtomicBool::new(false);
 
 /// What the page asks for. Most are answered with what is now set.
 #[derive(Deserialize)]
@@ -41,6 +45,7 @@ enum Wish {
     /// Of the last seconds. None is all of it.
     ClearHistory(Option<u64>),
     ChooseDownloads,
+    BecomeDefaultBrowser,
     Import,
     Extensions,
     /// Those of other browsers.
@@ -98,7 +103,8 @@ impl App {
                 None => question.answer(json!({ "error": "The tab has closed." })),
             }
         }
-        if shared.are_settings_stale.take() || has_update_news {
+        let has_news = IS_DEFAULT_BROWSER_NEWS.swap(false, Ordering::AcqRel) || has_update_news;
+        if shared.are_settings_stale.take() || has_news {
             let pages = self.windows.iter().flat_map(|window| window.tabs.all());
             for page in pages.filter(|page| page.url().is_some_and(|url| is_own(&url))) {
                 page.evaluate_javascript(REFRESH, |_| {});
@@ -129,6 +135,10 @@ impl Browser {
 
     fn answer(&mut self, question: Question) {
         let answer = match Wish::deserialize(&question.content) {
+            Ok(Wish::Get) => {
+                self.refresh_default_browser();
+                self.settings_state()
+            }
             Ok(Wish::Sites) => self.stored_sites(),
             Ok(Wish::Extensions) => self.extension_list(),
             Ok(Wish::ExtensionMoves) => self.extension_moves(),
@@ -161,6 +171,10 @@ impl Browser {
             Wish::ClearCache => self.servo.network_manager().clear_cache(),
             Wish::ClearHistory(seconds) => self.clear_history(seconds.map(Duration::from_secs)),
             Wish::ChooseDownloads => self.choose_downloads(),
+            Wish::BecomeDefaultBrowser => {
+                default_browser::become_default()?;
+                self.refresh_default_browser();
+            }
             Wish::Import => self.show_import(),
             Wish::CheckForUpdates => self.check_for_updates(),
             Wish::Restart => self.restart(),
@@ -321,6 +335,15 @@ impl Browser {
         }
     }
 
+    /// The page is told if something has changed, such as in the settings of the system.
+    fn refresh_default_browser(&self) {
+        let waker = self.waker.clone();
+        default_browser::refresh(move || {
+            IS_DEFAULT_BROWSER_NEWS.store(true, Ordering::Release);
+            waker.wake();
+        });
+    }
+
     /// Opens the system's window for it. The folder comes back through `take_chosen_folder`.
     fn choose_downloads(&self) {
         let now = self.downloads.as_ref().map(|downloads| downloads.folder());
@@ -373,6 +396,8 @@ impl Browser {
         let updates = (self.shared.updates.as_ref()).filter(|updates| updates.is_possible());
         json!({
             "version": name_of_this_version(),
+            // Null where the system cannot be asked.
+            "default_browser": default_browser::state(),
             "engines": engines,
             "search": settings.search,
             "appearance": settings.appearance,

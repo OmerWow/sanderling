@@ -596,7 +596,7 @@ impl Browser {
         let (send, saved) = mpsc::channel();
         let waker = self.waker.clone();
         // The other tabs and windows go on while the user chooses.
-        files::save_as(&self.window, "viewport.png", "png", move |path| {
+        files::save_as(&self.window, None, "viewport.png", "png", move |path| {
             if let Some(path) = path {
                 let result = image.save_with_format(path, image::ImageFormat::Png);
                 let _ = send.send(result.map_err(|error| error.to_string()));

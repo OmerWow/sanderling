@@ -35,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, IDCANCEL
 use windows::core::{BOOL, GUID, HRESULT, HSTRING, Interface, PCWSTR, Result, w};
 
 use crate::install::Installation;
-use crate::{NAME, UNINSTALLER};
+use crate::{NAME, UNINSTALLER, default_browser};
 
 /// What Windows knows the browser by. Windows and shortcuts that have it share one button on
 /// the taskbar, whichever version of the program they belong to.
@@ -240,7 +240,8 @@ fn add_shortcut(installation: &Installation, path: &Path) -> Result<()> {
 
 // The list of installed apps
 
-/// Adds the browser to the list of installed apps, or updates its version there.
+/// Adds the browser to the list of installed apps, or updates its version there, and to the list from
+/// which the user chooses the default browser.
 pub fn register(installation: &Installation, version: &Version) -> Result<()> {
     let uninstaller = installation.root().join(UNINSTALLER);
     let uninstall = format!("\"{}\"", uninstaller.display());
@@ -270,7 +271,8 @@ pub fn register(installation: &Installation, version: &Version) -> Result<()> {
         &(kilobytes as u32).to_le_bytes(),
     )?;
     set_value("NoModify", REG_DWORD.0, &1u32.to_le_bytes())?;
-    set_value("NoRepair", REG_DWORD.0, &1u32.to_le_bytes())
+    set_value("NoRepair", REG_DWORD.0, &1u32.to_le_bytes())?;
+    default_browser::register(&installation.launcher())
 }
 
 fn set_value(name: &str, kind: u32, value: &[u8]) -> Result<()> {
@@ -288,8 +290,9 @@ fn set_value(name: &str, kind: u32, value: &[u8]) -> Result<()> {
     .ok()
 }
 
-/// Removes the shortcuts and the entry in the list of apps.
+/// Removes the shortcuts and the entry in the list of apps, also in that of browsers.
 pub fn unregister() {
+    default_browser::unregister();
     for folder in [&FOLDERID_Programs, &FOLDERID_Desktop] {
         if let Ok(path) = shortcut(folder) {
             let _ = std::fs::remove_file(path);

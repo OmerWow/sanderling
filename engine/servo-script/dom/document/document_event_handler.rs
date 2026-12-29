@@ -9,9 +9,10 @@ use std::mem;
 use std::time::{Duration, Instant};
 
 use embedder_traits::{
-    Cursor, EditingAction, EmbedderMsg, ImeEvent, InputEvent, InputEventId, InputEventOutcome,
+    Cursor, EditingAction, EmbedderControlRequest, EmbedderMsg, FileDragAction, FileDragEvent,
+    FilePickerRequest, ImeEvent, InputEvent, InputEventId, InputEventOutcome,
     InputEventResult, KeyboardEvent as EmbedderKeyboardEvent, MouseButton, MouseButtonAction,
-    MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, TouchEvent as EmbedderTouchEvent,
+    MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, SelectedFile, TouchEvent as EmbedderTouchEvent,
     TouchEventType, TouchId, TouchPointerType, UntrustedNodeAddress,
     WheelEvent as EmbedderWheelEvent, WheelMode,
 };
@@ -56,19 +57,25 @@ use style::Atom;
 use style_traits::CSSPixel;
 use webrender_api::ExternalScrollId;
 
+use crate::dom::bindings::codegen::Bindings::DataTransferBinding::DataTransferMethods;
 #[cfg(feature = "gamepad")]
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::PermissionName;
 use crate::dom::bindings::inheritance::{ElementTypeId, HTMLElementTypeId, NodeTypeId};
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::bindings::trace::NoTrace;
+use crate::dom::datatransfer::DataTransfer;
 use crate::dom::document::FireMouseEventType;
 use crate::dom::document::editing::{
     EditingContext, editing_action_from_composition_event, editing_action_from_keyboard_event,
 };
 use crate::dom::document::focus::FocusableArea;
 use crate::dom::document::interactive_element_command::InteractiveElementCommand;
+use crate::dom::document_embedder_controls::ControlElement;
+use crate::dom::dragevent::{DragEvent, DragPlace};
 use crate::dom::event::{EventBubbles, EventCancelable, EventComposed, EventFlags};
+use crate::dom::file::File;
+use crate::drag::drag_data_store::{DragDataStore, Kind, Mode};
 #[cfg(feature = "gamepad")]
 use crate::dom::gamepad::gamepad::{Gamepad, contains_user_gesture};
 #[cfg(feature = "gamepad")]
@@ -296,6 +303,11 @@ pub(crate) struct DocumentEventHandler {
     /// The current drag gesture, if one exists. Events that affect this drag
     /// gesture will be forwarded to it.
     drag_gesture: DomRefCell<Option<DragGesture>>,
+    /// Sanderling: the element that the user drags files over.
+    file_drag_target: MutNullableDom<Element>,
+    /// Sanderling: where the user has let go of them, until they are here.
+    #[no_trace]
+    drop_place: Cell<Option<DragPlace>>,
 
     last_tooltip: DomRefCell<Option<String>>,
 }
@@ -323,6 +335,8 @@ impl DocumentEventHandler {
             pending_pointer_capture: Default::default(),
             pointer_capture_target: Default::default(),
             drag_gesture: Default::default(),
+            file_drag_target: Default::default(),
+            drop_place: Default::default(),
             last_tooltip: Default::default(),
         }
     }
@@ -489,6 +503,7 @@ impl DocumentEventHandler {
                     InputEventResult::default()
                 },
                 InputEvent::Touch(touch_event) => self.handle_touch_event(cx, touch_event, &event),
+                InputEvent::FileDrag(ref drag) => self.handle_file_drag(cx, drag, &event),
                 InputEvent::Wheel(wheel_event) => {
                     let result = self.handle_wheel_event(cx, wheel_event, &event);
                     input_event_outcomes.extend(
@@ -684,6 +699,182 @@ impl DocumentEventHandler {
         if let Some(link) = new_link {
             prepare_to_follow_hyperlink(&link, FetchChannels::Hover(time));
         }
+    }
+
+    /// Sanderling: files from another program are over the page, or were dropped on it.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#drag-and-drop-processing-model>
+    ///
+    /// As in Chrome, an element that does not want them stays the current one, and the body does not
+    /// take its place.
+    fn handle_file_drag(
+        &self,
+        cx: &mut JSContext,
+        drag: &FileDragEvent,
+        input_event: &ConstellationInputEvent,
+    ) -> InputEventResult {
+        let hit = self
+            .window
+            .hit_test_from_input_event(cx, HitTestFlags::empty(), input_event)
+            .filter(|_| drag.action != FileDragAction::Leave);
+        let place = hit.as_ref().map(|hit| {
+            let client = hit.point_in_frame;
+            DragPlace {
+                screen: drag.screen_point.unwrap_or(client).to_i32(),
+                client: client.to_i32(),
+                page: hit.point_relative_to_initial_containing_block.to_i32(),
+                modifiers: input_event.active_keyboard_modifiers,
+            }
+        });
+        let place = place.unwrap_or(DragPlace {
+            screen: Default::default(),
+            client: Default::default(),
+            page: Default::default(),
+            modifiers: input_event.active_keyboard_modifiers,
+        });
+        let new_target = hit.and_then(|hit| {
+            hit.node
+                .inclusive_ancestors(ShadowIncluding::Yes)
+                .find_map(DomRoot::downcast::<Element>)
+        });
+
+        let old_target = self.file_drag_target.get();
+        if old_target != new_target {
+            self.file_drag_target.set(new_target.as_deref());
+            if let Some(target) = &new_target {
+                let from = old_target.as_deref();
+                self.fire_file_drag_event(cx, "dragenter", target, from, place, &drag.types);
+            }
+            if let Some(target) = &old_target {
+                let to = new_target.as_deref();
+                self.fire_file_drag_event(cx, "dragleave", target, to, place, &drag.types);
+            }
+        }
+        let Some(target) = new_target else {
+            return InputEventResult::default();
+        };
+        let is_wanted =
+            self.fire_file_drag_event(cx, "dragover", &target, None, place, &drag.types);
+        // Without the page doing anything, its boxes for files take them.
+        let input = target
+            .upcast::<Node>()
+            .inclusive_ancestors(ShadowIncluding::Yes)
+            .find_map(DomRoot::downcast::<HTMLInputElement>)
+            .filter(|input| input.takes_files());
+        let is_taken = is_wanted.unwrap_or(input.is_some());
+        if drag.action == FileDragAction::Drop {
+            self.file_drag_target.set(None);
+            let element = match (is_taken, is_wanted, &input) {
+                (false, ..) => {
+                    self.fire_file_drag_event(cx, "dragleave", &target, None, place, &drag.types);
+                    return InputEventResult::default();
+                },
+                (true, None, Some(input)) => ControlElement::FileInput(Dom::from_ref(&**input)),
+                _ => {
+                    self.drop_place.set(Some(place));
+                    ControlElement::Drop(Dom::from_ref(&*target))
+                },
+            };
+            let request = FilePickerRequest {
+                origin: self.window.origin().immutable().clone(),
+                current_paths: Vec::new(),
+                filter_patterns: Vec::new(),
+                allow_select_multiple: true,
+                accept_current_paths_for_testing: false,
+                select_directory: false,
+                is_drop: true,
+            };
+            self.window
+                .Document()
+                .embedder_controls()
+                .show_embedder_control(
+                    cx,
+                    element,
+                    EmbedderControlRequest::FilePicker(request),
+                    None,
+                );
+        }
+        match is_taken {
+            true => InputEventResult::Consumed,
+            false => InputEventResult::default(),
+        }
+    }
+
+    /// Returns whether the page wants the files, or None if it leaves that to the browser.
+    fn fire_file_drag_event(
+        &self,
+        cx: &mut JSContext,
+        name: &'static str,
+        target: &Element,
+        related_target: Option<&Element>,
+        place: DragPlace,
+        types: &[String],
+    ) -> Option<bool> {
+        let mut store = DragDataStore::new();
+        for type_ in types {
+            let type_ = type_.clone();
+            let _ = store.add(Kind::Hidden { type_ });
+        }
+        let transfer = DataTransfer::new_for_files(cx, &self.window, store);
+        let event = DragEvent::new_for_platform(
+            cx,
+            &self.window,
+            Atom::from(name),
+            name != "dragleave",
+            place,
+            related_target.map(|target| target.upcast()),
+            &transfer,
+        );
+        event.upcast::<Event>().fire(cx, target.upcast());
+        transfer.close();
+        let is_canceled = event.upcast::<Event>().DefaultPrevented();
+        is_canceled.then(|| transfer.DropEffect() != "none")
+    }
+
+    /// Sanderling: the files are here that the user has dropped on an element.
+    pub(crate) fn drop_files(
+        &self,
+        cx: &mut JSContext,
+        target: &Element,
+        selected: Vec<SelectedFile>,
+    ) {
+        let Some(place) = self.drop_place.take() else {
+            return;
+        };
+        let mut store = DragDataStore::new();
+        store.set_mode(Mode::ReadOnly);
+        let mut folders: Vec<(String, Vec<Trusted<File>>)> = Vec::new();
+        for selected in selected {
+            let folder = (selected.relative_path.as_deref())
+                .and_then(|path| Some(path.split_once('/')?.0.to_owned()));
+            let file = File::new_from_selected(cx, &self.window, selected);
+            let type_ = file.file_type();
+            let file = Trusted::new(&*file);
+            match folder {
+                None => {
+                    let _ = store.add(Kind::Dropped { file, type_ });
+                },
+                Some(name) => match folders.last_mut() {
+                    Some((last, files)) if *last == name => files.push(file),
+                    _ => folders.push((name, vec![file])),
+                },
+            }
+        }
+        for (name, files) in folders {
+            let _ = store.add(Kind::Folder { name, files });
+        }
+        let transfer = DataTransfer::new_for_files(cx, &self.window, store);
+        let event = DragEvent::new_for_platform(
+            cx,
+            &self.window,
+            Atom::from("drop"),
+            true,
+            place,
+            None,
+            &transfer,
+        );
+        event.upcast::<Event>().fire(cx, target.upcast());
+        transfer.close();
     }
 
     fn handle_mouse_enter_leave_event(

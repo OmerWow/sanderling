@@ -6,7 +6,8 @@ use std::rc::Rc;
 use sanderling::extensions::{MenuEntry, MenuKind};
 use serde_json::Value;
 use servo::{
-    ContextMenu, ContextMenuAction, ContextMenuElementInformation, ContextMenuItem, DevicePoint,
+    ContextMenu, ContextMenuAction, ContextMenuElementInformation,
+    ContextMenuElementInformationFlags, ContextMenuItem, DevicePoint,
     EmbedderControl, EmbedderControlId, SelectElement, SelectElementOption,
     SelectElementOptionOrOptgroup, SimpleDialog, WebViewId, WindowRenderingContext,
 };
@@ -59,6 +60,11 @@ pub enum Outcome {
     OpenWindow(Url, bool),
     /// Puts an address into the clipboard.
     Copy(Url),
+    /// Closed, and this is to be saved: what a link on this page leads to, or a file that is in the
+    /// page with the second address.
+    SaveLink(WebViewId, Url),
+    SaveFile(WebViewId, Url, Url),
+    SavePage,
     /// Closed, and this item of an extension was chosen.
     Extension(ExtensionClick),
 }
@@ -92,12 +98,54 @@ enum Action {
     Menu(ContextMenuAction),
     /// Opens the link in a new window, which can be a private one.
     Window(bool),
+    Save(Saved),
     /// An item of an extension, by its index. A group opens and closes.
     Extension(usize),
     Group(usize),
     /// The name of a group, or something that cannot be used now.
     None,
     Separator,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Saved {
+    Link,
+    Picture,
+    Video,
+    Sound,
+    Page,
+}
+
+impl Saved {
+    /// What can be saved where a menu was opened.
+    fn all(info: &ContextMenuElementInformation) -> Vec<(Self, &'static str)> {
+        let mut all = Vec::new();
+        // Those of videos that scripts put together lead nowhere.
+        let is_file = |url: &Option<Url>| {
+            (url.as_ref()).is_some_and(|url| matches!(url.scheme(), "http" | "https" | "file"))
+        };
+        if is_file(&info.link_url) {
+            all.push((Self::Link, "Save link as…"));
+        }
+        if info.image_url.is_some() {
+            all.push((Self::Picture, "Save image as…"));
+        }
+        if is_file(&info.video_url) {
+            all.push((Self::Video, "Save video as…"));
+        }
+        if is_file(&info.audio_url) {
+            all.push((Self::Sound, "Save audio as…"));
+        }
+        let has_text = info.selection.as_ref().is_some_and(|text| !text.is_empty())
+            || (info.flags).intersects(
+                ContextMenuElementInformationFlags::EditableText
+                    | ContextMenuElementInformationFlags::Selection,
+            );
+        if all.is_empty() && !has_text && info.video_url.is_none() && info.audio_url.is_none() {
+            all.push((Self::Page, "Save page as…"));
+        }
+        all
+    }
 }
 
 enum Content {
@@ -203,7 +251,9 @@ impl Overlay {
                     let kinds = kinds.iter().map(|(label, is_private)| row(label, *is_private));
                     rows.splice(index + 1..index + 1, kinds);
                 }
+                // Not in the side panel, whose pages are those of extensions.
                 if can_inspect {
+                    add_saving(&mut rows, menu.element_info());
                     rows.push(menu_row(&ContextMenuItem::Separator));
                     rows.push(Row {
                         label: "Inspect element".into(),
@@ -456,6 +506,25 @@ impl Overlay {
                 select.select(vec![id]);
                 select.submit();
             }
+            (Some(Content::Menu { menu, .. }), Some(Action::Save(what))) => {
+                let info = menu.element_info().clone();
+                menu.dismiss();
+                let url = match what {
+                    Saved::Page => return Outcome::SavePage,
+                    Saved::Link => match info.link_url {
+                        Some(url) => return Outcome::SaveLink(self.page, url),
+                        None => None,
+                    },
+                    Saved::Picture => info.image_url,
+                    Saved::Video => info.video_url,
+                    Saved::Sound => info.audio_url,
+                };
+                let page = info.frame.map(|(_, url)| url).or(info.page_url);
+                if let Some(url) = url {
+                    let page = page.unwrap_or_else(|| url.clone());
+                    return Outcome::SaveFile(self.page, url, page);
+                }
+            }
             (Some(Content::Menu { menu, .. }), Some(Action::Window(is_private))) => {
                 let link = menu.element_info().link_url.clone();
                 menu.dismiss();
@@ -702,6 +771,37 @@ fn option_row(option: &SelectElementOption, is_indented: bool) -> Row {
         },
         is_indented,
         sign: None,
+    }
+}
+
+/// Puts each item after the last one about the same thing, and the page after the ways to go.
+fn add_saving(rows: &mut Vec<Row>, info: &ContextMenuElementInformation) {
+    for (what, label) in Saved::all(info) {
+        let row = Row {
+            label: label.into(),
+            action: Action::Save(what),
+            is_indented: false,
+            sign: None,
+        };
+        let neighbours: &[ContextMenuAction] = match what {
+            Saved::Link => &[ContextMenuAction::CopyLink, ContextMenuAction::OpenLinkInNewWebView],
+            Saved::Picture => {
+                &[ContextMenuAction::CopyImageLink, ContextMenuAction::OpenImageInNewView]
+            }
+            Saved::Page => &[
+                ContextMenuAction::GoBack,
+                ContextMenuAction::GoForward,
+                ContextMenuAction::Reload,
+            ],
+            Saved::Video | Saved::Sound => &[],
+        };
+        let is_neighbour = |row: &Row| match row.action {
+            Action::Menu(action) => neighbours.contains(&action),
+            Action::Window(_) => what == Saved::Link,
+            _ => false,
+        };
+        let place = rows.iter().rposition(is_neighbour);
+        rows.insert(place.map_or(rows.len(), |place| place + 1), row);
     }
 }
 

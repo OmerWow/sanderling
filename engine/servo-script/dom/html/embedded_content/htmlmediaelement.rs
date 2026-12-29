@@ -109,6 +109,7 @@ use crate::dom::videotrack::VideoTrack;
 use crate::dom::videotracklist::VideoTrackList;
 use crate::dom::{RootedPromise, TracedPromise, referrer_policy_for_element};
 use crate::event_loop::document_loader::{LoadBlocker, LoadType};
+use crate::event_loop::timers::OneshotTimerCallback;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
@@ -185,6 +186,25 @@ enum LoopCondition {
 }
 
 type BoxedSliceOfPromises = Box<[TracedPromise]>;
+
+/// Added for Sanderling: how long the page's `load` event waits for a film or sound.
+const LONGEST_DELAY_OF_LOAD_EVENT: Duration = Duration::from_secs(3);
+
+#[derive(JSTraceable, MallocSizeOf)]
+pub(crate) struct MediaTimeoutCallback {
+    #[ignore_malloc_size_of = "Counted by the element"]
+    element: Trusted<HTMLMediaElement>,
+    generation_id: u32,
+}
+
+impl MediaTimeoutCallback {
+    pub(crate) fn invoke(self, cx: &mut JSContext) {
+        let element = self.element.root();
+        if element.generation_id.get() == self.generation_id {
+            element.delay_load_event(cx, false);
+        }
+    }
+}
 
 #[dom_struct]
 pub(crate) struct HTMLMediaElement {
@@ -599,6 +619,15 @@ impl HTMLMediaElement {
             if blocker.borrow().is_none() {
                 *blocker.borrow_mut() =
                     Some(LoadBlocker::new(&self.owner_document(), LoadType::Media));
+                // Added for Sanderling: a server that says nothing held the page's `load` event back
+                // for good. Chromium stops waiting after three seconds, too.
+                self.global().schedule_callback(
+                    OneshotTimerCallback::MediaTimeout(MediaTimeoutCallback {
+                        element: Trusted::new(self),
+                        generation_id: self.generation_id.get(),
+                    }),
+                    LONGEST_DELAY_OF_LOAD_EVENT,
+                );
             }
         } else {
             LoadBlocker::terminate(cx, blocker);

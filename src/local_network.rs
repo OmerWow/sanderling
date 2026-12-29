@@ -78,7 +78,19 @@ impl LocalNetwork {
         if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
             return true;
         }
-        if is_from_local || request.destination == Destination::Document {
+        // A top-level navigation may reach the local network: the user navigating there (or an
+        // OAuth loopback redirect of the whole tab) is in plain sight, not behind their back. A
+        // navigation of a nested frame is not, so it is held to the same rule as a subresource.
+        // `is_nested_browsing_context` is stamped by the gateway from the browser's own view of
+        // the process, so a page cannot pass a nested navigation off as top-level. (A form or
+        // link that targets a frame is labelled `Document` like a top-level load, which is why
+        // the destination alone is not enough.)
+        let is_top_level_navigation = request.destination == Destination::Document &&
+            !request
+                .client
+                .as_ref()
+                .is_some_and(|client| client.is_nested_browsing_context);
+        if is_from_local || is_top_level_navigation {
             if let Some(host) = url.host_str() {
                 self.allow(host);
             }

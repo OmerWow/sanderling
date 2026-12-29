@@ -79,6 +79,7 @@ use style::queries::values::{
 use style::selector_parser::{PseudoElement, SnapshotMap};
 use style::servo::media_features::PointerCapabilities;
 use style::shared_lock::{SharedRwLock, StylesheetGuards};
+use style::stylesheets::scope_rule::ImplicitScopeRoot;
 use style::stylesheets::{CssRule, DocumentStyleSheet, Origin, Stylesheet};
 use style::stylist::Stylist;
 use style::traversal::DomTraversal;
@@ -104,6 +105,7 @@ use crate::dom::NodeExt;
 use crate::fades::{Fades, FadingFragment, Names};
 use crate::fragment_tree::Fragment;
 use crate::has_selector;
+use crate::host_context;
 use crate::moves::{self, Move, MovingNodes};
 use crate::numbering::{CurrentNumbering, Numbering};
 use crate::query::{
@@ -383,14 +385,15 @@ impl Layout for LayoutThread {
         &mut self,
         stylesheet: ServoArc<Stylesheet>,
         before_stylesheet: Option<ServoArc<Stylesheet>>,
+        scope_root: Option<ImplicitScopeRoot>,
     ) {
         let guard = stylesheet.shared_lock.read();
-        let stylesheet = DocumentStyleSheet(stylesheet.clone());
+        let stylesheet = DocumentStyleSheet(stylesheet.clone(), scope_root);
 
         match before_stylesheet {
             Some(insertion_point) => self.stylist.insert_stylesheet_before(
                 stylesheet,
-                DocumentStyleSheet(insertion_point),
+                DocumentStyleSheet(insertion_point, None),
                 &guard,
             ),
             None => self.stylist.append_stylesheet(stylesheet, &guard),
@@ -400,7 +403,7 @@ impl Layout for LayoutThread {
     #[servo_tracing::instrument(skip_all)]
     fn remove_stylesheet(&mut self, stylesheet: ServoArc<Stylesheet>) {
         let guard = stylesheet.shared_lock.read();
-        let stylesheet = DocumentStyleSheet(stylesheet.clone());
+        let stylesheet = DocumentStyleSheet(stylesheet.clone(), None);
         self.stylist.remove_stylesheet(stylesheet, &guard);
     }
 
@@ -411,7 +414,7 @@ impl Layout for LayoutThread {
         kind: RuleChangeKind,
     ) {
         let guard = stylesheet.shared_lock.read();
-        let stylesheet = DocumentStyleSheet(stylesheet.clone());
+        let stylesheet = DocumentStyleSheet(stylesheet.clone(), None);
         self.stylist
             .rule_changed(&stylesheet, rule, &guard, kind, &[]);
     }
@@ -1553,13 +1556,19 @@ impl LayoutThread {
                 .restyle
                 .as_ref()
                 .expect("Should not get here if there is not restyle.");
-            has_selector::invalidate_before_restyle(
+            let has_affected = has_selector::invalidate_before_restyle(
                 &self.stylist,
                 dangerous_root_element,
                 &snapshot_setter.elements_with_snapshot,
                 &snapshot_map,
                 restyle,
-            )
+            );
+            let host_context_affected = host_context::invalidate_before_restyle(
+                document,
+                &snapshot_setter.elements_with_snapshot,
+                &snapshot_map,
+            );
+            has_affected || host_context_affected
         };
 
         if self.previously_highlighted_dom_node.get() != reflow_request.highlighted_dom_node {
@@ -2261,7 +2270,7 @@ fn get_ua_stylesheets(shared_lock: &SharedRwLock) -> Rc<UserAgentStylesheets> {
         let url = Url::parse(&format!("chrome://resources/{filename}")).unwrap_or_else(|_| {
             panic!("Could not parse user stylesheet URL: {filename}");
         });
-        DocumentStyleSheet(ServoArc::new(Stylesheet::from_bytes(
+        let stylesheet = Stylesheet::from_bytes(
             content,
             url.into(),
             None,
@@ -2272,7 +2281,8 @@ fn get_ua_stylesheets(shared_lock: &SharedRwLock) -> Rc<UserAgentStylesheets> {
             None,
             None,
             QuirksMode::NoQuirks,
-        )))
+        );
+        DocumentStyleSheet(ServoArc::new(stylesheet), None)
     }
 
     USER_AGENT_STYLESHEETS.with(|user_stylesheets| {

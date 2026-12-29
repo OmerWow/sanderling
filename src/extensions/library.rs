@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::manifest::Access;
 use super::package::Package;
-use super::storage::write_whole;
+use crate::whole_file::write as write_whole;
 use super::{Extension, Extensions, permissions, random_name};
 
 const LIST: &str = "installed.json";
@@ -122,6 +122,11 @@ impl Library {
             .map_err(|error| format!("The list of extensions could not be saved: {error}"))?;
         self.saved = saved;
         Ok(())
+    }
+
+    /// Whether the id of an extension is known to be that of its maker.
+    pub(super) fn is_signed(&self, id: &str) -> bool {
+        self.saved.extensions.get(id).is_some_and(Record::is_signed)
     }
 
     pub(super) fn has(&self, id: &str) -> bool {
@@ -399,6 +404,16 @@ impl Extensions {
             })
     }
 
+    /// Asks the user again before the extension starts one of its programs.
+    pub fn forget_programs(&self, id: &str) -> Result<(), String> {
+        let installed = self.get(id).ok_or("There is no such extension.")?;
+        let mut session = installed.session.borrow_mut();
+        installed
+            .companions
+            .borrow_mut()
+            .forget_decisions(&mut session)
+    }
+
     /// Stops an extension. Its data stays.
     pub fn turn_off(&self, id: &str) -> Result<(), String> {
         let folder = self
@@ -505,7 +520,12 @@ impl Extensions {
         for installed in self.all().iter() {
             let extension = &installed.extension;
             let record = library.saved.extensions.get(&extension.id);
-            items.push(describe(extension, record, true));
+            let mut item = describe(extension, record, true);
+            item["programs"] = installed
+                .companions
+                .borrow()
+                .describe(record.is_some_and(Record::is_signed));
+            items.push(item);
         }
         for (id, record) in &library.saved.extensions {
             if self.get(id).is_some() {

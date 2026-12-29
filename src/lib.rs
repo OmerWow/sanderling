@@ -18,6 +18,7 @@ pub mod pop_ups;
 #[cfg(windows)]
 pub mod processes;
 pub mod proxy;
+pub mod whole_file;
 
 static IS_PRIVATE: AtomicBool = AtomicBool::new(false);
 

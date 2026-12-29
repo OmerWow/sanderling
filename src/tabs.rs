@@ -23,6 +23,7 @@ use url::Url;
 use vello_cpu::Pixmap;
 use winit::dpi::PhysicalSize;
 
+use crate::browser::DragAnswer;
 use crate::full_screen_note;
 use crate::no_sandbox;
 use crate::on_screen;
@@ -266,6 +267,12 @@ impl Tab {
             .is_some_and(|asking_until| Instant::now() < asking_until)
     }
 
+    /// Not yet while a click may still lead nowhere, or the button would flicker.
+    fn can_stop(&self) -> bool {
+        let is_on_its_way = |until| until > Instant::now() + CLICK_LIMIT;
+        self.is_loading || self.asking_until.is_some_and(is_on_its_way)
+    }
+
     /// It is not known how much is still to come, so this only shows what has been reached. It is
     /// never empty while something happens: a click has to show at once.
     fn progress(&self) -> f64 {
@@ -340,6 +347,12 @@ pub struct Tabs {
     pub passkey_news: RefCell<Vec<PasskeyNews>>,
     /// A page that has asked to be printed.
     pub print_request: Cell<Option<WebViewId>>,
+    /// The key that saves the page, which gets it first and may do something else with it.
+    pub save_key: Cell<Option<InputEventId>>,
+    pub is_save_wanted: Cell<bool>,
+    /// The event about dragged files that the browser waits for, and what came of it.
+    pub awaited_drag: Cell<Option<InputEventId>>,
+    pub drag_answer: Cell<Option<DragAnswer>>,
     /// Whether the active page fills the screen.
     pub is_fullscreen: Cell<bool>,
     /// Since when a page has it, until the note about that is gone.
@@ -414,6 +427,10 @@ impl Tabs {
             sign_in_requests: RefCell::default(),
             passkey_news: RefCell::default(),
             print_request: Cell::default(),
+            save_key: Cell::default(),
+            is_save_wanted: Cell::default(),
+            awaited_drag: Cell::default(),
+            drag_answer: Cell::default(),
             is_fullscreen: Cell::default(),
             filled_since: Cell::default(),
             shows_bookmarks: Cell::default(),
@@ -512,6 +529,7 @@ impl Tabs {
                 title: name(tab),
                 icon: tab.icon.clone(),
                 is_loading: tab.is_loading || tab.is_asking(),
+                can_stop: tab.can_stop(),
                 progress: tab.progress(),
             })
             .collect()
@@ -701,6 +719,44 @@ impl Tabs {
             (None, Some(url)) => self.load(url),
             (None, None) => {}
         }
+    }
+
+    /// Whether the active tab waits for something that [`Self::stop`] ends.
+    pub fn can_stop(&self) -> bool {
+        let tabs = self.tabs.borrow();
+        let active = tabs.get(self.active.get());
+        active.is_some_and(Tab::can_stop)
+    }
+
+    /// Stops loading in the active tab. The page that is there stays, with what it has.
+    pub fn stop(&self) {
+        let unfinished = {
+            let mut tabs = self.tabs.borrow_mut();
+            let Some(tab) = tabs.get_mut(self.active.get()) else {
+                return;
+            };
+            tab.is_loading = false;
+            tab.has_head = false;
+            tab.asking_until = None;
+            match &tab.webview {
+                Some(webview) if tab.has_page => {
+                    webview.stop_loading();
+                    let url = webview.url().filter(|url| url.as_str() != ASLEEP);
+                    if url.is_some() && url != tab.url {
+                        tab.url = url;
+                        tab.title = webview.page_title().unwrap_or_default();
+                    }
+                    None
+                }
+                // Nothing has come yet. The address stays, and loading again starts anew.
+                _ => tab.webview.take(),
+            }
+        };
+        if let Some(webview) = unfinished {
+            self.leave(webview);
+            self.is_switched.set(true);
+        }
+        self.is_changed.set(true);
     }
 
     pub fn activate(&self, index: usize) {
@@ -1435,7 +1491,24 @@ impl WebViewDelegate for Tabs {
         });
     }
 
-    fn notify_input_event_handled(&self, webview: WebView, id: InputEventId, _: InputEventResult) {
+    fn notify_input_event_handled(
+        &self,
+        webview: WebView,
+        id: InputEventId,
+        result: InputEventResult,
+    ) {
+        if self.save_key.get() == Some(id) {
+            self.save_key.set(None);
+            let is_free = !result.intersects(
+                InputEventResult::DefaultPrevented | InputEventResult::DispatchFailed,
+            );
+            self.is_save_wanted.set(is_free && self.is_active(&webview));
+        }
+        if self.awaited_drag.get() == Some(id) {
+            self.drag_answer.set(Some((id, result)));
+            // The drop goes on in the window's next turn.
+            self.window.request_redraw();
+        }
         if let Some(index) = self.index(webview.id()) {
             self.tabs.borrow_mut()[index].gate.handled(id);
         }

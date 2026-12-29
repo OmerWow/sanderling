@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 
 use super::manifest::{Extension, resolve};
 use super::rules::{RuleSet, Rules, regex};
-use super::storage::{Items, Limits, StorageArea, write_whole};
+use super::storage::{Items, Limits, StorageArea};
+use crate::whole_file::write as write_whole;
 
 /// As in Chrome.
 const MAX_STATIC_RULES: usize = 330_000;

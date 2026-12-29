@@ -1,4 +1,4 @@
-//! What a page gets when the user chooses files or a colour, signs in to a server, looks for
+//! What a page gets when the user chooses or drops files or chooses a colour, signs in to a server, looks for
 //! words or prints. One test, because a process can have only one engine.
 
 use std::cell::{Cell, RefCell};
@@ -10,8 +10,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use servo::{
-    AuthenticationRequest, DevicePoint, EmbedderControl, InputEvent, JSValue, LoadStatus,
-    MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, RgbColor, Servo,
+    AuthenticationRequest, DevicePoint, EmbedderControl, FileDragAction, FileDragEvent, InputEvent,
+    InputEventId, InputEventResult, JSValue, LoadStatus,
+    MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, Preferences, RgbColor, Servo,
     ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate,
 };
 use url::Url;
@@ -29,6 +30,30 @@ const INPUTS: &str = r##"<body style="margin: 0"><style>input { display: block; 
   }
 </script>"##;
 
+/// The first square is for files, the second is a file input, and the rest wants none.
+const SQUARES: &str = r#"<body style="margin: 0"><style>div, input { display: block; width: 200px; height: 50px }</style>
+<div id="square"></div><input type="file" id="file">
+<script>
+  const events = [];
+  for (const name of ["dragenter", "dragleave", "drop", "input", "change"]) {
+    addEventListener(name, (event) => events.push(`${name} ${event.target.id}`));
+  }
+  square.ondragover = (event) => {
+    event.preventDefault();
+    window.known = [...event.dataTransfer.items].map((item) => `${item.kind} ${item.type}`)
+      + `, ${event.dataTransfer.files.length} files`;
+  };
+  square.ondrop = async (event) => {
+    event.preventDefault();
+    const { files, items } = event.dataTransfer;
+    const names = [...files].map((file) => file.name).sort().join();
+    const folder = [...items].map((item) => item.webkitGetAsEntry()).find((entry) => entry.isDirectory);
+    const inside = await new Promise((done) => folder.createReader().readEntries(done));
+    window.got = `${names}, ${folder.name}: ${inside.map((entry) => entry.fullPath)}`;
+    window.contents = await files[0].text();
+  };
+</script>"#;
+
 const WORDS: &str = r#"<p>One <b>Nee</b>dle, and a
   needle   here</p><p>nee</p><p>dle</p><p style="display: none">needle</p><script>"needle"</script>
 <p style="margin-top: 3000px">The last NEEDLE (a+b)</p>"#;
@@ -45,6 +70,7 @@ struct Page {
     passwords: RefCell<Vec<Option<&'static str>>>,
     asked: Cell<usize>,
     prints: Cell<usize>,
+    answers: RefCell<Vec<(InputEventId, InputEventResult)>>,
 }
 
 impl WebViewDelegate for Page {
@@ -74,6 +100,10 @@ impl WebViewDelegate for Page {
             }
             _ => {}
         }
+    }
+
+    fn notify_input_event_handled(&self, _: WebView, id: InputEventId, result: InputEventResult) {
+        self.answers.borrow_mut().push((id, result));
     }
 
     fn notify_print_requested(&self, _: WebView) {
@@ -149,6 +179,33 @@ impl Browser {
         }
     }
 
+    /// Whether the page would take the files there.
+    fn drag(&self, action: FileDragAction, y: f32, types: &[&str]) -> bool {
+        let point = (action != FileDragAction::Leave).then(|| DevicePoint::new(20.0, y).into());
+        let event = InputEvent::FileDrag(FileDragEvent {
+            action,
+            point,
+            screen_point: None,
+            types: types.iter().map(ToString::to_string).collect(),
+        });
+        self.is_taken(self.webview.notify_input_event(event))
+    }
+
+    fn drop_files(&self, y: f32, files: &[PathBuf]) -> bool {
+        let types = vec![String::new(); files.len()];
+        let point = DevicePoint::new(20.0, y).into();
+        self.is_taken(self.webview.drop_files(files.to_vec(), point, None, types))
+    }
+
+    fn is_taken(&self, id: InputEventId) -> bool {
+        let find = || {
+            let answers = self.page.answers.borrow();
+            answers.iter().find(|(answered, _)| *answered == id).map(|(_, result)| *result)
+        };
+        self.wait_until(|| find().is_some());
+        find().unwrap().contains(InputEventResult::Consumed)
+    }
+
     fn find(&self, words: &str, action: &str) -> String {
         self.text(&format!("({FIND})({words:?}, {action:?})"))
     }
@@ -196,7 +253,12 @@ fn choosing() {
     let file = std::env::temp_dir().join(format!("sanderling-chosen-{}.txt", std::process::id()));
     std::fs::write(&file, "hello").unwrap();
     let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(400, 400)).unwrap());
-    let servo = ServoBuilder::default().build();
+    let servo = ServoBuilder::default()
+        .preferences(Preferences {
+            dom_entries_api_enabled: true,
+            ..Preferences::default()
+        })
+        .build();
     let page = Rc::new(Page {
         file: file.clone(),
         ..Page::default()
@@ -224,12 +286,52 @@ fn choosing() {
     assert_eq!(browser.text("file.validity.valueMissing"), "false");
     browser.evaluate("file.files[0].text().then((text) => window.contents = text); 0");
     browser.wait_for("window.contents", "hello");
-    std::fs::remove_file(file).unwrap();
-
     browser.evaluate("events.length = 0");
     browser.click(20.0, 70.0);
     browser.wait_for("events", "input color,change color");
     assert_eq!(browser.text("color.value"), "#ff0010");
+
+    // Files from another program. The page learns only what they are while they are over it.
+    browser.open(html(SQUARES));
+    browser.webview.evaluate_javascript("document.body.style.color = 'navy'", |_| {});
+    page.is_painted.set(false);
+    browser.wait_until(|| page.is_painted.get());
+    let types = ["text/plain", ""];
+    assert!(browser.drag(FileDragAction::Over, 20.0, &types));
+    assert_eq!(browser.text("known"), "file text/plain,file , 0 files");
+    assert!(browser.drag(FileDragAction::Over, 70.0, &types));
+    assert!(!browser.drag(FileDragAction::Over, 200.0, &types));
+    browser.drag(FileDragAction::Leave, 0.0, &[]);
+    // The last one is the root element.
+    assert_eq!(
+        browser.text("events.splice(0)"),
+        "dragenter square,dragenter file,dragleave square,dragenter ,dragleave file,dragleave "
+    );
+    let folder = file.with_extension("folder");
+    std::fs::create_dir_all(folder.join("deep")).unwrap();
+    std::fs::write(folder.join("deep/b.txt"), "b").unwrap();
+    std::fs::write(folder.join("a.txt"), "a").unwrap();
+    assert!(browser.drop_files(20.0, &[file.clone(), folder.clone()]));
+    browser.wait_for("window.contents", "hello");
+    let name_of = |path: &PathBuf| path.file_name().unwrap().to_str().unwrap().to_owned();
+    let name = name_of(&folder);
+    let got = browser.text("got");
+    assert!(
+        got == format!("a.txt,b.txt,{}, {name}: /{name}/a.txt,/{name}/deep", name_of(&file))
+            || got == format!("a.txt,b.txt,{}, {name}: /{name}/deep,/{name}/a.txt", name_of(&file)),
+        "{got}"
+    );
+    assert!(browser.webview.take_dropped_files().is_empty());
+    // A file input takes them by itself, and only one if it is for one.
+    browser.evaluate("events.length = 0");
+    assert!(browser.drop_files(70.0, &[file.clone()]));
+    browser.wait_for("events.slice(-2)", "input file,change file");
+    assert_eq!(browser.text("file.files[0].name"), name_of(&file));
+    // Where the page does not want them, the browser gets them back.
+    assert!(!browser.drop_files(200.0, &[file.clone()]));
+    assert_eq!(browser.webview.take_dropped_files(), [file.clone()]);
+    std::fs::remove_dir_all(folder).unwrap();
+    std::fs::remove_file(file).unwrap();
 
     // Words that go over elements and lines, but not over paragraphs, and none that are hidden.
     browser.open(html(WORDS));

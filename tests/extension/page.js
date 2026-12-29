@@ -132,6 +132,7 @@ addEventListener("load", async () => {
     return names === "loading,blue,popup,ANY" && isPrimary && bounds.width === screen.width
       && identity.getRedirectURL("/a") === `https://${runtime.id}.chromiumapp.org/a` && (await fails(() => gcm.register(["1"]), "does not support"));
   });
+  await check("Chrome's name", () => / Chrome\/\d+[\d.]+ Safari\/[\d.]+ Sanderling\//.test(navigator.userAgent) && !/Firefox|rv:/.test(navigator.userAgent) && navigator.vendor === "Google Inc." && navigator.userAgentData.brands[0].brand === "Chromium");
   // Google's scripts refuse to go on without it.
   await check("templates are frozen", () => {
     const parts = (strings) => strings;

@@ -444,13 +444,13 @@ fn new_job() -> io::Result<OwnedHandle> {
 }
 
 /// `PROC_THREAD_ATTRIBUTE_LIST`
-struct Attributes {
+pub(crate) struct Attributes {
     /// Of words, because the list has to be aligned.
     memory: Vec<usize>,
 }
 
 impl Attributes {
-    fn new(count: u32) -> io::Result<Self> {
+    pub(crate) fn new(count: u32) -> io::Result<Self> {
         let mut size = 0;
         // SAFETY: the first call only asks for the size, and always fails.
         unsafe {
@@ -466,7 +466,7 @@ impl Attributes {
         }
     }
 
-    fn list(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+    pub(crate) fn list(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
         self.memory.as_mut_ptr().cast()
     }
 
@@ -474,7 +474,12 @@ impl Attributes {
     ///
     /// `value` must point to `size` bytes of what `attribute` needs, for as long as the list is
     /// used.
-    unsafe fn set(&mut self, attribute: u32, value: *mut c_void, size: usize) -> io::Result<()> {
+    pub(crate) unsafe fn set(
+        &mut self,
+        attribute: u32,
+        value: *mut c_void,
+        size: usize,
+    ) -> io::Result<()> {
         // SAFETY: the list is initialized, and the caller promises the rest.
         check(unsafe {
             UpdateProcThreadAttribute(
@@ -498,7 +503,7 @@ impl Drop for Attributes {
 }
 
 /// The arguments must not need quotes, which those of the browser do not.
-fn command_line(program: &Path, arguments: &[&str]) -> OsString {
+pub(crate) fn command_line(program: &Path, arguments: &[&str]) -> OsString {
     let mut line = OsString::from("\"");
     line.push(program);
     line.push("\"");
@@ -516,6 +521,11 @@ fn environment_block(variables: &[(OsString, OsString)], windows: &Path) -> Vec<
     let mut variables = variables.to_vec();
     variables.push(("SystemRoot".into(), folder.clone()));
     variables.push(("windir".into(), folder));
+    block(variables)
+}
+
+/// Variables as Windows takes them for a new process.
+pub(crate) fn block(mut variables: Vec<(OsString, OsString)>) -> Vec<u16> {
     // Windows wants them in order.
     variables.sort_by_key(|(name, _)| name.to_ascii_uppercase());
     let mut block = Vec::new();
@@ -528,11 +538,11 @@ fn environment_block(variables: &[(OsString, OsString)], windows: &Path) -> Vec<
     block
 }
 
-fn wide(text: &OsStr) -> Vec<u16> {
+pub(crate) fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
 }
 
-fn check(ok: i32) -> io::Result<()> {
+pub(crate) fn check(ok: i32) -> io::Result<()> {
     if ok == 0 {
         Err(io::Error::last_os_error())
     } else {

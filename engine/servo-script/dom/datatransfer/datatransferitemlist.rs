@@ -113,6 +113,12 @@ impl DataTransferItemList {
 
         if let Some(store) = self.data_store.borrow().as_ref() {
             for kind in store.iter_item_list() {
+                if let Kind::Folder { files, .. } = kind {
+                    for file in files {
+                        add_with_folders(cx, &filesystem, &file.root());
+                    }
+                    continue;
+                }
                 // Non-File items are not represented in the entries tree.
                 let Some(file) = kind.as_file(cx, &global) else {
                     continue;
@@ -127,6 +133,37 @@ impl DataTransferItemList {
         }
 
         filesystem
+    }
+}
+
+/// Sanderling: puts a file from a dropped folder where it belongs, with the folders around it.
+fn add_with_folders(cx: &mut JSContext, filesystem: &FileSystem, file: &File) {
+    let global = filesystem.global();
+    let path = file.WebkitRelativePath().to_string();
+    let mut folder = filesystem.root();
+    let mut full_path = String::new();
+    let mut names = path.split('/').peekable();
+    while let Some(name) = names.next() {
+        full_path = format!("{full_path}/{name}");
+        let (entry_name, entry_path) = (
+            USVString::from(name.to_owned()),
+            USVString::from(full_path.clone()),
+        );
+        if names.peek().is_none() {
+            let entry = FileSystemFileEntry::new(cx, &global, entry_name, entry_path, file);
+            entry.set_filesystem(filesystem);
+            folder.push_child(entry.upcast::<FileSystemEntry>());
+            return;
+        }
+        let known = folder
+            .child(name)
+            .and_then(DomRoot::downcast::<FileSystemDirectoryEntry>);
+        folder = known.unwrap_or_else(|| {
+            let entry = FileSystemDirectoryEntry::new(cx, &global, entry_name, entry_path);
+            entry.set_filesystem(filesystem);
+            folder.push_child(entry.upcast::<FileSystemEntry>());
+            entry
+        });
     }
 }
 

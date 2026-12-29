@@ -114,9 +114,10 @@ use embedder_traits::resources::{self, Resource};
 use embedder_traits::user_contents::{UserContentManagerId, UserContents};
 use embedder_traits::{
     KEEPS_SPARE_PROCESS,
-    AnimationState, EmbedderControlId, EmbedderControlResponse, EmbedderProxy, FocusSequenceNumber,
-    GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome, JSValue,
-    JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, MediaSessionActionType,
+    AnimationState, EmbedderControlId, EmbedderControlResponse, EmbedderMsg, EmbedderProxy,
+    FocusSequenceNumber, GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome,
+    JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, LoadStatus,
+    MediaSessionActionType,
     MediaSessionEvent, MediaSessionPlaybackState, MouseButtonAction, MouseButtonEvent,
     NewWebViewDetails, PaintHitTestResult, Theme, ViewportDetails, WakeLockDelegate, WakeLockType,
     WebDriverCommandMsg, WebDriverLoadStatus, WebDriverLoadStatusMessage, WebDriverScriptCommand,
@@ -1597,6 +1598,9 @@ where
             },
             EmbedderToConstellationMessage::Reload(webview_id) => {
                 self.handle_reload_msg(webview_id);
+            },
+            EmbedderToConstellationMessage::StopLoading(webview_id) => {
+                self.handle_stop_loading_msg(webview_id);
             },
             EmbedderToConstellationMessage::LogEntry(event_loop_id, thread_name, entry) => {
                 self.handle_log_entry(event_loop_id, thread_name, entry);
@@ -5053,6 +5057,13 @@ where
             return;
         };
 
+        // Added for Sanderling: the page around a frame goes on without it. A frame whose server
+        // answers "204 No Content", as those that only count visits do, held its `load` event back
+        // for good.
+        if change.browsing_context_id != BrowsingContextId::from(webview_id) {
+            self.handle_subframe_load_finished(new_pipeline_id, true, false);
+        }
+
         self.close_pipeline(new_pipeline_id, DiscardBrowsingContext::No);
 
         if change.browsing_context_id == BrowsingContextId::from(webview_id) &&
@@ -5724,6 +5735,46 @@ where
         ) {
             self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStop);
         }
+    }
+
+    /// Added for Sanderling: gives up the pages that have not come yet, and what is still missing
+    /// of the one that is there. A page that is complete keeps its connections.
+    fn handle_stop_loading_msg(&mut self, webview_id: WebViewId) {
+        let Some(webview) = self.webviews.get_mut(&webview_id) else {
+            return;
+        };
+        for change in webview.remove_pending_changes_for_known_browsing_contexts() {
+            self.close_pipeline(change.new_pipeline_id, DiscardBrowsingContext::No);
+        }
+        self.finish_completed_session_history_traversal_requests();
+
+        let unfinished: Vec<_> = self
+            .fully_active_browsing_contexts_iter(webview_id)
+            .map(|browsing_context| browsing_context.pipeline_id)
+            .filter(|pipeline_id| {
+                (self.pipelines.get(pipeline_id)).is_some_and(|pipeline| !pipeline.load_finished)
+            })
+            .collect();
+        for pipeline_id in unfinished {
+            self.send_message_to_pipeline(
+                pipeline_id,
+                ScriptThreadMessage::StopLoading(pipeline_id),
+                "Stopped after closure",
+            );
+        }
+
+        if let Some(webview) = self.webviews.get_mut(&webview_id) {
+            webview.send_screenshot_readiness_requests_to_pipelines(
+                &self.browsing_contexts,
+                &self.pipelines,
+            );
+        }
+        // Here, so that it comes after what the closed pages have said.
+        self.embedder_proxy
+            .send(EmbedderMsg::NotifyLoadStatusChanged(
+                webview_id,
+                LoadStatus::Stopped,
+            ));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#window-post-message-steps>

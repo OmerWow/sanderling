@@ -290,6 +290,13 @@ impl EventLoop {
         }
     }
 
+    /// Sanderling: the user has let go of files over a page here.
+    pub(crate) fn note_drop(&self, webview: WebViewId) {
+        if let Some(rights) = &self.rights {
+            rights.note_drop(webview);
+        }
+    }
+
     /// Sanderling: whether a page may run here that gets its origin from what loads it.
     pub(crate) fn may_run(&self, origin: &LoadOrigin) -> bool {
         match (&self.rights, origin) {

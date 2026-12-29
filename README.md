@@ -132,7 +132,7 @@ The Windows program is signed by James Merket. It is new, so Windows may still s
 - Our JavaScript engine is slower than Firefox's on heavy pages. Large news sites take longer to load, and big 3D games run at fewer frames a second and take longer to start. One of them needed up to 3.6 GB of memory in preview.11.
 - Pages run in a sandbox, but drawing and video still happen outside of it. A malicious page that finds a bug there could reach your files.
 - One playing YouTube video took about 720 MB of memory in preview.11, and Fox News about 830 MB after scrolling. Several videos in a row can take much more.
-- Many Chromium extensions do not work yet. On 28 December 2026 we tried the 200 most popular ones on Linux with an earlier build: 30 worked, 17 worked in part, 51 did not, 35 need a companion program that Sanderling cannot talk to yet, and 67 we could not judge.
+- Many Chromium extensions do not work yet. On 28 December 2026 we tried the 200 most popular ones on Linux with an earlier build: 30 worked, 17 worked in part, 51 did not, 35 needed a companion program, and 67 we could not judge.
 - Protected video does not play in Sanderling itself. For Netflix and Disney+, the menu can open the page in an Edge or Chrome window.
 
 ## How it is built

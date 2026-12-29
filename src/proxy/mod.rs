@@ -342,7 +342,7 @@ impl Proxies {
 
 /// Writes which proxies an extension wants, for [`Proxies::choose_from`].
 pub fn keep(file: &Path, all: &Value) -> io::Result<()> {
-    crate::extensions::write_whole(file, all.to_string().as_bytes())
+    crate::whole_file::write(file, all.to_string().as_bytes())
 }
 
 /// `DIRECT`, for what never goes through a proxy.

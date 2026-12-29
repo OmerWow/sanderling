@@ -88,6 +88,24 @@ impl DataTransfer {
         Self::new_with_proto(cx, window, None, data_store)
     }
 
+    /// Sanderling: for files that come from another program. They can be copied, and nothing else.
+    pub(crate) fn new_for_files(
+        cx: &mut JSContext,
+        window: &Window,
+        data_store: DragDataStore,
+    ) -> DomRoot<DataTransfer> {
+        let transfer = Self::new(cx, window, Rc::new(RefCell::new(Some(data_store))));
+        *transfer.drop_effect.borrow_mut() = DOMString::from_static("copy").traced();
+        *transfer.effect_allowed.borrow_mut() = DOMString::from_static("all").traced();
+        transfer
+    }
+
+    /// Sanderling: an event is over, and the page cannot use this any more.
+    pub(crate) fn close(&self) {
+        *self.data_store.borrow_mut() = None;
+        self.items.invalidate_frozen_types();
+    }
+
     pub(crate) fn data_store(&self) -> Option<Ref<'_, DragDataStore>> {
         Ref::filter_map(self.data_store.borrow(), |data_store| data_store.as_ref()).ok()
     }
@@ -134,7 +152,7 @@ impl DataTransferMethods<crate::DomTypeHolder> for DataTransfer {
             .is_some_and(|data_store| data_store.mode() == Mode::ReadWrite) &&
             VALID_EFFECTS_ALLOWED.contains(&&*value.str())
         {
-            *self.drop_effect.borrow_mut() = value.traced();
+            *self.effect_allowed.borrow_mut() = value.traced();
         }
     }
 

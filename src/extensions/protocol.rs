@@ -322,8 +322,32 @@ impl Entry {
     /// Whether the page that asks may have this file.
     fn is_accessible(&self, path: &str, request: &Request) -> bool {
         let asking = match &request.origin {
-            // The browser itself, for a page that the user or an extension opens.
-            Origin::Client => return matches!(request.mode, RequestMode::Navigate),
+            // The browser itself. A top-level navigation is the user or an extension opening the
+            // page, so any of the extension's files may load. A navigation of a nested frame
+            // (an iframe, or a form or link that targets one), though, is a page embedding the
+            // file, so `web_accessible_resources` decides, keyed on the embedding document. Its
+            // origin is the client's origin, which the gateway stamps from the browser's own view
+            // of the process, so a page cannot forge it.
+            Origin::Client => {
+                if matches!(request.mode, RequestMode::Navigate) && !is_nested(request) {
+                    return true;
+                }
+                match request.client.as_ref().map(|client| &client.origin) {
+                    // The extension embedding one of its own files in a nested frame.
+                    Some(Origin::Origin(origin))
+                        if origin.scheme() == Some(SCHEME) &&
+                            origin
+                                .host()
+                                .is_some_and(|host| host.to_string() == self.extension.id) =>
+                    {
+                        return true;
+                    }
+                    Some(Origin::Origin(origin)) if origin.is_tuple() => {
+                        Url::parse(&format!("{}/", origin.ascii_serialization())).ok()
+                    }
+                    _ => None,
+                }
+            }
             Origin::Origin(origin) if origin.is_tuple() => {
                 Url::parse(&format!("{}/", origin.ascii_serialization())).ok()
             }
@@ -336,6 +360,16 @@ impl Entry {
                     .is_some_and(|asking| files.matches.iter().any(|m| m.matches_site(asking)))
         })
     }
+}
+
+/// Whether the request navigates a nested browsing context (an iframe or other subframe) rather
+/// than a top-level page. The gateway stamps this from the browser's own view of the process, so a
+/// compromised renderer cannot claim a nested navigation is top-level.
+fn is_nested(request: &Request) -> bool {
+    request
+        .client
+        .as_ref()
+        .is_some_and(|client| client.is_nested_browsing_context)
 }
 
 fn is_from_extension(request: &Request, id: &str) -> bool {
@@ -440,6 +474,74 @@ mod tests {
         assert!(glob("img/*.png", "img/a/b.png"));
         assert!(!glob("img/*.png", "img/a.svg"));
         assert!(!glob("a.png", "b/a.png"));
+    }
+
+    #[test]
+    fn web_pages_may_only_frame_web_accessible_files() {
+        use std::path::Path;
+
+        use net_traits::request::{InsecureRequestsPolicy, RequestBuilder, RequestClient};
+
+        // The fixture lists `accessible/*` as web-accessible to `http://127.0.0.1/*` only.
+        let extension = Arc::new(Extension::load(Path::new("tests/extension"), "en").unwrap());
+        let own_id = extension.id.clone();
+        let entry = Entry {
+            extension,
+            nonce: String::new(),
+        };
+
+        let url = UrlWithBlobClaim::from_url_without_having_claimed_blob(
+            ServoUrl::parse(&format!("chrome-extension://{own_id}/x")).unwrap(),
+        );
+        // A navigation request, as the engine builds one: its own origin is the browser (Client),
+        // and the embedding document (if any) is named by the client, with the browser's own view
+        // of whether it is a nested frame.
+        let navigation = |embedder: Option<&str>, nested: bool| {
+            let client = embedder.map(|origin| RequestClient {
+                preloaded_resources: Default::default(),
+                policy_container: Default::default(),
+                origin: Origin::Origin(ServoUrl::parse(origin).unwrap().origin()),
+                is_nested_browsing_context: nested,
+                insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+                upgrade_insecure_navigations_set: Default::default(),
+                has_trustworthy_ancestor_origin: false,
+                network_partition_key: None,
+                frame_place: None,
+            });
+            let mut builder = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
+                .mode(RequestMode::Navigate)
+                .destination(Destination::Document);
+            if let Some(client) = client {
+                builder = builder.client(client);
+            }
+            builder.build()
+        };
+        let accessible = |path: &str, request| entry.is_accessible(path, &request);
+
+        // A top-level navigation opens any file: the user or the extension going to the page.
+        assert!(accessible("page.html", navigation(None, false)));
+        assert!(accessible("page.html", navigation(Some("http://127.0.0.1/"), false)));
+
+        // Framing a web-accessible file is allowed, but only from a site it is accessible to.
+        assert!(accessible(
+            "accessible/file.txt",
+            navigation(Some("http://127.0.0.1/"), true)
+        ));
+        assert!(!accessible(
+            "accessible/file.txt",
+            navigation(Some("http://evil.example/"), true)
+        ));
+
+        // A page may not frame a file that is not web-accessible, however it aims the navigation.
+        assert!(!accessible("page.html", navigation(Some("http://127.0.0.1/"), true)));
+        assert!(!accessible(
+            "manifest.json",
+            navigation(Some("http://127.0.0.1/"), true)
+        ));
+
+        // The extension may still frame its own files.
+        let own = format!("chrome-extension://{own_id}/");
+        assert!(accessible("page.html", navigation(Some(&own), true)));
     }
 
     #[test]

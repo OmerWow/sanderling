@@ -505,7 +505,7 @@ fn split(name: &str) -> (&str, &str) {
 }
 
 /// What to call a file: what the server says, then the link, then the address.
-fn file_name(download: &Download) -> String {
+pub fn file_name(download: &Download) -> String {
     let given = download
         .disposition
         .as_deref()

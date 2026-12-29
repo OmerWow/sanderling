@@ -382,6 +382,7 @@ impl Browser {
         let (file, waker) = (printing.file.clone(), self.waker.clone());
         files::save_as(
             &self.window,
+            None,
             &format!("{}.pdf", printing.title),
             "pdf",
             move |path| {

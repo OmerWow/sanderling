@@ -8,7 +8,6 @@ use std::sync::LazyLock;
 
 use base64::Engine;
 use net_traits::response::{Response, ResponseBody, ResponseType};
-use parking_lot::MutexGuard;
 use regex::Regex;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
@@ -140,27 +139,23 @@ pub fn get_strongest_metadata<'a>(integrity_metadata_list: Vec<SriEntry<'a>>) ->
 }
 
 /// <https://w3c.github.io/webappsec-subresource-integrity/#apply-algorithm-to-response>
-fn apply_algorithm_to_response(body: MutexGuard<ResponseBody>, algorithm: Algorithm) -> String {
-    if let ResponseBody::Done(ref vec) = *body {
-        match algorithm {
-            Algorithm::Sha256 => {
-                let mut hasher = Sha256::default();
-                hasher.update(vec);
-                base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
-            },
-            Algorithm::Sha384 => {
-                let mut hasher = Sha384::default();
-                hasher.update(vec);
-                base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
-            },
-            Algorithm::Sha512 => {
-                let mut hasher = Sha512::default();
-                hasher.update(vec);
-                base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
-            },
-        }
-    } else {
-        unreachable!("Tried to calculate digest of incomplete response body")
+fn apply_algorithm_to_response(body: &[u8], algorithm: Algorithm) -> String {
+    match algorithm {
+        Algorithm::Sha256 => {
+            let mut hasher = Sha256::default();
+            hasher.update(body);
+            base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
+        },
+        Algorithm::Sha384 => {
+            let mut hasher = Sha384::default();
+            hasher.update(body);
+            base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
+        },
+        Algorithm::Sha512 => {
+            let mut hasher = Sha512::default();
+            hasher.update(body);
+            base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
+        },
     }
 }
 
@@ -190,9 +185,15 @@ pub fn is_response_integrity_valid(integrity_metadata: &str, response: &Response
     let metadata: Vec<SriEntry> = get_strongest_metadata(parsed_metadata_list);
     for item in metadata {
         let body = response.body.lock();
+        // The digest can only be computed once the whole body is in. A response whose body is
+        // still arriving (e.g. a `blob:` response reached before it has finished) cannot be
+        // confirmed, so it fails integrity rather than crashing the process.
+        let ResponseBody::Done(ref vec) = *body else {
+            return false;
+        };
         let digest = item.val;
 
-        let hashed = apply_algorithm_to_response(body, item.algorithm);
+        let hashed = apply_algorithm_to_response(vec, item.algorithm);
 
         if hashed == digest {
             return true;

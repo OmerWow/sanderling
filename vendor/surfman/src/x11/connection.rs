@@ -80,7 +80,13 @@ impl Connection {
                 return Err(Error::ConnectionFailed);
             }
 
-            let egl_display = create_egl_display(x11_display);
+            let egl_display = match create_egl_display(x11_display) {
+                Ok(egl_display) => egl_display,
+                Err(error) => {
+                    (xlib.XCloseDisplay)(x11_display);
+                    return Err(error);
+                },
+            };
 
             Ok(Connection {
                 native_connection: Arc::new(NativeConnectionWrapper {
@@ -122,7 +128,7 @@ impl Connection {
     fn from_x11_display(x11_display: *mut Display) -> Result<Connection, Error> {
         let xlib = Xlib::open().map_err(|_| Error::ConnectionFailed)?;
         unsafe {
-            let egl_display = create_egl_display(x11_display);
+            let egl_display = create_egl_display(x11_display)?;
             Ok(Connection {
                 native_connection: Arc::new(NativeConnectionWrapper {
                     xlib,
@@ -279,7 +285,7 @@ impl<'a> DisplayGuard<'a> {
     }
 }
 
-unsafe fn create_egl_display(display: *mut Display) -> EGLDisplay {
+unsafe fn create_egl_display(display: *mut Display) -> Result<EGLDisplay, Error> {
     EGL_FUNCTIONS.with(|egl| {
         let display_attributes = [egl::NONE as EGLAttrib];
         let egl_display = egl.GetPlatformDisplay(
@@ -287,12 +293,18 @@ unsafe fn create_egl_display(display: *mut Display) -> EGLDisplay {
             display as *mut c_void,
             display_attributes.as_ptr(),
         );
+        if egl_display == egl::NO_DISPLAY {
+            return Err(Error::DeviceOpenFailed);
+        }
 
+        // Fails where the driver does not start, such as after an update until the next restart.
         let (mut egl_major_version, mut egl_minor_version) = (0, 0);
         let ok = egl.Initialize(egl_display, &mut egl_major_version, &mut egl_minor_version);
-        assert_ne!(ok, egl::FALSE);
+        if ok == egl::FALSE {
+            return Err(Error::DeviceOpenFailed);
+        }
 
-        egl_display
+        Ok(egl_display)
     })
 }
 

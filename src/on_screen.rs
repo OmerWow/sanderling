@@ -35,6 +35,72 @@ pub fn point(window: &Window, on_window: DevicePoint) -> Option<ScreenPoint> {
     ))
 }
 
+/// Where the mouse is on the window, also while something is dragged from another program, when no
+/// events say so. Returns None if the system does not tell.
+#[cfg(windows)]
+pub fn mouse(window: &Window) -> Option<DevicePoint> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    let mut point = POINT { x: 0, y: 0 };
+    // SAFETY: the window exists as long as `window`, and `point` is a place of the right type.
+    let is_known = unsafe {
+        GetCursorPos(&mut point) != 0 && ScreenToClient(handle.hwnd.get() as _, &mut point) != 0
+    };
+    is_known.then(|| DevicePoint::new(point.x as f32, point.y as f32))
+}
+
+#[cfg(target_os = "macos")]
+pub fn mouse(window: &Window) -> Option<DevicePoint> {
+    use objc2_app_kit::NSView;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let RawWindowHandle::AppKit(handle) = window.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    // SAFETY: the view exists as long as `window`, which only gives its handle to the main thread.
+    let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+    let system_window = view.window()?;
+    // SAFETY: only reads where the mouse is, on the main thread.
+    let point = unsafe { system_window.mouseLocationOutsideOfEventStream() };
+    // The view counts from the top.
+    let point = view.convertPoint_fromView(point, None);
+    let scale = system_window.backingScaleFactor();
+    Some(DevicePoint::new(
+        (point.x * scale) as f32,
+        (point.y * scale) as f32,
+    ))
+}
+
+/// Only on X11. On Wayland no files can be dropped, which is all that this is for.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn mouse(window: &Window) -> Option<DevicePoint> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use x11rb::protocol::xproto::ConnectionExt;
+    use x11rb::rust_connection::RustConnection;
+
+    thread_local! {
+        static CONNECTION: Option<RustConnection> =
+            x11rb::connect(None).ok().map(|(connection, _)| connection);
+    }
+
+    let id = match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(handle) => handle.window as u32,
+        RawWindowHandle::Xcb(handle) => handle.window.get(),
+        _ => return None,
+    };
+    CONNECTION.with(|connection| {
+        let pointer = connection.as_ref()?.query_pointer(id).ok()?.reply().ok()?;
+        (pointer.same_screen)
+            .then(|| DevicePoint::new(f32::from(pointer.win_x), f32::from(pointer.win_y)))
+    })
+}
+
 /// Whether the mouse is above the window although Windows has just said that it left, which happens
 /// when something else was in between for a moment. The next move makes it watch the mouse again.
 #[cfg(windows)]

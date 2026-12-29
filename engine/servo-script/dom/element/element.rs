@@ -50,6 +50,7 @@ use selectors::sink::Push;
 use selectors::subtree_filter::hash_for_subtree_filter;
 use string_cache::StaticAtomSet;
 use servo_arc::{Arc as ServoArc, ArcBorrow as ServoArcBorrow};
+use style::computed_values::visibility::T as Visibility;
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 use style::context::QuirksMode;
@@ -92,7 +93,8 @@ use crate::dom::bindings::codegen::Bindings::AttrBinding::AttrMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::AnimatableBinding::GetAnimationsOptions;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::{
-    ElementMethods, FullscreenOptions, GetHTMLOptions, ScrollIntoViewContainer,
+    CheckVisibilityOptions, ElementMethods, FullscreenOptions, GetHTMLOptions,
+    ScrollIntoViewContainer,
     ScrollLogicalPosition, ShadowRootInit,
 };
 use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::EventHandlerNonNull;
@@ -135,6 +137,7 @@ use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::domrect::DOMRect;
 use crate::dom::domrectlist::DOMRectList;
 use crate::dom::domtokenlist::DOMTokenList;
+use crate::dom::FlatTreeParent;
 use crate::dom::element::attributes::storage::{
     AttrName, AttrRef, AttrValueRef, AttributeEntry, AttributeStorage, ContentAttributeData,
 };
@@ -4173,6 +4176,43 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     /// <https://drafts.csswg.org/cssom-view/#dom-element-clientheight>
     fn ClientHeight(&self, cx: &mut JSContext) -> i32 {
         self.client_rect(cx).size.height
+    }
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-element-checkvisibility>
+    ///
+    /// Added for Sanderling. `content-visibility` is not looked at, as the engine does not have it.
+    fn CheckVisibility(&self, cx: &mut JSContext, options: &CheckVisibilityOptions) -> bool {
+        // Step 1. An element without a box, also because one around it is not displayed. The
+        // styles below such a one may be left from before.
+        let Some(style) = self.style(cx) else {
+            return false;
+        };
+        if style.get_display().is_contents() {
+            return false;
+        }
+        // Step 3.
+        if (options.visibilityProperty || options.checkVisibilityCSS) &&
+            style.get_inherited_box().visibility != Visibility::Visible
+        {
+            return false;
+        }
+        let checks_opacity = options.opacityProperty || options.checkOpacity;
+        let mut next = Some(DomRoot::from_ref(self));
+        while let Some(element) = next {
+            let Some(style) = element.style_without_reflow() else {
+                return false;
+            };
+            // Step 2 is for opacity, which also hides what is inside.
+            if style.get_display().is_none() || checks_opacity && style.get_effects().opacity == 0. {
+                return false;
+            }
+            next = match element.upcast::<Node>().parent_in_flat_tree(cx.no_gc()) {
+                FlatTreeParent::Parent(parent) => parent.downcast::<Element>().map(DomRoot::from_ref),
+                FlatTreeParent::RootNode => None,
+                FlatTreeParent::NotInFlatTree => return false,
+            };
+        }
+        self.is_connected()
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-element-currentcsszoom

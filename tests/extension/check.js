@@ -20,6 +20,7 @@
   await check("page functions are hidden", () => typeof pageFunction === "undefined");
   await check("scripts of one extension share a world", () => startState.ready === "loading" && !startState.hasBody);
   await check("prototypes are clean", () => target.getAttribute("title") === "real" && [1, 2].map((x) => x * 2).join() === "2,4");
+  await check("only extensions see Chrome's name", () => / Chrome\//.test(navigator.userAgent) && document.documentElement.dataset.pageUserAgent.endsWith("undefined") && !document.documentElement.dataset.pageUserAgent.includes("Chrome"));
   await check("instanceof works", () => target instanceof HTMLDivElement && target instanceof Node && document instanceof Document && document instanceof HTMLDocument && !(document instanceof XMLDocument) && window instanceof Window);
   await check("constructor is ours", () => target.constructor === HTMLDivElement && Object.getPrototypeOf(target) === HTMLDivElement.prototype);
   await check("views keep their identity", () => document.getElementById("target") === target && document.body === document.body && target.ownerDocument === document);

@@ -15,12 +15,12 @@ use js::context::JSContext;
 use layout_api::QueryMsg;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::inheritance::Castable;
-use script_bindings::refcounted::Trusted;
 use servo_base::text::Utf16CodeUnits;
 
 use crate::dom::bindings::codegen::Bindings::HTMLFormElementBinding::SelectionMode;
 use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::event::inputevent::{InputEvent, InputEventFlags};
 use crate::dom::event::{EventBubbles, EventCancelable, EventFlags};
@@ -153,37 +153,39 @@ pub(crate) trait TextControlElement {
     }
 
     /// <https://w3c.github.io/uievents/#event-type-input>
-    fn queue_input_event(&self, data: Option<String>, input_type: InputEventType) {
+    ///
+    /// Changed for Sanderling: Servo fired this event in a task of its own. A page that kept the text
+    /// itself (React) could write its older text back before it heard of the new letter, which was
+    /// then lost: Walmart's search got "birs" instead of "birds". Other browsers fire it at once.
+    fn fire_input_event(
+        &self,
+        cx: &mut JSContext,
+        data: Option<String>,
+        input_type: InputEventType,
+    ) {
         let element = self.as_element();
         element.owner_document().note_edit();
-        let target = Trusted::new(element.upcast::<EventTarget>());
-        element
-            .owner_global()
-            .task_manager()
-            .user_interaction_task_source()
-            .queue(task!(fire_input_event: move |cx| {
-                let target = target.root();
-                let global = target.global();
-                let window = global.as_window();
-                let mut flags = InputEventFlags::BUBBLES;
-                if input_type.is_composing() {
-                    flags |= InputEventFlags::COMPOSING;
-                }
-                let event = InputEvent::new(
-                    cx,
-                    window,
-                    None,
-                    atom!("input"),
-                    flags,
-                    Some(window),
-                    0,
-                    data.map(DOMString::from),
-                    input_type.as_str().into(),
-                );
-                let event = event.upcast::<Event>();
-                event.set_composed(true);
-                event.fire(cx, &target);
-            }));
+        let target = DomRoot::from_ref(element.upcast::<EventTarget>());
+        let global = target.global();
+        let window = global.as_window();
+        let mut flags = InputEventFlags::BUBBLES;
+        if input_type.is_composing() {
+            flags |= InputEventFlags::COMPOSING;
+        }
+        let event = InputEvent::new(
+            cx,
+            window,
+            None,
+            atom!("input"),
+            flags,
+            Some(window),
+            0,
+            data.map(DOMString::from),
+            input_type.as_str().into(),
+        );
+        let event = event.upcast::<Event>();
+        event.set_composed(true);
+        event.fire(cx, &target);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-textarea/input-select>

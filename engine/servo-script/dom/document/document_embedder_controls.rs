@@ -48,6 +48,8 @@ pub(crate) enum ControlElement {
     Select(Dom<HTMLSelectElement>),
     ColorInput(Dom<HTMLInputElement>),
     FileInput(Dom<HTMLInputElement>),
+    /// Sanderling: what files were dropped on.
+    Drop(Dom<Element>),
     Ime(Dom<HTMLElement>),
     ContextMenu(ContextMenuNodes),
     Tooltip(Dom<HTMLElement>),
@@ -59,6 +61,7 @@ impl ControlElement {
             ControlElement::Select(element) => element.upcast::<Node>(),
             ControlElement::ColorInput(element) => element.upcast::<Node>(),
             ControlElement::FileInput(element) => element.upcast::<Node>(),
+            ControlElement::Drop(element) => element.upcast::<Node>(),
             ControlElement::Ime(element) => element.upcast::<Node>(),
             ControlElement::ContextMenu(context_menu_nodes) => &context_menu_nodes.node,
             ControlElement::Tooltip(element) => element.upcast::<Node>(),
@@ -249,6 +252,12 @@ impl DocumentEmbedderControls {
                 EmbedderControlResponse::FilePicker(response),
             ) => {
                 input_element.handle_file_picker_response(cx, response);
+            },
+            (ControlElement::Drop(element), EmbedderControlResponse::FilePicker(response)) => {
+                element
+                    .owner_document()
+                    .event_handler()
+                    .drop_files(cx, element, response.unwrap_or_default());
             },
             (
                 ControlElement::ContextMenu(context_menu_nodes),

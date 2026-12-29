@@ -2641,6 +2641,77 @@ struct StylistSelectorVisitor<'a> {
 
     /// All the document states selectors in the page reference.
     document_state_dependencies: &'a mut DocumentState,
+
+    /// Sanderling: what the arguments of `:host-context()` depend on.
+    host_context_dependencies: &'a mut HostContextDependencies,
+}
+
+/// Sanderling: what the arguments of `:host-context()` in the stylesheets of a shadow tree depend on.
+/// Those are matched against elements outside of the tree, where the invalidation maps of the tree
+/// are not looked at.
+#[derive(Clone, Debug, MallocSizeOf)]
+pub struct HostContextDependencies {
+    /// Whether there is a `:host-context()`.
+    pub used: bool,
+    /// The classes in arguments.
+    pub classes: PrecomputedHashSet<Atom>,
+    /// The IDs in arguments.
+    pub ids: PrecomputedHashSet<Atom>,
+    /// The names of attributes in arguments.
+    pub attributes: PrecomputedHashSet<LocalName>,
+    /// The states in arguments.
+    pub states: ElementState,
+}
+
+impl Default for HostContextDependencies {
+    fn default() -> Self {
+        Self {
+            used: false,
+            classes: Default::default(),
+            ids: Default::default(),
+            attributes: Default::default(),
+            states: ElementState::empty(),
+        }
+    }
+}
+
+impl SelectorVisitor for HostContextDependencies {
+    type Impl = SelectorImpl;
+
+    fn visit_selector_list(
+        &mut self,
+        _list_kind: SelectorListKind,
+        list: &[Selector<Self::Impl>],
+    ) -> bool {
+        list.iter().all(|selector| selector.visit(self))
+    }
+
+    fn visit_attribute_selector(
+        &mut self,
+        _ns: &NamespaceConstraint<&Namespace>,
+        name: &LocalName,
+        lower_name: &LocalName,
+    ) -> bool {
+        self.attributes.insert(name.clone());
+        self.attributes.insert(lower_name.clone());
+        true
+    }
+
+    fn visit_simple_selector(&mut self, s: &Component<SelectorImpl>) -> bool {
+        match *s {
+            Component::ID(ref id) => {
+                self.ids.insert(id.0.clone());
+            },
+            Component::Class(ref class) => {
+                self.classes.insert(class.0.clone());
+            },
+            Component::NonTSPseudoClass(ref p) => {
+                self.states.insert(p.state_flag());
+            },
+            _ => {},
+        }
+        true
+    }
 }
 
 fn component_needs_revalidation(c: &Component<SelectorImpl>) -> bool {
@@ -2651,6 +2722,7 @@ fn component_needs_revalidation(c: &Component<SelectorImpl>) -> bool {
         | Component::Empty
         | Component::Nth(_)
         | Component::NthOf(_)
+        | Component::HostContext(_)
         | Component::Has(_) => true,
         Component::NonTSPseudoClass(ref p) => p.needs_cache_revalidation(),
         _ => false,
@@ -2776,6 +2848,10 @@ impl<'a> SelectorVisitor for StylistSelectorVisitor<'a> {
                 if self.in_selector_list_of.relevant_to_nth_of_dependencies() =>
             {
                 self.nth_of_class_dependencies.insert(class.0.clone());
+            },
+            Component::HostContext(ref selector) => {
+                self.host_context_dependencies.used = true;
+                selector.visit(self.host_context_dependencies);
             },
             _ => {},
         }
@@ -3419,6 +3495,9 @@ pub struct CascadeData {
     /// can change the match result of an element that isn't itself a link.
     non_link_visited_dependency: bool,
 
+    /// Sanderling: what the arguments of `:host-context()` depend on.
+    host_context_dependencies: HostContextDependencies,
+
     /// The element state bits that are relied on by selectors that appear in
     /// the selector list of :nth-child(... of <selector list>).
     nth_of_state_dependencies: ElementState,
@@ -3542,6 +3621,7 @@ impl CascadeData {
             state_dependencies: ElementState::empty(),
             non_link_visited_dependency: false,
             document_state_dependencies: DocumentState::empty(),
+            host_context_dependencies: Default::default(),
             mapped_ids: PrecomputedHashSet::default(),
             selectors_for_cache_revalidation: SelectorMap::new(),
             animations: Default::default(),
@@ -3633,6 +3713,11 @@ impl CascadeData {
     /// Returns the invalidation map.
     pub fn invalidation_map(&self) -> &InvalidationMap {
         &self.invalidation_map
+    }
+
+    /// Sanderling: returns what the arguments of `:host-context()` depend on.
+    pub fn host_context_dependencies(&self) -> &HostContextDependencies {
+        &self.host_context_dependencies
     }
 
     /// Returns the relative selector invalidation map.
@@ -4036,6 +4121,7 @@ impl CascadeData {
                     state_dependencies: &mut self.state_dependencies,
                     nth_of_state_dependencies: &mut self.nth_of_state_dependencies,
                     document_state_dependencies: &mut self.document_state_dependencies,
+                    host_context_dependencies: &mut self.host_context_dependencies,
                 };
                 rule.selector.visit(&mut visitor);
 
@@ -4575,6 +4661,7 @@ impl CascadeData {
                         state_dependencies: &mut self.state_dependencies,
                         nth_of_state_dependencies: &mut self.nth_of_state_dependencies,
                         document_state_dependencies: &mut self.document_state_dependencies,
+                        host_context_dependencies: &mut self.host_context_dependencies,
                     };
 
                     let dependency_vector = build_scope_dependencies(
@@ -4855,6 +4942,7 @@ impl CascadeData {
         self.nth_of_state_dependencies = ElementState::empty();
         self.non_link_visited_dependency = false;
         self.document_state_dependencies = DocumentState::empty();
+        self.host_context_dependencies = Default::default();
         self.mapped_ids.clear();
         self.nth_of_mapped_ids.clear();
         self.selectors_for_cache_revalidation.clear();
@@ -5179,6 +5267,7 @@ pub fn needs_revalidation_for_testing(s: &Selector<SelectorImpl>) -> bool {
         state_dependencies: &mut state_dependencies,
         nth_of_state_dependencies: &mut nth_of_state_dependencies,
         document_state_dependencies: &mut document_state_dependencies,
+        host_context_dependencies: &mut Default::default(),
     };
     s.visit(&mut visitor);
     needs_revalidation
