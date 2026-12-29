@@ -16,8 +16,9 @@ use servo::{Servo, UserContentManager, WebView, WebViewId};
 use url::Url;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 
-use super::{Browser, pop_ups};
+use super::extension_moves::Moves;
 use super::updating::{OpenTabs, Restart};
+use super::{Browser, pop_ups};
 use crate::address;
 use crate::appearance::SystemTheme;
 use crate::history::{History, News};
@@ -76,6 +77,8 @@ pub struct Shared {
     pub questions: Receiver<Question>,
     /// Whether they show something that has changed since.
     pub are_settings_stale: Cell<bool>,
+    /// Extensions on their way from other browsers.
+    pub moves: Moves,
 }
 
 pub enum Wish {
@@ -236,6 +239,13 @@ impl extensions::Tabs for Windows {
         self.current_tabs()?.active()
     }
 
+    fn shown(&self) -> Vec<(u64, WebViewId)> {
+        let windows = self.list().into_iter();
+        windows
+            .filter_map(|(id, tabs)| Some((id, tabs.active()?)))
+            .collect()
+    }
+
     fn windows(&self) -> (Vec<u64>, u64) {
         let ids = self.all.borrow().iter().map(|(id, _)| *id).collect();
         (ids, self.current.get())
@@ -323,6 +333,7 @@ impl Browser {
         self.apply_appearance();
         self.arrange_tabs();
         self.arrange_frame();
+        self.panel_settings_changed();
         self.redraw_strip();
     }
 }

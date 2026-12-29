@@ -102,18 +102,25 @@ pub fn choose_folder(window: &Window, now: &Path, take: impl FnOnce(PathBuf) + S
     });
 }
 
-/// Lets the user choose where to save a file of the kind that `ending` stands for, such as "pdf".
+/// Lets the user choose where to save a file of the kind that `ending` stands for, such as "pdf",
+/// starting in `folder`.
 /// `save` gets the path on another thread, or None.
 pub fn save_as(
     window: &Window,
+    folder: Option<&Path>,
     name: &str,
     ending: &str,
     save: impl FnOnce(Option<PathBuf>) + Send + 'static,
 ) {
-    let dialog = AsyncFileDialog::new()
+    let mut dialog = AsyncFileDialog::new()
         .set_parent(window)
-        .set_file_name(sanderling::downloads::safe(name))
-        .add_filter(ending.to_uppercase(), &[ending]);
+        .set_file_name(sanderling::downloads::safe(name));
+    if !ending.is_empty() {
+        dialog = dialog.add_filter(ending.to_uppercase(), &[ending]);
+    }
+    if let Some(folder) = folder.filter(|folder| folder.is_dir()) {
+        dialog = dialog.set_directory(folder);
+    }
     let chosen: Chosen = Box::pin(path(dialog.save_file()));
     thread::spawn(move || save(pollster::block_on(chosen).and_then(|mut paths| paths.pop())));
 }

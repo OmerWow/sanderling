@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 
+use crate::whole_file;
+
 /// How long to wait for more changes before writing a file.
 const WRITE_DELAY: Duration = Duration::from_millis(200);
 /// How long changes can go on before the file is written anyway.
@@ -367,7 +369,7 @@ impl Shared {
         }
         let mut written = Vec::new();
         for (number, (key, json)) in (last_number + 1..).zip(large) {
-            write_whole(&file_path(path, number), json.as_bytes())?;
+            whole_file::write(&file_path(path, number), json.as_bytes())?;
             written.push((key, json, number));
         }
 
@@ -402,7 +404,7 @@ impl Shared {
         if !files.is_empty() {
             items.insert(FILES_KEY.into(), to_raw_value(&files)?);
         }
-        write_whole(path, &serde_json::to_vec(&items)?)?;
+        whole_file::write(path, &serde_json::to_vec(&items)?)?;
         let used: BTreeSet<PathBuf> = files
             .values()
             .map(|file| file_path(path, file.number))
@@ -435,19 +437,6 @@ fn delete_others(folder: &Path, used: &BTreeSet<PathBuf>) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// Leaves either the old file or the new one, even if the computer stops halfway.
-pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(folder) = path.parent() {
-        fs::create_dir_all(folder)?;
-    }
-    let temporary = path.with_extension("new");
-    let mut file = fs::File::create(&temporary)?;
-    io::Write::write_all(&mut file, bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&temporary, path)
 }
 
 #[cfg(test)]

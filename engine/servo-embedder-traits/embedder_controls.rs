@@ -176,6 +176,8 @@ pub struct FilePickerRequest {
     /// <https://wicg.github.io/entries-api/#html-forms>
     /// To reflect `webkidirectory` flag.
     pub select_directory: bool,
+    /// Sanderling: whether this is for the files that the user has just dropped on the page.
+    pub is_drop: bool,
 }
 
 /// Request to the embedder to display a control for a `<select>` element.

@@ -1234,11 +1234,22 @@ impl ReadableStream {
     }
 
     /// <https://streams.spec.whatwg.org/#readable-stream-error>
-    /// Note: in other use cases this call happens via the controller.
     pub(crate) fn error_native(&self, cx: &mut JSContext, error: Error) {
         rooted!(&in(cx) let mut error_val = UndefinedValue());
         error.to_jsval(cx, &self.global(), error_val.handle_mut());
-        self.error(cx, error_val.handle());
+        // The controllers do nothing if the stream has already ended, which it can have when an
+        // error of the network arrives: a page may have cancelled it, or it is not the first error.
+        match self.controller.borrow().as_ref() {
+            Some(ControllerType::Default(controller)) => controller
+                .get()
+                .expect("Stream should have controller.")
+                .error(cx, error_val.handle()),
+            Some(ControllerType::Byte(controller)) => controller
+                .get()
+                .expect("Stream should have controller.")
+                .error(cx, error_val.handle()),
+            _ => unreachable!("A native error requires a stream controller."),
+        }
     }
 
     /// Call into the controller's `Close` method.

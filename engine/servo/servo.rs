@@ -468,6 +468,12 @@ impl ServoInner {
                     let _ = response_sender.send(Some(file_picker_request.current_paths));
                     return;
                 }
+                if file_picker_request.is_drop {
+                    let webview = self.get_webview_handle(control_id.webview_id);
+                    let files = webview.map(|webview| webview.take_dropped_files());
+                    let _ = response_sender.send(files.filter(|files| !files.is_empty()));
+                    return;
+                }
                 if let Some(webview) = self.get_webview_handle(control_id.webview_id) {
                     webview.delegate().show_embedder_control(
                         webview,

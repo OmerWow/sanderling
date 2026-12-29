@@ -53,6 +53,7 @@ impl Browser {
             ),
             Row::separator(),
             on_page("Find on page (Ctrl+F)", Choice::Find),
+            on_page("Save page as… (Ctrl+S)", Choice::SavePage),
             on_page("Print or save as PDF (Ctrl+P)", Choice::PrintPage),
             row("Full screen (F11)", Choice::FullScreen),
             Row::separator(),

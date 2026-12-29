@@ -18,7 +18,8 @@ use servo_arc::Arc;
 use style::author_styles::AuthorStyles;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::shared_lock::SharedRwLockReadGuard;
-use style::stylesheets::Stylesheet;
+use style::stylesheets::scope_rule::ImplicitScopeRoot;
+use style::stylesheets::{Stylesheet, StylesheetInDocument};
 use style::stylist::{CascadeData, Stylist};
 use stylo_atoms::Atom;
 
@@ -712,6 +713,19 @@ impl<'dom> LayoutDom<'dom, ShadowRoot> {
         fn is_sync<T: Sync>() {}
         let _ = is_sync::<CascadeData>;
         unsafe { &self.unsafe_get().author_styles.borrow_for_layout().data }
+    }
+
+    /// Sanderling: see [`StylesheetInDocument::implicit_scope_root`].
+    #[expect(unsafe_code)]
+    pub(crate) fn implicit_scope_for_sheet_for_layout(
+        self,
+        sheet_index: usize,
+    ) -> Option<ImplicitScopeRoot> {
+        let author_styles = unsafe { self.unsafe_get().author_styles.borrow_for_layout() };
+        author_styles
+            .stylesheets
+            .get(sheet_index)?
+            .implicit_scope_root()
     }
 
     #[inline]

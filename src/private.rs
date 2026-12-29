@@ -46,6 +46,12 @@ pub fn begin(is_from_browser: bool) -> Option<Url> {
     Url::parse(line.trim_end()).ok()
 }
 
+/// Whether another browser has started this private one, and says what it is to open.
+#[cfg(target_os = "linux")]
+pub fn is_from_browser() -> bool {
+    IS_TALKING.load(Ordering::Relaxed)
+}
+
 /// In the private process: passes on what the browser asks for.
 pub fn listen(requests: Sender<Request>, wake: impl Fn() + Send + 'static) {
     if !IS_TALKING.load(Ordering::Relaxed) {

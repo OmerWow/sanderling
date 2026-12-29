@@ -10,7 +10,9 @@ mod canvas;
 mod color_picker;
 #[cfg(windows)]
 mod console;
+mod default_browser;
 mod download_list;
+mod drawing;
 mod editor;
 mod files;
 mod find_bar;
@@ -37,10 +39,12 @@ mod print_window;
 mod printing;
 mod private;
 mod running;
+mod saving;
 mod session;
 mod settings;
 mod settings_page;
 mod side;
+mod side_panel;
 mod sign_in;
 #[cfg(unix)]
 mod signals;
@@ -123,7 +127,7 @@ fn start(started: Instant) -> Result<(), Box<dyn Error>> {
     let mut allow_ads = false;
     let (mut is_private, mut is_from_browser) = (false, false);
     let (mut mcp, mut read, mut show) = (false, false, false);
-    let mut address = None;
+    let (mut address, mut opened) = (None, None);
     let mut reopen = None;
     let mut extensions = Vec::new();
     let mut arguments = std::env::args().skip(1);
@@ -142,6 +146,12 @@ fn start(started: Instant) -> Result<(), Box<dyn Error>> {
                 print!("{}", agent::setup());
                 return Ok(());
             }
+            // Everything after it is the address, also what looks like an option: links in other
+            // programs must not be able to use those.
+            sanderling_updater::OPEN => {
+                let rest: Vec<_> = arguments.by_ref().collect();
+                opened = address::from_outside(&rest.join(" "));
+            }
             "--extension" => extensions.push(PathBuf::from(arguments.next().ok_or(USAGE)?)),
             // Passed by the browser itself when it restarts for an update.
             "--reopen" => reopen = Some(PathBuf::from(arguments.next().ok_or(USAGE)?)),
@@ -158,7 +168,7 @@ fn start(started: Instant) -> Result<(), Box<dyn Error>> {
     if job.is_some() && (measure || pdf.is_some() || is_private || !extensions.is_empty()) || job.is_none() && show {
         return Err(USAGE.into());
     }
-    let mut url = address.as_deref().and_then(address::parse);
+    let mut url = address.as_deref().and_then(address::parse).or(opened);
     let is_hidden = measure || pdf.is_some();
     if is_hidden && (url.is_none() || is_private || measure && pdf.is_some()) || is_from_browser && !is_private {
         return Err(USAGE.into());

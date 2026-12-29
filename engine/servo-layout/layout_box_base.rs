@@ -160,6 +160,14 @@ impl LayoutBoxBase {
             .store(true, Ordering::Relaxed);
     }
 
+    /// Sanderling: what was found out about the size and the layout of this box no longer holds,
+    /// because something other than its style, its contents and its containing block has changed.
+    pub(crate) fn forget_layout(&self) {
+        self.cached_layout_result_dirty
+            .store(true, Ordering::Relaxed);
+        *self.cached_inline_content_size.borrow_mut() = None;
+    }
+
     pub(crate) fn repair_style(&mut self, new_style: &ServoArc<ComputedValues>) {
         self.style = new_style.clone();
         for fragment in self.fragments.borrow().iter() {

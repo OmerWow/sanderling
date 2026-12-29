@@ -61,7 +61,7 @@ use crate::fragment_tree::{
 use crate::geom::{AuOrAuto, LengthPercentageOrAuto, PhysicalRect, PhysicalSides};
 use crate::layout_impl::LayoutThread;
 use crate::style_ext::ComputedValuesExt;
-use crate::taffy::SpecificTaffyGridInfo;
+use crate::taffy::{SpecificTaffyGridInfo, subgrid};
 
 /// Calculate the cumulative transform from the root scroll node for `fragments`.
 /// Sanderling: The `scroll_tree` can only be left out if [`is_moved_by_scroll_tree`] is false and
@@ -494,7 +494,28 @@ fn resolve_grid_template(
         _ => return None,
     };
 
+    let (is_subgridded, axis) = match longhand_id {
+        LonghandId::GridTemplateRows => (
+            grid_info.subgridded_axes.height,
+            taffy::AbstractAxis::Block,
+        ),
+        _ => (
+            grid_info.subgridded_axes.width,
+            taffy::AbstractAxis::Inline,
+        ),
+    };
+
     match computed_value {
+        // <https://drafts.csswg.org/css-grid/#resolved-track-list-subgrid>
+        // > When an element generates a grid container box that is a subgrid, the resolved value of the
+        // > grid-template-rows and grid-template-columns properties represents the used number of columns,
+        // > serialized as the subgrid keyword followed by a list representing each of its lines as a
+        // > line name set of all the line’s names explicitly defined on the subgrid (not including those
+        // > adopted from the parent grid), without using the repeat() notation.
+        GenericGridTemplateComponent::Subgrid(_) if is_subgridded => {
+            subgrid::resolved_template(style, axis, track_info.explicit_tracks as usize)
+        },
+
         // <https://drafts.csswg.org/css-grid/#resolved-track-list-standalone>
         // > When an element generates a grid container box, the resolved value of its grid-template-rows or
         // > grid-template-columns property in a standalone axis is the used value, serialized with:
@@ -502,14 +523,8 @@ fn resolve_grid_template(
             (!track_info.positions.is_empty()).then(|| track_info.to_track_list_string(1.0))
         },
 
-        // <https://drafts.csswg.org/css-grid/#resolved-track-list-subgrid>
-        // > When an element generates a grid container box that is a subgrid, the resolved value of the
-        // > grid-template-rows and grid-template-columns properties represents the used number of columns,
-        // > serialized as the subgrid keyword followed by a list representing each of its lines as a
-        // > line name set of all the line’s names explicitly defined on the subgrid (not including those
-        // > adopted from the parent grid), without using the repeat() notation.
-        // TODO: implement subgrid
-        GenericGridTemplateComponent::Subgrid(_) => None,
+        // Outside of a grid, `subgrid` counts as `none`, and Chromium says so.
+        GenericGridTemplateComponent::Subgrid(_) => Some("none".to_owned()),
     }
 }
 
@@ -974,7 +989,15 @@ pub fn get_the_text_steps(node: ServoLayoutNode<'_>) -> String {
 
     // Step 3: For each child node node of element:
     let mut state = Default::default();
-    for child in node.dom_children() {
+    // Added for Sanderling: a `select` asked for its own text has the same one as inside another element.
+    let is_select = matches!(
+        node.type_id(),
+        Some(LayoutNodeType::Element(LayoutElementType::HTMLSelectElement))
+    );
+    if is_select {
+        collect_text_of_options(node, &mut results);
+    }
+    for child in node.dom_children().filter(|_| !is_select) {
         // Step 1: Let current be the list resulting in running the rendered text collection steps with node.
         let mut current = rendered_text_collection_steps(child, &mut state);
         // Step 2: For each item item in current, append item to results.
@@ -1046,6 +1069,40 @@ impl Default for RenderedTextCollectionState {
             did_truncate_trailing_white_space: false,
             within_table: false,
             within_table_content: false,
+        }
+    }
+}
+
+/// Added for Sanderling: the text of each `option` in a `select` or `optgroup`, on a line of its own.
+fn collect_text_of_options(node: ServoLayoutNode<'_>, items: &mut Vec<InnerOrOuterTextItem>) {
+    for child in node.dom_children() {
+        // Layout has no type for comments, so ask if this is an element first.
+        if child.as_element().is_none() {
+            continue;
+        }
+        match child.type_id() {
+            Some(LayoutNodeType::Element(LayoutElementType::HTMLOptGroupElement)) => {
+                collect_text_of_options(child, items);
+            },
+            Some(LayoutNodeType::Element(LayoutElementType::HTMLOptionElement)) => {
+                let mut text = String::new();
+                collect_text(child, &mut text);
+                let words: Vec<_> = text.split_ascii_whitespace().collect();
+                items.push(InnerOrOuterTextItem::RequiredLineBreakCount(1));
+                items.push(InnerOrOuterTextItem::Text(Cow::Owned(words.join(" "))));
+                items.push(InnerOrOuterTextItem::RequiredLineBreakCount(1));
+            },
+            _ => {},
+        }
+    }
+}
+
+fn collect_text(node: ServoLayoutNode<'_>, text: &mut String) {
+    for child in node.dom_children() {
+        if child.is_text_node() {
+            text.push_str(&child.text_content());
+        } else if child.is_element() {
+            collect_text(child, text);
         }
     }
 }
@@ -1380,6 +1437,11 @@ fn rendered_text_collection_steps(
                         state.did_truncate_trailing_white_space = false;
                     };
                     state.may_start_with_whitespace = false;
+                },
+                // Added for Sanderling: the options are only laid out while they are shown, so they may
+                // have no style, and their text was left out.
+                Some(LayoutNodeType::Element(LayoutElementType::HTMLSelectElement)) => {
+                    collect_text_of_options(node, &mut items);
                 },
                 _ => {
                     // Now we can finally iterate over all children, appending whatever

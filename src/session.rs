@@ -12,6 +12,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use sanderling::whole_file;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -218,9 +219,7 @@ fn to_json(saved: &Saved) -> Vec<u8> {
 
 /// Never leaves half a file behind.
 fn write(path: &Path, json: &[u8]) -> io::Result<()> {
-    let new = path.with_extension("new");
-    fs::write(&new, json)?;
-    fs::rename(new, path)
+    whole_file::write(path, json)
 }
 
 #[cfg(test)]

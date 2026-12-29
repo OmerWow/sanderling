@@ -159,6 +159,17 @@ impl TokenSink for PrefetchSink {
                 {
                     debug!("Prefetch script {}", url);
                     let cors_setting = self.get_cors_settings(tag, local_name!("crossorigin"));
+                    // Added for Sanderling: modules are always asked for with CORS. Without this, a
+                    // server that allows other sites only when it sees `Origin` gave an answer
+                    // without permission, and the module got that one from the cache.
+                    let is_module = self
+                        .get_value(tag, local_name!("type"))
+                        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("module"));
+                    let cors_setting = if is_module {
+                        cors_setting.or(Some(CorsSettings::Anonymous))
+                    } else {
+                        cors_setting
+                    };
                     let integrity_metadata = self
                         .get_attr(tag, local_name!("integrity"))
                         .map(|attr| String::from(&attr.value))

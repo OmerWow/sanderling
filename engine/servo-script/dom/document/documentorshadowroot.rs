@@ -13,6 +13,7 @@ use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::error::{Error, ErrorResult};
+use selectors::OpaqueElement;
 use servo_arc::Arc;
 use servo_config::pref;
 use style::media_queries::MediaList;
@@ -27,7 +28,7 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::GetRootNodeOptions;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout};
 use crate::dom::css::stylesheetlist::StyleSheetListOwner;
 use crate::dom::customelementregistry::CustomElementRegistry;
 use crate::dom::element::Element;
@@ -111,8 +112,33 @@ impl ::style::stylesheets::StylesheetInDocument for ServoStylesheetInDocument {
         self.sheet.contents(guard)
     }
 
+    /// Sanderling: the parent of the element that the stylesheet comes from, for `@scope` without
+    /// a selector. For shadow trees, this is asked while styles are computed, on any thread, so
+    /// nothing may be rooted here.
+    ///
+    /// <https://drafts.csswg.org/css-cascade-6/#scope-atrule>
+    #[expect(unsafe_code)]
     fn implicit_scope_root(&self) -> Option<ImplicitScopeRoot> {
-        None
+        let opaque = |node: LayoutDom<'_, Node>| {
+            OpaqueElement::new(unsafe { &*(node.opaque().0 as *const ()) })
+        };
+
+        let owner = match &self.owner {
+            StylesheetSource::Element(owner) => unsafe { owner.to_layout() },
+            StylesheetSource::Constructed(_) => return Some(ImplicitScopeRoot::Constructed),
+        };
+        let owner = owner.upcast::<Node>();
+        let parent = owner.parent_node_ref()?;
+        if let Some(shadow_root) = parent.downcast::<ShadowRoot>() {
+            let host = shadow_root.get_host_for_layout();
+            return Some(ImplicitScopeRoot::ShadowHost(opaque(host.upcast())));
+        }
+        parent.downcast::<Element>()?;
+        Some(if owner.containing_shadow_root_for_layout().is_some() {
+            ImplicitScopeRoot::InShadowTree(opaque(parent))
+        } else {
+            ImplicitScopeRoot::InLightTree(opaque(parent))
+        })
     }
 }
 

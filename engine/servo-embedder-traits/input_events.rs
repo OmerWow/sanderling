@@ -53,6 +53,8 @@ pub struct InputEventOutcome {
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub enum InputEvent {
     EditingAction(ClipboardAction),
+    /// Sanderling: files that the user drags over the page.
+    FileDrag(FileDragEvent),
     #[cfg(feature = "gamepad")]
     Gamepad(GamepadEvent),
     Ime(ImeEvent),
@@ -78,6 +80,7 @@ impl InputEvent {
     pub fn is_urgent(&self) -> bool {
         match self {
             Self::Keyboard(..) | Self::MouseButton(..) => true,
+            Self::FileDrag(event) => event.action == FileDragAction::Drop,
             Self::Touch(event) => !matches!(event.event_type, TouchEventType::Move),
             _ => false,
         }
@@ -156,6 +159,7 @@ impl InputEvent {
     pub fn point(&self) -> Option<WebViewPoint> {
         match self {
             InputEvent::EditingAction(..) => None,
+            InputEvent::FileDrag(event) => event.point,
             #[cfg(feature = "gamepad")]
             InputEvent::Gamepad(..) => None,
             InputEvent::Ime(..) => None,
@@ -347,6 +351,29 @@ impl MouseMoveEvent {
             is_compatibility_event_for_touch: true,
         }
     }
+}
+
+/// Sanderling: what happens to files that the user drags.
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub enum FileDragAction {
+    /// They are over the page. This is repeated, also while they stay where they are.
+    Over,
+    /// They are not any more.
+    Leave,
+    /// The user has let go of them.
+    Drop,
+}
+
+/// Sanderling: files that the user drags over the page. It learns what they are, but not which
+/// before they are dropped. [`InputEventResult::Consumed`] says that the page takes them.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct FileDragEvent {
+    pub action: FileDragAction,
+    /// None if they have left.
+    pub point: Option<WebViewPoint>,
+    pub screen_point: Option<ScreenPoint>,
+    /// The MIME type of each. Empty where it is not known, and for folders.
+    pub types: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, Serialize)]

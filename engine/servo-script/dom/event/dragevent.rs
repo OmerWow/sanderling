@@ -2,14 +2,18 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Sanderling: Nothing can be dragged yet, but pages ask whether an event is a [`DragEvent`].
+//! Sanderling: The user can drag files from other programs onto a page. Nothing on a page can be
+//! dragged yet.
 
 use dom_struct::dom_struct;
+use embedder_traits::MouseButton;
 use euclid::Point2D;
 use js::context::JSContext;
 use js::rust::HandleObject;
+use keyboard_types::Modifiers;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use script_traits::MouseButtons;
+use style::Atom;
 use style_traits::CSSPixel;
 
 use crate::dom::bindings::codegen::Bindings::DragEventBinding::{DragEventInit, DragEventMethods};
@@ -19,7 +23,8 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::datatransfer::DataTransfer;
-use crate::dom::event::{EventBubbles, EventCancelable};
+use crate::dom::event::{Event, EventBubbles, EventCancelable};
+use crate::dom::eventtarget::EventTarget;
 use crate::dom::mouseevent::MouseEvent;
 use crate::dom::window::Window;
 
@@ -28,6 +33,56 @@ use crate::dom::window::Window;
 pub(crate) struct DragEvent {
     mouseevent: MouseEvent,
     data_transfer: MutNullableDom<DataTransfer>,
+}
+
+impl DragEvent {
+    /// An event for something that the user does.
+    pub(crate) fn new_for_platform(
+        cx: &mut JSContext,
+        window: &Window,
+        event_type: Atom,
+        is_cancelable: bool,
+        place: DragPlace,
+        related_target: Option<&EventTarget>,
+        data_transfer: &DataTransfer,
+    ) -> DomRoot<DragEvent> {
+        let event = reflect_dom_object_with_proto(
+            cx,
+            Box::new(DragEvent {
+                mouseevent: MouseEvent::new_inherited(),
+                data_transfer: MutNullableDom::new(Some(data_transfer)),
+            }),
+            window,
+            None,
+        );
+        event.upcast::<MouseEvent>().initialize_mouse_event(
+            event_type,
+            EventBubbles::Bubbles,
+            EventCancelable::from(is_cancelable),
+            Some(window),
+            0,
+            place.screen,
+            place.client,
+            place.page,
+            place.modifiers,
+            MouseButton::Primary,
+            MouseButtons::empty(),
+            related_target,
+            None,
+        );
+        event.upcast::<Event>().set_trusted(true);
+        event.upcast::<Event>().set_composed(true);
+        event
+    }
+}
+
+/// Where the mouse is while something is dragged, and which keys are held.
+#[derive(Clone, Copy, MallocSizeOf)]
+pub(crate) struct DragPlace {
+    pub(crate) screen: Point2D<i32, CSSPixel>,
+    pub(crate) client: Point2D<i32, CSSPixel>,
+    pub(crate) page: Point2D<i32, CSSPixel>,
+    pub(crate) modifiers: Modifiers,
 }
 
 impl DragEventMethods<crate::DomTypeHolder> for DragEvent {

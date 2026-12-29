@@ -68,10 +68,12 @@ pub enum Choice {
     OpenSettings(&'static str),
     ShowDownloads,
     Find,
+    SavePage,
     PrintPage,
     Watch(TabId, String),
     FullScreen,
-    /// By its id.
+    /// Opens or closes the side panel of an extension. By its id, like the next ones.
+    SidePanel(String),
     TurnOffExtension(String),
     RemoveExtension(String),
     /// Takes a page out of the history.
@@ -379,7 +381,7 @@ impl Browser {
     }
 
     pub(super) fn open_menu(&mut self, rows: Vec<Row<Choice>>, anchor: Rect, is_beside: bool) {
-        let room = self.room();
+        let room = self.window_room();
         let menu = Menu::new(
             self.context.clone(),
             rows,
@@ -541,9 +543,11 @@ impl Browser {
             Choice::OpenSettings(part) => self.open_settings(part),
             Choice::ShowDownloads => self.show_downloads(),
             Choice::Find => self.open_find_bar(),
+            Choice::SavePage => self.save_page(),
             Choice::PrintPage => self.print_page(),
             Choice::Watch(tab, url) => self.watch(tab, url),
             Choice::FullScreen => self.tabs.set_fullscreen(!self.tabs.is_fullscreen.get()),
+            Choice::SidePanel(id) => self.toggle_side_panel(&id),
             Choice::TurnOffExtension(id) => self.turn_off_extension(&id),
             Choice::RemoveExtension(id) => self.ask_to_remove(&id),
             Choice::Forget(url) => self.forget_page(&url),
@@ -981,7 +985,7 @@ impl Browser {
     pub(super) fn toolbar_room(&self) -> Room {
         Room {
             top: f64::from(self.tabs.toolbar_height()),
-            ..self.room()
+            ..self.window_room()
         }
     }
 }

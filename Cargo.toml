@@ -21,6 +21,8 @@ bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Servo's own version, for what it calls when it saves a file.
 content-security-policy = "0.9"
+# For style sheets that are not in UTF-8. The version that Servo uses.
+encoding_rs = "0.8"
 # Servo's own version, for cookies from another browser.
 cookie = "0.18"
 # Servo's own version, for scripts that choose the proxy.
@@ -76,6 +78,8 @@ sanderling-crypto = { path = "crypto" }
 sanderling-passkeys = { path = "passkeys" }
 # Files that keep records. Also reads the SQLite files of other browsers.
 sanderling-store = { path = "store" }
+# Their newer versions pack values with Zstandard.
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 sanderling-updater = { path = "updater" }
 sha2 = "0.10"
 # Servo's own version, for what pages draw on and for `declare_surfman!` in main.rs.
@@ -153,9 +157,16 @@ security-framework = "3"
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 # Finds the fonts for the browser's interface.
 sanderling-installed-fonts = { path = "installed-fonts" }
+# Where the mouse is while files are dragged. The version that winit uses.
+x11rb = "0.13"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+[[test]]
+# It starts itself as the program that an extension talks to.
+name = "companions"
+harness = false
 
 [dev-dependencies]
 # For tests/channels.rs.
@@ -226,6 +237,7 @@ servo-paint-api = { path = "engine/servo-paint-api" }
 servo-pixels = { path = "engine/servo-pixels" }
 servo-script = { path = "engine/servo-script" }
 servo-script-bindings = { path = "engine/servo-script-bindings" }
+servo-script-traits = { path = "engine/servo-script-traits" }
 servo-storage = { path = "engine/servo-storage" }
 servo-storage-traits = { path = "engine/servo-storage-traits" }
 # 0.7.0, written again in Rust, with CVE-2026-5732 and CVE-2026-109781 closed.
@@ -241,8 +253,12 @@ image-webp = { path = "engine/image-webp" }
 # Draws SVG, changed for speed and so that large numbers do no harm.
 resvg = { path = "engine/resvg" }
 tiny-skia = { path = "engine/tiny-skia" }
+# Lays out CSS grids, changed for `subgrid`.
+taffy = { path = "engine/taffy" }
+selectors = { path = "engine/selectors" }
 stylo = { path = "engine/stylo" }
 stylo_atoms = { path = "engine/stylo_atoms" }
+stylo_malloc_size_of = { path = "engine/stylo_malloc_size_of" }
 
 [profile.release]
 debug = false

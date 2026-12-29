@@ -42,7 +42,8 @@
         window.addEventListener(
             "error",
             (event) => {
-                if (event.message.includes(secret)) {
+                // Files that fail to load come by here as well, without a message.
+                if (event.message?.includes(secret)) {
                     event.stopImmediatePropagation();
                     event.preventDefault();
                 }

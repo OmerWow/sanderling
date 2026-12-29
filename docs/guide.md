@@ -31,11 +31,13 @@ If Sanderling is started while it runs, the new link opens in the running window
 | Page Down, Page Up while finding | the next place that is not on the screen yet, the one before |
 | Ctrl+O | open a file |
 | Ctrl+P | print the page, or save it as a PDF |
+| Ctrl+S | save the page as one file |
 | Ctrl+L, Alt+D or F6 | go to the address bar |
 | Alt+Enter | open the typed address in a new tab |
 | Ctrl+Shift+Delete | clear the history, or cookies and other site data |
 | Ctrl+, | open the settings |
 | Alt+Left, Alt+Right, F5, Alt+Home | back, forward, reload, start page |
+| Escape, while a page loads | stop loading |
 | Ctrl+plus, Ctrl+minus, Ctrl+0 | zoom |
 | F11 | full screen |
 | Ctrl+Shift+W | close the window |
@@ -49,6 +51,12 @@ The tabs are up in the frame of the window, which Sanderling draws by itself. Th
 "Show tabs at the side" in the menu of a tab puts the tabs into a list at the left. Its right edge can be dragged, and the button at its top leaves only the icons; the names then show while the mouse is there. `vertical_tabs`, `narrow_tabs` and `tabs_width` in `settings.json` keep that. The list is in `src/side.rs`.
 
 Printing shows the sheets first, as they will come out. It uses the styles that a page has for `print`, and leaves backgrounds out unless "Backgrounds" is ticked. `src/printing.rs` describes how it works. The printer, the paper and that choice are remembered (`printer`, `paper` and `print_backgrounds` in `settings.json`). Linux needs CUPS (`lp`) for printers, but not for PDFs. `sanderling --pdf page.pdf https://example.com` saves a page as a PDF without opening a window.
+
+A right click on a picture, a video or a link saves it, and one on the page saves the whole page, as does Ctrl+S. A page becomes one HTML file with its pictures, styles and fonts in it, as it looks at that moment. It has no scripts, asks nobody for anything when you open it, and its videos are left out (`src/saving`).
+
+Files can be dragged from other programs onto a page that takes them, such as an upload box. A page learns their names and contents only once you let go. Where a page does not want them, they open in new tabs. This does not work on Linux with Wayland yet (`src/browser/dropping.rs`).
+
+"Make default" in the settings, under "General", has links from other programs open in Sanderling. On Windows it opens the system's settings, where you make the choice, because Windows lets no program do that by itself. On a Mac, choose Sanderling in the system settings under "Desktop & Dock".
 
 Ctrl+, or "Settings" in the menu button opens the settings, a page at `sanderling://settings`. What it changes is in `settings.json`, in the data folder. `src/settings_page/` has the page and `src/browser/settings_page.rs` what it does. Web pages and extensions can neither open nor ask it.
 
@@ -184,6 +192,8 @@ Choose "Extensions" in the main menu, then add one from a file: a package from C
 
 A `.crx` file must have a valid signature, and a new version only takes the place of an old one if the same maker has signed it. ZIP files are not signed, so add only those that you trust. Extensions do not update by themselves yet.
 
+The same page lists the extensions that you have in Chrome and Brave. "Move" brings one over with its settings and everything it has saved, so that you stay signed in to it, and "Move all" brings all of a profile. What an extension keeps only in memory cannot come along: a password manager asks for its master password once. The other browser is only read, and keeps its copy. Both can be open meanwhile; if a file is in use, Sanderling asks you to close the other browser.
+
 To try an extension from a folder, use the command line. Repeat `--extension` for more than one, such as `extensions/page-tweaks`:
 
 ```
@@ -211,8 +221,10 @@ These parts work:
 - `chrome.userScripts`. Unlike Chrome, this works for every extension that asks for it.
 - A page of its own for new tabs, icons that a script draws for its button, and `chrome.tabs.captureVisibleTab`.
 - `chrome.webNavigation` and `chrome.offscreen`.
+- `chrome.sidePanel`: a page of the extension beside the web page, for the whole window or for one tab. A click on the extension's button opens it if the extension asks for that, and "Open side panel" in the button's menu does so for the others. Drag its edge to change the width. It is always on the right.
 - `chrome.downloads`, without pausing, without a choice of the folder, and without `onDeterminingFilename`. `open` shows the file in its folder, where it is up to you to open it.
 - `chrome.idle`. On Windows it knows about the whole system, and whether the screen is locked. Elsewhere it only knows about Sanderling's own window.
+- `chrome.runtime.connectNative` and `sendNativeMessage`, for extensions with a companion program on your computer. See below.
 - Databases (`indexedDB`), and `navigator.locks` between an extension's own pages.
 
 The original uBlock Origin, which Chrome no longer runs, works without changes, as far as it was tried on Linux: it blocks requests, hides ads, and its popup, settings, filter lists, element picker and "Block element…" in the right-click menu open.
@@ -221,7 +233,21 @@ SwitchyOmega 2.5 and ZeroOmega 3.6 work, as far as they were tried on Linux: the
 
 Dark Reader, uBlock Origin Lite and Bitwarden work without changes, as far as they were tried on Linux and Windows. In Bitwarden that is: log in, see the vault, copy from it, and fill in a login form from the popup or from the menu in the form's fields.
 
-The side panel, `chrome.history`, `chrome.identity` and messages to other programs do not work yet. Their functions are there, so that extensions start, but fail or do nothing. Sanderling names the parts of an extension that it does not support when it loads it.
+### Companion programs
+
+Some extensions talk to a program on your computer, such as a download manager. Install that program as its maker says. If it has registered itself for Chrome, Chromium, Brave or Edge, Sanderling finds it too. Before an extension starts a program for the first time, Sanderling asks you and shows where the program is, because it runs outside the browser's sandbox and can do all that you can. Settings, Extensions lists what you have decided, and "Ask again" takes it back.
+
+Your answer is kept only for extensions from a file that their maker has signed. For others Sanderling asks again after each start, and a refusal always ends with the browser. Some programs check which browser has started them, and may refuse one that they do not know.
+
+For makers of such programs: Sanderling reads the same files as Chrome, and first looks in places of its own.
+
+- Windows: the registry key `Software\Sanderling\NativeMessagingHosts\<name>`, for the user or the whole computer
+- macOS: `Sanderling/NativeMessagingHosts` in `~/Library/Application Support` or `/Library/Application Support`
+- Linux: `~/.config/sanderling/NativeMessagingHosts` or `/etc/sanderling/native-messaging-hosts`
+
+### What is missing
+
+`chrome.history` and `chrome.identity` do not work yet. Their functions are there, so that extensions start, but fail or do nothing. Sanderling names the parts of an extension that it does not support when it loads it.
 
 An extension's data is kept in the folder `extensions` of the data folder.
 

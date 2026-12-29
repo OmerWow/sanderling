@@ -1,0 +1,84 @@
+{
+ "extensions": {
+  "settings": {
+   "dnmgpdiihkbblfhkhhmahoajmmlchkcn": {
+    "account_extension_type": 0,
+    "active_permissions": {
+     "api": [
+      "alarms",
+      "storage",
+      "unlimitedStorage",
+      "declarativeNetRequest"
+     ],
+     "explicit_host": [
+      "http://*/*"
+     ],
+     "manifest_permissions": [],
+     "scriptable_host": []
+    },
+    "commands": {
+     "_execute_action": {
+      "was_assigned": true
+     }
+    },
+    "content_settings": [],
+    "creation_flags": 38,
+    "disable_reasons": [],
+    "dnr_dynamic_ruleset": {
+     "checksum": 254937838
+    },
+    "dnr_enabled_ruleset_ids": [
+     2
+    ],
+    "dnr_static_ruleset": {
+     "1": {
+      "checksum": 410264034,
+      "ignore_ruleset": false
+     },
+     "2": {
+      "checksum": 410264034,
+      "ignore_ruleset": false
+     },
+     "dnr_disabled_static_rule_ids": {
+      "2": [
+       2
+      ]
+     }
+    },
+    "first_install_time": "13442973801354427",
+    "from_webstore": false,
+    "granted_permissions": {
+     "api": [
+      "alarms",
+      "storage",
+      "unlimitedStorage",
+      "declarativeNetRequest"
+     ],
+     "explicit_host": [
+      "http://*/*"
+     ],
+     "manifest_permissions": [],
+     "scriptable_host": []
+    },
+    "has_started_service_worker": true,
+    "incognito_content_settings": [],
+    "incognito_preferences": {},
+    "last_update_time": "13442973801354427",
+    "location": 1,
+    "newAllowFileAccess": true,
+    "path": "dnmgpdiihkbblfhkhhmahoajmmlchkcn/1.2.0_0",
+    "preferences": {},
+    "regular_only_preferences": {},
+    "service_worker_registration_info": {
+     "version": "1.2.0"
+    },
+    "serviceworkerevents": [
+     "runtime.onInstalled"
+    ],
+    "was_installed_by_default": false,
+    "was_installed_by_oem": false,
+    "withholding_permissions": false
+   }
+  }
+ }
+}

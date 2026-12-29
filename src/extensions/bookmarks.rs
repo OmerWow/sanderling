@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::session::milliseconds;
-use super::storage::write_whole;
+use crate::whole_file::write as write_whole;
 
 const ROOT: u64 = 0;
 /// The same ids as in Chrome.

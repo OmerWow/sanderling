@@ -95,7 +95,7 @@ use style::selector_parser::Snapshot;
 use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::str::{split_html_space_chars, str_join};
 use style::stylesheet_set::DocumentStylesheetSet;
-use style::stylesheets::{CssRule, Origin, OriginSet, Stylesheet};
+use style::stylesheets::{CssRule, Origin, OriginSet, Stylesheet, StylesheetInDocument};
 use style::stylist::Stylist;
 use stylo_atoms::Atom;
 use time::Duration as TimeDuration;
@@ -4675,6 +4675,16 @@ impl<'dom> LayoutDom<'dom, Document> {
         (*self.unsafe_get()).flush_shadow_root_stylesheets_if_necessary_for_layout(stylist, guard)
     }
 
+    #[expect(unsafe_code)]
+    pub(crate) fn shadow_roots_for_layout(
+        self,
+    ) -> impl Iterator<Item = LayoutDom<'dom, ShadowRoot>> {
+        let shadow_roots = unsafe { self.unsafe_get().shadow_roots.borrow_for_layout() };
+        shadow_roots
+            .iter()
+            .map(|shadow_root| unsafe { shadow_root.to_layout() })
+    }
+
     pub(crate) fn elements_with_id(self, id: &Atom) -> &[LayoutDom<'dom, Element>] {
         self.unsafe_get().id_map.get_all_for_layout(id)
     }
@@ -5690,9 +5700,16 @@ impl Document {
         };
 
         if self.has_browsing_context() {
-            self.add_stylesheet_to_stylist(
+            #[cfg_attr(crown, expect(crown::unrooted_must_root))] // `owner_node` is rooted.
+            let scope_root = ServoStylesheetInDocument {
+                sheet: sheet.clone(),
+                owner: StylesheetSource::Element(Dom::from_ref(owner_node)),
+            }
+            .implicit_scope_root();
+            self.window.layout_mut().add_stylesheet(
                 sheet.clone(),
                 insertion_point.as_ref().map(|s| s.sheet.clone()),
+                scope_root,
             );
         }
 
@@ -5736,7 +5753,7 @@ impl Document {
     ) {
         self.window
             .layout_mut()
-            .add_stylesheet(stylesheet, before_stylesheet);
+            .add_stylesheet(stylesheet, before_stylesheet, None);
     }
 
     /// Remove a stylesheet owned by `owner` from the list of document sheets.

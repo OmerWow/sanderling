@@ -110,10 +110,14 @@
   const isEditable = (element) =>
     /^(|true|plaintext-only)$/i.test(element.getAttribute("contenteditable") ?? "no");
 
+  /** The words of a label around a list, without the choices of that list. */
+  const textOfLabel = (label) =>
+    [...label.querySelectorAll("select")].reduce((text, list) => text.replace(list.innerText, () => " "), label.innerText);
+
   function label(element) {
     const byId = (element.getAttribute("aria-labelledby") ?? "").split(/\s+/).filter(Boolean)
       .map((id) => element.getRootNode().getElementById?.(id)?.textContent ?? "").join(" ");
-    const labels = element.labels ? [...element.labels].map((label) => label.innerText).join(" ") : "";
+    const labels = element.labels ? [...element.labels].map(textOfLabel).join(" ") : "";
     const picture = element.querySelector("img[alt]:not([alt='']), svg title, [aria-label], [title]");
     for (const text of [
       byId, element.getAttribute("aria-label"), labels, element.getAttribute("placeholder"), element.getAttribute("title"),

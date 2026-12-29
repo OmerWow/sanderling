@@ -88,3 +88,36 @@ fn test_response_integrity_invalid() {
     *response.body.lock() = ResponseBody::Done(response_body);
     assert!(!is_response_integrity_valid(integrity_metadata, &response));
 }
+
+#[test]
+fn an_incomplete_body_fails_integrity_instead_of_panicking() {
+    let url: ServoUrl = ServoUrl::parse("http://servo.org").unwrap();
+
+    // A matching digest for the body below, so that only the body-not-yet-complete state can
+    // make the check fail.
+    let integrity_metadata =
+        "sha384-H8BRh8j48O9oYatfu5AZzq6A9RINhZO5H16dQZngK7T62em8MUt1FLm52t+eX6xO";
+    let response_body = "alert('Hello, world.');".to_owned().into_bytes();
+
+    // Still being received: the digest cannot be computed yet.
+    let receiving: Response = Response::new(
+        url.clone(),
+        ResourceFetchTiming::new(ResourceTimingType::Navigation),
+    );
+    *receiving.body.lock() = ResponseBody::Receiving(response_body.clone());
+    assert!(!is_response_integrity_valid(integrity_metadata, &receiving));
+
+    // Nothing received at all.
+    let empty: Response =
+        Response::new(url, ResourceFetchTiming::new(ResourceTimingType::Navigation));
+    *empty.body.lock() = ResponseBody::Empty;
+    assert!(!is_response_integrity_valid(integrity_metadata, &empty));
+
+    // And once the same body is complete, it validates.
+    let done: Response = Response::new(
+        ServoUrl::parse("http://servo.org").unwrap(),
+        ResourceFetchTiming::new(ResourceTimingType::Navigation),
+    );
+    *done.body.lock() = ResponseBody::Done(response_body);
+    assert!(is_response_integrity_valid(integrity_metadata, &done));
+}

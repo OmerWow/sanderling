@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<!-- What the most visited sites need. Each line of the result names something that is missing. -->
+<title>Needs</title>
+<link rel="icon" href="data:,">
+<script>
+const loaded = [];
+const missing = [];
+const check = (name, test) => {
+  try {
+    const value = test();
+    if (value !== true) missing.push(`${name}: ${value}`);
+  } catch (error) {
+    missing.push(`${name}: ${error}`);
+  }
+};
+</script>
+<div id="box"><span id="shown">Text</span><span id="gone" style="display: none">Text</span></div>
+<p id="choice">Size <select><option>Small  one</option><optgroup label="Big"><option>Large</option></optgroup></select></p>
+<input id="field">
+<svg width="10" height="10"><title>Name</title><style></style><script></script>
+  <defs><clipPath id="clip"/><filter id="filter"/><marker id="marker"/><mask id="mask"/></defs></svg>
+<!-- Neither may keep the page from being loaded: a frame that only counts, a sound that never comes. -->
+<iframe src="OTHER/empty"></iframe>
+<audio src="OTHER/silent" preload="auto"></audio>
+<script type="module" src="OTHER/plain.js"></script>
+<script type="module" crossorigin src="OTHER/crossorigin.js"></script>
+<script type="module" crossorigin="anonymous" src="OTHER/anonymous.js"></script>
+<script crossorigin src="OTHER/classic.js"></script>
+<!-- nba.com: a box that could scroll in a fixed bar. The page scrolls when the wheel turns over it. -->
+<div id="bar" style="position: fixed; bottom: 0; left: 0; right: 0; height: 200px; background: white">
+  <div style="overflow: auto; height: 100%">Cookies</div>
+</div>
+<div style="height: 5000px"></div>
+<script>
+// Fidelity, Xfinity: modules of another address, which allows this one only if asked with `Origin`.
+addEventListener("load", () => {
+  check("modules", () => loaded.sort().join() === "anonymous,classic,crossorigin,plain" || loaded.join());
+
+  // CrazyGames.
+  check("link.sizes", () => {
+    const link = document.createElement("link");
+    link.sizes.add("16x16");
+    link.sizes = "32x32 any";
+    return link.sizes.contains("any") && link.getAttribute("sizes") === "32x32 any";
+  });
+
+  // Lowe's, Macy's.
+  for (const [tag, name] of [["title", "Title"], ["style", "Style"], ["script", "Script"],
+    ["clipPath", "ClipPath"], ["filter", "Filter"], ["marker", "Marker"], ["mask", "Mask"]]) {
+    check(tag, () => {
+      const kind = window[`SVG${name}Element`];
+      return document.querySelector(`svg ${tag}`) instanceof kind && kind.prototype instanceof SVGElement;
+    });
+  }
+
+  // TikTok: an element that leads back to itself is logged.
+  check("console", () => {
+    const element = document.createElement("div");
+    element.circle = { element };
+    element.toJSON = () => { throw new Error("read"); };
+    console.debug(element, [element], { element });
+    console.log("%o", element);
+    console.log({ get broken() { throw new Error("read"); } });
+    return true;
+  });
+
+  // NFL.
+  check("checkVisibility", () => {
+    const see = (id, options) => document.getElementById(id).checkVisibility(options);
+    const before = [see("shown"), see("gone")].join();
+    document.getElementById("box").style.visibility = "hidden";
+    const hidden = [see("shown"), see("shown", { visibilityProperty: true })].join();
+    document.getElementById("box").style.cssText = "opacity: 0";
+    const clear = [see("shown"), see("shown", { opacityProperty: true }), see("shown", { checkOpacity: true })].join();
+    document.getElementById("box").style.cssText = "display: none";
+    return [before, hidden, clear, see("shown")].join(" ") === "true,false true,false true,false,false false" ||
+      [before, hidden, clear, see("shown")].join(" ");
+  });
+
+  // Kahoot, Carfax.
+  check("options", () => {
+    const text = document.getElementById("choice").innerText;
+    const own = document.querySelector("#choice select").innerText;
+    return text.split("\n").map((line) => line.trim()).join("|") === "Size|Small one|Large" && own === "Small one\nLarge" ||
+      `${text} / ${own}`;
+  });
+
+  // Walmart, Cool Math Games: the page keeps the text and writes it back after each key.
+  const field = document.getElementById("field");
+  let kept = "";
+  field.addEventListener("input", () => { kept = field.value; });
+  field.addEventListener("keyup", () => { field.value = kept; });
+  field.focus();
+
+  // IMDb asks this to find out if it needs a replacement for Intl.
+  check("Intl", () => {
+    const text = new Intl.NumberFormat("en", { style: "unit", unit: "bit", unitDisplay: "long", notation: "scientific" }).format(10000);
+    return text === "1E4 bits" || text;
+  });
+
+  // GoodRx, Target: a font that can't be read is no error nobody handled.
+  addEventListener("unhandledrejection", (event) => missing.push(`promise: ${event.reason}`));
+  document.fonts.add(new FontFace("Broken", new Uint8Array([1, 2, 3])));
+  setTimeout(() => { window.result = missing.join("\n") || "ok"; }, 300);
+});
+</script>

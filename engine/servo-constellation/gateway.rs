@@ -138,6 +138,9 @@ struct Known {
     /// What the constellation has asked it to load in frames, the oldest first.
     frame_loads: Vec<(BrowsingContextId, LoadData)>,
     code: Code,
+    /// The tabs where the user has let go of files over a page of the process, which has not asked
+    /// for them yet.
+    drops: HashSet<WebViewId>,
 }
 
 /// What a process has to do with the machine code of the site ([`crate::code_store`]).
@@ -249,6 +252,10 @@ impl Rights {
     /// send any message naming a webview, its own webviews are already here.
     pub(crate) fn note_webview(&self, webview: WebViewId) {
         self.webviews.add(webview);
+    }
+
+    pub(crate) fn note_drop(&self, webview: WebViewId) {
+        self.known.write().drops.insert(webview);
     }
 
     /// Whether this process has, or has had, a page in `webview`.
@@ -560,7 +567,9 @@ impl Rights {
 
     fn check_file_message(&self, message: &mut FileManagerThreadMsg) -> bool {
         match message {
-            FileManagerThreadMsg::SelectFiles(_, request, _) => self.check_file_picker(request),
+            FileManagerThreadMsg::SelectFiles(control, request, _) => {
+                self.check_file_picker(control.webview_id, request)
+            },
             FileManagerThreadMsg::ReadFile(_, _, origin) |
             FileManagerThreadMsg::PromoteMemory(_, _, _, origin) |
             FileManagerThreadMsg::AddSlicedURLEntry(_, _, _, origin) |
@@ -572,11 +581,15 @@ impl Rights {
         }
     }
 
-    fn check_file_picker(&self, request: &mut FilePickerRequest) -> bool {
+    fn check_file_picker(&self, webview: WebViewId, request: &mut FilePickerRequest) -> bool {
         // Otherwise the page would get these files without asking the user.
         request.accept_current_paths_for_testing = false;
         request.current_paths.clear();
-        self.can_have(&request.origin)
+        // The files that were dropped are for the page that they were dropped on, once.
+        if request.is_drop && !self.known.write().drops.remove(&webview) {
+            return false;
+        }
+        self.has_webview(webview) && self.can_have(&request.origin)
     }
 
     fn check_local_storage(&self, message: &WebStorageThreadMsg) -> bool {

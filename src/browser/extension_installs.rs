@@ -80,14 +80,21 @@ impl Browser {
         self.extensions.list()
     }
 
-    /// Does what the page about extensions asks for: `"add"`, or `turn_on`, `turn_off`, `remove` or
-    /// `options` with an id.
+    /// Does what the page about extensions asks for: `"add"`, or `turn_on`, `turn_off`, `remove`,
+    /// `options` or `forget_programs` with an id. `"look"` and `move_from` are about other browsers.
     pub(super) fn extension_wish(&mut self, wish: &Value) {
         if !self.can_change_extensions() {
             return;
         }
         if wish == "add" {
             return self.choose_extension();
+        }
+        if wish == "look" {
+            return self.look_for_extensions();
+        }
+        if let Some(profile) = wish["move_from"].as_u64() {
+            let profile = usize::try_from(profile).unwrap_or(usize::MAX);
+            return self.move_extensions(profile, wish["id"].as_str());
         }
         let id = |name: &str| wish[name].as_str().map(str::to_owned);
         if let Some(id) = id("turn_on") {
@@ -96,6 +103,11 @@ impl Browser {
             self.switch_extension(&id, false);
         } else if let Some(id) = id("remove") {
             self.ask_to_remove(&id);
+        } else if let Some(id) = id("forget_programs") {
+            if let Err(error) = self.extensions.forget_programs(&id) {
+                self.say("The choice could not be forgotten", error);
+            }
+            self.shared.are_settings_stale.set(true);
         } else if let Some((_, Some(page))) =
             id("options").and_then(|id| self.extensions.about(&id))
         {
@@ -128,6 +140,7 @@ impl Browser {
 
     /// Takes in files that have been read, and extensions that have come or gone.
     pub(super) fn update_extensions(&mut self) {
+        self.update_moves();
         let opened = std::mem::take(
             &mut *self
                 .opened_extensions
@@ -179,10 +192,17 @@ impl Browser {
         self.switch_extension(id, false);
     }
 
-    fn remove_extension(&self, id: &str) -> Result<(), String> {
-        let sites = self.servo.site_data_manager();
-        self.extensions
-            .remove(id, &|id| sites.forget(&Sites::Extension(id.to_owned())))
+    pub(super) fn remove_extension(&self, id: &str) -> Result<(), String> {
+        self.extensions.remove(id, &self.forgetter())
+    }
+
+    /// Deletes what the engine has saved for an extension's pages.
+    pub(super) fn forgetter(&self) -> impl Fn(&str) -> bool {
+        let servo = self.servo.clone();
+        move |id| {
+            let sites = servo.site_data_manager();
+            sites.forget(&Sites::Extension(id.to_owned()))
+        }
     }
 
     pub(super) fn ask_to_remove(&mut self, id: &str) {
@@ -197,7 +217,7 @@ impl Browser {
         ));
     }
 
-    fn say(&mut self, title: &str, message: String) {
+    pub(super) fn say(&mut self, title: &str, message: String) {
         self.show_card(Card::new(title.into(), message, None, Act::Nothing));
     }
 

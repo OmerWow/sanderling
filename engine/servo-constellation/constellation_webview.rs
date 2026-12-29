@@ -7,7 +7,9 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use embedder_traits::user_contents::UserContentManagerId;
-use embedder_traits::{InputEvent, MouseLeftViewportEvent, Theme, ViewportDetails};
+use embedder_traits::{
+    FileDragAction, InputEvent, MouseLeftViewportEvent, Theme, ViewportDetails,
+};
 use euclid::Size2D;
 use log::{debug, warn};
 use paint_api::{PaintMessage, PaintProxy};
@@ -55,6 +57,9 @@ pub(crate) struct ConstellationWebView {
     /// The [`BrowsingContextId`] of the currently hovered browsing context, to use for
     /// knowing which frame is currently receiving cursor events.
     pub hovered_browsing_context_id: Option<BrowsingContextId>,
+
+    /// Sanderling: the frame that the user drags files over.
+    dragged_browsing_context_id: Option<BrowsingContextId>,
 
     /// The joint session history for this webview.
     pub session_history: JointSessionHistory,
@@ -121,6 +126,7 @@ impl ConstellationWebView {
             browsing_context_group,
             focused_browsing_context_id,
             hovered_browsing_context_id: None,
+            dragged_browsing_context_id: None,
             session_history: JointSessionHistory::new(),
             session_history_traversal_request_queue: Default::default(),
             ongoing_history_traversal_request: None,
@@ -206,6 +212,42 @@ impl ConstellationWebView {
         pipelines: &FxHashMap<PipelineId, Pipeline>,
         browsing_contexts: &FxHashMap<BrowsingContextId, BrowsingContext>,
     ) -> bool {
+        if let InputEvent::FileDrag(drag) = &event.event.event {
+            // Sanderling: every frame hears when the files are over another one.
+            let target = event
+                .hit_test_result
+                .as_ref()
+                .and_then(|result| pipelines.get(&result.pipeline_id))
+                .map(|pipeline| pipeline.browsing_context_id);
+            let next = target.filter(|_| drag.action == FileDragAction::Over);
+            let before = std::mem::replace(&mut self.dragged_browsing_context_id, next);
+            if let Some(left) = before.filter(|before| Some(*before) != target) &&
+                let Some(pipeline) = browsing_contexts
+                    .get(&left)
+                    .and_then(|browsing_context| pipelines.get(&browsing_context.pipeline_id))
+            {
+                let mut leave = event.clone();
+                leave.hit_test_result = None;
+                if let InputEvent::FileDrag(drag) = &mut leave.event.event {
+                    drag.action = FileDragAction::Leave;
+                }
+                if drag.action != FileDragAction::Leave {
+                    // Nobody waits for this one.
+                    leave.event = leave.event.event.into();
+                }
+                let _ = pipeline
+                    .event_loop
+                    .send(ScriptThreadMessage::SendInputEvent(
+                        self.webview_id,
+                        pipeline.id,
+                        leave,
+                    ));
+            }
+            if target.is_none() {
+                return before.is_some() && drag.action == FileDragAction::Leave;
+            }
+        }
+
         let Some(pipeline_id) = self.target_pipeline_id_for_input_event(&event, browsing_contexts)
         else {
             warn!("Unknown pipeline for input event. Ignoring.");
@@ -257,6 +299,11 @@ impl ConstellationWebView {
 
         if let InputEvent::MouseMove(_) = &event.event.event {
             update_hovered_browsing_context(Some(pipeline.browsing_context_id), true);
+        }
+
+        if matches!(&event.event.event, InputEvent::FileDrag(drag) if drag.action == FileDragAction::Drop)
+        {
+            pipeline.event_loop.note_drop(self.webview_id);
         }
 
         let _ = pipeline
@@ -381,6 +428,16 @@ impl ConstellationWebView {
             .extract_if(.., |change| {
                 change.browsing_context_id == browsing_context_id
             })
+            .collect()
+    }
+
+    /// Added for Sanderling: all but those for frames that have no page at all yet, whose parents
+    /// count on getting one.
+    pub(crate) fn remove_pending_changes_for_known_browsing_contexts(
+        &mut self,
+    ) -> Vec<SessionHistoryChange> {
+        self.pending_changes
+            .extract_if(.., |change| change.new_browsing_context_info.is_none())
             .collect()
     }
 

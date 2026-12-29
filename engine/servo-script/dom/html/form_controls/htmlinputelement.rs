@@ -1306,10 +1306,10 @@ impl TextControlElement for HTMLInputElement {
                 self.implicit_submission(cx);
             },
             KeyReaction::DispatchInput(text, input_type) => {
-                self.queue_input_event(text, input_type);
                 self.value_dirty.set(true);
                 self.handle_text_content_changed(cx);
                 self.maybe_update_shared_selection();
+                self.fire_input_event(cx, text, input_type);
             },
             KeyReaction::RedrawSelection => {
                 self.maybe_update_shared_selection();
@@ -2521,6 +2521,11 @@ impl HTMLInputElement {
         if let InputType::Color(ref color_input_type) = *self.input_type() {
             color_input_type.handle_color_picker_response(cx, self, response)
         }
+    }
+
+    /// Sanderling: whether the user can drop files here.
+    pub(crate) fn takes_files(&self) -> bool {
+        matches!(*self.input_type(), InputType::File(_)) && !self.is_form_element_disabled()
     }
 
     pub(crate) fn handle_file_picker_response(

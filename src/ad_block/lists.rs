@@ -4,13 +4,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use std::{fs, io, thread};
+use std::{fs, thread};
 
 use servo::Downloader;
 use url::Url;
 
 use super::AdBlocker;
 use super::filters::{Filters, is_list};
+use crate::whole_file;
 
 const FOLDER: &str = "lists";
 const LISTS: [(&str, &str); 2] = [
@@ -89,12 +90,7 @@ impl Folders {
     /// Fetches both lists, and returns whether one is new.
     fn update(&self, get: impl Fn(Url) -> Option<Vec<u8>>) -> Result<bool, String> {
         let folder = self.data.as_ref().ok_or("there is no folder for them")?;
-        let write = |name: &str, text: &str| -> io::Result<()> {
-            fs::create_dir_all(folder)?;
-            let new = folder.join(format!("{name}.new"));
-            fs::write(&new, text)?;
-            fs::rename(new, folder.join(name))
-        };
+        let write = |name: &str, text: &str| whole_file::write(&folder.join(name), text.as_bytes());
         let mut has_new = false;
         for (name, url) in LISTS {
             let url = Url::parse(url).map_err(|error| error.to_string())?;

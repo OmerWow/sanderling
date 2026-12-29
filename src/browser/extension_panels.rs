@@ -46,6 +46,10 @@ impl Browser {
         if !entries.is_empty() {
             rows.push(Row::separator());
         }
+        if let Some(is_shown) = self.extensions.shows_side_panel(&id) {
+            let label = if is_shown { "Close side panel" } else { "Open side panel" };
+            rows.push(Row::new(label, Choice::SidePanel(id.clone())));
+        }
         rows.push(Row::new("Options", options.map(Choice::OpenPage)));
         if self.data.is_some() {
             rows.push(Row::new("Turn off", Choice::TurnOffExtension(id.clone())));
@@ -107,8 +111,12 @@ impl Browser {
                 Wish::Close => Some(false),
                 Wish::Nothing | Wish::Open => None,
             };
-            if let (Some(answer), Ok(id)) = (answer, id.parse()) {
+            if let (Some(answer), Ok(id)) = (answer, id.parse())
+                && self.extensions.is_question_calm(id)
+            {
                 self.extensions.answer_question(id, answer);
+                // The list of extensions shows what was allowed.
+                self.shared.are_settings_stale.set(true);
                 self.update_notices();
             }
             return true;

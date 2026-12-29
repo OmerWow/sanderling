@@ -862,6 +862,11 @@ fn specific_bucket_for<'a>(
                 Bucket::Universal
             }
         },
+        // Sanderling: the argument may match something around the host, not the host itself.
+        Component::HostContext(..) => {
+            *bucket_matches = BucketMatches::Unknown;
+            Bucket::Universal
+        },
         Component::Is(ref list) | Component::Where(ref list) => {
             if list.len() == 1 {
                 find_bucket(

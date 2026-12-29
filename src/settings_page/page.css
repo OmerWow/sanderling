@@ -82,6 +82,7 @@ main { max-width: 58.75rem; margin-left: 13.75rem; padding: 2rem 2rem 5rem; }
 .row > .words { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .row > :not(.words) { flex-shrink: 0; }
 .note { color: var(--soft); font-size: .8125rem; }
+.problem { color: var(--danger); }
 .row img { width: 2rem; height: 2rem; }
 
 button, select, input {

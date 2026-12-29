@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use net::download::{Download, DownloadHandler, Sink, set_download_handler};
 use servo::{
-    LoadStatus, Preferences, RenderingContext, ServoBuilder, SoftwareRenderingContext, WebView,
+    FilePart, FileProblem, LoadStatus, Preferences, RenderingContext, ServoBuilder, SoftwareRenderingContext, WebView,
     WebViewBuilder, WebViewDelegate,
 };
 use url::Url;
@@ -256,6 +256,42 @@ fn files_are_passed_on() {
     wait_until("nothing", &|| {
         requests.lock().unwrap().iter().any(|path| path == "/empty")
     });
+
+    // What the user saves from the menu does not go through the page.
+    let before = requests.lock().unwrap().len();
+    let downloader = servo.network_manager().downloader();
+    let fetch = |path: &str| {
+        let url = site.join(path).unwrap();
+        let mut file = downloader.stream(url, Some(&site), Some(webview.id()));
+        let head = file.head(TIMEOUT)?;
+        let mut bytes = Vec::new();
+        loop {
+            match file.next(TIMEOUT) {
+                FilePart::Bytes(part) => bytes.extend(part),
+                FilePart::End(result) => return result.map(|()| (head, bytes)),
+                FilePart::Nothing => panic!("{path} takes too long"),
+            }
+        }
+    };
+    let (head, bytes) = fetch("attachment").unwrap();
+    assert_eq!(head.disposition.unwrap(), b"attachment; filename=a");
+    assert_eq!(head.mime_type.as_deref(), Some("text/html"));
+    assert_eq!((head.length, bytes), (Some(4), b"<h1>".to_vec()));
+    assert_eq!(
+        fetch("missing").unwrap_err(),
+        FileProblem::Status(404),
+        "an error page is not the file"
+    );
+    let is_cut_off = matches!(fetch("broken"), Err(FileProblem::Network(_)));
+    assert!(is_cut_off, "half a file is not a file");
+    // A page on the web must not get at the user's files this way.
+    let own = Url::from_file_path(std::env::current_exe().unwrap()).unwrap();
+    assert!(matches!(fetch(own.as_str()), Err(FileProblem::Network(_))));
+    let mut endless = downloader.stream(site.join("endless").unwrap(), None, None);
+    assert_eq!(endless.head(TIMEOUT).unwrap().length, Some(LARGE as u64));
+    assert!(matches!(endless.next(TIMEOUT), FilePart::Bytes(_)));
+    drop(endless);
+    requests.lock().unwrap().truncate(before);
 
     // All that did not touch the page, which can still go elsewhere.
     assert_eq!(webview.url(), Some(site.clone()));

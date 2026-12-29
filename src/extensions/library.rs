@@ -15,11 +15,11 @@ use serde_json::{Value, json};
 
 use super::manifest::Access;
 use super::package::Package;
-use super::storage::write_whole;
+use crate::whole_file::write as write_whole;
 use super::{Extension, Extensions, permissions, random_name};
 
 const LIST: &str = "installed.json";
-const PROGRAMS: &str = "programs";
+pub(super) const PROGRAMS: &str = "programs";
 /// Larger pictures are left out of the list.
 const LARGEST_ICON: u64 = 256 << 10;
 /// Of a name, in letters. Chrome's limit is 75.
@@ -51,13 +51,16 @@ struct Record {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Place {
+pub(super) enum Place {
     /// Added from a file.
     Program {
         /// The name of the folder in `programs`.
         folder: String,
         /// Whether the id is that of a key which only its maker has.
         is_signed: bool,
+        /// The browser that it was moved from.
+        #[serde(default)]
+        from: Option<String>,
     },
     /// Copied by the user. It is only in the list while it is switched off.
     Folder(PathBuf),
@@ -121,6 +124,15 @@ impl Library {
         Ok(())
     }
 
+    /// Whether the id of an extension is known to be that of its maker.
+    pub(super) fn is_signed(&self, id: &str) -> bool {
+        self.saved.extensions.get(id).is_some_and(Record::is_signed)
+    }
+
+    pub(super) fn has(&self, id: &str) -> bool {
+        self.saved.extensions.contains_key(id)
+    }
+
     /// Deletes the files of old versions and of extensions that are gone.
     fn clean_up(&self, folder: &Path) {
         if self.error.is_some() {
@@ -149,7 +161,7 @@ impl Library {
     }
 }
 
-fn is_id(text: &str) -> bool {
+pub(super) fn is_id(text: &str) -> bool {
     text.len() == 32 && text.bytes().all(|byte| matches!(byte, b'a'..=b'p'))
 }
 
@@ -227,7 +239,9 @@ impl Extensions {
             }
         }
         for (id, record) in &library.saved.extensions {
-            if record.is_on
+            if record.is_program() && self.is_unfinished(id) {
+                self.unfinished.borrow_mut().push(id.clone());
+            } else if record.is_on
                 && record.is_program()
                 && let Err(error) = self.load_record(id, record).and_then(|it| self.add(it))
             {
@@ -265,6 +279,9 @@ impl Extensions {
             .as_ref()
             .ok_or("There is no extension.")?;
         let name = short_name(&extension.name);
+        if self.is_unfinished(&extension.id) {
+            return Err(format!("{name} is still being moved here."));
+        }
         let library = self.library.borrow();
         let old = library.saved.extensions.get(&extension.id);
         let is_copied = self.get(&extension.id).is_some() && old.is_none();
@@ -314,6 +331,7 @@ impl Extensions {
         let place = Place::Program {
             folder: folder.to_string_lossy().into_owned(),
             is_signed: candidate.is_signed,
+            from: None,
         };
         let mut library = self.library.borrow_mut();
         let old = library.saved.extensions.get(&id).cloned();
@@ -366,6 +384,9 @@ impl Extensions {
         }
         let record = self.library.borrow().saved.extensions.get(id).cloned();
         let record = record.ok_or("There is no such extension.")?;
+        if record.is_program() && self.is_unfinished(id) {
+            return Err("It is still being moved here.".into());
+        }
         let extension = self.load_record(id, &record);
         let added = extension.and_then(|extension| self.add(extension));
         added.map_err(|error| error.to_string())?;
@@ -381,6 +402,16 @@ impl Extensions {
                     saved.extensions.remove(id);
                 }
             })
+    }
+
+    /// Asks the user again before the extension starts one of its programs.
+    pub fn forget_programs(&self, id: &str) -> Result<(), String> {
+        let installed = self.get(id).ok_or("There is no such extension.")?;
+        let mut session = installed.session.borrow_mut();
+        installed
+            .companions
+            .borrow_mut()
+            .forget_decisions(&mut session)
     }
 
     /// Stops an extension. Its data stays.
@@ -425,6 +456,7 @@ impl Extensions {
             saved.leftovers.insert(id.to_owned());
         })?;
         drop(library);
+        self.stop_moving(id);
         self.unload(id);
         self.forget_proxy(id);
         self.changes.set(self.changes.get() + 1);
@@ -453,6 +485,34 @@ impl Extensions {
         }
     }
 
+    /// Has the data of an extension deleted at the next start, unless it gets a record before.
+    pub(super) fn set_leftover(&self, id: &str) -> Result<(), String> {
+        let mut library = self.library.borrow_mut();
+        library.change(&self.storage_folder, |saved| {
+            saved.leftovers.insert(id.to_owned());
+        })
+    }
+
+    pub(super) fn set_record(&self, id: &str, place: Place, is_on: bool) -> Result<(), String> {
+        let mut library = self.library.borrow_mut();
+        library.change(&self.storage_folder, |saved| {
+            saved.leftovers.remove(id);
+            let record = Record { place, is_on };
+            saved.extensions.insert(id.to_owned(), record);
+        })
+    }
+
+    /// Runs one that has all its data now, unless it is switched off.
+    pub(super) fn run_if_on(&self, id: &str) -> Result<(), String> {
+        let record = self.library.borrow().saved.extensions.get(id).cloned();
+        if let Some(record) = record.filter(|record| record.is_on) {
+            let extension = self.load_record(id, &record);
+            let added = extension.and_then(|extension| self.add(extension));
+            added.map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     /// All extensions for the page that shows them, also those that are switched off.
     pub fn list(&self) -> Value {
         let library = self.library.borrow();
@@ -460,7 +520,12 @@ impl Extensions {
         for installed in self.all().iter() {
             let extension = &installed.extension;
             let record = library.saved.extensions.get(&extension.id);
-            items.push(describe(extension, record, true));
+            let mut item = describe(extension, record, true);
+            item["programs"] = installed
+                .companions
+                .borrow()
+                .describe(record.is_some_and(Record::is_signed));
+            items.push(item);
         }
         for (id, record) in &library.saved.extensions {
             if self.get(id).is_some() {
@@ -498,7 +563,7 @@ impl Extensions {
     }
 }
 
-fn delete(folder: &Path) -> Result<(), String> {
+pub(super) fn delete(folder: &Path) -> Result<(), String> {
     match fs::remove_dir_all(folder) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(format!(
             "Old data of the extension could not be deleted: {error}"
@@ -511,6 +576,12 @@ fn delete(folder: &Path) -> Result<(), String> {
 fn describe(extension: &Arc<Extension>, record: Option<&Record>, is_on: bool) -> Value {
     let is_program = record.is_some_and(Record::is_program);
     let source = match record {
+        Some(Record {
+            place: Place::Program {
+                from: Some(from), ..
+            },
+            ..
+        }) => format!("Moved from {from}"),
         Some(record) if record.is_signed() => "From a file signed by its maker".to_owned(),
         Some(record) if record.is_program() => "From a file that is not signed".to_owned(),
         _ => format!("From the folder {}", extension.folder.display()),
@@ -550,7 +621,7 @@ fn faulty(id: &str, can_remove: bool, is_on: bool, error: &str) -> Value {
     })
 }
 
-fn icon(path: &Path) -> Option<String> {
+pub(super) fn icon(path: &Path) -> Option<String> {
     let kind = mime_guess::from_path(path).first()?;
     if kind.type_() != "image" || path.metadata().ok()?.len() > LARGEST_ICON {
         return None;
@@ -560,7 +631,7 @@ fn icon(path: &Path) -> Option<String> {
 }
 
 /// For the browser's own questions, where a name must not look like more than that.
-fn short_name(name: &str) -> String {
+pub(super) fn short_name(name: &str) -> String {
     let is_shown = |c: &char| {
         // Characters that change the direction of the text, or show nothing.
         !c.is_control()

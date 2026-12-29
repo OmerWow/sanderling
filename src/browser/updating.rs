@@ -4,7 +4,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use sanderling::NAME;
+use sanderling::{NAME, whole_file};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -194,7 +194,7 @@ impl App {
         };
         let file = data.join(format!("reopen-{}.json", std::process::id()));
         let text = serde_json::to_vec(&open).map_err(std::io::Error::other);
-        let written = text.and_then(|text| std::fs::write(&file, text));
+        let written = text.and_then(|text| whole_file::write(&file, &text));
         if let Err(error) = written {
             // Better the old version than losing the tabs.
             eprintln!("sanderling: could not save the tabs for a restart: {error}");

@@ -1,11 +1,11 @@
 //! The user's bookmarks, and the file that keeps them.
 
 use std::error::Error;
-use std::fs::File;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use sanderling::whole_file;
 use serde::{Deserialize, Serialize};
 
 const VERSION: u32 = 1;
@@ -185,19 +185,9 @@ impl Bookmarks {
             bar: &self.bar,
             other: &self.other,
         };
-        let new = self.path.with_extension("new.json");
         let result = serde_json::to_vec(&saving)
             .map_err(std::io::Error::from)
-            .and_then(|text| {
-                if let Some(folder) = self.path.parent() {
-                    std::fs::create_dir_all(folder)?;
-                }
-                let mut file = File::create(&new)?;
-                file.write_all(&text)?;
-                file.sync_all()?;
-                drop(file);
-                std::fs::rename(&new, &self.path)
-            });
+            .and_then(|text| whole_file::write(&self.path, &text));
         match result {
             Ok(()) => self.written = modified(&self.path),
             Err(error) => eprintln!("sanderling: could not save the bookmarks: {error}"),

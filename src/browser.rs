@@ -6,9 +6,11 @@ mod address_clicks;
 mod address_menu;
 mod bookmark_bar;
 mod extension_installs;
+mod extension_moves;
 mod extension_panels;
 mod counting;
 pub(crate) mod devtools;
+mod dropping;
 mod finding;
 mod importing;
 mod main_menu;
@@ -17,7 +19,9 @@ mod pop_ups;
 mod print_page;
 mod protected_video;
 mod reporting;
+mod saving;
 mod settings_page;
+mod side_panel;
 mod side_tabs;
 mod signing_in;
 mod starting;
@@ -69,12 +73,15 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{CursorIcon, Theme, WindowId};
 
+pub use self::dropping::DragAnswer;
 use self::address_clicks::AddressClick;
 use self::bookmark_bar::{Choice, Drag};
+use self::dropping::Dropping;
 use self::extension_installs::Card;
 use self::main_menu::{frame_theme, show_appearance};
 use self::passkeys::Passkeys;
 use self::print_page::Printing;
+use self::saving::{From as SavedFrom, Saving};
 use self::tab_menu::TabDrag;
 use self::updating::OpenTabs;
 use self::window_frame::FramePress;
@@ -109,6 +116,7 @@ use crate::session::Session;
 use crate::settings::Settings;
 use crate::settings_page::{self as page, SettingsPage};
 use crate::side::Side;
+use crate::side_panel::{Part, SidePanel};
 use crate::sign_in::SignIn;
 use crate::start_page::StartPage;
 use crate::strip::{
@@ -150,6 +158,10 @@ const KEEP_LEFT_PAGES_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// Two clicks this close together are a double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+
+/// A click this soon after the button for loading again has become the one for stopping, or the
+/// other way round, was meant for the one before.
+const TOO_SOON: Duration = Duration::from_millis(300);
 
 /// The steps of the page zoom, in percent. The same as in Chrome.
 const ZOOM_STEPS: [f32; 16] = [
@@ -263,7 +275,15 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
     event_loop.run_app(&mut app)?;
     app.finish()?;
     match app.failure.take() {
-        Some(error) => Err(error),
+        Some(error) => {
+            #[cfg(target_os = "linux")]
+            {
+                // The windows are gone, and the lock is free for the next one.
+                drop(app);
+                crate::drawing::start_without_driver(error.as_ref());
+            }
+            Err(error)
+        }
         None => Ok(()),
     }
 }
@@ -298,6 +318,8 @@ impl EventLoopWaker for Waker {
 enum Pressed {
     Page,
     Popup,
+    /// The page of the side panel.
+    Panel,
     List,
     Address,
     Strip,
@@ -307,6 +329,7 @@ struct Browser {
     // Dropped in this order: the pages, then the engine, then what they draw on.
     printing: Option<Printing>,
     popup: Option<Popup>,
+    side_panel: SidePanel,
     /// The window's title.
     title: String,
     /// Since when there is something new to draw.
@@ -411,6 +434,11 @@ struct Browser {
     has_last_session: bool,
     /// Files that the user has chosen to look at.
     chosen_files: Arc<Mutex<Vec<PathBuf>>>,
+    saving: Saving,
+    /// What is dragged here from another program.
+    dropping: Dropping,
+    /// Since when the button at the address bar stops or reloads. True is stops.
+    stops_since: (bool, Instant),
     /// The folder for downloads that the user has just chosen.
     chosen_folder: Arc<Mutex<Option<PathBuf>>>,
 
@@ -553,11 +581,9 @@ impl Browser {
                 window.window_handle()?,
                 window.inner_size(),
             )
-            .map_err(|error| format!("could not set up drawing for the window: {error:?}"))?,
+            .map_err(|error| crate::drawing::Failed(format!("{error:?}")))?,
         );
-        context
-            .make_current()
-            .map_err(|error| format!("could not draw to the window: {error:?}"))?;
+        context.make_current().map_err(|error| crate::drawing::Failed(format!("{error:?}")))?;
         let strip = Strip::new(context.clone());
         // Linux does not say here which theme it has.
         if has_own_frame && cfg!(not(target_os = "linux")) {
@@ -661,6 +687,7 @@ impl Browser {
         let context_of_full_screen_note = context.clone();
         let mut browser = Self {
             popup: None,
+            side_panel: SidePanel::new(context.clone()),
             title: String::new(),
             undrawn_since: None,
             has_drawn: false,
@@ -726,6 +753,9 @@ impl Browser {
             session,
             has_last_session: false,
             chosen_files: Arc::default(),
+            saving: Saving::default(),
+            dropping: Dropping::default(),
+            stops_since: (false, requested_at),
             chosen_folder: Arc::default(),
             address: TextField::default(),
             is_address_focused: false,
@@ -778,6 +808,10 @@ impl Browser {
             browser.offer_session();
         } else if browser.settings.reopen_tabs && browser.has_last_session {
             browser.reopen_session();
+            if has_address {
+                // What the user has just asked for, such as a link in a mail, stays in front.
+                browser.tabs.activate(0);
+            }
         }
         if is_first_start && !has_address {
             browser.save_settings();
@@ -821,6 +855,7 @@ impl Browser {
         self.update_password_windows();
         self.update_passkeys();
         self.open_chosen_files();
+        self.ask_where_to_save();
         self.update_extensions();
         self.take_chosen_folder();
         for webview in &changes.started_from {
@@ -838,6 +873,7 @@ impl Browser {
         if changes.has_blocked || changes.has_update_news {
             self.tabs.is_changed.set(true);
         }
+        self.update_side_panel(is_switched);
         if self.pending_inspection.is_some() {
             self.finish_inspection(is_switched);
         }
@@ -865,6 +901,13 @@ impl Browser {
         self.update_import();
         self.update_bookmark_icons();
         self.update_start_page();
+        let stops = self.tabs.can_stop();
+        if is_switched {
+            // The button is that of another tab.
+            self.stops_since = (stops, Instant::now() - TOO_SOON);
+        } else if stops != self.stops_since.0 {
+            self.stops_since = (stops, Instant::now());
+        }
         if self.tabs.is_changed.get() {
             if let Some(session) = &mut self.session {
                 session.changed();
@@ -1013,6 +1056,7 @@ impl Browser {
         if let Some(popup) = &self.popup {
             popup.prepare();
         }
+        self.prepare_side_panel();
         // A page that has nothing to show yet draws nothing, and must not leave another page's
         // picture under its own address.
         self.clear();
@@ -1050,6 +1094,7 @@ impl Browser {
             self.draw_private_note();
             self.draw_sandbox_note();
             self.draw_start_page();
+            self.draw_side_panel();
         }
         if self.devtools.is_some() {
             self.draw_devtools();
@@ -1189,13 +1234,19 @@ impl Browser {
 
     fn update_controls(&mut self) {
         for (webview, control) in self.tabs.controls.take() {
-            let is_active = self.tabs.page().is_some_and(|page| page.id() == webview);
+            let is_in_panel = self.tabs.panel_page.get() == Some(webview);
+            let is_active =
+                is_in_panel || self.tabs.page().is_some_and(|page| page.id() == webview);
+            let room = match is_in_panel {
+                true => self.panel_room(),
+                false => self.room(),
+            };
             if let EmbedderControl::InputMethod(input) = &control {
                 if is_active {
                     self.page_input = Some(input.id());
                     let place = input.position();
-                    let left = place.min.x + self.tabs.side_width() as i32;
-                    let top = place.min.y + self.tabs.strip_height() as i32;
+                    let left = place.min.x + room.left as i32;
+                    let top = place.min.y + room.top as i32;
                     self.window.set_ime_cursor_area(
                         PhysicalPosition::new(left, top),
                         PhysicalSize::new(place.width(), place.height()),
@@ -1214,16 +1265,20 @@ impl Browser {
             if !is_active && !is_dialog {
                 continue;
             }
-            let room = self.room();
             let entries = match &control {
-                EmbedderControl::ContextMenu(menu) => self.extensions.menu(menu.element_info()),
+                EmbedderControl::ContextMenu(menu) if !is_in_panel => self.extensions.menu(menu.element_info()),
                 _ => Vec::new(),
+            };
+            let site = match is_in_panel {
+                true => self.side_panel.name().to_owned(),
+                false => self.tabs.site(webview),
             };
             let overlay = Overlay::new(
                 webview,
-                &self.tabs.site(webview),
+                &site,
                 control,
                 entries,
+                !is_in_panel,
                 self.context.clone(),
                 &mut self.fonts,
                 room,
@@ -1238,11 +1293,21 @@ impl Browser {
             self.overlays.retain(|overlay| !overlay.is(id));
             self.window.request_redraw();
         }
-        self.overlays.retain(|overlay| self.tabs.has(overlay.page));
+        let panel = self.tabs.panel_page.get();
+        self.overlays
+            .retain(|overlay| self.tabs.has(overlay.page) || Some(overlay.page) == panel);
         self.update_ime();
     }
 
+    /// The part of the window for the page. Its width is where that ends.
     fn room(&self) -> Room {
+        let mut room = self.window_room();
+        room.width -= f64::from(self.tabs.panel_width());
+        room
+    }
+
+    /// The same with the side panel, for what belongs to the bar at the top.
+    fn window_room(&self) -> Room {
         let size = self.window.inner_size();
         Room {
             width: f64::from(size.width),
@@ -1274,6 +1339,9 @@ impl Browser {
             }
             Outcome::OpenWindow(url, is_private) => self.open_window(Some(url), is_private),
             Outcome::Copy(url) => copy(&address::for_copying(&url)),
+            Outcome::SaveLink(page, url) => self.save_file(url, SavedFrom::Link, page),
+            Outcome::SaveFile(page, url, from) => self.save_file(url, SavedFrom::Page(from), page),
+            Outcome::SavePage => self.save_page(),
             Outcome::Extension(click) => self.extensions.menu_clicked(
                 click.page,
                 &click.extension_id,
@@ -1298,6 +1366,7 @@ impl Browser {
     /// The screen has another number of pixels to an inch, or the user wants text in another size.
     fn scale_changed(&mut self) {
         self.tabs.set_scale(self.window.page_scale());
+        self.side_panel.set_scale(self.window.page_scale());
         self.button_icons.clear();
         self.page_icons.clear();
         self.update_buttons();
@@ -1311,6 +1380,7 @@ impl Browser {
         if let Some(popup) = &self.popup {
             popup.set_theme(servo_theme(theme));
         }
+        self.side_panel.set_theme(servo_theme(theme));
         // What is open now was drawn in the old colours.
         self.overlays.iter_mut().for_each(Overlay::theme_changed);
         self.password_windows
@@ -1347,10 +1417,19 @@ impl Browser {
         self.close_popup();
         self.close_lists();
         self.arrange_side();
+        self.page_area_changed();
+    }
+
+    /// Fits everything to the part of the window that is left for the page.
+    fn page_area_changed(&mut self) {
         self.tabs.resize();
         let room = self.room();
+        let panel = (self.tabs.panel_page.get()).map(|page| (page, self.panel_room()));
         for overlay in &mut self.overlays {
-            overlay.center(room);
+            match panel {
+                Some((page, room)) if page == overlay.page => overlay.center(room),
+                _ => overlay.center(room),
+            }
         }
         for window in &mut self.password_windows {
             window.center(room);
@@ -1421,6 +1500,8 @@ impl Browser {
         if let Some(url) = self.extensions.click(id) {
             self.show_popup(id, url);
         }
+        // The click can also be for that.
+        self.update_side_panel(false);
     }
 
     fn show_popup(&mut self, extension_id: &str, url: Url) {
@@ -1499,6 +1580,7 @@ impl Browser {
         if focus && let Some(panel) = &mut self.devtools {
             panel.blur();
         }
+        self.side_panel.set_focused(false);
         self.is_address_focused = focus;
         self.is_address_edited = false;
         self.suggestions = None;
@@ -1606,7 +1688,7 @@ impl Browser {
         if self.pressed == Some(Pressed::Address) {
             return self.drag_address();
         }
-        if self.drag_side_edge() {
+        if self.drag_side_edge() || self.drag_panel_edge() {
             return;
         }
         self.drag_bookmark();
@@ -1654,6 +1736,8 @@ impl Browser {
         if let Some(notice) = &self.notice {
             is_on_list |= notice.contains(self.cursor) && !self.tabs.is_fullscreen.get();
         }
+        let is_on_panel = !is_on_list && self.panel_part().is_some();
+        is_on_list |= is_on_panel;
         let has_password_window = self.shown_password_window().is_some();
         let overlay = overlay(&mut self.overlays, &self.tabs);
         // Nothing else on the page works while a list or a message is open.
@@ -1670,6 +1754,11 @@ impl Browser {
             None => edge.is_none() && on_popup.is_none() && !is_on_strip && !is_on_list && !is_covered,
         };
         self.point_at_start_page(is_on_page);
+        let is_panel_free = is_on_panel
+            && self.pressed.is_none()
+            && edge.is_none()
+            && on_popup.is_none()
+            && !is_covered;
         let hovered = match self.pressed {
             None if on_popup.is_none() && !is_on_list && edge.is_none() => {
                 // While a button for the window is held, the others do not light up.
@@ -1678,11 +1767,13 @@ impl Browser {
             }
             _ => None,
         };
+        let has_panel = self.pressed == Some(Pressed::Panel);
         if hovered != self.hovered {
             self.hovered = hovered;
             self.redraw_strip();
         }
         let on_screen = on_screen::point(&self.window, self.cursor);
+        self.point_at_side_panel(is_panel_free, has_panel, on_screen);
         if let (Some(popup), Some(point)) = (&self.popup, on_popup) {
             popup.notify_input_event(InputEvent::MouseMove(
                 MouseMoveEvent::new(point.into()).on_screen(on_screen),
@@ -1705,10 +1796,11 @@ impl Browser {
                 let cursor = self.tabs.page().map(|page| page.cursor());
                 self.tabs.show_cursor(cursor.unwrap_or_default());
             }
-        } else {
+        } else if !self.side_panel.has_mouse() {
             self.window.set_cursor_visible(true);
             self.window.set_cursor(match hovered {
                 _ if edge.is_some() => edge.map_or(CursorIcon::Default, CursorIcon::from),
+                _ if is_panel_free && self.panel_part() == Some(Part::Edge) => CursorIcon::EwResize,
                 Some(Target::Address) => CursorIcon::Text,
                 Some(Target::SideEdge) => CursorIcon::EwResize,
                 None if self.picking_element() && !self.on_devtools() => CursorIcon::Crosshair,
@@ -1774,6 +1866,7 @@ impl Browser {
         if !is_down && button == MouseButton::Left {
             self.tab_drag = None;
             self.release_side_edge();
+            self.release_panel_edge();
             if let Some(overlay) = overlay(&mut self.overlays, &self.tabs) {
                 overlay.release();
             }
@@ -1870,9 +1963,15 @@ impl Browser {
             MouseButton::Back | MouseButton::Forward => return,
             _ => {}
         }
+        if is_down && on_popup.is_none() && self.press_on_panel_frame(button) {
+            self.pressed = Some(Pressed::List);
+            return;
+        }
         if is_down && self.pressed.is_none() {
             self.pressed = Some(if on_popup.is_some() {
                 Pressed::Popup
+            } else if self.panel_part().is_some() {
+                Pressed::Panel
             } else if self.is_on_page_area() {
                 Pressed::Page
             } else if button == MouseButton::Left && self.target() == Some(Target::Address) {
@@ -1896,7 +1995,16 @@ impl Browser {
             let event = MouseButtonEvent::new(action, button, point.into());
             InputEvent::MouseButton(event.on_screen(on_screen))
         };
+        if is_down && pressed == Some(Pressed::Page) && self.side_panel.is_focused() {
+            self.focus_panel(false);
+        }
         match pressed {
+            Some(Pressed::Panel) => {
+                if is_down {
+                    self.focus_panel(true);
+                }
+                self.send_to_panel(event);
+            }
             Some(Pressed::Page) if self.start_page.is_some() => {
                 if is_down {
                     self.click_start_page(button);
@@ -1955,7 +2063,11 @@ impl Browser {
     /// Tells the page that a button is up which it knows to be down, when a list has opened in
     /// between.
     fn release(&mut self) {
-        if self.pressed.take() == Some(Pressed::Page)
+        let pressed = self.pressed.take();
+        if pressed == Some(Pressed::Panel) {
+            self.side_panel.mouse_left();
+        }
+        if pressed == Some(Pressed::Page)
             && let Some(page) = self.tabs.page()
         {
             page.notify_input_event(InputEvent::MouseLeftViewport(
@@ -2058,7 +2170,7 @@ impl Browser {
             (Target::SideEdge, _) => self.press_on_side_edge(),
             (Target::Back, _) => self.back(),
             (Target::Forward, _) => self.forward(),
-            (Target::Reload, _) => self.reload(),
+            (Target::Reload, _) => self.reload_or_stop(),
             (Target::Address, _) => self.click_address(),
             (Target::Shield, _) => self.open_shield_menu(),
             (Target::Menu, _) => self.open_main_menu(),
@@ -2102,6 +2214,7 @@ impl Browser {
         if !is_on_popup && self.scroll_side(y) {
             return;
         }
+        let is_on_panel = !is_on_popup && self.is_on_panel();
         let event = |point: DevicePoint| {
             InputEvent::Wheel(WheelEvent::new(
                 WheelDelta { x, y, z: 0.0, mode },
@@ -2109,7 +2222,11 @@ impl Browser {
                 keys::modifiers(self.modifiers),
             ))
         };
-        if let Some(popup) = &self.popup
+        if is_on_panel {
+            if self.side_panel.has_mouse() && !keys::has_command(self.modifiers) {
+                self.send_to_panel(event);
+            }
+        } else if let Some(popup) = &self.popup
             && let Some(point) = popup.point(self.cursor)
         {
             popup.notify_input_event(event(point));
@@ -2201,14 +2318,24 @@ impl Browser {
             if is_down {
                 self.password_key(event);
             }
+        } else if self.side_panel.is_focused() {
+            self.side_panel
+                .notify_input_event(InputEvent::Keyboard(keyboard_event));
         } else if let Some(page) = self.tabs.page() {
             let is_text = matches!(event.logical_key, Key::Character(_));
             if is_down && is_text && !keys::has_command(self.modifiers) {
                 self.tabs.note_typing();
             }
+            let is_save = is_down
+                && !event.repeat
+                && self.modifiers == keys::COMMAND
+                && matches!(&event.logical_key, Key::Character(key) if key.eq_ignore_ascii_case("s"));
             let event = InputEvent::Keyboard(keyboard_event);
             let is_down = is_press(&event);
             let id = page.notify_input_event(event);
+            if is_save {
+                self.tabs.save_key.set(Some(id));
+            }
             if let Some(is_down) = is_down {
                 self.tabs.note_page_input(id, is_down, None);
             }
@@ -2233,7 +2360,12 @@ impl Browser {
                     // Forgets what was typed.
                     let editor = self.editor.take();
                     self.window.request_redraw();
-                    return self.close_popup() || editor.is_some();
+                    let has_closed = self.close_popup() || editor.is_some();
+                    if !has_closed && !event.repeat && self.is_page_focused() {
+                        // The page gets the key too.
+                        self.stop();
+                    }
+                    return has_closed;
                 }
                 // On a Mac these move the cursor in a text box by a word.
                 (NamedKey::ArrowLeft, ALT) if !IS_MAC => self.back(),
@@ -2292,6 +2424,11 @@ impl Browser {
                 ("w", _) if modifiers == command_shift => self.is_closing = true,
                 ("o", keys::COMMAND) => self.open_file(),
                 ("p", keys::COMMAND) => self.print_page(),
+                // Pages with documents save them with this.
+                ("s", keys::COMMAND) if self.popup.is_some() || self.is_page_focused() => {
+                    return false;
+                }
+                ("s", keys::COMMAND) => self.save_page(),
                 ("f", keys::COMMAND) => self.open_find_bar(),
                 ("g", keys::COMMAND) => self.find_next(true),
                 ("g", _) if modifiers == command_shift => self.find_next(false),
@@ -2389,6 +2526,10 @@ impl Browser {
                 field.insert(&text);
                 self.window.request_redraw();
             }
+        } else if self.side_panel.is_focused() {
+            for event in keys::ime_events(event, &mut self.is_composing) {
+                self.side_panel.notify_input_event(InputEvent::Ime(event));
+            }
         } else if let Some(page) = self.tabs.page() {
             for event in keys::ime_events(event, &mut self.is_composing) {
                 page.notify_input_event(InputEvent::Ime(event));
@@ -2451,6 +2592,38 @@ impl Browser {
         self.tabs.reload();
     }
 
+    /// What the button does that is a cross while the page loads.
+    fn reload_or_stop(&mut self) {
+        let (stops, since) = self.stops_since;
+        if since.elapsed() < TOO_SOON {
+            // It has just become the other one, so that is not what the user wanted.
+            return;
+        }
+        match stops {
+            true => self.stop(),
+            false => self.reload(),
+        }
+    }
+
+    fn stop(&mut self) {
+        if self.tabs.can_stop() {
+            self.drop_password_window();
+            self.tabs.stop();
+            self.window.request_redraw();
+        }
+    }
+
+    /// Whether keys go to the page, and not to something of the browser's own.
+    fn is_page_focused(&mut self) -> bool {
+        self.menus.is_empty()
+            && !self.is_address_focused
+            && !self.is_finding()
+            && !self.side_panel.is_focused()
+            && !self.tabs.is_fullscreen.get()
+            && self.printing.is_none()
+            && overlay(&mut self.overlays, &self.tabs).is_none()
+    }
+
     fn back(&mut self) {
         self.drop_password_window();
         if let (Some(page), Some(steps)) = (self.tabs.page(), self.tabs.steps(false)) {
@@ -2483,6 +2656,8 @@ impl Drop for Browser {
         // These hold on to the pages and the engine, which close when nothing does.
         self.printing.take();
         self.popup.take();
+        self.side_panel.close_all();
+        self.extensions.window_closed(self.id);
         self.overlays.clear();
         self.tabs.close_all();
         self.tabs.stop_drawing();
@@ -2506,6 +2681,7 @@ impl Browser {
 impl Browser {
     /// Does what is due. Returns when to come again.
     fn tick(&mut self) -> Option<Instant> {
+        let dropping = self.tick_dropping();
         let printing = self.update_printing();
         let side = self.tick_side();
         let pop_ups = self.tick_pop_ups();
@@ -2515,6 +2691,7 @@ impl Browser {
         let session = (self.session.as_mut()).and_then(|session| session.tick(|| tabs.saved()));
         let next = self.tabs.tick().into_iter();
         next.chain(session)
+            .chain(dropping)
             .chain(side)
             .chain(printing)
             .chain(pop_ups)
@@ -3015,11 +3192,9 @@ impl ApplicationHandler<Wake> for App {
                 browser.mouse_is_back();
                 browser.scroll(delta);
             }
-            WindowEvent::DroppedFile(path) => {
-                let mut chosen =
-                    (browser.chosen_files.lock()).unwrap_or_else(PoisonError::into_inner);
-                chosen.push(path);
-            }
+            WindowEvent::HoveredFile(path) => browser.files_hover(path),
+            WindowEvent::HoveredFileCancelled => browser.files_left(),
+            WindowEvent::DroppedFile(path) => browser.file_dropped(path),
             _ => {}
         }
         self.turn(event_loop);
@@ -3240,6 +3415,7 @@ fn start_engine(
         bookmarks_from: Cell::default(),
         questions,
         are_settings_stale: Cell::default(),
+        moves: Default::default(),
     }))
 }
 
@@ -3277,13 +3453,14 @@ fn servo_theme(theme: Theme) -> servo::Theme {
     }
 }
 
-/// The overlay of the active tab, if it has one.
+/// The overlay of the active tab or of the side panel, if there is one.
 fn overlay<'a>(overlays: &'a mut [Overlay], tabs: &Tabs) -> Option<&'a mut Overlay> {
-    let page = tabs.page()?.id();
+    let page = tabs.page().map(|page| page.id());
+    let panel = tabs.panel_page.get();
     overlays
         .iter_mut()
         .rev()
-        .find(|overlay| overlay.page == page)
+        .find(|overlay| [page, panel].contains(&Some(overlay.page)))
 }
 
 /// Whether a key pastes into a text box.
@@ -3508,9 +3685,11 @@ pub fn preferences(has_webgl: bool) -> Preferences {
     // Parts of the style engine that Servo has no preferences for.
     stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.at-scope.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.counters.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.style-queries.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.grid-template-subgrid-value.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.transform-box.enabled", true);
     // Pages hide the parts of sliders with it.
     stylo_static_prefs::set_pref!("layout.css.appearance.enabled", true);
@@ -3526,6 +3705,8 @@ pub fn preferences(has_webgl: bool) -> Preferences {
         dom_async_clipboard_enabled: true,
         dom_composition_event_enabled: true,
         // For text boxes with formatted text, which most chats have.
+        // For uploading folders.
+        dom_entries_api_enabled: true,
         dom_exec_command_enabled: true,
         dom_fontface_enabled: true,
         dom_intersection_observer_enabled: true,

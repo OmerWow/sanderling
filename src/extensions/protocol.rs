@@ -25,6 +25,7 @@ use url::Url;
 
 use super::downloads;
 use super::manifest::{Extension, fill_in_messages, resolve};
+use super::moving;
 use super::requests::Fetched;
 use super::rules::Rules;
 use crate::downloads::Downloads;
@@ -44,6 +45,8 @@ pub struct Served {
     rules: Arc<Rules>,
     entries: Arc<RwLock<HashMap<String, Arc<Entry>>>>,
     downloads: Arc<OnceLock<Downloads>>,
+    /// The pages that write the data of extensions from other browsers, by id.
+    moving: Arc<RwLock<HashMap<String, Arc<moving::Page>>>>,
 }
 
 struct Entry {
@@ -58,6 +61,7 @@ impl Served {
             rules,
             entries: Arc::default(),
             downloads: Arc::default(),
+            moving: Arc::default(),
         }
     }
 
@@ -69,6 +73,40 @@ impl Served {
     pub fn remove(&self, id: &str) {
         let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         entries.remove(id);
+    }
+
+    pub(super) fn set_moving(&self, id: &str, page: Option<Arc<moving::Page>>) {
+        let mut moving = self.moving.write().unwrap_or_else(PoisonError::into_inner);
+        match page {
+            Some(page) => moving.insert(id.to_owned(), page),
+            None => moving.remove(id),
+        };
+    }
+
+    /// An extension that is being moved here has nothing but the page for that.
+    fn for_move(&self, request: &Request, url: &ServoUrl) -> Option<Response> {
+        let id = url.host_str()?;
+        let moving = self.moving.read().unwrap_or_else(PoisonError::into_inner);
+        let page = moving.get(id)?.clone();
+        drop(moving);
+        let name = url.path().strip_prefix('/')?.strip_prefix(moving::PATH)?;
+        let is_allowed = is_from_extension(request, id)
+            || matches!(request.origin, Origin::Client) && name == "page.html";
+        let query = percent_decode_str(url.query().unwrap_or_default()).decode_utf8_lossy();
+        let (bytes, mime) = is_allowed.then(|| page.read(name, &query)).flatten()?;
+        let mut response =
+            Response::new(url.clone(), ResourceFetchTiming::new(request.timing_type()));
+        *response.body.lock() = ResponseBody::Done(bytes);
+        let policy = format!("default-src {SCHEME}://{id}");
+        for (name, value) in [
+            (http::header::CONTENT_TYPE, mime),
+            (http::header::CONTENT_SECURITY_POLICY, &policy),
+        ] {
+            if let Ok(value) = value.parse() {
+                response.headers.insert(name, value);
+            }
+        }
+        Some(response)
     }
 
     pub fn set_downloads(&self, downloads: Downloads) {
@@ -94,6 +132,9 @@ impl ProtocolHandler for Served {
         context: &FetchContext,
     ) -> Pin<Box<dyn Future<Output = Response> + Send + 'a>> {
         let url = request.current_url();
+        if let Some(response) = self.for_move(request, &url) {
+            return Box::pin(ready(response));
+        }
         let Some(entry) = url.host_str().and_then(|id| self.get(id)) else {
             return Box::pin(ready(failure("this extension is not loaded")));
         };
@@ -281,8 +322,32 @@ impl Entry {
     /// Whether the page that asks may have this file.
     fn is_accessible(&self, path: &str, request: &Request) -> bool {
         let asking = match &request.origin {
-            // The browser itself, for a page that the user or an extension opens.
-            Origin::Client => return matches!(request.mode, RequestMode::Navigate),
+            // The browser itself. A top-level navigation is the user or an extension opening the
+            // page, so any of the extension's files may load. A navigation of a nested frame
+            // (an iframe, or a form or link that targets one), though, is a page embedding the
+            // file, so `web_accessible_resources` decides, keyed on the embedding document. Its
+            // origin is the client's origin, which the gateway stamps from the browser's own view
+            // of the process, so a page cannot forge it.
+            Origin::Client => {
+                if matches!(request.mode, RequestMode::Navigate) && !is_nested(request) {
+                    return true;
+                }
+                match request.client.as_ref().map(|client| &client.origin) {
+                    // The extension embedding one of its own files in a nested frame.
+                    Some(Origin::Origin(origin))
+                        if origin.scheme() == Some(SCHEME) &&
+                            origin
+                                .host()
+                                .is_some_and(|host| host.to_string() == self.extension.id) =>
+                    {
+                        return true;
+                    }
+                    Some(Origin::Origin(origin)) if origin.is_tuple() => {
+                        Url::parse(&format!("{}/", origin.ascii_serialization())).ok()
+                    }
+                    _ => None,
+                }
+            }
             Origin::Origin(origin) if origin.is_tuple() => {
                 Url::parse(&format!("{}/", origin.ascii_serialization())).ok()
             }
@@ -295,6 +360,16 @@ impl Entry {
                     .is_some_and(|asking| files.matches.iter().any(|m| m.matches_site(asking)))
         })
     }
+}
+
+/// Whether the request navigates a nested browsing context (an iframe or other subframe) rather
+/// than a top-level page. The gateway stamps this from the browser's own view of the process, so a
+/// compromised renderer cannot claim a nested navigation is top-level.
+fn is_nested(request: &Request) -> bool {
+    request
+        .client
+        .as_ref()
+        .is_some_and(|client| client.is_nested_browsing_context)
 }
 
 fn is_from_extension(request: &Request, id: &str) -> bool {
@@ -352,6 +427,18 @@ fn with_own_address(policy: &str, id: &str) -> String {
 }
 
 fn with_nonce(policy: &str, nonce: &str) -> String {
+    let sources_of = |wanted: &str| {
+        policy.split(';').find_map(|directive| {
+            let (name, sources) = directive.trim().split_once(char::is_whitespace)?;
+            name.eq_ignore_ascii_case(wanted).then_some(sources)
+        })
+    };
+    // Without rules of their own, scripts follow those for everything.
+    if sources_of("script-src").is_none()
+        && let Some(sources) = sources_of("default-src")
+    {
+        return format!("{policy}; script-src {sources} 'nonce-{nonce}'");
+    }
     policy
         .split(';')
         .map(|directive| match directive.split_whitespace().next() {
@@ -390,6 +477,74 @@ mod tests {
     }
 
     #[test]
+    fn web_pages_may_only_frame_web_accessible_files() {
+        use std::path::Path;
+
+        use net_traits::request::{InsecureRequestsPolicy, RequestBuilder, RequestClient};
+
+        // The fixture lists `accessible/*` as web-accessible to `http://127.0.0.1/*` only.
+        let extension = Arc::new(Extension::load(Path::new("tests/extension"), "en").unwrap());
+        let own_id = extension.id.clone();
+        let entry = Entry {
+            extension,
+            nonce: String::new(),
+        };
+
+        let url = UrlWithBlobClaim::from_url_without_having_claimed_blob(
+            ServoUrl::parse(&format!("chrome-extension://{own_id}/x")).unwrap(),
+        );
+        // A navigation request, as the engine builds one: its own origin is the browser (Client),
+        // and the embedding document (if any) is named by the client, with the browser's own view
+        // of whether it is a nested frame.
+        let navigation = |embedder: Option<&str>, nested: bool| {
+            let client = embedder.map(|origin| RequestClient {
+                preloaded_resources: Default::default(),
+                policy_container: Default::default(),
+                origin: Origin::Origin(ServoUrl::parse(origin).unwrap().origin()),
+                is_nested_browsing_context: nested,
+                insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+                upgrade_insecure_navigations_set: Default::default(),
+                has_trustworthy_ancestor_origin: false,
+                network_partition_key: None,
+                frame_place: None,
+            });
+            let mut builder = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
+                .mode(RequestMode::Navigate)
+                .destination(Destination::Document);
+            if let Some(client) = client {
+                builder = builder.client(client);
+            }
+            builder.build()
+        };
+        let accessible = |path: &str, request| entry.is_accessible(path, &request);
+
+        // A top-level navigation opens any file: the user or the extension going to the page.
+        assert!(accessible("page.html", navigation(None, false)));
+        assert!(accessible("page.html", navigation(Some("http://127.0.0.1/"), false)));
+
+        // Framing a web-accessible file is allowed, but only from a site it is accessible to.
+        assert!(accessible(
+            "accessible/file.txt",
+            navigation(Some("http://127.0.0.1/"), true)
+        ));
+        assert!(!accessible(
+            "accessible/file.txt",
+            navigation(Some("http://evil.example/"), true)
+        ));
+
+        // A page may not frame a file that is not web-accessible, however it aims the navigation.
+        assert!(!accessible("page.html", navigation(Some("http://127.0.0.1/"), true)));
+        assert!(!accessible(
+            "manifest.json",
+            navigation(Some("http://127.0.0.1/"), true)
+        ));
+
+        // The extension may still frame its own files.
+        let own = format!("chrome-extension://{own_id}/");
+        assert!(accessible("page.html", navigation(Some(&own), true)));
+    }
+
+    #[test]
     fn own_address() {
         assert_eq!(
             with_own_address("script-src 'self'; style-src 'self' x", "abc"),
@@ -403,5 +558,11 @@ mod tests {
             with_nonce("default-src 'none'; script-src 'self'", "x"),
             "default-src 'none'; script-src 'self' 'nonce-x'"
         );
+        // As in Hola VPN.
+        assert_eq!(
+            with_nonce("img-src *; default-src 'self'", "x"),
+            "img-src *; default-src 'self'; script-src 'self' 'nonce-x'"
+        );
+        assert_eq!(with_nonce("img-src *", "x"), "img-src *");
     }
 }

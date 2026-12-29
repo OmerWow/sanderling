@@ -6,7 +6,7 @@
 use alloc::vec::Vec;
 
 use j8bytecode::{Amid, Arg, Constant, FeedbackKind, Fmt, Insn, Intrinsic, LiteralValue, NativeContextIndex, Op, Runtime};
-use j8framework::{Accessor, BinaryOp, CompareOp, ContextKind, ContextShape, Env, Error, ErrorKind, FuncId, JsObject, Numbers, ObjectData, Property, Scope, ShapeId, Slot, UnaryOp, Value, ValueKind};
+use j8framework::{Accessor, BinaryOp, CompareOp, ContextKind, ContextShape, Env, Error, ErrorKind, FuncId, Integrity, JsObject, Numbers, ObjectData, Property, Scope, ShapeId, Slot, UnaryOp, Value, ValueKind};
 
 use crate::{Args, Budget, ExecutionData, Executor, Flow, Found, Frame, Halt, Loaded, State, ic, lookups, machine};
 
@@ -220,7 +220,7 @@ impl Executor<'_> {
                 st.regs[d] = made;
             }
             Op::NewRegExp => st.regs[d] = Self::regexp_literal(a, loaded, k, w.a())?,
-            Op::GetTemplateObject => st.regs[d] = Self::template_object(a, loaded, f.func, w.imm32() as usize).into(),
+            Op::GetTemplateObject => st.regs[d] = Self::template_object(a, loaded, f.func, w.imm32() as usize)?.into(),
             Op::NewMappedArguments => {
                 let env = st.regs[x].as_context();
                 st.regs[d] = self.arguments(a, st, env, false)?;
@@ -1377,10 +1377,10 @@ impl Executor<'_> {
         Ok(arr.into())
     }
 
-    fn template_object<'scope>(a: &Scope<'scope, '_>, loaded: &Loaded, func: FuncId, k: usize) -> j8framework::JsObject<'scope> {
+    fn template_object<'scope>(a: &mut Scope<'scope, '_>, loaded: &Loaded, func: FuncId, k: usize) -> Result<j8framework::JsObject<'scope>, Error> {
         let key = (func.0, u32::try_from(k).unwrap_or(u32::MAX));
         if let Some(t) = a.context.templates.get().get(&key).copied() {
-            return t;
+            return Ok(t);
         }
         let Some(Constant::Template(t)) = loaded.bytecode().constants.get(k) else { unreachable!("a template description") };
         let cooked: Vec<Value<'scope>> = t.cooked.iter().map(|c| c.as_ref().map_or(Value::Undefined, |s| a.string(s).into())).collect();
@@ -1388,13 +1388,16 @@ impl Executor<'_> {
         let cooked = a.array(cooked);
         let raw = a.array(raw);
         let frozen = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: false, configurable: false };
+        a.set_integrity_level(raw, Integrity::Frozen)?;
         cooked.define(a.mc, "raw", frozen(raw.into()));
+        // Google's scripts look at this to tell a template from a plain call.
+        a.set_integrity_level(cooked, Integrity::Frozen)?;
         a.context.templates.update(a.mc, |m| {
             let mut m = m.clone();
             m.insert(key, cooked);
             m
         });
-        cooked
+        Ok(cooked)
     }
 
     /// Has the elements of the last of the arguments `first…first + argc` take its place, and gives how many arguments there are then. None, and nothing is

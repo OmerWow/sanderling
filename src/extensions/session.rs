@@ -53,8 +53,12 @@ pub struct Session {
     last_message_id: u64,
     /// The scripts choose the names.
     ports: HashMap<String, Port>,
+    /// The pages that talk to programs on this computer.
+    with_programs: HashSet<ScriptId>,
     /// The version whose background page last ran. None if none has.
     version: Option<String>,
+    /// Whether another browser had it, with the data that it has now.
+    was_moved: bool,
     /// The events that the background page listens for, so that it need not run to find out.
     background_events: BTreeSet<String>,
     alarms: BTreeMap<String, Alarm>,
@@ -229,7 +233,9 @@ impl Session {
             locks: Locks::default(),
             last_message_id: 0,
             ports: HashMap::new(),
+            with_programs: HashSet::new(),
             version: load(&items, "version"),
+            was_moved: load(&items, "moved"),
             background_events: load(&items, "events"),
             alarms: load(&items, "alarms"),
             saved,
@@ -245,6 +251,12 @@ impl Session {
         let version = Some(&self.extension.version);
         if self.version.as_ref() != version {
             let details = match &self.version {
+                // It has all its data. Many would start anew, or welcome the user, if they were told
+                // that they are new.
+                None if self.was_moved => json!({
+                    "reason": "update",
+                    "previousVersion": version,
+                }),
                 None => json!({ "reason": "install" }),
                 Some(previous) => json!({ "reason": "update", "previousVersion": previous }),
             };
@@ -867,6 +879,42 @@ impl Session {
         }
     }
 
+    // Programs on this computer
+
+    /// Lets a page get events that it has not asked for yet.
+    pub fn know(&mut self, place: Place<'_>) {
+        self.document(place);
+    }
+
+    pub fn has_document(&self, id: ScriptId) -> bool {
+        self.documents.contains_key(&id)
+    }
+
+    /// In bytes, of the events that wait for a page.
+    pub fn unfetched(&self, id: ScriptId) -> usize {
+        let document = self.documents.get(&id);
+        document.map_or(0, |it| it.waiting.iter().map(String::len).sum())
+    }
+
+    pub fn set_companions(&mut self, pages: impl Iterator<Item = ScriptId>) {
+        self.with_programs.clear();
+        self.with_programs.extend(pages);
+    }
+
+    /// `message` is JSON.
+    pub fn message_from_program(&mut self, page: ScriptId, port: &str, message: &str) {
+        let port = json!(port);
+        let json = format!(r#"{{"type":"port_message","port":{port},"message":{message}}}"#);
+        let kind = Kind::Port;
+        self.send(Target::Document(page), Event { kind, json });
+    }
+
+    pub fn program_ended(&mut self, page: ScriptId, port: &str, reason: &str) {
+        let json = json!({ "type": "port_disconnect", "port": port, "error": reason }).to_string();
+        let kind = Kind::Port;
+        self.send(Target::Document(page), Event { kind, json });
+    }
+
     // The background page
 
     pub fn is_background(&self, webview: WebViewId) -> bool {
@@ -1004,7 +1052,9 @@ impl Session {
                     .responses
                     .values()
                     .any(|pending| pending.waiting_for.contains(&Target::Document(*document)));
-                (!is_asked).then_some(*last_used + idle_limit)
+                // As in Chrome, a program keeps the background page open.
+                let is_busy = is_asked || self.with_programs.contains(document);
+                (!is_busy).then_some(*last_used + idle_limit)
             }
         };
         let deadline = deadline.filter(|deadline| {
