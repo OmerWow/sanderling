@@ -2039,6 +2039,23 @@ impl Executor<'_> {
         }
     }
 
+    /// A compact loop that has already taken many back edges. Look at calls
+    /// only at a tier boundary, never in the interpreter's dispatch path.
+    fn busy_loop(&self, prepared: &ExecutionData) -> bool {
+        self.debug.is_none()
+            && self.machine_threshold.0 >= 100
+            && prepared.handlers.len() <= 48
+            && matches!(&*prepared.loops, [turns] if turns.get() >= self.machine_threshold.0 / 2)
+    }
+
+    /// An unvisited branch does not disqualify a loop. At least one call must
+    /// have kept a single JS target through half the feedback interval.
+    fn steady_calls(&self, prepared: &ExecutionData) -> bool {
+        let Some(calls) = prepared.calls.get() else { return false };
+        calls.iter().all(|(_, site)| matches!(site.seen(), ic::CallSeen::None | ic::CallSeen::Function(_)))
+            && calls.iter().any(|(_, site)| site.count() >= self.last_look() / 2 && matches!(site.seen(), ic::CallSeen::Function(_)))
+    }
+
     /// So many times hot, a function is compiled whatever patience there is left for others: one long loop would take all of it, in the interpreter.
     const ENOUGH: u8 = 8;
 
@@ -2078,9 +2095,18 @@ impl Executor<'_> {
                 return heat.seen.set(heat.count.get());
             }
         } else if let Some(left) = self.patience.get().checked_sub(1).filter(|_| heat.waits.get() < Self::ENOUGH && !self.lasts(loaded)) {
-            heat.count.set(0);
-            heat.waits.set(heat.waits.get() + 1);
-            return self.patience.set(left);
+            let observe = self.busy_loop(prepared) && self.shelf_of(loaded).is_none();
+            if observe && prepared.calls.get().is_none() && loaded.bytecode().insns.iter().any(ExecutionData::is_call) {
+                // Gather the same feedback as an ordinary first job, while
+                // startup still defers less frequently used functions.
+                prepared.record_calls(loaded.bytecode());
+                return heat.count.set(self.machine_threshold.0 - self.last_look());
+            }
+            if !observe || !self.steady_calls(prepared) {
+                heat.count.set(0);
+                heat.waits.set(heat.waits.get() + 1);
+                return self.patience.set(left);
+            }
         }
         heat.count.set(0);
         if matches!(*heat.stage.borrow(), Stage::Interpreted) {
