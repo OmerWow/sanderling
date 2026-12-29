@@ -35,11 +35,11 @@ use crate::jsapi::JS;
 use crate::jsapi::{JSObject, JSString};
 use crate::jsapi::JSPROP_ENUMERATE;
 use crate::jsval::{BooleanValue, DoubleValue, Int32Value, NullValue, UInt32Value, UndefinedValue};
-use crate::jsval::{JSVal, ObjectOrNullValue, ObjectValue, StringValue, SymbolValue};
+use crate::jsval::{JSVal, ObjectOrNullValue, ObjectValue, SymbolValue};
 use crate::rooted;
 use crate::rust::for_of;
 use crate::rust::maybe_wrap_value;
-use crate::rust::wrappers2::{AssertSameCompartment, JS_DefineElement, JS_NewStringCopyUTF8N, NewArrayObject1};
+use crate::rust::wrappers2::{AssertSameCompartment, JS_DefineElement, NewArrayObject1};
 use crate::rust::ForOfIterationFailure;
 use crate::rust::{maybe_wrap_object_or_null_value, maybe_wrap_object_value, ToString};
 use crate::rust::{HandleValue, MutableHandleValue};
@@ -605,17 +605,12 @@ impl ToJSValConvertible for str {
     #[inline]
     #[deny(unsafe_op_in_unsafe_fn)]
     fn to_jsval(&self, cx: &mut JSContext, mut rval: MutableHandleValue) {
-        // Spidermonkey will automatically only copy latin1
-        // or similar if the given encoding can be small enough.
-        // So there is no need to distinguish between ascii only or similar.
-        let s = Utf8Chars::from(self);
-        let jsstr = unsafe { JS_NewStringCopyUTF8N(cx, &*s as *const _) };
-        if jsstr.is_null() {
-            panic!("JS String copy routine failed");
-        }
-        unsafe {
-            rval.set(StringValue(&*jsstr));
-        }
+        // Rust str is already valid UTF-8. Use the same realm and string
+        // constructor as JS_NewStringCopyUTF8N without validating it again.
+        // SAFETY: use this context immediately and root the returned value
+        // before another call can trigger collection.
+        let string = crate::engine::Cx::from_raw(unsafe { cx.raw_cx() }).scope().string(self);
+        rval.set(crate::engine::from_value(string.into()));
     }
 }
 
