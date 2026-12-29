@@ -278,7 +278,16 @@ impl MachineCtx {
         }
         let f = st.f_mut();
         // SAFETY: a frame's code lives until a collection, after which the generation is another.
-        let Some(next) = unsafe { f.loaded.get() }.prepared().heat.entry(f.pc) else { return false };
+        let loaded = unsafe { f.loaded.get() };
+        let heat = &loaded.prepared().heat;
+        let Some(next) = heat.entry(f.pc) else {
+            // At entry this is a call that could not stay in machine code.
+            // A return to another instruction is not demand for a callee.
+            if f.pc == 0 && !heat.is_made() {
+                heat.crossings.set(heat.crossings.get().saturating_add(1));
+            }
+            return false;
+        };
         f.insn = f.pc;
         f.pc += 1;
         self.next = Some(next);
@@ -1663,6 +1672,8 @@ pub(crate) struct Heat {
     pub(crate) count: Cell<u32>,
     /// How often it was hot and not compiled out of patience.
     waits: Cell<u8>,
+    /// Entries from compiled callers that needed the interpreter.
+    crossings: Cell<u8>,
     /// A caller requested this body in its first compilation.
     inline_requested: Cell<bool>,
     /// How often it was looked for the machine code that it was asked for.
@@ -1705,7 +1716,7 @@ pub(crate) struct Heat {
 impl Default for Heat {
     fn default() -> Self {
         // The first call is the first look.
-        Self { batched: Cell::new(0), count: Cell::new(u32::MAX - 1), waits: Cell::new(0), inline_requested: Cell::new(false), looks: Cell::new(0), stage: core::cell::RefCell::default(), enter: Cell::new(None), registers: Cell::new(0), entries: Cell::new(&[]), sites: Cell::new(core::ptr::null()), strays: Cell::new(0), unrun: Cell::new(0), used: Cell::new(false), seen: Cell::new(0), all: core::cell::RefCell::default(), all_sites: core::cell::RefCell::default(), kept: core::cell::RefCell::default(), reaches: core::cell::RefCell::default(), calls: core::cell::RefCell::default(), missed: core::cell::RefCell::default(), misses: Cell::new(0), apart: Cell::new(false), guesses: Cell::new(false), merged: core::cell::RefCell::default(), held: Cell::new(false), rests: Cell::new(0), simple: Cell::new(false), samples: Cell::new(0) }
+        Self { batched: Cell::new(0), count: Cell::new(u32::MAX - 1), waits: Cell::new(0), crossings: Cell::new(0), inline_requested: Cell::new(false), looks: Cell::new(0), stage: core::cell::RefCell::default(), enter: Cell::new(None), registers: Cell::new(0), entries: Cell::new(&[]), sites: Cell::new(core::ptr::null()), strays: Cell::new(0), unrun: Cell::new(0), used: Cell::new(false), seen: Cell::new(0), all: core::cell::RefCell::default(), all_sites: core::cell::RefCell::default(), kept: core::cell::RefCell::default(), reaches: core::cell::RefCell::default(), calls: core::cell::RefCell::default(), missed: core::cell::RefCell::default(), misses: Cell::new(0), apart: Cell::new(false), guesses: Cell::new(false), merged: core::cell::RefCell::default(), held: Cell::new(false), rests: Cell::new(0), simple: Cell::new(false), samples: Cell::new(0) }
     }
 }
 
@@ -2052,6 +2063,9 @@ impl Executor<'_> {
         // A loop running mostly as native integer arithmetic takes longer
         // to repay compilation. Check again at the next ordinary boundary.
         let batched = heat.batched.replace(0);
+        let crossed = self.debug.is_none() && self.jit_policy.frequent_entry(
+            self.machine_threshold.0, prepared.handlers.len(), heat.crossings.get(),
+        ) && matches!(*heat.stage.borrow(), Stage::Interpreted);
         if batched != 0 && self.debug.is_none() && prepared.calls.get().is_none()
             && self.jit_policy.delay_batch(self.machine_threshold.0, batched, &prepared.loops)
             && matches!(*heat.stage.borrow(), Stage::Interpreted) && !self.lasts(loaded)
@@ -2095,7 +2109,7 @@ impl Executor<'_> {
                 || loaded.bytecode().insns.iter().any(ExecutionData::is_call),
                 |calls| !calls.is_empty(),
             );
-            if self.debug.is_some() || !self.jit_policy.promote(self.machine_threshold.0, waits, size, &prepared.loops, has_calls) {
+            if self.debug.is_some() || !crossed && !self.jit_policy.promote(self.machine_threshold.0, waits, size, &prepared.loops, has_calls) {
                 self.jit_policy.event("defer", size, waits);
                 heat.count.set(0);
                 heat.waits.set(waits + 1);
@@ -2113,12 +2127,15 @@ impl Executor<'_> {
             }
             // Keep recording targets while waiting for a caller's machine code.
             let requested = heat.inline_requested.get();
-            if self.debug.is_none() && (requested || prepared.calls.get().is_some_and(|calls| !calls.is_empty()))
+            if !crossed && self.debug.is_none() && (requested || prepared.calls.get().is_some_and(|calls| !calls.is_empty()))
                 && self.jit_policy.delay_helper(self.machine_threshold.0, heat.waits.get(), prepared.handlers.len(), &prepared.loops, requested)
                 && !self.lasts(loaded)
             {
                 self.jit_policy.event("defer", prepared.handlers.len(), heat.waits.get());
                 return heat.waits.set(heat.waits.get() + 1);
+            }
+            if crossed {
+                self.jit_policy.event("crossing", prepared.handlers.len(), heat.waits.get());
             }
             self.ask(loaded, prepared);
         }

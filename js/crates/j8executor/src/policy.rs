@@ -38,6 +38,13 @@ impl Policy {
         waits < limit && loops.is_empty() && self.combine(threshold, size, loops)
     }
 
+    /// A caller can only inline some call sites. If compiled code repeatedly
+    /// falls back at entry, stop deferring the callee at its hot threshold.
+    /// Limit the initial compile cost, and still collect normal call feedback.
+    pub(crate) fn frequent_entry(&self, threshold: u32, size: usize, crossings: u8) -> bool {
+        self.adaptive && threshold >= 100 && size <= 128 && u32::from(crossings) >= threshold.div_ceil(4)
+    }
+
     /// Leave compiler capacity for other functions if a single loop has
     /// already batched half this interval. Cap the delay for long-running loops.
     pub(crate) fn delay_batch(&self, threshold: u32, batched: u16, loops: &[Cell<u32>]) -> bool {
@@ -98,6 +105,18 @@ mod tests {
         assert!(!policy.delay_helper(400, 1, 32, &[Cell::new(1000)], true));
         assert!(!policy.delay_helper(99, 1, 32, &[], true));
         assert!(!Policy::default().delay_helper(400, 1, 32, &[], true));
+    }
+
+    #[test]
+    fn compiled_callers_have_to_miss_repeatedly() {
+        let policy = Policy { adaptive: true, trace: false };
+        assert!(!policy.frequent_entry(400, 128, 99));
+        assert!(policy.frequent_entry(400, 128, 100));
+        assert!(!policy.frequent_entry(400, 129, 250));
+        assert!(!policy.frequent_entry(401, 128, 100));
+        assert!(!policy.frequent_entry(99, 16, 100));
+        assert!(!policy.frequent_entry(u32::MAX, 16, u8::MAX));
+        assert!(!Policy::default().frequent_entry(400, 16, 100));
     }
 
     #[test]
