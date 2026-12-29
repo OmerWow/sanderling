@@ -1,5 +1,7 @@
-"""Check the exact benchmark binaries against property and call cases."""
+"""Check the exact benchmark binaries against JS, DOM and rendering cases."""
 
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -41,6 +43,27 @@ def check(label, url):
                 print(label, name, json.dumps(value), flush=True)
                 if value != expected:
                     raise ValueError(f"{label} {name} returned {value!r}")
+            browser.call("open", url=url)
+            state = json.loads(browser.evaluate(
+                (tests / "dom-parser-roots.js").read_text(encoding="utf-8-sig")
+            ))
+            image = base64.b64decode(browser.call("screenshot")["data"], validate=True)
+            geometry = json.loads(browser.evaluate("""JSON.stringify(Array.from(document.body.querySelectorAll("*"), el => {
+    const b = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return [el.tagName, b.x, b.y, b.width, b.height, s.color, s.borderLeftWidth];
+}))"""))
+            if len(geometry) < 30 or len(image) < 5000 or not image.startswith(b"\xff\xd8"):
+                raise ValueError("Incomplete render")
+            capture = json.dumps([state, geometry], indent=2).encode("utf8")
+            for ext, data in (("json", capture), ("jpg", image)):
+                file = Path("results") / f"{label}-fragment.{ext}"
+                file.write_bytes(data)
+                print(file, hashlib.sha256(data).hexdigest(), flush=True)
+                if label != LABELS["A"]:
+                    stock = file.with_name(f"{LABELS['A']}-fragment.{ext}")
+                    if stock.read_bytes() != data:
+                        raise ValueError(f"{file} differs from {stock}")
         finally:
             proc.stdin.close()
             try:

@@ -1,4 +1,4 @@
-name: Speedometer 3.1 DOM string comparison
+name: Speedometer 3.1 private fragment comparison
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -9,7 +9,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: speedometer-windows-strings
+  group: speedometer-windows-fragments
   cancel-in-progress: false
 
 jobs:
@@ -18,10 +18,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: inbound
-            revision: 1949ae20cbe60717ff24f7ce539e555ecb3aaf10
-          - label: both
-            revision: 180c65681ec2f04531dd5548a3ceb754247b3ae3
+          - label: fragment
+            revision: da008bd333b4aceaef08fc895fc7ef03e5449a32
+          - label: forest
+            revision: e58280175666cf25e73662dc08f4c3d46b05c508
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 210
@@ -144,7 +144,7 @@ jobs:
           name: engine-main
           path: engines/engine-main
 
-      - name: Get both new profile builds
+      - name: Get the parser builds
         uses: actions/download-artifact@v4
         with:
           pattern: engine-*
@@ -154,10 +154,10 @@ jobs:
         run: |
           $refs = @{
             main = '03696adb2455a0e33c06fe672d6c66886ad73245'
-            inbound = '1949ae20cbe60717ff24f7ce539e555ecb3aaf10'
-            both = '180c65681ec2f04531dd5548a3ceb754247b3ae3'
+            fragment = 'da008bd333b4aceaef08fc895fc7ef03e5449a32'
+            forest = 'e58280175666cf25e73662dc08f4c3d46b05c508'
           }
-          $metadata = foreach ($key in 'main','inbound','both') {
+          $metadata = foreach ($key in 'main','fragment','forest') {
             $base = Resolve-Path "engines/engine-$key"
             $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
             if ($info.revision -ne $refs[$key]) { throw "Wrong revision for $key" }
@@ -173,7 +173,7 @@ jobs:
           }
 
       # Same software graphics drivers as Sanderling's existing Windows job.
-      - name: Configure graphics for both browsers on the disposable VM
+      - name: Configure graphics for all browsers on the disposable VM
         run: |
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected disposable VM' }
           $url = 'https://github.com/pal1000/mesa-dist-win/releases/download/25.3.1/mesa3d-25.3.1-release-msvc.7z'
@@ -195,7 +195,7 @@ jobs:
             Copy-Item -LiteralPath "$mesa\opengl32.dll","$mesa\libgallium_wgl.dll",$loader.FullName -Destination (Split-Path $exe)
           }
 
-      - name: Verify DOM strings, property lookup, calls and DOM insertion
+      - name: Check parser DOM state, layout, screenshots and JS behavior
         timeout-minutes: 8
         run: python -u harness/tools/bench_shapes.py
 
@@ -207,7 +207,7 @@ jobs:
         timeout-minutes: 20
         run: |
           $builds = @()
-          foreach ($entry in @('preview11','preview14','main','inbound','both')) {
+          foreach ($entry in @('preview11','preview14','main','fragment','forest')) {
             $source = if ($entry -like 'preview*') {
               [Environment]::GetEnvironmentVariable($entry.ToUpperInvariant())
             } else { "engines/engine-$entry/sanderling.exe" }
@@ -224,7 +224,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: speedometer-windows-strings
+          name: speedometer-windows-fragments
           overwrite: true
           path: results/
           if-no-files-found: warn
