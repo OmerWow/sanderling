@@ -114,16 +114,7 @@ version = "0.7"
 
 [target.'cfg(target_os = "windows")'.dependencies.windows-sys]
 version = "0.61"
-features = [
-    "Win32_System_Performance",
-    "Win32_Foundation",
-    "Win32_System_Diagnostics_Debug",
-    "Win32_System_Kernel",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Memory",
-    "Win32_System_ProcessStatus",
-    "Win32_System_Threading",
-]
+features = ["Win32_System_Performance"]
 
 [lints.clippy]
 manual_string_new = "warn"

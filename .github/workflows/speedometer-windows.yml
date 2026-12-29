@@ -1,4 +1,4 @@
-name: Profile native callbacks during Speedometer 3.1
+name: Speedometer 3.1 Windows profile replication
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -9,66 +9,14 @@ permissions:
   actions: read
 
 concurrency:
-  group: speedometer-native-trace
+  group: speedometer-windows-repeat
   cancel-in-progress: false
 
 jobs:
-  build:
-    strategy:
-      matrix:
-        include:
-          - label: trace
-            revision: 6d0e2bdcab7383f669f944d5760e49ae7cfb97aa
+  compare:
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 210
-    env:
-      CARGO_INCREMENTAL: 0
-      LIBCLANG_PATH: C:\Program Files\LLVM\bin
-      PYTHONUTF8: "1"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.revision }}
-          persist-credentials: false
-      - uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            target
-          key: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
-          restore-keys: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
-      - name: Build with the project's existing profile
-        shell: pwsh
-        run: |
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a hosted VM' }
-          $env:SANDERLING_DIAGNOSTIC_MAP = Join-Path $pwd "browser.map"
-          python packaging/profile/build.py --profile preview --locked --bin sanderling
-          if ($LASTEXITCODE) { throw 'Profile build failed' }
-          $exe = 'target/preview/sanderling.exe'
-          New-Item -ItemType Directory -Path binary | Out-Null
-          Copy-Item $exe binary/
-          Copy-Item browser.map binary/
-          [ordered]@{
-            revision = (git rev-parse HEAD)
-            profile = (Get-FileHash packaging/profile/often.profdata.xz).Hash
-            lock = (Get-FileHash Cargo.lock).Hash
-            sha256 = (Get-FileHash $exe).Hash
-            rust = (rustc --version)
-          } | ConvertTo-Json | Tee-Object -FilePath binary/build.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: engine-${{ matrix.label }}
-          path: binary/
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 2
-
-  trace:
-    needs: build
-    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
-    runs-on: windows-2022
-    timeout-minutes: 35
     defaults:
       run:
         shell: pwsh
@@ -102,19 +50,12 @@ jobs:
       - name: Get the verified Sanderling benchmark harness
         uses: actions/checkout@v4
         with:
-          ref: 2ea6644cfb3a266507314d31cc7c646d65b87bd5
           path: harness
           sparse-checkout: |
             tools
             metrics
             tests
             pages
-          persist-credentials: false
-
-      - uses: actions/checkout@v4
-        with:
-          path: profiler
-          sparse-checkout: tools
           persist-credentials: false
 
       - name: Get the unmodified Speedometer release
@@ -125,12 +66,13 @@ jobs:
           path: benchmark
           persist-credentials: false
 
-      - name: Verify and unpack the filter lists from Preview 14
+      - name: Verify and unpack the two Windows releases
         run: |
           $releaseHashes = @{
             '14' = 'b7c63f7c0d251925de935a260dc41cde781fce772ae52c54481f6bf30e86607a'
+            '11' = '330f67bc097210db320a039f742668b07927fc137a29861b066e4bf2401a78b4'
           }
-          foreach ($v in @('14')) {
+          foreach ($v in @('11','14')) {
             $name = "sanderling-0.1.0-preview.$v-windows-x64"
             $url = "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.$v/$name.zip"
             Invoke-WebRequest -Uri $url -OutFile "$name.zip" -MaximumRetryCount 2
@@ -141,24 +83,51 @@ jobs:
             "PREVIEW$v=$($exes[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           }
 
-      - uses: actions/download-artifact@v4
+      - name: Retrieve the identical stock Preview 19 binary from the property comparison
+        uses: actions/download-artifact@v4
         with:
-          name: engine-trace
-          path: engines/engine-trace
+          github-token: ${{ github.token }}
+          run-id: 52576821600
+          name: engine-main
+          path: engines/engine-main
 
-      - name: Verify the instrumented binary
+      - name: Reuse the exact two PGO binaries from the original trial
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52613531180
+          pattern: engine-*
+          path: engines
+
+      - name: Validate builds and use the same filter lists
         run: |
-          $base = Resolve-Path 'engines/engine-trace'
-          $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
-          if ($info.revision -ne '6d0e2bdcab7383f669f944d5760e49ae7cfb97aa') { throw "Unexpected source revision" }
-          if ((Get-FileHash "$base/sanderling.exe").Hash -ne $info.sha256) { throw 'Unexpected executable' }
-          Copy-Item "$base/build.json" "results/trace.json"
-          $source = Split-Path $env:PREVIEW14
-          Copy-Item "$source/lists" -Destination $base -Recurse
-          if (Test-Path "$source/extensions") { Copy-Item "$source/extensions" -Destination $base -Recurse }
+          $refs = @{
+            main = '03696adb2455a0e33c06fe672d6c66886ad73245'
+            fresh = '03696adb2455a0e33c06fe672d6c66886ad73245'
+            mixed = '03696adb2455a0e33c06fe672d6c66886ad73245'
+          }
+          $metadata = foreach ($key in 'main','fresh','mixed') {
+            $base = Resolve-Path "engines/engine-$key"
+            $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
+            if ($info.revision -ne $refs[$key]) { throw "Wrong revision for $key" }
+            if ((Get-FileHash "$base/sanderling.exe").Hash -ne $info.sha256) { throw "Wrong binary for $key" }
+            Copy-Item "$base/build.json" "results/$key.json"
+            $source = Split-Path $env:PREVIEW14
+            Copy-Item "$source/lists" -Destination $base -Recurse
+            if (Test-Path "$source/extensions") { Copy-Item "$source/extensions" -Destination $base -Recurse }
+            $info
+          }
+          if (@($metadata.profile | Sort-Object -Unique).Count -ne 3) { throw 'Expected three distinct profiles' }
+          foreach ($key in @('fresh','mixed')) {
+            $info = Get-Content "results/$key.json" -Raw | ConvertFrom-Json
+            if ($info.variant -ne $key -or $info.training -ne '3F9D887421C186AF31DF72417A28D379213544311FBF5B0BAC30CAC3BD8A66B6' -or $info.stock -ne $metadata[0].profile) { throw 'Inconsistent profile sources' }
+          }
+          foreach ($field in 'lock','rust') {
+            if (@($metadata.$field | Sort-Object -Unique).Count -ne 1) { throw "Mismatched $field" }
+          }
 
       # Same software graphics drivers as Sanderling's existing Windows job.
-      - name: Configure graphics for the trace on the disposable VM
+      - name: Configure graphics for all browsers on the disposable VM
         run: |
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected disposable VM' }
           $url = 'https://github.com/pal1000/mesa-dist-win/releases/download/25.3.1/mesa3d-25.3.1-release-msvc.7z'
@@ -174,30 +143,42 @@ jobs:
           $drivers = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
           New-Item -Path $drivers -Force | Out-Null
           New-ItemProperty -Path $drivers -Name "$mesa\lvp_icd.x86_64.json" -Value 0 -PropertyType DWord -Force | Out-Null
-          $binaries = @(Get-ChildItem 'engines/engine-*/sanderling.exe' | ForEach-Object { $_.FullName })
-          if ($binaries.Count -ne 1) { throw 'Missing executable' }
+          $binaries = @($env:PREVIEW11,$env:PREVIEW14) + @(Get-ChildItem 'engines/engine-*/sanderling.exe' | ForEach-Object { $_.FullName })
+          if ($binaries.Count -ne 5) { throw 'Missing executable' }
           foreach ($exe in $binaries) {
             Copy-Item -LiteralPath "$mesa\opengl32.dll","$mesa\libgallium_wgl.dll",$loader.FullName -Destination (Split-Path $exe)
           }
 
-      - name: Record diagnostic timings only
-        timeout-minutes: 16
-        run: python -u harness/tools/bench_speedometer.py --compact --diagnostic engines/engine-trace/sanderling.exe benchmark results/phases
+      - name: Check repeated scripts, DOM state, layout, screenshots and JS behavior
+        timeout-minutes: 8
+        run: python -u harness/tools/bench_shapes.py
 
-      - name: Check sampling coverage
+      - name: Measure Speedometer 3.1 in four balanced rounds
+        timeout-minutes: 175
+        run: python -u harness/tools/bench_windows.py
+
+      - name: Check pricing and reports in separate processes
+        timeout-minutes: 20
         run: |
-          $samples = @(Select-String -LiteralPath results/phases/browser.log -SimpleMatch 'NATIVE_SAMPLES ')
-          Write-Output "$($samples.Count) batches recorded"
-          if ($samples.Count -lt 10) { throw 'Insufficient execution samples' }
-
-      - name: Match instruction offsets to native functions
-        run: python profiler/tools/resolve_callbacks.py
+          $builds = @()
+          foreach ($entry in @('preview11','preview14','main','fresh','mixed')) {
+            $source = if ($entry -like 'preview*') {
+              [Environment]::GetEnvironmentVariable($entry.ToUpperInvariant())
+            } else { "engines/engine-$entry/sanderling.exe" }
+            $alias = Join-Path (Split-Path $source) "$entry.exe"
+            Copy-Item $source $alias
+            $builds += $alias
+          }
+          foreach ($page in 'pricing','reports') {
+            python -u harness/tools/bench_engine.py @builds --rounds 8 --page $page --output "results/$page.jsonl"
+            if ($LASTEXITCODE) { throw "Failed $page checks" }
+          }
 
       - name: Save raw results and failure diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: speedometer-windows-native
+          name: speedometer-windows-repeat
           overwrite: true
           path: results/
           if-no-files-found: warn
