@@ -1,22 +1,76 @@
-name: Speedometer 3.1 Windows pilot
+name: Speedometer 3.1 engine comparison
 on:
   push:
     branches: [bench/speedometer-windows]
-    paths: [.github/workflows/speedometer-windows.yml]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: speedometer-windows-pilot
+  group: speedometer-windows-engine
   cancel-in-progress: false
 
 jobs:
-  compare:
+  build:
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
-    timeout-minutes: 65
+    timeout-minutes: 210
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: checkpoint
+            revision: e5b858e531eacdebbbcdaa0f8498678c46701aad
+          - label: earlier
+            revision: 1f856b4b908535bad31bce67cef0cdf493db5d72
+          - label: pool
+            revision: ${{ github.sha }}
+    env:
+      CARGO_INCREMENTAL: 0
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
+          restore-keys: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
+      - name: Build with the project's existing profile
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a hosted VM' }
+          python packaging/profile/build.py --profile preview --locked --bin sanderling
+          if ($LASTEXITCODE) { throw 'Profile build failed' }
+          $exe = 'target/preview/sanderling.exe'
+          New-Item -ItemType Directory -Path binary | Out-Null
+          Copy-Item $exe binary/
+          [ordered]@{
+            revision = (git rev-parse HEAD)
+            profile = (Get-FileHash packaging/profile/often.profdata.xz).Hash
+            lock = (Get-FileHash Cargo.lock).Hash
+            sha256 = (Get-FileHash $exe).Hash
+            rust = (rustc --version)
+          } | ConvertTo-Json | Tee-Object -FilePath binary/build.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-${{ matrix.label }}
+          path: binary/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  compare:
+    needs: build
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: windows-2022
+    timeout-minutes: 210
     defaults:
       run:
         shell: pwsh
@@ -50,8 +104,6 @@ jobs:
       - name: Get the verified Sanderling benchmark harness
         uses: actions/checkout@v4
         with:
-          repository: sanderlingbrowser/sanderling
-          ref: e5b858e531eacdebbbcdaa0f8498678c46701aad
           path: harness
           sparse-checkout: tools
           persist-credentials: false
@@ -68,9 +120,9 @@ jobs:
         run: |
           $releaseHashes = @{
             '14' = 'b7c63f7c0d251925de935a260dc41cde781fce772ae52c54481f6bf30e86607a'
-            '16' = 'ca209c67852b0c75580c43fc37d7e05feb9c5f8b17b3d035d67baec78fb228ad'
+            '11' = '330f67bc097210db320a039f742668b07927fc137a29861b066e4bf2401a78b4'
           }
-          foreach ($v in @('14','16')) {
+          foreach ($v in @('11','14')) {
             $name = "sanderling-0.1.0-preview.$v-windows-x64"
             $url = "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.$v/$name.zip"
             Invoke-WebRequest -Uri $url -OutFile "$name.zip" -MaximumRetryCount 2
@@ -79,6 +131,28 @@ jobs:
             $exes = @(Get-ChildItem -Path "preview$v" -Recurse -Filter sanderling.exe -File)
             if ($exes.Count -ne 1) { throw "Unexpected executable count for $name" }
             "PREVIEW$v=$($exes[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - name: Collect the three builds from this run
+        uses: actions/download-artifact@v4
+        with:
+          pattern: engine-*
+          path: engines
+
+      - name: Validate builds and use the same filter lists
+        run: |
+          $metadata = foreach ($key in 'checkpoint','earlier','pool') {
+            $base = Resolve-Path "engines/engine-$key"
+            $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
+            if ((Get-FileHash "$base/sanderling.exe").Hash -ne $info.sha256) { throw "Wrong binary for $key" }
+            Copy-Item "$base/build.json" "results/$key.json"
+            $source = Split-Path $env:PREVIEW14
+            Copy-Item "$source/lists" -Destination $base -Recurse
+            if (Test-Path "$source/extensions") { Copy-Item "$source/extensions" -Destination $base -Recurse }
+            $info
+          }
+          foreach ($field in 'profile','lock','rust') {
+            if (@($metadata.$field | Sort-Object -Unique).Count -ne 1) { throw "Mismatched $field" }
           }
 
       # Same software graphics drivers as Sanderling's existing Windows job.
@@ -98,37 +172,39 @@ jobs:
           $drivers = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
           New-Item -Path $drivers -Force | Out-Null
           New-ItemProperty -Path $drivers -Name "$mesa\lvp_icd.x86_64.json" -Value 0 -PropertyType DWord -Force | Out-Null
-          foreach ($exe in @($env:PREVIEW14,$env:PREVIEW16)) {
+          $binaries = @($env:PREVIEW11,$env:PREVIEW14) + @(Get-ChildItem 'engines/engine-*/sanderling.exe' | ForEach-Object { $_.FullName })
+          if ($binaries.Count -ne 5) { throw 'Missing executable' }
+          foreach ($exe in $binaries) {
             Copy-Item -LiteralPath "$mesa\opengl32.dll","$mesa\libgallium_wgl.dll",$loader.FullName -Destination (Split-Path $exe)
           }
 
-      - name: Run four complete sessions on the same VM
-        timeout-minutes: 55
+      - name: Measure Speedometer 3.1 in four balanced rounds
+        timeout-minutes: 175
+        run: python -u harness/tools/bench_windows.py
+
+      - name: Check pricing and reports in separate processes
+        timeout-minutes: 20
         run: |
-          $rows = @()
-          $order = @('14','16','16','14')
-          for ($i=0; $i -lt $order.Length; $i++) {
-            $v = $order[$i]
-            $exe = [Environment]::GetEnvironmentVariable("PREVIEW$v")
-            $out = "results/run-$($i+1)-preview-$v"
-            python -u harness/tools/bench_speedometer.py --compact $exe benchmark $out
-            if ($LASTEXITCODE) { throw "Invalid session $($i+1). No comparison will be reported." }
-            $record = Get-Content "$out/score.json" -Raw | ConvertFrom-Json
-            if (($record.viewport -join ',') -ne '850,650,1') { throw 'Unexpected viewport or device scale' }
-            $rows += [PSCustomObject]@{ Preview = $v; Score = [double]$record.score; SHA256 = $record.sha256 }
+          $builds = @()
+          foreach ($entry in @('preview11','preview14','checkpoint','earlier','pool')) {
+            $source = if ($entry -like 'preview*') {
+              [Environment]::GetEnvironmentVariable($entry.ToUpperInvariant())
+            } else { "engines/engine-$entry/sanderling.exe" }
+            $alias = Join-Path (Split-Path $source) "$entry.exe"
+            Copy-Item $source $alias
+            $builds += $alias
           }
-          $rows | Export-Csv -Path results/scores.csv -NoTypeInformation
-          $ratio = [Math]::Sqrt(($rows[1].Score / $rows[0].Score) * ($rows[2].Score / $rows[3].Score))
-          $notes = @('## Speedometer 3.1 on one Windows VM', '', 'Pilot using software graphics. Compare only within this job.', '', '| Preview | Score |','|---|---:|')
-          foreach ($row in $rows) { $notes += ('| {0} | {1:F3} |' -f $row.Preview,$row.Score) }
-          $notes += @('',('Paired change for Preview 16 versus Preview 14 is {0:+0.00%;-0.00%;0.00%}.' -f ($ratio-1)))
-          $notes | Out-File -Append -Encoding utf8 -FilePath $env:GITHUB_STEP_SUMMARY
+          foreach ($page in 'pricing','reports') {
+            python -u harness/tools/bench_engine.py @builds --rounds 8 --page $page --output "results/$page.jsonl"
+            if ($LASTEXITCODE) { throw "Failed $page checks" }
+          }
 
       - name: Save raw results and failure diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: speedometer-windows-pilot
+          name: speedometer-windows-engine
+          overwrite: true
           path: results/
           if-no-files-found: warn
           retention-days: 7
