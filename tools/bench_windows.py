@@ -27,7 +27,7 @@ def compare():
     scores = {key: [] for key in builds}
     digests = {}
     lines = ["## Speedometer 3.1 on one Windows VM", "",
-             "Software graphics, fresh profiles, 850 × 650 CSS pixels. Higher scores are faster.",
+             "NVIDIA T4, fresh profiles, 850 × 650 CSS pixels. Higher scores are faster.",
              "", "| Round | Build | Score |", "|---|---|---:|"]
     for i, order in enumerate(ORDERS, 1):
         for key in order:

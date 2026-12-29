@@ -1,0 +1,134 @@
+name: Speedometer 3.1 Windows T4
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: sanderling-speedometer-t4
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.actor == 'rmerket' && github.run_attempt == 1
+    runs-on:
+      group: sanderling-speedometer
+      labels: sanderling-windows-t4
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: powershell
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - name: Verify interactive Windows and capture the GPU driver
+        shell: powershell
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a hosted VM' }
+          New-Item -ItemType Directory -Path results | Out-Null
+          Add-Type -AssemblyName System.Windows.Forms
+          $interactive = [Environment]::UserInteractive
+          $desktop = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+          $video = @(Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion,Status)
+          [ordered]@{
+            os = (Get-CimInstance Win32_OperatingSystem).Caption
+            cpu = @((Get-CimInstance Win32_Processor).Name)
+            logicalProcessors = [Environment]::ProcessorCount
+            ramBytes = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+            interactive = $interactive
+            desktop = "$($desktop.Width)x$($desktop.Height)"
+            video = $video
+          } | ConvertTo-Json -Depth 4 | Out-File -Encoding utf8 results/host.json
+          Get-Content results/host.json
+          if (!$interactive -or $desktop.Width -lt 850 -or $desktop.Height -lt 650) { throw 'No suitable interactive display' }
+          $smi = (Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue).Source
+          if (!$smi) { $smi = "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe" }
+          $card = & $smi --query-gpu=name,driver_version,driver_model.current --format=csv,noheader
+          $card | Tee-Object -FilePath results/gpu.txt
+          if ($LASTEXITCODE -ne 0 -or $card -notmatch 'T4') { throw 'Expected an NVIDIA T4' }
+          if ($card -match 'TCC') { throw 'Compute driver cannot display a Windows OpenGL surface' }
+          git --version
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Get the verified Sanderling benchmark harness
+        uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: tools
+          persist-credentials: false
+
+      - name: Get the unmodified Speedometer release
+        uses: actions/checkout@v4
+        with:
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          path: benchmark
+          persist-credentials: false
+
+      - name: Verify and unpack Windows Preview 14
+        run: |
+          $releaseHashes = @{
+            '14' = 'b7c63f7c0d251925de935a260dc41cde781fce772ae52c54481f6bf30e86607a'
+          }
+          foreach ($v in @('14')) {
+            $name = "sanderling-0.1.0-preview.$v-windows-x64"
+            $url = "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.$v/$name.zip"
+            curl.exe -fsSL --retry 2 -o "$name.zip" $url
+            if ($LASTEXITCODE) { throw "Download failed for $name" }
+            if ((Get-FileHash "$name.zip").Hash -ne $releaseHashes[$v]) { throw "Bad checksum for $name" }
+            Expand-Archive -LiteralPath "$name.zip" -DestinationPath "preview$v"
+            $exes = @(Get-ChildItem -Path "preview$v" -Recurse -Filter sanderling.exe -File)
+            if ($exes.Count -ne 1) { throw "Unexpected executable count for $name" }
+            "PREVIEW$v=$($exes[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - name: Collect the three builds from the pinned CPU build run
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52475598307'
+          pattern: engine-*
+          path: engines
+
+      - name: Validate builds and use the same filter lists
+        run: |
+          $refs = @{
+            checkpoint = 'e5b858e531eacdebbbcdaa0f8498678c46701aad'
+            earlier = '1f856b4b908535bad31bce67cef0cdf493db5d72'
+            pool = '1b5b4ed1af6ff61f45ccc59a4f490c9af42c7fda'
+          }
+          $metadata = foreach ($key in 'checkpoint','earlier','pool') {
+            $base = Resolve-Path "engines/engine-$key"
+            $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
+            if ($info.revision -ne $refs[$key]) { throw "Wrong revision for $key" }
+            if ((Get-FileHash "$base/sanderling.exe").Hash -ne $info.sha256) { throw "Wrong binary for $key" }
+            Copy-Item "$base/build.json" "results/$key.json"
+            $source = Split-Path $env:PREVIEW14
+            Copy-Item "$source/lists" -Destination $base -Recurse
+            if (Test-Path "$source/extensions") { Copy-Item "$source/extensions" -Destination $base -Recurse }
+            $info
+          }
+          foreach ($field in 'profile','lock','rust') {
+            if (@($metadata.$field | Sort-Object -Unique).Count -ne 1) { throw "Mismatched $field" }
+          }
+
+      - name: Check native rendering in a separate visible process
+        timeout-minutes: 3
+        run: python -u harness/tools/bench_gpu.py
+
+      - name: Measure the unmodified benchmark on the same GPU
+        timeout-minutes: 34
+        run: python -u harness/tools/bench_windows.py
+
+      - name: Save raw results and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: speedometer-windows-t4
+          overwrite: true
+          path: results/
+          if-no-files-found: warn
+          retention-days: 7
