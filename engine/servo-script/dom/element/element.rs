@@ -3072,15 +3072,6 @@ impl Element {
         markup: DOMString,
         cx: &mut JSContext,
     ) -> Fallible<DomRoot<DocumentFragment>> {
-        self.parse_fragment_impl(markup, cx, true)
-    }
-
-    fn parse_fragment_impl(
-        &self,
-        markup: DOMString,
-        cx: &mut JSContext,
-        try_simple: bool,
-    ) -> Fallible<DomRoot<DocumentFragment>> {
         // Step 3.
         // See https://github.com/w3c/DOM-Parsing/issues/61.
         let context_document = {
@@ -3091,15 +3082,13 @@ impl Element {
             }
         };
         let fragment = DocumentFragment::new(cx, &context_document);
-        if try_simple &&
-            ServoParser::parse_simple_html_fragment(
-                cx,
-                self,
-                &markup,
-                &context_document,
-                Some(fragment.upcast()),
-            )
-        {
+        if ServoParser::parse_simple_html_fragment(
+            cx,
+            self,
+            &markup,
+            &context_document,
+            fragment.upcast(),
+        ) {
             return Ok(fragment);
         }
         // Steps 1-2.
@@ -4368,10 +4357,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 3: Let fragment be the result of invoking the fragment parsing algorithm steps
         // with context and compliantString.
-        if ServoParser::parse_simple_html_fragment(cx, self, &value, &self.owner_document(), None) {
-            return Ok(());
-        }
-        let frag = self.parse_fragment_impl(value, cx, false)?;
+        let frag = self.parse_fragment(value, cx)?;
 
         // Step 5: Replace all with fragment within context.
         Node::replace_all(cx, Some(frag.upcast()), &target);
