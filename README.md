@@ -53,6 +53,59 @@ Pages should snap on, not trickle in. So Sanderling:
 
 And we measure it, next to Brave and Chrome, on the same PC and the same real sites. [docs/building.md](docs/building.md#measuring) says how to measure it yourself.
 
+## Benchmarks
+
+> [!CAUTION]
+> **Take these numbers with a lot of salt.** We ran them ourselves, on our own project, and nobody outside has checked them. Each comes from a single computer and mostly from one to three runs, and some are from development builds that you cannot download. Single runs swing by 5 to 10 %, sometimes more. Benchmarks are not real browsing, and results from different tables cannot be compared. Yours will differ.
+
+**The short version:** our JavaScript engine is much faster than Boa, another engine written in Rust. The whole browser is still far behind Chromium-based browsers in speed.
+
+### The browser
+
+| Test | Sanderling | Compared with | |
+|---|---|---|---|
+| [Speedometer 3.1](https://github.com/WebKit/Speedometer), higher is better | 7.8 | Brave: 26 | Brave is about 3.3 times faster |
+| [JetStream 3](https://github.com/WebKit/JetStream), higher is better | 17 to 22 | Chromium: 142 to 170 | Chromium is 7 to 8 times faster |
+| Acid3, out of 100 | 100 | Chrome, Edge, Brave, Firefox, Safari: 96 each | Not a sign of better standards support, see below |
+| Acid2 | passes | all five pass | |
+
+<details>
+<summary>How we measured, and what is wrong with it</summary>
+
+- **Speedometer:** one Windows PC. Sanderling is preview.11, the median of three runs (7.7, 7.8 and 8.8) with ad blocking on and the PC partly in use. Brave's score is a single run from another day, with its ad blocking off, and we did not note its version. With ad blocking on, Brave scored 23.
+- **JetStream:** three development builds from 27 and 28 December 2026, one run each, next to Chromium on the same cloud machine with 4 cores and no graphics card. We have not repeated it with a released version.
+- **Acid3 and Acid2:** preview.10 against Chrome 159, Edge 159, Brave (Chromium 159), Firefox 162 and Safari 27.2 on a Mac, December 2026. The web's rules have changed since Acid3 was written. The other browsers lose 4 points because they follow today's rules. We chose to follow the old ones there, so our 100 says little about how well real sites work.
+
+</details>
+
+### Our JavaScript engine against Boa
+
+[Boa](https://github.com/boa-dev/boa) is an independent JavaScript engine written in Rust. This compares only the two engines, without a browser around them.
+
+| Test | Ours | Boa 0.22.0 | |
+|---|---|---|---|
+| Octane, higher is better | 8,696 | 678 | Ours is 12.8 times faster |
+| Octane without our machine code | 2,613 | 678 | Ours is 3.9 times faster |
+| Loading 20 popular libraries, average | 14.8 ms | 158.6 ms | Ours is 10.7 times faster |
+| 26 of Boa's own benchmark scripts | | | Ours is 4.6 times faster on average, **Boa is faster on 3** |
+| Peak memory while loading the libraries, average | 69 MB | 53 MB | **Boa needs less** |
+| Peak memory in Octane, average | | | **Boa needs about a fifth of ours** |
+| [test262](https://github.com/tc39/test262), tests of the JavaScript standard passed | 84.9 % | 96.5 % | **Boa passes more** |
+
+<details>
+<summary>How we measured, and what is wrong with it</summary>
+
+- **It is not an even match.** Our engine turns busy functions into machine code while a script runs. Boa interprets them, which keeps it small and simple. Much of the gap comes from that.
+- **Versions:** a development build of our engine, slightly newer than preview.11, against Boa 0.22.0, its latest release on 28 December 2026. Boa's newest unreleased code of that day scored about the same in Octane (663), loaded the libraries faster (138.6 ms) and needed less memory (38 MB).
+- **Machine:** one shared cloud machine, 4 cores, Linux. Both engines were built with the same Rust compiler and settings, ours with the memory allocator mimalloc, Boa with jemalloc. We raised Boa's limits on call depth and stack, because the defaults are low for some scripts.
+- **Averages are geometric means.** Octane: two rounds, 15 scores from 13 tests. Two more tests are left out: Boa stopped with an error in Typescript, and took minutes for zlib. Octane was retired by Google in 2017 and is known to be a poor picture of today's web.
+- **Libraries:** the median of five starts each, with a stand-in for the page instead of a real one. We left out two of 22: Plotly, which Boa could not read, and AngularJS, which our stand-in does not suit in any engine.
+- **Boa's scripts:** one run each. Boa could not run a 27th. It is clearly faster at two: setting up text sorting for a language, and reading the settings of a date format.
+- **test262:** the same 53,578 tests, each engine in its own test program. Five that Boa's own settings skip count as failed. Our main gap is Temporal, the new date and time functions, which we do not have. Without those tests it is 96.9 % for ours and 96.2 % for Boa.
+- **Nobody from Boa has reviewed this.** If we got something wrong, please [tell us](../../issues/new/choose) and we will correct it.
+
+</details>
+
 ## Your Chromium extensions
 
 Sanderling runs extensions made for Chrome, unmodified. That takes background workers, popups, content scripts kept apart from the page, and the request blocking that Chrome has taken away: **the original uBlock Origin works here.**
