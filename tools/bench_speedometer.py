@@ -201,6 +201,11 @@ def run(exe, source, out, *, left_monitor=False):
                         rows, info = Browser(proc).measure(url, out)
                     finally:
                         proc.stdin.close()
+                        try:
+                            proc.wait(timeout=30)
+                        except subprocess.TimeoutExpired as error:
+                            proc.kill()
+                            raise TimeoutError("Browser hung during shutdown") from error
             finally:
                 server.shutdown()
     require(proc.returncode == 0, "Browser terminated unexpectedly")
