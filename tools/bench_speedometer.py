@@ -3,6 +3,7 @@
 Supply an executable and a Git checkout of WebKit/Speedometer containing
 release/3.1. The server reads the pinned tree and ignores working tree edits.
 The app runs its normal Start Test action. No code is inserted into workloads.
+Use --left-monitor to open the window on the leftmost secondary display.
 """
 
 import argparse
@@ -172,7 +173,7 @@ class Page(SimpleHTTPRequestHandler):
         pass
 
 
-def run(exe, source, out):
+def run(exe, source, out, *, left_monitor=False):
     out.mkdir(parents=True, exist_ok=False)
     digest = hashlib.sha256(exe.read_bytes()).hexdigest()
     with tempfile.TemporaryDirectory() as temp:
@@ -188,9 +189,12 @@ def run(exe, source, out):
             env = os.environ.copy()
             for key in ("J8_ADAPTIVE_JIT", "J8_TRACE_JIT", "SANDERLING_SLOW_STEPS", "SANDERLING_PROCESSES"):
                 env.pop(key, None)
+            command = [str(exe.resolve()), "--mcp", "--show"]
+            if left_monitor:
+                command.append("--left-monitor")
             try:
                 with (out / "browser.log").open("wb") as log, subprocess.Popen(
-                    [str(exe.resolve()), "--mcp", "--show"], env=env, stdin=subprocess.PIPE,
+                    command, env=env, stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=log, text=True, encoding="utf8"
                 ) as proc:
                     try:
@@ -205,7 +209,8 @@ def run(exe, source, out):
     require(b"network error:" not in messages, "Browser reported a network error")
     score = verify(rows, expected)
     require(abs(float(info["display"]) - score) < 0.055, "Browser and raw scores disagree")
-    info.update(revision=REVISION, executable=exe.name, sha256=digest, score=score)
+    info.update(revision=REVISION, executable=exe.name, sha256=digest, score=score,
+                left_monitor=left_monitor)
     (out / "score.json").write_text(json.dumps(info, indent=2), encoding="utf8")
     print(exe.name, info["display"], info["interval"], f"({score:.5f} from 580 actions)")
 
@@ -215,5 +220,7 @@ if __name__ == "__main__":
     parser.add_argument("exe", type=Path)
     parser.add_argument("source", type=Path, help="Local WebKit/Speedometer Git repository")
     parser.add_argument("output", type=Path, help="New directory for the results")
+    parser.add_argument("--left-monitor", action="store_true",
+                        help="Start the visible browser on the leftmost monitor")
     options = parser.parse_args()
-    run(options.exe, options.source, options.output)
+    run(options.exe, options.source, options.output, left_monitor=options.left_monitor)
