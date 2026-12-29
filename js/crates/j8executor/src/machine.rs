@@ -1347,6 +1347,42 @@ impl Callees {
     }
 }
 
+#[test]
+fn replacing_one_target_keeps_other_calls_until_collection() {
+    let cache = Callees::default();
+    let code = Arc::new(Code::default());
+    let first = ExecutionData::new(&code);
+    let other = ExecutionData::new(&code);
+    let targets = [&first, &other, &first];
+    let sites: Arc<[Direct]> = (0..3).map(|i| Direct::new(i, Insn::dab(Op::Call, 2, 0, 2))).collect();
+    cache.calls.borrow_mut().push(Arc::clone(&sites));
+    cache.of(1);
+    let table = cache.table.get().unwrap();
+    for (i, target) in targets.into_iter().enumerate() {
+        let data = core::ptr::from_ref(target);
+        sites[i].data.set(data);
+        sites[i].others.set(3);
+        sites[i].word.set(42);
+        // SAFETY: this test owns the cache. No machine code runs.
+        unsafe {
+            (*table[i].get()).data = data.addr() as u64;
+            (*table[i].get()).code = 42;
+        }
+    }
+    // SAFETY: no thread is using the cache.
+    unsafe { cache.replaced(&first) };
+    for (i, expected) in [Callee::NONE, 42, Callee::NONE].into_iter().enumerate() {
+        assert_eq!(sites[i].word.get(), expected);
+        assert_eq!(sites[i].others.get(), if i == 1 { 3 } else { 0 });
+        // SAFETY: this test owns the cache.
+        assert_eq!(unsafe { (*table[i].get()).code }, expected);
+    }
+    cache.of(2);
+    assert!(sites.iter().all(|site| site.word.get() == Callee::NONE && site.others.get() == 0));
+    // SAFETY: this test owns the cache.
+    assert!(table.iter().all(|slot| unsafe { (*slot.get()).code } == Callee::NONE));
+}
+
 /// How a property instruction found what it last looked for, for the compiler to make code for that only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hint {
