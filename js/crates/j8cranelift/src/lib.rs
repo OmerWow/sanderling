@@ -293,12 +293,17 @@ impl Workers {
     /// Takes a job on, unless there are no threads.
     fn take(job: Waiting) -> bool {
         let mut workers = Self::get();
+        // A burst of JavaScript compilation competes with the page and
+        // layout threads. Let existing idle workers help, but start at most
+        // two for scripts. WebAssembly and shared stubs keep the pool limit.
+        let script = job.key != 0;
         workers.jobs.push(job);
         if workers.jobs.len() <= workers.idle {
             MORE.notify_one();
             return true;
         }
-        if workers.threads < Self::limit() && std::thread::Builder::new().name(String::from("Machine code")).spawn(Self::serve).is_ok() {
+        let limit = if script { Self::limit().min(2) } else { Self::limit() };
+        if workers.threads < limit && std::thread::Builder::new().name(String::from("Machine code")).spawn(Self::serve).is_ok() {
             workers.threads += 1;
         }
         if workers.threads == 0 {
