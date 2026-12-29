@@ -1,8 +1,8 @@
 name: Speedometer 3.1 Windows T4
 on:
-  push:
-    branches: [bench/speedometer-gpu]
-    paths: [.github/workflows/speedometer-gpu.yml]
+  # No automatic paid jobs. A future dispatch needs fresh build artifacts
+  # and a WDDM-capable image. Dispatch is inactive off the default branch.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   compare:
-    if: github.repository == 'sanderlingbrowser/sanderling' && github.actor == 'rmerket' && github.run_attempt == 1
+    if: github.ref == 'refs/heads/bench/speedometer-gpu' && github.repository == 'sanderlingbrowser/sanderling' && github.actor == 'rmerket' && github.run_attempt == 1
     runs-on:
       group: sanderling-speedometer
       labels: sanderling-windows-t4
@@ -52,7 +52,7 @@ jobs:
             $card = & $smi '--query-gpu=name,driver_version,driver_model.current' '--format=csv,noheader'
             $card | Tee-Object -FilePath results/gpu.txt
             if ($card -match 'TCC') {
-              Write-Warning 'This driver may be compute-only. Check the native renderer before scoring.'
+              throw 'NVIDIA TCC disables Windows graphics. A WDDM driver is required for the visible benchmark.'
             }
           }
           if ("$card $($video.Name)" -notmatch 'T4') { throw 'Expected an NVIDIA T4' }
@@ -124,7 +124,12 @@ jobs:
 
       - name: Check native rendering in a separate visible process
         timeout-minutes: 3
-        run: python -u harness/tools/bench_gpu.py
+        run: |
+          python -u harness/tools/bench_gpu.py
+          if ($LASTEXITCODE) {
+            Get-ChildItem results/renderer-*.log | ForEach-Object { Get-Content $_ -Tail 12 }
+            throw 'GPU verification failed'
+          }
 
       - name: Measure the unmodified benchmark on the same GPU
         timeout-minutes: 34
