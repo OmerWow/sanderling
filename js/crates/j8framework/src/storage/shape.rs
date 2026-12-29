@@ -460,20 +460,33 @@ impl<'scope> Shape<'scope> {
     }
 
     pub fn find(&self, key: &str) -> Option<usize> {
-        if let Some(m) = self.side().and_then(|s| s.index.get()) {
-            return m.find(key, |i| self.key(i));
+        if self.is_empty() {
+            return None;
         }
-        if self.len() > LINEAR
-            && let Some(side) = self.side()
-            && {
-                let n = self.searches.get();
-                self.searches.set(n.saturating_add(1));
-                n >= INDEX_AFTER
+        // Only larger shapes build an index. Small shapes can have a side
+        // for transitions without needing to follow it for a read.
+        if self.len() > LINEAR && let Some(side) = self.side() {
+            if let Some(index) = side.index.get() {
+                return index.find(key, |i| self.key(i));
             }
-        {
-            return side.index.get_or_init(|| Index::of(0..self.len(), |i| self.key(i))).find(key, |i| self.key(i));
+            let n = self.searches.get();
+            self.searches.set(n.saturating_add(1));
+            if n >= INDEX_AFTER {
+                return side.index.get_or_init(|| Index::of(0..self.len(), |i| self.key(i))).find(key, |i| self.key(i));
+            }
         }
-        self.keys().position(|(k, _)| k == key)
+
+        // Read each end once. Only keys of the right length need their bytes.
+        let text = self.text();
+        let mut start = 0;
+        for (i, &end) in self.ends().iter().enumerate() {
+            let end = end as usize;
+            if end - start == key.len() && &text[start..end] == key.as_bytes() {
+                return Some(i);
+            }
+            start = end;
+        }
+        None
     }
 
     pub fn key(&self, i: usize) -> &str {
@@ -1286,6 +1299,32 @@ mod tests {
             at = at.get().get().child(mc, key, Attrs(0));
             at.id()
         })
+    }
+
+    #[test]
+    fn find_tracks_key_boundaries_before_and_after_indexing() {
+        Heap::new(NonZeroUsize::MIN, |mut heap| {
+            heap.scope(|m| {
+                // SAFETY: all the handles stay within this scope.
+                let mc = unsafe { Mutation::new(crate::rebrand_ref(&*m), 0) };
+                let mut handle = Shape::empty(&mc);
+                let keys = ["", "abc", "adc", "a\0c", "λ", "🙂", "x", "00", "same", "é", "e\u{301}"];
+                for len in 0..=keys.len() {
+                    let shape = handle.get().get();
+                    // Also check an earlier shape that already has a transition.
+                    let child = keys.get(len).map(|k| shape.child(&mc, k, Attrs(0)));
+                    for (i, name) in keys.iter().enumerate() {
+                        assert_eq!(shape.find(name), (i < len).then_some(i));
+                    }
+                    for name in ["ab", "abd", "aec", "bca", "cλ", "🙂x", "1", "no such key"] {
+                        assert_eq!(shape.find(name), None);
+                    }
+                    if let Some(next) = child {
+                        handle = next;
+                    }
+                }
+            });
+        });
     }
 
     #[test]
