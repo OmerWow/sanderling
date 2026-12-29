@@ -98,6 +98,16 @@ addEventListener("load", () => {
     return text === "1E4 bits" || text;
   });
 
+  // Fox News: strict scripts write to a name that the right side makes a property of the window, as Chrome lets them.
+  check("late names", () => {
+    "use strict";
+    lateList = window.lateList || (window.lateList = []);
+    lateNumber = (window.lateNumber = 5);
+    lateList.push(lateNumber);
+    try { nowhereAtAll = 1; } catch (error) { return window.lateList[0] === 5 && error instanceof ReferenceError; }
+    return "a name that is nowhere was made";
+  });
+
   // GoodRx, Target: a font that can't be read is no error nobody handled.
   addEventListener("unhandledrejection", (event) => missing.push(`promise: ${event.reason}`));
   document.fonts.add(new FontFace("Broken", new Uint8Array([1, 2, 3])));
