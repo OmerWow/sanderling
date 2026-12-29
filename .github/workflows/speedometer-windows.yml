@@ -1,4 +1,4 @@
-name: Speedometer 3.1 interpreter dispatch comparison
+name: Speedometer 3.1 DOM string comparison
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -9,7 +9,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: ${{ contains(github.event.head_commit.message, '[checks only]') && 'speedometer-executor-tests' || 'speedometer-windows-dispatch' }}
+  group: speedometer-windows-strings
   cancel-in-progress: false
 
 jobs:
@@ -18,11 +18,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: loads
-            revision: a68bb49c6cf897bdb811962df68c907130d53bdc
-          - label: direct
-            revision: 470f7ad397d1c857138e387346f40c4ca9afb89a
-    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false && !contains(github.event.head_commit.message, '[checks only]')
+          - label: inbound
+            revision: 1949ae20cbe60717ff24f7ce539e555ecb3aaf10
+          - label: both
+            revision: 180c65681ec2f04531dd5548a3ceb754247b3ae3
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 210
     env:
@@ -64,23 +64,6 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 2
-
-  executor-tests:
-    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
-    runs-on: windows-2022
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Check instruction entry points and normal executor behavior
-        # Match mozjs's whole-heap layout and the browser's unified hashbrown features.
-        run: cargo test --manifest-path js/crates/j8framework/Cargo.toml --release -p j8framework -p j8executor --features j8framework/whole,hashbrown/default-hasher --lib
-
-      - name: Check the interpreter without nightly tail calls
-        env:
-          J8_TAIL_CALLS: "0"
-        run: cargo test --manifest-path js/crates/j8framework/Cargo.toml --release -p j8framework -p j8executor --features j8framework/whole,hashbrown/default-hasher --lib
 
   compare:
     needs: build
@@ -171,10 +154,10 @@ jobs:
         run: |
           $refs = @{
             main = '03696adb2455a0e33c06fe672d6c66886ad73245'
-            loads = 'a68bb49c6cf897bdb811962df68c907130d53bdc'
-            direct = '470f7ad397d1c857138e387346f40c4ca9afb89a'
+            inbound = '1949ae20cbe60717ff24f7ce539e555ecb3aaf10'
+            both = '180c65681ec2f04531dd5548a3ceb754247b3ae3'
           }
-          $metadata = foreach ($key in 'main','loads','direct') {
+          $metadata = foreach ($key in 'main','inbound','both') {
             $base = Resolve-Path "engines/engine-$key"
             $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
             if ($info.revision -ne $refs[$key]) { throw "Wrong revision for $key" }
@@ -212,7 +195,7 @@ jobs:
             Copy-Item -LiteralPath "$mesa\opengl32.dll","$mesa\libgallium_wgl.dll",$loader.FullName -Destination (Split-Path $exe)
           }
 
-      - name: Verify property lookup, calls, host strings and DOM insertion
+      - name: Verify DOM strings, property lookup, calls and DOM insertion
         timeout-minutes: 8
         run: python -u harness/tools/bench_shapes.py
 
@@ -224,7 +207,7 @@ jobs:
         timeout-minutes: 20
         run: |
           $builds = @()
-          foreach ($entry in @('preview11','preview14','main','loads','direct')) {
+          foreach ($entry in @('preview11','preview14','main','inbound','both')) {
             $source = if ($entry -like 'preview*') {
               [Environment]::GetEnvironmentVariable($entry.ToUpperInvariant())
             } else { "engines/engine-$entry/sanderling.exe" }
@@ -241,7 +224,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: speedometer-windows-dispatch
+          name: speedometer-windows-strings
           overwrite: true
           path: results/
           if-no-files-found: warn
