@@ -1,4 +1,4 @@
-name: Check JIT activation outside Speedometer on local pages
+name: Speedometer 3.1 Windows profile vs PR 9 and stock releases
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -9,14 +9,14 @@ permissions:
   actions: read
 
 concurrency:
-  group: jit-backend-checks
+  group: speedometer-windows-head
   cancel-in-progress: false
 
 jobs:
-  trace:
+  compare:
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
-    timeout-minutes: 35
+    timeout-minutes: 210
     defaults:
       run:
         shell: pwsh
@@ -47,7 +47,7 @@ jobs:
           }
           python -c "import tarfile; assert hasattr(tarfile, 'data_filter')"
 
-      - name: Get the local page fixtures
+      - name: Get the verified Sanderling benchmark harness
         uses: actions/checkout@v4
         with:
           path: harness
@@ -58,12 +58,21 @@ jobs:
             pages
           persist-credentials: false
 
-      - name: Verify and unpack the filter lists from Preview 14
+      - name: Get the unmodified Speedometer release
+        uses: actions/checkout@v4
+        with:
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          path: benchmark
+          persist-credentials: false
+
+      - name: Verify and unpack the two Windows releases
         run: |
           $releaseHashes = @{
             '14' = 'b7c63f7c0d251925de935a260dc41cde781fce772ae52c54481f6bf30e86607a'
+            '11' = '330f67bc097210db320a039f742668b07927fc137a29861b066e4bf2401a78b4'
           }
-          foreach ($v in @('14')) {
+          foreach ($v in @('11','14')) {
             $name = "sanderling-0.1.0-preview.$v-windows-x64"
             $url = "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.$v/$name.zip"
             Invoke-WebRequest -Uri $url -OutFile "$name.zip" -MaximumRetryCount 2
@@ -74,26 +83,57 @@ jobs:
             "PREVIEW$v=$($exes[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           }
 
-      - uses: actions/download-artifact@v4
+      - name: Retrieve the identical stock Preview 19 binary from the property comparison
+        uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52616530628
-          pattern: engine-*
-          path: engines
-      - name: Verify both scored executables
+          run-id: 52576821600
+          name: engine-main
+          path: engines/engine-main
+
+      - name: Get the original PR 9 checkpoint
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52475598307
+          name: engine-checkpoint
+          path: engines/engine-checkpoint
+
+      - name: Get the packaged x64 Windows build
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52625224055
+          name: engine-packaged
+          path: engines/engine-packaged
+
+      - name: Validate builds and use the same filter lists
         run: |
-          $expected = @{
-            promoted = 'A6D9C1D3A36383A364D021D783B03B8D36996C48E2B6C7D998ACB6653678AC31'
-            reused = 'B117399DE893063B6A7BE8FE968EF3C41EB46B8E3E62BED4E4E86FFFA0706279'
+          $refs = @{
+            main = '03696adb2455a0e33c06fe672d6c66886ad73245'
+            packaged = '0279217a47623f76e10db5c67feba442310cf203'
+            checkpoint = 'e5b858e531eacdebbbcdaa0f8498678c46701aad'
           }
-          $source = Split-Path $env:PREVIEW14
-          foreach ($label in $expected.Keys) {
-            Copy-Item "$source/lists" -Destination "engines/engine-$label" -Recurse
-            if ((Get-FileHash "engines/engine-$label/sanderling.exe").Hash -ne $expected[$label]) { throw 'Incorrect executable' }
+          $metadata = foreach ($key in 'main','checkpoint','packaged') {
+            $base = Resolve-Path "engines/engine-$key"
+            $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
+            if ($info.revision -ne $refs[$key]) { throw "Wrong revision for $key" }
+            if ((Get-FileHash "$base/sanderling.exe").Hash -ne $info.sha256) { throw "Wrong binary for $key" }
+            Copy-Item "$base/build.json" "results/$key.json"
+            $source = Split-Path $env:PREVIEW14
+            Copy-Item "$source/lists" -Destination $base -Recurse
+            if (Test-Path "$source/extensions") { Copy-Item "$source/extensions" -Destination $base -Recurse }
+            $info
           }
+          if ($metadata[0].profile -ne '5D1F39039891EED60E5808F94E8C748A3FA11EB7AE25F6C620C2D86178A6DA63') { throw 'Wrong baseline record' }
+          if ($metadata[1].profile -ne $metadata[0].profile) { throw 'Different PR input profile' }
+          if ($metadata[2].profile -ne '9A4DBD7A9E140D50B032D1BFB898FB775C8E96AED7FA9250C13485DF86940F00') { throw 'Different Windows archive' }
+          if ($metadata[2].lock -ne $metadata[0].lock) { throw 'Unexpected dependency change in packaged build' }
+          # The earlier PR was built against the lockfile from Preview 16.
+          if (@($metadata.rust | Sort-Object -Unique).Count -ne 1) { throw 'Different compiler versions' }
 
       # Same software graphics drivers as Sanderling's existing Windows job.
-      - name: Configure graphics for the trace on the disposable VM
+      - name: Configure graphics for all browsers on the disposable VM
         run: |
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected disposable VM' }
           $url = 'https://github.com/pal1000/mesa-dist-win/releases/download/25.3.1/mesa3d-25.3.1-release-msvc.7z'
@@ -109,21 +149,39 @@ jobs:
           $drivers = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
           New-Item -Path $drivers -Force | Out-Null
           New-ItemProperty -Path $drivers -Name "$mesa\lvp_icd.x86_64.json" -Value 0 -PropertyType DWord -Force | Out-Null
-          $binaries = @(Get-ChildItem 'engines/engine-*/sanderling.exe' | ForEach-Object { $_.FullName })
-          if ($binaries.Count -ne 2) { throw 'Missing executable' }
+          $binaries = @($env:PREVIEW11,$env:PREVIEW14) + @(Get-ChildItem 'engines/engine-*/sanderling.exe' | ForEach-Object { $_.FullName })
+          if ($binaries.Count -ne 5) { throw 'Missing executable' }
           foreach ($exe in $binaries) {
             Copy-Item -LiteralPath "$mesa\opengl32.dll","$mesa\libgallium_wgl.dll",$loader.FullName -Destination (Split-Path $exe)
           }
 
-      - name: Check compiler activation without timing
-        timeout-minutes: 8
-        run: python -u harness/tools/check_backends.py
+      - name: Measure Speedometer 3.1 in four balanced rounds
+        timeout-minutes: 175
+        run: python -u harness/tools/bench_windows.py
+
+      - name: Check seven local page loads and results in fresh processes
+        timeout-minutes: 65
+        run: |
+          $builds = @()
+          foreach ($entry in @('preview11','preview14','main','checkpoint','packaged')) {
+            $source = if ($entry -like 'preview*') {
+              [Environment]::GetEnvironmentVariable($entry.ToUpperInvariant())
+            } else { "engines/engine-$entry/sanderling.exe" }
+            $alias = Join-Path (Split-Path $source) "$entry.exe"
+            Copy-Item $source $alias
+            $builds += $alias
+          }
+          foreach ($page in 'pricing','reports','app','layout','components','article','suite') {
+            $rounds = if ($page -eq 'pricing') { 20 } elseif ($page -eq 'reports') { 12 } else { 8 }
+            python -u harness/tools/bench_engine.py @builds --rounds $rounds --page $page --output "results/$page.jsonl"
+            if ($LASTEXITCODE) { throw "Failed $page checks" }
+          }
 
       - name: Save raw results and failure diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: local-backend-activation
+          name: speedometer-windows-head
           overwrite: true
           path: results/
           if-no-files-found: warn
