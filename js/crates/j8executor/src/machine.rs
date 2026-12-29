@@ -2101,6 +2101,13 @@ impl Executor<'_> {
                 return heat.seen.set(heat.count.get());
             }
         } else if let Some(left) = self.patience.get().checked_sub(1).filter(|_| heat.waits.get() < Self::ENOUGH && !self.lasts(loaded)) {
+            // The call feedback interval has elapsed. Installing a finished
+            // job costs no compiler time and need not use up any patience.
+            if self.debug.is_none() && self.jit_policy.use_ready(self.machine_threshold.0, &heat.stage.borrow()) {
+                self.jit_policy.event("ready", prepared.handlers.len(), heat.waits.get());
+                heat.count.set(0);
+                return self.take_up(loaded, prepared);
+            }
             let size = loaded.bytecode().insns.len();
             let waits = heat.waits.get();
             // Check only at the existing threshold. Keep the normal call feedback window,

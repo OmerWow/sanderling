@@ -14,19 +14,9 @@ concurrency:
 
 jobs:
   build:
-    if: "!startsWith(github.event.head_commit.message, '[page checks]') && github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false"
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 210
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: checkpoint
-            revision: e5b858e531eacdebbbcdaa0f8498678c46701aad
-          - label: earlier
-            revision: 1f856b4b908535bad31bce67cef0cdf493db5d72
-          - label: pool
-            revision: ${{ github.sha }}
     env:
       CARGO_INCREMENTAL: 0
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
@@ -34,7 +24,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.revision }}
           persist-credentials: false
       - uses: actions/cache/restore@v4
         with:
@@ -61,7 +50,7 @@ jobs:
           } | ConvertTo-Json | Tee-Object -FilePath binary/build.json
       - uses: actions/upload-artifact@v4
         with:
-          name: engine-${{ matrix.label }}
+          name: engine-ready
           path: binary/
           if-no-files-found: error
           overwrite: true
@@ -69,9 +58,7 @@ jobs:
 
   compare:
     needs: build
-    if: >-
-      !cancelled() && github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false &&
-      (needs.build.result == 'success' || needs.build.result == 'skipped')
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 210
     defaults:
@@ -80,7 +67,6 @@ jobs:
     env:
       PYTHONUTF8: "1"
       GALLIUM_DRIVER: llvmpipe
-      PAGES_ONLY: ${{ needs.build.result == 'skipped' }}
     steps:
       - name: Check the interactive desktop and record host details
         run: |
@@ -117,7 +103,6 @@ jobs:
           persist-credentials: false
 
       - name: Get the unmodified Speedometer release
-        if: env.PAGES_ONLY != 'true'
         uses: actions/checkout@v4
         with:
           repository: WebKit/Speedometer
@@ -142,29 +127,39 @@ jobs:
             "PREVIEW$v=$($exes[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           }
 
-      - name: Collect the three builds from this run
-        if: env.PAGES_ONLY != 'true'
-        uses: actions/download-artifact@v4
-        with:
-          pattern: engine-*
-          path: engines
-
-      # One-time recovery of the separate page checks. The initial run
-      # completed all 16 Speedometer sessions before the missing fixture.
-      - name: Reuse the original binaries for the missing checks
-        if: env.PAGES_ONLY == 'true'
+      - name: Get the unchanged checkpoint from the first comparison
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
           run-id: '52475598307'
-          pattern: engine-*
-          path: engines
+          name: engine-checkpoint
+          path: engines/engine-checkpoint
+
+      - name: Get the earlier compilation control from the first comparison
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52475598307'
+          name: engine-earlier
+          path: engines/engine-earlier
+
+      - name: Get the candidate from this run
+        uses: actions/download-artifact@v4
+        with:
+          name: engine-ready
+          path: engines/engine-ready
 
       - name: Validate builds and use the same filter lists
         run: |
-          $metadata = foreach ($key in 'checkpoint','earlier','pool') {
+          $refs = @{
+            checkpoint = 'e5b858e531eacdebbbcdaa0f8498678c46701aad'
+            earlier = '1f856b4b908535bad31bce67cef0cdf493db5d72'
+            ready = $env:GITHUB_SHA
+          }
+          $metadata = foreach ($key in 'checkpoint','earlier','ready') {
             $base = Resolve-Path "engines/engine-$key"
             $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
+            if ($info.revision -ne $refs[$key]) { throw "Wrong revision for $key" }
             if ((Get-FileHash "$base/sanderling.exe").Hash -ne $info.sha256) { throw "Wrong binary for $key" }
             Copy-Item "$base/build.json" "results/$key.json"
             $source = Split-Path $env:PREVIEW14
@@ -200,7 +195,6 @@ jobs:
           }
 
       - name: Measure Speedometer 3.1 in four balanced rounds
-        if: env.PAGES_ONLY != 'true'
         timeout-minutes: 175
         run: python -u harness/tools/bench_windows.py
 
@@ -208,7 +202,7 @@ jobs:
         timeout-minutes: 20
         run: |
           $builds = @()
-          foreach ($entry in @('preview11','preview14','checkpoint','earlier','pool')) {
+          foreach ($entry in @('preview11','preview14','checkpoint','earlier','ready')) {
             $source = if ($entry -like 'preview*') {
               [Environment]::GetEnvironmentVariable($entry.ToUpperInvariant())
             } else { "engines/engine-$entry/sanderling.exe" }

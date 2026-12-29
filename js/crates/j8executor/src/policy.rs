@@ -45,6 +45,12 @@ impl Policy {
         self.adaptive && threshold >= 100 && size <= 128 && u32::from(crossings) >= threshold.div_ceil(4)
     }
 
+    /// An empty result also completes the job. Resolve it once instead
+    /// of polling again after another interval in the interpreter.
+    pub(crate) fn use_ready(&self, threshold: u32, stage: &crate::machine::Stage) -> bool {
+        self.adaptive && threshold >= 100 && matches!(stage, crate::machine::Stage::Asked(job) if job.get().is_some())
+    }
+
     /// Leave compiler capacity for other functions if a single loop has
     /// already batched half this interval. Cap the delay for long-running loops.
     pub(crate) fn delay_batch(&self, threshold: u32, batched: u16, loops: &[Cell<u32>]) -> bool {
@@ -117,6 +123,20 @@ mod tests {
         assert!(!policy.frequent_entry(99, 16, 100));
         assert!(!policy.frequent_entry(u32::MAX, 16, u8::MAX));
         assert!(!Policy::default().frequent_entry(400, 16, 100));
+    }
+
+    #[test]
+    fn only_completed_jobs_skip_the_wait() {
+        use crate::machine::Stage;
+        let policy = Policy { adaptive: true, trace: false };
+        let job = alloc::sync::Arc::new(j8lockfree::OnceBox::default());
+        let stage = Stage::Asked(job.clone());
+        assert!(!policy.use_ready(400, &Stage::Interpreted));
+        assert!(!policy.use_ready(400, &stage));
+        job.get_or_init(|| None);
+        assert!(policy.use_ready(400, &stage));
+        assert!(!policy.use_ready(99, &stage));
+        assert!(!Policy::default().use_ready(400, &stage));
     }
 
     #[test]
