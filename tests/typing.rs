@@ -56,6 +56,21 @@ const PAGE: &str = "<body><script>
     });
 </script>";
 
+/// Sends itself many messages, of which the first takes longer than messages wait for input.
+const FLOOD: &str = "
+    var took = 0;
+    var got = 0;
+    var start = performance.now();
+    onmessage = () => {
+        if (++got == 1) {
+            const start = performance.now();
+            while (performance.now() - start < 150);
+        }
+        if (got == 80000) took = performance.now() - start;
+    };
+    for (let i = 0; i < 80000; i++) postMessage(i, '*');
+    0";
+
 #[test]
 fn messages_arrive_while_typing() {
     let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(400, 400)).unwrap());
@@ -99,4 +114,14 @@ fn messages_arrive_while_typing() {
         panic!("not a number");
     };
     assert!(longest <= 8., "a message arrived after {longest} more keys");
+
+    // Without any keys, thousands of waiting messages must not be searched again for each one.
+    evaluate(FLOOD);
+    wait_until(&servo, "80,000 messages", || {
+        evaluate("took") != JSValue::Number(0.)
+    });
+    let JSValue::Number(took) = evaluate("took") else {
+        panic!("not a number");
+    };
+    assert!(took < 5_000., "80,000 messages took {took} ms");
 }

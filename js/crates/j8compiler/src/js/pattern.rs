@@ -161,13 +161,8 @@ impl<'a> Compiler<'a, '_> {
 
     /// A name to give a value to. If anything may happen to where it is before it gets that, its place is looked for now.
     fn name_target(&mut self, name: &'a str, pos: u32) -> Target<'a> {
-        let resolved = match self.lookup(name).0 {
-            Place::Lookup(_) => true,
-            // Strict code may not make a global variable, also not one that is there by the time it gets its value.
-            Place::Global(_) => self.strict_here(),
-            _ => false,
-        };
-        if !resolved {
+        // Whether strict code may write to a global variable is asked when it does, as in V8: scripts say `a = window.a || (window.a = [])`.
+        if !matches!(self.lookup(name).0, Place::Lookup(_)) {
             return Target::Name(name, pos);
         }
         let base = self.temps(2);

@@ -11,9 +11,10 @@ use crate::machine::MachineCtx;
 use crate::{Executor, Frame, STACK_LIMIT, State};
 
 /// When [`Executor::drop_done`] last found nothing to take away.
-#[derive(Clone, Copy, Default, crate::Collect)]
-#[collect(require_static)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Looked {
+    /// How many frames were below those of the execution, which tells it from others.
+    outer: usize,
     /// How many frames there were.
     frames: usize,
     /// How often it need not look again while there are no more of them.
@@ -68,17 +69,20 @@ impl Executor<'_> {
     /// stays, which whoever began the execution may ask. Nothing but `st` may know where the frames and registers are.
     #[cold]
     #[inline(never)]
-    pub(crate) fn drop_done(st: &mut State<'_>) {
+    pub(crate) fn drop_done(&self, st: &mut State<'_>) {
         /// A look at all frames is paid for by one in so many calls.
         const SHARE: usize = 8;
         const SAMPLE: usize = STACK_LIMIT / 16;
+        /// So few frames are looked at each time: a callback made near the end does not make the execution around it forget what that found.
+        const FEW: usize = 64;
+        let looked = self.looked.get();
         let count = st.frames.len();
         let last = count - 1;
         let is_done = |i: usize| Self::is_done(&st.frames[i], st.frames[i + 1].ret);
         // There are no more frames than when nothing was found: a look at the last ones is enough then, unless the others are not the same any more. A few
         // of those, others each time, tell that well enough: there would have to be many to make a difference.
-        let mut some = (1..last).skip(st.looked.rest % SAMPLE).step_by(SAMPLE);
-        let is_known = count <= st.looked.frames && st.looked.rest > 0 && !some.any(is_done);
+        let mut some = (1..last).skip(looked.rest % SAMPLE).step_by(SAMPLE);
+        let is_known = looked.outer == st.outer && count <= looked.frames && looked.rest > 0 && !some.any(is_done);
         let lowest = if is_known { last.saturating_sub(2 * MachineCtx::SPARE).max(1) } else { 1 };
         // From the top down.
         let mut done = Vec::new();
@@ -90,7 +94,9 @@ impl Executor<'_> {
             }
         }
         let Some(&first) = done.last() else {
-            st.looked = if is_known { Looked { rest: st.looked.rest - 1, ..st.looked } } else { Looked { frames: count, rest: count / SHARE } };
+            if count > FEW {
+                self.looked.set(if is_known { Looked { rest: looked.rest - 1, ..looked } } else { Looked { outer: st.outer, frames: count, rest: count / SHARE } });
+            }
             return;
         };
         // Those below the first one stay where they are.

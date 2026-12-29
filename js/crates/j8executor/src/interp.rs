@@ -168,11 +168,11 @@ impl Executor<'_> {
             Op::JumpIfNotGtImm => branch(st, !Self::compare(a, CompareOp::Gt, st.regs[x], Self::imm(w))?),
             Op::JumpIfNotGeImm => branch(st, !Self::compare(a, CompareOp::Ge, st.regs[x], Self::imm(w))?),
             Op::JumpTable => {
+                #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss, reason = "a case index")]
                 if let Some(n) = st.regs[x].as_number()
-                    && n.fract() == 0.0
+                    && n as i64 as f64 == n
                 {
-                    #[expect(clippy::cast_possible_truncation, reason = "a case index")]
-                    let case = n as i64 - i64::from(w.d().cast_signed());
+                    let case = (n as i64).saturating_sub(i64::from(w.d().cast_signed()));
                     let Some(Constant::JumpTable(cases)) = loaded.bytecode().constants.get(k) else { unreachable!("a jump table") };
                     if let Some(&o) = usize::try_from(case).ok().and_then(|i| cases.get(i))
                         && o != u32::MAX

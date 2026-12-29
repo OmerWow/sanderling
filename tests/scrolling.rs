@@ -204,9 +204,13 @@ fn wheel_scrolls_each_time() {
         browser.open(page);
         for notch in 1..=4 {
             browser.turn_wheel();
+            let expected = f64::from(notch) * NOTCH;
+            // Not after a fixed time: on a busy machine one picture can take half a second.
+            browser.wait_until("a notch to scroll all the way", || {
+                browser.scroll_position() > expected - 1.0
+            });
             // Longer than what counts as one turn of the wheel.
             browser.wait(Duration::from_millis(600));
-            let expected = f64::from(notch) * NOTCH;
             let position = browser.scroll_position();
             assert!(
                 (position - expected).abs() < 1.0,

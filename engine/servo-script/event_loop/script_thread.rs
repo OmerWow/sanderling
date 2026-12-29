@@ -731,12 +731,14 @@ impl Turns {
     fn put_in_order(&self, messages: &mut VecDeque<MixedMessage>, now: Instant) {
         let is_task =
             |message: &MixedMessage| !matches!(message, MixedMessage::FromConstellation(_));
-        let Some(last) = messages.iter().rposition(Self::is_urgent) else {
+        let last = messages.iter().rposition(Self::is_urgent);
+        let Some(last) = last.filter(|_| messages.iter().any(is_task)) else {
+            // Nobody has to wait for the other. Forgetting the turns also keeps this from searching
+            // all messages again for each one that is handled.
+            self.tasks_run_since.set(None);
+            self.tasks_wait_since.set(None);
             return;
         };
-        if !messages.iter().any(is_task) {
-            return;
-        }
         if self
             .tasks_run_since
             .get()
@@ -765,9 +767,14 @@ impl Turns {
             .is_some_and(|start| now.duration_since(start) >= Self::LONGEST_WAIT)
     }
 
-    /// Whether [`Self::put_in_order`] has something to do although nothing new has come.
+    /// Whether [`Self::put_in_order`] has something to do although nothing new has come. There can be
+    /// thousands of messages, so it must not be called for each of them.
     fn is_changing(&self) -> bool {
-        self.tasks_run_since.get().is_some() || self.has_waited_long(Instant::now())
+        let now = Instant::now();
+        match self.tasks_run_since.get() {
+            Some(start) => now.duration_since(start) >= Self::LONGEST_TURN,
+            None => self.has_waited_long(now),
+        }
     }
 
     /// Has to be called for each message that is handled.
@@ -2352,16 +2359,17 @@ impl ScriptThread {
             self.sort_in(cx, MixedMessage::FromConstellation(message), sequential);
             has_news = true;
         }
-        if last_look_for_tasks.elapsed() >= Turns::LONGEST_WAIT &&
-            sequential.iter().any(Turns::is_urgent)
-        {
-            self.timer_scheduler
-                .borrow_mut()
-                .dispatch_completed_timers();
-            let fully_active = self.get_fully_active_document_ids();
-            while let Some(message) = self.receivers.try_recv(&self.task_queue, &fully_active) {
-                self.sort_in(cx, message, sequential);
-                has_news = true;
+        if last_look_for_tasks.elapsed() >= Turns::LONGEST_WAIT {
+            // There can be thousands of messages, so they are not searched after each one.
+            if sequential.iter().any(Turns::is_urgent) {
+                self.timer_scheduler
+                    .borrow_mut()
+                    .dispatch_completed_timers();
+                let fully_active = self.get_fully_active_document_ids();
+                while let Some(message) = self.receivers.try_recv(&self.task_queue, &fully_active) {
+                    self.sort_in(cx, message, sequential);
+                    has_news = true;
+                }
             }
             *last_look_for_tasks = Instant::now();
         }
