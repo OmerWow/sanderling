@@ -476,7 +476,8 @@ impl Browser {
                     .window
                     .inner_size()
                     .width
-                    .saturating_sub(self.tabs.devtools_width()) as f32
+                    .saturating_sub(self.tabs.panel_width() + self.tabs.devtools_width()) as f32
+            && self.panel_part().is_none()
             && self.cursor.y >= self.tabs.strip_height() as f32
     }
 

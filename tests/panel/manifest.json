@@ -1,0 +1,10 @@
+{
+  // Used by tests/extensions.rs.
+  "manifest_version": 3,
+  "name": "Test of side panels",
+  "version": "1.0",
+  "permissions": ["sidePanel"],
+  "action": { "default_title": "Panel" },
+  "background": { "service_worker": "worker.js" },
+  "side_panel": { "default_path": "panel.html" }
+}

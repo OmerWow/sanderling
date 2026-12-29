@@ -121,17 +121,19 @@ Get it from [Releases](../../releases) and compare its SHA-256 with the one in `
 | Other Linux, glibc 2.35 or later | `.AppImage` | One file that runs without installing: `chmod +x FILE.AppImage`, then open it |
 | | `.tar.xz` | Unpack it and run `./install.sh`, which adds it to the menu |
 
-The Windows program is not signed, so Windows may say that it does not recognise it. Linux needs a 64-bit Intel or AMD processor, and uses your system's FFmpeg for most videos. The AppImage needs FUSE, which most desktops have. Without it, take the `.tar.xz`.
+The Windows program is signed by James Merket. It is new, so Windows may still say that it does not recognise it. Linux needs a 64-bit Intel or AMD processor, and uses your system's FFmpeg for most videos. The AppImage needs FUSE, which most desktops have. Without it, take the `.tar.xz`.
 
 ## What does not work yet
 
 - Brave and Chrome still finish loading first on most of the sites we filmed.
 - Many sites look wrong or do not work, because Servo does not support all of the web yet.
 - Some bot checks, such as Cloudflare Turnstile, can refuse to let you in.
-- Some sites notice the ad blocker. Ads in YouTube videos are skipped, but YouTube then holds the video back, often for 5 to 15 seconds.
-- Our JavaScript engine is slower than Firefox's on heavy pages. Large news sites take longer to load, and big 3D games run at fewer frames a second, take longer to start and can need more than 4 GB of memory.
+- Some sites notice the ad blocker. Ads in YouTube videos are skipped, but YouTube then can hold the video back, for 5 to 15 seconds when we measured it before the first preview.
+- Our JavaScript engine is slower than Firefox's on heavy pages. Large news sites take longer to load, and big 3D games run at fewer frames a second and take longer to start. One of them needed up to 3.6 GB of memory in preview.11.
 - Pages run in a sandbox, but drawing and video still happen outside of it. A malicious page that finds a bug there could reach your files.
-- Several YouTube videos in a row can take about 3 GB of memory while they play.
+- One playing YouTube video took about 720 MB of memory in preview.11, and Fox News about 830 MB after scrolling. Several videos in a row can take much more.
+- Many Chromium extensions do not work yet. On 28 December 2026 we tried the 200 most popular ones on Linux with an earlier build: 30 worked, 17 worked in part, 51 did not, 35 need a companion program that Sanderling cannot talk to yet, and 67 we could not judge.
+- Protected video does not play in Sanderling itself. For Netflix and Disney+, the menu can open the page in an Edge or Chrome window.
 
 ## How it is built
 

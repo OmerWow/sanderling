@@ -339,6 +339,11 @@ fn extension_on_a_hostile_page() {
     assert_eq!(clicked.unsupported, Vec::<String>::new());
     let clicked_id = clicked.id.clone();
     extensions.add(clicked).unwrap();
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/panel");
+    let panel = Extension::load(&folder, "en-US").unwrap();
+    assert_eq!(panel.unsupported, Vec::<String>::new());
+    let panel_id = panel.id.clone();
+    extensions.add(panel).unwrap();
 
     let rendering_context =
         Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(500, 500)).unwrap());
@@ -531,6 +536,7 @@ fn extension_on_a_hostile_page() {
     check_blocker(&browser, &site, &blocker_id);
     check_watcher(&browser, &site);
     check_clicked(&browser, &site, &clicked_id);
+    check_side_panel(&browser, &panel_id);
 
     extensions.stop();
     drop(browser);
@@ -1277,4 +1283,95 @@ fn check_watcher(browser: &Browser, site: &Url) {
             .all(|event| event["requestId"] == log[0]["requestId"]),
         "{log:#?}"
     );
+}
+
+fn check_side_panel(browser: &Browser, id: &str) {
+    /// The number of the only window here.
+    const WINDOW: u64 = 1;
+    let extensions = &browser.page.extensions;
+    let tab = browser.webview.id();
+    let shown = |tab| {
+        let panel = extensions.side_panel(WINDOW, tab)?;
+        assert_eq!(panel.name, "Test of side panels");
+        assert_eq!(panel.url.host_str(), Some(id));
+        Some(panel.url[url::Position::BeforePath..].to_owned())
+    };
+    let panel = || shown(Some(tab));
+    let is = |path: &str| Some(path.to_owned());
+    let run = |script: &str| browser.text_soon(&format!("{script}; return 'done'"));
+    let ask = |script: &str| browser.text_soon(&format!("return JSON.stringify({script})"));
+    browser.open(Url::parse(&format!("chrome-extension://{id}/panel.html")).unwrap());
+    browser.evaluate("chrome.tabs.getCurrent().then(({ id }) => (window.tabId = id))");
+    browser.wait_until("the tab", || browser.text("typeof tabId") == "number");
+
+    // Not without the user.
+    extensions.note_input(Instant::now() - Duration::from_secs(10));
+    let refused = browser.text_soon("await chrome.sidePanel.open({ windowId: 1 }); return ''");
+    assert!(refused.contains("in response to a user gesture"), "{refused}");
+    assert_eq!(panel(), None);
+    extensions.note_input(Instant::now());
+    let refused = browser.text_soon("await chrome.sidePanel.open({}); return ''");
+    assert!(refused.contains("must be provided"), "{refused}");
+
+    // The panel of the window, which is also there in an empty tab.
+    let options = ask("await chrome.sidePanel.getOptions({})");
+    assert_eq!(options, r#"{"enabled":true,"path":"panel.html"}"#);
+    assert_eq!(run("await chrome.sidePanel.open({ windowId: chrome.windows.WINDOW_ID_CURRENT ?? -2 })"), "done");
+    assert_eq!((panel(), shown(None)), (is("/panel.html"), is("/panel.html")));
+    let contexts = "(await chrome.runtime.getContexts({ contextTypes: ['SIDE_PANEL'] }))\
+                    .map((it) => [it.windowId, it.documentUrl === location.href])";
+    assert_eq!(ask(contexts), "[[1,true]]");
+    let no_contexts = "(await chrome.runtime.getContexts({ contextTypes: ['SIDE_PANEL'], windowIds: [7] })).length";
+    assert_eq!(ask(no_contexts), "0");
+
+    // A tab without it, and one with a page of its own.
+    run("await chrome.sidePanel.setOptions({ tabId, enabled: false })");
+    assert_eq!((panel(), shown(None)), (None, is("/panel.html")));
+    run("await chrome.sidePanel.setOptions({ tabId, enabled: true })");
+    assert_eq!(panel(), is("/panel.html"));
+    let global = extensions.side_panel(WINDOW, Some(tab)).unwrap().id;
+    run("await chrome.sidePanel.setOptions({ tabId, path: 'panel.html?own' })");
+    assert_eq!((panel(), shown(None)), (is("/panel.html?own"), is("/panel.html")));
+    let own = extensions.side_panel(WINDOW, Some(tab)).unwrap().id;
+    assert_ne!(own, global);
+    assert!(extensions.is_panel_open(WINDOW, &own) && extensions.is_panel_open(WINDOW, &global));
+
+    // Switching it off closes it for good.
+    run("await chrome.sidePanel.setOptions({ enabled: false }); await chrome.sidePanel.setOptions({ enabled: true })");
+    assert_eq!((panel(), shown(None)), (None, None));
+    assert!(!extensions.is_panel_open(WINDOW, &own));
+
+    // Only for the tab.
+    run("await chrome.sidePanel.open({ tabId })");
+    assert_eq!((panel(), shown(None)), (is("/panel.html?own"), None));
+    run("await chrome.sidePanel.close({ tabId }); await chrome.sidePanel.close({ tabId })");
+    assert_eq!(panel(), None);
+    let heard = [
+        r#"["onOpened","panel.html",false]"#,
+        r#"["onClosed","panel.html",false]"#,
+        r#"["onOpened","panel.html?own",true]"#,
+        r#"["onClosed","panel.html?own",true]"#,
+    ];
+    let heard = format!("[{}]", heard.join(","));
+    browser.wait_until("the events", || browser.text("JSON.stringify(heard)") == heard);
+
+    // The button opens and closes it if the extension wants that, and is a normal one otherwise.
+    assert_eq!(extensions.click(id), None);
+    browser.wait_until("the click", || browser.text("String(heard.at(-1))") == "clicked");
+    assert_eq!(panel(), None);
+    run("await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true })");
+    let behavior = ask("await chrome.sidePanel.getPanelBehavior()");
+    assert_eq!(behavior, r#"{"openPanelOnActionClick":true}"#);
+    assert_eq!(extensions.click(id), None);
+    assert_eq!(panel(), is("/panel.html?own"));
+    assert_eq!(extensions.shows_side_panel(id), Some(true));
+    assert_eq!(extensions.click(id), None);
+    assert_eq!(panel(), None);
+    extensions.toggle_side_panel(id);
+    assert_eq!(panel(), is("/panel.html?own"));
+    // By its cross.
+    extensions.close_side_panel(WINDOW, Some(tab));
+    assert_eq!((panel(), extensions.shows_side_panel(id)), (None, Some(false)));
+    let refused = browser.text_soon("await chrome.sidePanel.setOptions({ path: 'https://a.example/' }); return ''");
+    assert!(refused.contains("must be in the extension"), "{refused}");
 }

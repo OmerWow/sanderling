@@ -1,7 +1,10 @@
 //! Files that keep records, on top of redb, which is written in Rust. Sanderling's first versions
-//! used SQLite. `sqlite` reads what they have left, and `earlier` keeps account of it.
+//! used SQLite. `sqlite` reads what they have left, and `earlier` keeps account of it. With
+//! `leveldb` and `snappy` it also reads what other browsers have stored.
 
 pub mod earlier;
+pub mod leveldb;
+pub mod snappy;
 pub mod sqlite;
 
 use std::collections::HashMap;

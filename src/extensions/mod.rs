@@ -16,6 +16,7 @@ mod library;
 mod locks;
 mod manifest;
 mod menus;
+mod moving;
 mod notifications;
 mod offscreen;
 mod package;
@@ -27,6 +28,7 @@ pub(crate) mod rules;
 mod rulesets;
 mod scripting;
 mod session;
+mod side_panel;
 mod storage;
 
 pub(crate) use self::storage::write_whole;
@@ -66,6 +68,8 @@ pub use self::manifest::Extension;
 use self::manifest::{Access, ContentScript, ScriptPlace, SourceFile};
 use self::menus::Menus;
 pub use self::menus::{MenuEntry, MenuKind};
+use self::moving::Move;
+pub use self::moving::{Found, Moved, Mover, Prepared};
 use self::notifications::Notifications;
 pub use self::notifications::{Icon, Notification};
 use self::offscreen::Offscreen;
@@ -76,6 +80,7 @@ use self::protocol::Served;
 use self::rules::Rules;
 use self::rulesets::RuleSets;
 use self::scripting::{Content, Origin, Registered};
+pub use self::side_panel::{PanelId, SidePanel};
 use self::session::{Audience, CONNECT, Place, ScriptId, Session, USER_CONNECT};
 use self::storage::{Changes, Items, Limits, StorageArea};
 
@@ -156,7 +161,15 @@ pub struct Extensions {
     /// The oldest first.
     questions: RefCell<Vec<Question>>,
     proxy_choices: RefCell<proxy::Choices>,
+    /// The side panels that are open, by the number of the window.
+    panels: RefCell<HashMap<u64, side_panel::Open>>,
     last_question: Cell<u64>,
+    /// Extensions from other browsers whose data is on its way.
+    moves: RefCell<Vec<Move>>,
+    /// The ids of those that the browser was closed in the middle of.
+    unfinished: RefCell<Vec<String>>,
+    moved: RefCell<Vec<Moved>>,
+    waker: RefCell<Option<Arc<dyn EventLoopWaker>>>,
 }
 
 /// What it takes to open background pages.
@@ -209,6 +222,7 @@ struct Installed {
     idle: RefCell<idle::Watch>,
     /// None without the permission.
     menus: RefCell<Option<Menus>>,
+    side_panel: RefCell<side_panel::Settings>,
     /// Where its content scripts run.
     world: UserScriptWorld,
     /// For the scripts that `api.js` adds to the background page.
@@ -407,7 +421,12 @@ impl Extensions {
             last_input: Cell::new(Instant::now()),
             questions: RefCell::default(),
             last_question: Cell::default(),
+            moves: RefCell::default(),
+            unfinished: RefCell::default(),
+            moved: RefCell::default(),
+            waker: RefCell::default(),
             proxy_choices: RefCell::default(),
+            panels: RefCell::default(),
         }
     }
 
@@ -455,6 +474,7 @@ impl Extensions {
             installed.uninstall(&environment.content);
         }
         installed.close_offscreen(self);
+        self.forget_panels_of(id);
         installed.session.borrow_mut().sleep();
         self.questions
             .borrow_mut()
@@ -563,6 +583,7 @@ impl Extensions {
     /// How to have [`Extensions::tick`] called soon, for requests that wait for an extension.
     pub fn set_waker(&self, waker: Arc<dyn EventLoopWaker>) {
         self.cookie_changes.set_waker(waker.clone());
+        *self.waker.borrow_mut() = Some(waker.clone());
         self.rules.web_requests.set_waker(waker);
     }
 
@@ -587,6 +608,9 @@ impl Extensions {
         for installed in self.all().iter() {
             installed.session.borrow_mut().installed(&|e| self.open(e));
         }
+        for id in self.unfinished.take() {
+            self.open_moving_page(&id);
+        }
         self.startup_at.set(Some(Instant::now() + STARTUP_DELAY));
     }
 
@@ -596,6 +620,7 @@ impl Extensions {
             installed.close_offscreen(self);
             installed.session.borrow_mut().sleep();
         }
+        self.moves.borrow_mut().clear();
         *self.environment.borrow_mut() = None;
     }
 
@@ -636,6 +661,7 @@ impl Extensions {
             })
             .chain(self.close_old_notifications(now))
             .chain(self.look_for_user(now))
+            .chain(self.look_at_moves(now))
             .chain(startup_at)
             .chain(release_at)
             .min()
@@ -824,6 +850,7 @@ impl Extensions {
         self.page_closed(tab);
         let id = self.tab_ids.borrow_mut().remove(&tab);
         if let Some(id) = id {
+            self.forget_panels_in(id);
             let details = json!([id, { "windowId": window, "isWindowClosing": false }]);
             self.fire("tabs.onRemoved", &details.to_string());
         }
@@ -889,6 +916,9 @@ impl Extensions {
         let installed = self.get(extension_id)?;
         let popup = self.popup(&installed);
         let tab = self.used_tab(&installed.extension);
+        if self.click_opens_panel(&installed) {
+            return None;
+        }
         if popup.is_none() {
             installed.fire(self, "action.onClicked", &json!([tab]).to_string());
         }
@@ -1289,6 +1319,7 @@ impl Installed {
             .transpose()?;
         Ok(Self {
             menus: RefCell::new(menus),
+            side_panel: RefCell::new(side_panel::Settings::new(folder)),
             notifications: RefCell::default(),
             idle: RefCell::default(),
             session: RefCell::new(Session::new(extension.clone(), folder)?),

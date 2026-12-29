@@ -76,6 +76,8 @@ sanderling-crypto = { path = "crypto" }
 sanderling-passkeys = { path = "passkeys" }
 # Files that keep records. Also reads the SQLite files of other browsers.
 sanderling-store = { path = "store" }
+# Their newer versions pack values with Zstandard.
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 sanderling-updater = { path = "updater" }
 sha2 = "0.10"
 # Servo's own version, for what pages draw on and for `declare_surfman!` in main.rs.
@@ -241,6 +243,8 @@ image-webp = { path = "engine/image-webp" }
 # Draws SVG, changed for speed and so that large numbers do no harm.
 resvg = { path = "engine/resvg" }
 tiny-skia = { path = "engine/tiny-skia" }
+# Lays out CSS grids, changed for `subgrid`.
+taffy = { path = "engine/taffy" }
 stylo = { path = "engine/stylo" }
 stylo_atoms = { path = "engine/stylo_atoms" }
 

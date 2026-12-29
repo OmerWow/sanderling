@@ -26,7 +26,7 @@ const PIXELS: &str = "data:image/png;base64,";
 const LARGEST_ICON: usize = 1 << 20;
 
 /// None for undefined.
-type Answer = Result<Option<Value>, String>;
+pub(super) type Answer = Result<Option<Value>, String>;
 
 impl Extensions {
     pub(super) fn tab_id(&self, webview: WebViewId) -> u64 {
@@ -57,7 +57,7 @@ impl Extensions {
     }
 
     /// The ids of the windows, and that of the one that was used last.
-    fn windows(&self) -> (Vec<u64>, u64) {
+    pub(super) fn windows(&self) -> (Vec<u64>, u64) {
         self.environment()
             .map_or((vec![1], 1), |environment| environment.tabs.windows())
     }
@@ -272,12 +272,14 @@ impl Installed {
             ("runtime", "setUninstallURL") => Ok(None),
             ("runtime", "reload") => {
                 self.close_offscreen(extensions);
+                extensions.forget_panels_of(&extension.id);
                 let mut session = self.session.borrow_mut();
                 session.sleep();
                 session.installed(&|extension| extensions.open(extension));
                 Ok(None)
             }
-            ("runtime", "getContexts") => answer(json!([])),
+            ("runtime", "getPanels") => answer(extensions.panel_contexts(self)),
+            ("sidePanel", _) => self.call_side_panel(extensions, name, first),
 
             // Content scripts run on local files if they ask to.
             ("extension", "isAllowedFileSchemeAccess") => answer(json!(false)),

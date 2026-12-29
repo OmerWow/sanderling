@@ -18,7 +18,7 @@ impl Browser {
         if let Some(panel) = &mut self.devtools { panel.blur(); }
         self.close_popup();
         self.close_lists();
-        if self.is_address_focused {
+        if self.is_address_focused || self.side_panel.is_focused() {
             self.focus_address(false);
         }
         let room = self.room();

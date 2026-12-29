@@ -184,6 +184,8 @@ Choose "Extensions" in the main menu, then add one from a file: a package from C
 
 A `.crx` file must have a valid signature, and a new version only takes the place of an old one if the same maker has signed it. ZIP files are not signed, so add only those that you trust. Extensions do not update by themselves yet.
 
+The same page lists the extensions that you have in Chrome and Brave. "Move" brings one over with its settings and everything it has saved, so that you stay signed in to it, and "Move all" brings all of a profile. What an extension keeps only in memory cannot come along: a password manager asks for its master password once. The other browser is only read, and keeps its copy. Both can be open meanwhile; if a file is in use, Sanderling asks you to close the other browser.
+
 To try an extension from a folder, use the command line. Repeat `--extension` for more than one, such as `extensions/page-tweaks`:
 
 ```
@@ -211,6 +213,7 @@ These parts work:
 - `chrome.userScripts`. Unlike Chrome, this works for every extension that asks for it.
 - A page of its own for new tabs, icons that a script draws for its button, and `chrome.tabs.captureVisibleTab`.
 - `chrome.webNavigation` and `chrome.offscreen`.
+- `chrome.sidePanel`: a page of the extension beside the web page, for the whole window or for one tab. A click on the extension's button opens it if the extension asks for that, and "Open side panel" in the button's menu does so for the others. Drag its edge to change the width. It is always on the right.
 - `chrome.downloads`, without pausing, without a choice of the folder, and without `onDeterminingFilename`. `open` shows the file in its folder, where it is up to you to open it.
 - `chrome.idle`. On Windows it knows about the whole system, and whether the screen is locked. Elsewhere it only knows about Sanderling's own window.
 - Databases (`indexedDB`), and `navigator.locks` between an extension's own pages.
@@ -221,7 +224,7 @@ SwitchyOmega 2.5 and ZeroOmega 3.6 work, as far as they were tried on Linux: the
 
 Dark Reader, uBlock Origin Lite and Bitwarden work without changes, as far as they were tried on Linux and Windows. In Bitwarden that is: log in, see the vault, copy from it, and fill in a login form from the popup or from the menu in the form's fields.
 
-The side panel, `chrome.history`, `chrome.identity` and messages to other programs do not work yet. Their functions are there, so that extensions start, but fail or do nothing. Sanderling names the parts of an extension that it does not support when it loads it.
+`chrome.history`, `chrome.identity` and messages to other programs do not work yet. Their functions are there, so that extensions start, but fail or do nothing. Sanderling names the parts of an extension that it does not support when it loads it.
 
 An extension's data is kept in the folder `extensions` of the data folder.
 

@@ -146,6 +146,7 @@ impl Overlay {
         site: &str,
         control: EmbedderControl,
         entries: Vec<MenuEntry>,
+        can_inspect: bool,
         window: Rc<WindowRenderingContext>,
         fonts: &mut Fonts,
         room: Room,
@@ -202,13 +203,15 @@ impl Overlay {
                     let kinds = kinds.iter().map(|(label, is_private)| row(label, *is_private));
                     rows.splice(index + 1..index + 1, kinds);
                 }
-                rows.push(menu_row(&ContextMenuItem::Separator));
-                rows.push(Row {
-                    label: "Inspect element".into(),
-                    action: Action::Inspect,
-                    is_indented: false,
-                    sign: None,
-                });
+                if can_inspect {
+                    rows.push(menu_row(&ContextMenuItem::Separator));
+                    rows.push(Row {
+                        label: "Inspect element".into(),
+                        action: Action::Inspect,
+                        is_indented: false,
+                        sign: None,
+                    });
+                }
                 if !entries.is_empty() {
                     rows.push(menu_row(&ContextMenuItem::Separator));
                 }

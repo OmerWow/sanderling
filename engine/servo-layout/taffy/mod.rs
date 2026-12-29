@@ -3,9 +3,12 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 mod layout;
 mod stylo_taffy;
+pub(crate) mod subgrid;
 use std::fmt;
+use std::sync::Arc as StdArc;
 
 use app_units::Au;
+use atomic_refcell::AtomicRefCell;
 use malloc_size_of_derive::MallocSizeOf;
 use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc;
@@ -32,6 +35,9 @@ pub(crate) struct TaffyContainer {
     children: Vec<ArcRefCell<TaffyItemBox>>,
     style: Arc<ComputedValues>,
     fragment_flags: FragmentFlags,
+    /// Sanderling: what the grid around this one gives it, if this is a subgrid.
+    #[ignore_malloc_size_of = "Small and rare"]
+    inherited_tracks: AtomicRefCell<Option<StdArc<subgrid::InheritedTracks>>>,
 }
 
 impl TaffyContainer {
@@ -78,6 +84,7 @@ impl TaffyContainer {
             children,
             style: info.style.clone(),
             fragment_flags,
+            inherited_tracks: Default::default(),
         }
     }
 
@@ -191,11 +198,20 @@ impl TaffyItemBox {
 #[derive(Clone, Debug, MallocSizeOf)]
 pub(crate) struct SpecificTaffyGridInfo {
     pub info: taffy::DetailedGridInfo<Atom>,
+    /// Sanderling: the axes in which this grid uses the tracks of the one around it.
+    #[ignore_malloc_size_of = "Holds no memory"]
+    pub subgridded_axes: taffy::Size<bool>,
 }
 
 impl SpecificTaffyGridInfo {
-    fn from_detailed_grid_layout(grid_info: taffy::DetailedGridInfo<Atom>) -> Self {
-        Self { info: grid_info }
+    fn from_detailed_grid_layout(
+        grid_info: taffy::DetailedGridInfo<Atom>,
+        subgridded_axes: taffy::Size<bool>,
+    ) -> Self {
+        Self {
+            info: grid_info,
+            subgridded_axes,
+        }
     }
 
     /// Resolve the grid area of an absolutely positioned grid item, returning a rectangle

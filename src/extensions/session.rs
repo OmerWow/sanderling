@@ -55,6 +55,8 @@ pub struct Session {
     ports: HashMap<String, Port>,
     /// The version whose background page last ran. None if none has.
     version: Option<String>,
+    /// Whether another browser had it, with the data that it has now.
+    was_moved: bool,
     /// The events that the background page listens for, so that it need not run to find out.
     background_events: BTreeSet<String>,
     alarms: BTreeMap<String, Alarm>,
@@ -230,6 +232,7 @@ impl Session {
             last_message_id: 0,
             ports: HashMap::new(),
             version: load(&items, "version"),
+            was_moved: load(&items, "moved"),
             background_events: load(&items, "events"),
             alarms: load(&items, "alarms"),
             saved,
@@ -245,6 +248,12 @@ impl Session {
         let version = Some(&self.extension.version);
         if self.version.as_ref() != version {
             let details = match &self.version {
+                // It has all its data. Many would start anew, or welcome the user, if they were told
+                // that they are new.
+                None if self.was_moved => json!({
+                    "reason": "update",
+                    "previousVersion": version,
+                }),
                 None => json!({ "reason": "install" }),
                 Some(previous) => json!({ "reason": "update", "previousVersion": previous }),
             };

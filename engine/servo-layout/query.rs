@@ -61,7 +61,7 @@ use crate::fragment_tree::{
 use crate::geom::{AuOrAuto, LengthPercentageOrAuto, PhysicalRect, PhysicalSides};
 use crate::layout_impl::LayoutThread;
 use crate::style_ext::ComputedValuesExt;
-use crate::taffy::SpecificTaffyGridInfo;
+use crate::taffy::{SpecificTaffyGridInfo, subgrid};
 
 /// Calculate the cumulative transform from the root scroll node for `fragments`.
 /// Sanderling: The `scroll_tree` can only be left out if [`is_moved_by_scroll_tree`] is false and
@@ -494,7 +494,28 @@ fn resolve_grid_template(
         _ => return None,
     };
 
+    let (is_subgridded, axis) = match longhand_id {
+        LonghandId::GridTemplateRows => (
+            grid_info.subgridded_axes.height,
+            taffy::AbstractAxis::Block,
+        ),
+        _ => (
+            grid_info.subgridded_axes.width,
+            taffy::AbstractAxis::Inline,
+        ),
+    };
+
     match computed_value {
+        // <https://drafts.csswg.org/css-grid/#resolved-track-list-subgrid>
+        // > When an element generates a grid container box that is a subgrid, the resolved value of the
+        // > grid-template-rows and grid-template-columns properties represents the used number of columns,
+        // > serialized as the subgrid keyword followed by a list representing each of its lines as a
+        // > line name set of all the line’s names explicitly defined on the subgrid (not including those
+        // > adopted from the parent grid), without using the repeat() notation.
+        GenericGridTemplateComponent::Subgrid(_) if is_subgridded => {
+            subgrid::resolved_template(style, axis, track_info.explicit_tracks as usize)
+        },
+
         // <https://drafts.csswg.org/css-grid/#resolved-track-list-standalone>
         // > When an element generates a grid container box, the resolved value of its grid-template-rows or
         // > grid-template-columns property in a standalone axis is the used value, serialized with:
@@ -502,14 +523,8 @@ fn resolve_grid_template(
             (!track_info.positions.is_empty()).then(|| track_info.to_track_list_string(1.0))
         },
 
-        // <https://drafts.csswg.org/css-grid/#resolved-track-list-subgrid>
-        // > When an element generates a grid container box that is a subgrid, the resolved value of the
-        // > grid-template-rows and grid-template-columns properties represents the used number of columns,
-        // > serialized as the subgrid keyword followed by a list representing each of its lines as a
-        // > line name set of all the line’s names explicitly defined on the subgrid (not including those
-        // > adopted from the parent grid), without using the repeat() notation.
-        // TODO: implement subgrid
-        GenericGridTemplateComponent::Subgrid(_) => None,
+        // Outside of a grid, `subgrid` counts as `none`, and Chromium says so.
+        GenericGridTemplateComponent::Subgrid(_) => Some("none".to_owned()),
     }
 }
 

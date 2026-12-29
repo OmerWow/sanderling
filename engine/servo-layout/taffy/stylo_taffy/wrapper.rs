@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::ops::Deref;
+use std::sync::Arc;
 
 use style::properties::ComputedValues;
 use style::values::CustomIdent;
@@ -11,16 +12,24 @@ use style::values::generics::grid::{TrackListValue, TrackRepeat, TrackSize};
 use style::values::specified::BorderStyle;
 use style::values::specified::position::NamedArea;
 use style::{Atom, OwnedSlice};
+use taffy::style_helpers::{TaffyAuto, TaffyZero};
 
 use super::{as_clamped_i16, convert, stylo};
 use crate::fragment_tree::FragmentFlags;
 use crate::style_ext::ComputedValuesExt;
+use crate::taffy::subgrid::{InheritedAxis, InheritedTracks};
 
 /// A wrapper struct for anything that Deref's to a [`ComputedValues`], which
 /// implements Taffy's layout traits and can used with Taffy's layout algorithms.
 pub struct TaffyStyloStyle<T: Deref<Target = ComputedValues>> {
     pub style: T,
     pub fragment_flags: FragmentFlags,
+    /// Sanderling: the axes in which this is a subgrid of the grid around it.
+    pub subgridded_axes: taffy::Size<bool>,
+    /// Sanderling: for a grid that is being laid out, what it gets from the grid around it.
+    pub inherited_tracks: Option<Arc<InheritedTracks>>,
+    /// Sanderling: for an item, its place if that does not follow from its style alone.
+    pub place: taffy::Size<Option<taffy::Line<i16>>>,
 }
 
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
@@ -28,6 +37,42 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
         Self {
             style,
             fragment_flags,
+            subgridded_axes: taffy::Size {
+                width: false,
+                height: false,
+            },
+            inherited_tracks: None,
+            place: taffy::Size {
+                width: None,
+                height: None,
+            },
+        }
+    }
+
+    #[inline]
+    fn inherited(&self) -> Option<&InheritedTracks> {
+        self.inherited_tracks.as_deref()
+    }
+
+    #[inline]
+    fn is_subgrid(&self) -> bool {
+        self.subgridded_axes.width || self.subgridded_axes.height
+    }
+
+    /// A subgrid is always stretched: sizes that its style names in a subgridded axis do not count.
+    #[inline]
+    fn unless_subgridded<U>(&self, size: taffy::Size<U>, otherwise: fn() -> U) -> taffy::Size<U> {
+        taffy::Size {
+            width: if self.subgridded_axes.width {
+                otherwise()
+            } else {
+                size.width
+            },
+            height: if self.subgridded_axes.height {
+                otherwise()
+            } else {
+                size.height
+            },
         }
     }
 }
@@ -109,44 +154,64 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     #[inline]
     fn size(&self) -> taffy::Size<taffy::Dimension> {
         let position_styles = self.style.get_position();
-        taffy::Size {
+        let size = taffy::Size {
             width: convert::dimension(&position_styles.width),
             height: convert::dimension(&position_styles.height),
-        }
+        };
+        self.unless_subgridded(size, || taffy::Dimension::AUTO)
     }
 
     #[inline]
     fn min_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
         let position_styles = self.style.get_position();
-        taffy::Size {
+        let size = taffy::Size {
             width: convert::min_size(&position_styles.min_width),
             height: convert::min_size(&position_styles.min_height),
-        }
+        };
+        self.unless_subgridded(size, || taffy::LengthPercentageAuto::AUTO)
     }
 
     #[inline]
     fn max_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
         let position_styles = self.style.get_position();
-        taffy::Size {
+        let size = taffy::Size {
             width: convert::max_size(&position_styles.max_width),
             height: convert::max_size(&position_styles.max_height),
-        }
+        };
+        self.unless_subgridded(size, || taffy::LengthPercentageAuto::AUTO)
     }
 
     #[inline]
     fn aspect_ratio(&self) -> Option<f32> {
+        if self.is_subgrid() {
+            return None;
+        }
         convert::aspect_ratio(self.style.get_position().aspect_ratio)
     }
 
     #[inline]
     fn margin(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
         let margin_styles = self.style.get_margin();
-        taffy::Rect {
+        let mut margin = taffy::Rect {
             left: convert::margin(&margin_styles.margin_left),
             right: convert::margin(&margin_styles.margin_right),
             top: convert::margin(&margin_styles.margin_top),
             bottom: convert::margin(&margin_styles.margin_bottom),
+        };
+        let no_auto = |margin: &mut taffy::LengthPercentageAuto| {
+            if margin.is_auto() {
+                *margin = taffy::LengthPercentageAuto::length(0.0);
+            }
+        };
+        if self.subgridded_axes.width {
+            no_auto(&mut margin.left);
+            no_auto(&mut margin.right);
         }
+        if self.subgridded_axes.height {
+            no_auto(&mut margin.top);
+            no_auto(&mut margin.bottom);
+        }
+        margin
     }
 
     #[inline]
@@ -243,6 +308,42 @@ impl taffy::GenericRepetition for RepetitionWrapper<'_> {
     }
 }
 
+/// The tracks of a grid, or those that a subgrid gets from the grid around it.
+#[derive(Clone)]
+pub enum TemplateTracks<'a> {
+    Own(core::slice::Iter<'a, TrackListValue<LengthPercentage, i32>>),
+    Inherited(&'a InheritedAxis, core::ops::Range<usize>),
+}
+
+impl<'a> Iterator for TemplateTracks<'a> {
+    type Item = taffy::GenericGridTemplateComponent<Atom, RepetitionWrapper<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(match self {
+            Self::Own(tracks) => match tracks.next()? {
+                stylo::TrackListValue::TrackSize(size) => {
+                    taffy::GenericGridTemplateComponent::Single(convert::track_size(size))
+                },
+                stylo::TrackListValue::TrackRepeat(repeat) => {
+                    taffy::GenericGridTemplateComponent::Repeat(RepetitionWrapper(repeat))
+                },
+            },
+            Self::Inherited(axis, indices) => {
+                taffy::GenericGridTemplateComponent::Single(axis.track(indices.next()?))
+            },
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Own(tracks) => tracks.size_hint(),
+            Self::Inherited(_, indices) => indices.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for TemplateTracks<'_> {}
+
 impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStyloStyle<T> {
     type Repetition<'a>
         = RepetitionWrapper<'a>
@@ -250,12 +351,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
         Self: 'a;
 
     type TemplateTrackList<'a>
-        = core::iter::Map<
-        core::slice::Iter<'a, TrackListValue<LengthPercentage, i32>>,
-        fn(
-            &'a TrackListValue<LengthPercentage, i32>,
-        ) -> taffy::GenericGridTemplateComponent<Atom, RepetitionWrapper<'a>>,
-    >
+        = TemplateTracks<'a>
     where
         Self: 'a;
 
@@ -275,40 +371,30 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
 
     #[inline]
     fn grid_template_rows(&self) -> Option<Self::TemplateTrackList<'_>> {
+        if let Some(inherited) = self.inherited() && let Some(axis) = &inherited.rows {
+            return Some(TemplateTracks::Inherited(axis, 0..axis.track_count()));
+        }
         match &self.style.get_position().grid_template_rows {
-            stylo::GenericGridTemplateComponent::None => None,
             stylo::GenericGridTemplateComponent::TrackList(list) => {
-                Some(list.values.iter().map(|track| match track {
-                    stylo::TrackListValue::TrackSize(size) => {
-                        taffy::GenericGridTemplateComponent::Single(convert::track_size(size))
-                    },
-                    stylo::TrackListValue::TrackRepeat(repeat) => {
-                        taffy::GenericGridTemplateComponent::Repeat(RepetitionWrapper(repeat))
-                    },
-                }))
+                Some(TemplateTracks::Own(list.values.iter()))
             },
-
-            // TODO: Implement subgrid
+            // A subgrid that is not in a grid has no template.
+            stylo::GenericGridTemplateComponent::None |
             stylo::GenericGridTemplateComponent::Subgrid(_) => None,
         }
     }
 
     #[inline]
     fn grid_template_columns(&self) -> Option<Self::TemplateTrackList<'_>> {
+        if let Some(inherited) = self.inherited() && let Some(axis) = &inherited.columns {
+            return Some(TemplateTracks::Inherited(axis, 0..axis.track_count()));
+        }
         match &self.style.get_position().grid_template_columns {
-            stylo::GenericGridTemplateComponent::None => None,
             stylo::GenericGridTemplateComponent::TrackList(list) => {
-                Some(list.values.iter().map(|track| match track {
-                    stylo::TrackListValue::TrackSize(size) => {
-                        taffy::GenericGridTemplateComponent::Single(convert::track_size(size))
-                    },
-                    stylo::TrackListValue::TrackRepeat(repeat) => {
-                        taffy::GenericGridTemplateComponent::Repeat(RepetitionWrapper(repeat))
-                    },
-                }))
+                Some(TemplateTracks::Own(list.values.iter()))
             },
-
-            // TODO: Implement subgrid
+            // A subgrid that is not in a grid has no template.
+            stylo::GenericGridTemplateComponent::None |
             stylo::GenericGridTemplateComponent::Subgrid(_) => None,
         }
     }
@@ -349,6 +435,10 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
     }
 
     fn grid_template_area_row_count(&self) -> u16 {
+        // A subgrid has no more tracks than those that it gets.
+        if self.inherited().is_some_and(|inherited| inherited.rows.is_some()) {
+            return 0;
+        }
         match &self.style.get_position().grid_template_areas {
             GridTemplateAreas::Areas(areas) => as_clamped_i16(areas.0.strings.len() as i32) as u16,
             GridTemplateAreas::None => 0,
@@ -356,6 +446,10 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
     }
 
     fn grid_template_area_column_count(&self) -> u16 {
+        // A subgrid has no more tracks than those that it gets.
+        if self.inherited().is_some_and(|inherited| inherited.columns.is_some()) {
+            return 0;
+        }
         match &self.style.get_position().grid_template_areas {
             GridTemplateAreas::Areas(areas) => as_clamped_i16(areas.0.width as i32) as u16,
             GridTemplateAreas::None => 0,
@@ -363,23 +457,27 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
     }
 
     fn grid_template_column_names(&self) -> Option<Self::TemplateLineNames<'_>> {
+        if let Some(inherited) = self.inherited() && let Some(axis) = &inherited.columns {
+            return Some(StyloLineNameIter::new(&axis.names));
+        }
         match &self.style.get_position().grid_template_columns {
             stylo::GenericGridTemplateComponent::None => None,
             stylo::GenericGridTemplateComponent::TrackList(list) => {
                 Some(StyloLineNameIter::new(&list.line_names))
             },
-            // TODO: Implement subgrid
             stylo::GenericGridTemplateComponent::Subgrid(_) => None,
         }
     }
 
     fn grid_template_row_names(&self) -> Option<Self::TemplateLineNames<'_>> {
+        if let Some(inherited) = self.inherited() && let Some(axis) = &inherited.rows {
+            return Some(StyloLineNameIter::new(&axis.names));
+        }
         match &self.style.get_position().grid_template_rows {
             stylo::GenericGridTemplateComponent::None => None,
             stylo::GenericGridTemplateComponent::TrackList(list) => {
                 Some(StyloLineNameIter::new(&list.line_names))
             },
-            // TODO: Implement subgrid
             stylo::GenericGridTemplateComponent::Subgrid(_) => None,
         }
     }
@@ -392,19 +490,37 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
     #[inline]
     fn gap(&self) -> taffy::Size<taffy::LengthPercentage> {
         let position_styles = self.style.get_position();
-        taffy::Size {
+        let own = taffy::Size {
             width: convert::gap(&position_styles.column_gap),
             height: convert::gap(&position_styles.row_gap),
+        };
+        let Some(inherited) = self.inherited() else {
+            return own;
+        };
+        let gap = |axis: &Option<InheritedAxis>, own| match axis.as_ref().map(|axis| &axis.sizes) {
+            Some(Some(sizes)) => taffy::LengthPercentage::length(sizes.gap.to_f32_px()),
+            Some(None) => taffy::LengthPercentage::ZERO,
+            None => own,
+        };
+        taffy::Size {
+            width: gap(&inherited.columns, own.width),
+            height: gap(&inherited.rows, own.height),
         }
     }
 
     #[inline]
     fn align_content(&self) -> taffy::AlignContent {
+        if self.subgridded_axes.height {
+            return taffy::AlignContent::START;
+        }
         convert::content_alignment(self.style.get_position().align_content)
     }
 
     #[inline]
     fn justify_content(&self) -> taffy::JustifyContent {
+        if self.subgridded_axes.width {
+            return taffy::JustifyContent::START;
+        }
         convert::content_alignment(self.style.get_position().justify_content)
     }
 
@@ -422,6 +538,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
 impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle<T> {
     #[inline]
     fn grid_row(&self) -> taffy::Line<taffy::GridPlacement<Atom>> {
+        if let Some(place) = self.place.height {
+            return place.map(|line| taffy::GridPlacement::Line(line.into()));
+        }
         let position_styles = self.style.get_position();
         taffy::Line {
             start: convert::grid_line(&position_styles.grid_row_start),
@@ -431,6 +550,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
 
     #[inline]
     fn grid_column(&self) -> taffy::Line<taffy::GridPlacement<Atom>> {
+        if let Some(place) = self.place.width {
+            return place.map(|line| taffy::GridPlacement::Line(line.into()));
+        }
         let position_styles = self.style.get_position();
         taffy::Line {
             start: convert::grid_line(&position_styles.grid_column_start),
@@ -439,12 +561,23 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
     }
 
     #[inline]
+    fn subgridded_axes(&self) -> taffy::Size<bool> {
+        self.subgridded_axes
+    }
+
+    #[inline]
     fn align_self(&self) -> Option<taffy::AlignSelf> {
+        if self.subgridded_axes.height {
+            return Some(taffy::AlignSelf::STRETCH);
+        }
         convert::self_alignment(self.style.get_position().align_self.0)
     }
 
     #[inline]
     fn justify_self(&self) -> Option<taffy::AlignSelf> {
+        if self.subgridded_axes.width {
+            return Some(taffy::AlignSelf::STRETCH);
+        }
         convert::self_alignment(self.style.get_position().justify_self.0)
     }
 }

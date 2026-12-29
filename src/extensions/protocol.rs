@@ -25,6 +25,7 @@ use url::Url;
 
 use super::downloads;
 use super::manifest::{Extension, fill_in_messages, resolve};
+use super::moving;
 use super::requests::Fetched;
 use super::rules::Rules;
 use crate::downloads::Downloads;
@@ -44,6 +45,8 @@ pub struct Served {
     rules: Arc<Rules>,
     entries: Arc<RwLock<HashMap<String, Arc<Entry>>>>,
     downloads: Arc<OnceLock<Downloads>>,
+    /// The pages that write the data of extensions from other browsers, by id.
+    moving: Arc<RwLock<HashMap<String, Arc<moving::Page>>>>,
 }
 
 struct Entry {
@@ -58,6 +61,7 @@ impl Served {
             rules,
             entries: Arc::default(),
             downloads: Arc::default(),
+            moving: Arc::default(),
         }
     }
 
@@ -69,6 +73,40 @@ impl Served {
     pub fn remove(&self, id: &str) {
         let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         entries.remove(id);
+    }
+
+    pub(super) fn set_moving(&self, id: &str, page: Option<Arc<moving::Page>>) {
+        let mut moving = self.moving.write().unwrap_or_else(PoisonError::into_inner);
+        match page {
+            Some(page) => moving.insert(id.to_owned(), page),
+            None => moving.remove(id),
+        };
+    }
+
+    /// An extension that is being moved here has nothing but the page for that.
+    fn for_move(&self, request: &Request, url: &ServoUrl) -> Option<Response> {
+        let id = url.host_str()?;
+        let moving = self.moving.read().unwrap_or_else(PoisonError::into_inner);
+        let page = moving.get(id)?.clone();
+        drop(moving);
+        let name = url.path().strip_prefix('/')?.strip_prefix(moving::PATH)?;
+        let is_allowed = is_from_extension(request, id)
+            || matches!(request.origin, Origin::Client) && name == "page.html";
+        let query = percent_decode_str(url.query().unwrap_or_default()).decode_utf8_lossy();
+        let (bytes, mime) = is_allowed.then(|| page.read(name, &query)).flatten()?;
+        let mut response =
+            Response::new(url.clone(), ResourceFetchTiming::new(request.timing_type()));
+        *response.body.lock() = ResponseBody::Done(bytes);
+        let policy = format!("default-src {SCHEME}://{id}");
+        for (name, value) in [
+            (http::header::CONTENT_TYPE, mime),
+            (http::header::CONTENT_SECURITY_POLICY, &policy),
+        ] {
+            if let Ok(value) = value.parse() {
+                response.headers.insert(name, value);
+            }
+        }
+        Some(response)
     }
 
     pub fn set_downloads(&self, downloads: Downloads) {
@@ -94,6 +132,9 @@ impl ProtocolHandler for Served {
         context: &FetchContext,
     ) -> Pin<Box<dyn Future<Output = Response> + Send + 'a>> {
         let url = request.current_url();
+        if let Some(response) = self.for_move(request, &url) {
+            return Box::pin(ready(response));
+        }
         let Some(entry) = url.host_str().and_then(|id| self.get(id)) else {
             return Box::pin(ready(failure("this extension is not loaded")));
         };
@@ -352,6 +393,18 @@ fn with_own_address(policy: &str, id: &str) -> String {
 }
 
 fn with_nonce(policy: &str, nonce: &str) -> String {
+    let sources_of = |wanted: &str| {
+        policy.split(';').find_map(|directive| {
+            let (name, sources) = directive.trim().split_once(char::is_whitespace)?;
+            name.eq_ignore_ascii_case(wanted).then_some(sources)
+        })
+    };
+    // Without rules of their own, scripts follow those for everything.
+    if sources_of("script-src").is_none()
+        && let Some(sources) = sources_of("default-src")
+    {
+        return format!("{policy}; script-src {sources} 'nonce-{nonce}'");
+    }
     policy
         .split(';')
         .map(|directive| match directive.split_whitespace().next() {
@@ -403,5 +456,11 @@ mod tests {
             with_nonce("default-src 'none'; script-src 'self'", "x"),
             "default-src 'none'; script-src 'self' 'nonce-x'"
         );
+        // As in Hola VPN.
+        assert_eq!(
+            with_nonce("img-src *; default-src 'self'", "x"),
+            "img-src *; default-src 'self'; script-src 'self' 'nonce-x'"
+        );
+        assert_eq!(with_nonce("img-src *", "x"), "img-src *");
     }
 }

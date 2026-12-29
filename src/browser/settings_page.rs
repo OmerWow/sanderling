@@ -43,6 +43,8 @@ enum Wish {
     ChooseDownloads,
     Import,
     Extensions,
+    /// Those of other browsers.
+    ExtensionMoves,
     /// What to do with one, see `extension_wish`.
     Extension(Value),
     CheckForUpdates,
@@ -129,6 +131,7 @@ impl Browser {
         let answer = match Wish::deserialize(&question.content) {
             Ok(Wish::Sites) => self.stored_sites(),
             Ok(Wish::Extensions) => self.extension_list(),
+            Ok(Wish::ExtensionMoves) => self.extension_moves(),
             Ok(wish) => match self.fulfil(wish) {
                 Ok(()) => self.settings_state(),
                 Err(error) => json!({ "error": error }),
@@ -141,7 +144,7 @@ impl Browser {
     fn fulfil(&mut self, wish: Wish) -> Result<(), String> {
         match wish {
             // The others have answers of their own.
-            Wish::Get | Wish::Sites | Wish::Extensions => {}
+            Wish::Get | Wish::Sites | Wish::Extensions | Wish::ExtensionMoves => {}
             Wish::Extension(wish) => self.extension_wish(&wish),
             Wish::Set(change) => self.change_setting(change),
             Wish::Add(list, typed) => self.add_to_list(list, &typed)?,
