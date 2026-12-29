@@ -61,7 +61,7 @@ use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+use crate::dom::bindings::root::{Dom, DomRoot, DomSlice, MutNullableDom};
 use crate::dom::bindings::settings_stack::is_execution_stack_empty;
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::characterdata::CharacterData;
@@ -174,6 +174,12 @@ pub(crate) struct ServoParser {
     // TODO: use a faster type for concatenating strings?
     #[cfg(feature = "devtools")]
     content_for_devtools: Option<DomRefCell<String>>,
+}
+
+enum SimpleDestination<'a> {
+    Body(&'a Node),
+    Fragment(&'a Node),
+    ReplaceChildren(&'a Node),
 }
 
 const PARSER_ERROR_NAMESPACE: &str = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
@@ -342,7 +348,7 @@ impl ServoParser {
     }
 
     /// Sanderling: does the work of [`Self::parse_html_fragment`] for simple markup, without the
-    /// extra document. The nodes are created in `document` and added to `target`.
+    /// extra document. With no explicit fragment, replace the context's children.
     ///
     /// Returns false, having done nothing, if the markup needs the full parser.
     pub(crate) fn parse_simple_html_fragment(
@@ -350,7 +356,7 @@ impl ServoParser {
         context: &Element,
         input: &DOMString,
         document: &Document,
-        target: &Node,
+        target: Option<&Node>,
     ) -> bool {
         if *context.namespace() != ns!(html) ||
             !simple_html::is_simple_context(context.local_name())
@@ -361,7 +367,28 @@ impl ServoParser {
         let Some(html) = simple_html::read(&input) else {
             return false;
         };
-        Self::append_simple_html(cx, html, document, target, ParsingAlgorithm::Fragment);
+        if let Some(fragment) = target {
+            Self::append_simple_html(cx, html, document, SimpleDestination::Fragment(fragment));
+        } else if html.steps.iter().any(|step| {
+            matches!(step, simple_html::Step::Open { name: "input" | "img" | "button", .. })
+        }) {
+            // Preserve form, radio-group and resource binding during fragment removal.
+            let fragment = DocumentFragment::new(cx, document);
+            Self::append_simple_html(
+                cx,
+                html,
+                document,
+                SimpleDestination::Fragment(fragment.upcast()),
+            );
+            Node::replace_all(cx, Some(fragment.upcast()), context.upcast());
+        } else {
+            Self::append_simple_html(
+                cx,
+                html,
+                document,
+                SimpleDestination::ReplaceChildren(context.upcast()),
+            );
+        }
         true
     }
 
@@ -405,7 +432,7 @@ impl ServoParser {
         let root = append(cx, local_name!("html"), document.upcast());
         append(cx, local_name!("head"), &root);
         let body = append(cx, local_name!("body"), &root);
-        Self::append_simple_html(cx, html, document, &body, ParsingAlgorithm::Normal);
+        Self::append_simple_html(cx, html, document, SimpleDestination::Body(&body));
 
         // As in `finish`.
         document.update_the_current_document_readiness(cx, DocumentReadyState::Interactive);
@@ -414,22 +441,31 @@ impl ServoParser {
         true
     }
 
-    /// Creates the nodes of `html` in `document` and adds them to `target`.
+    /// Construct every node before publishing any of the new roots to a live target.
     fn append_simple_html(
         cx: &mut JSContext,
         html: simple_html::SimpleHtml<'_>,
         document: &Document,
-        target: &Node,
-        parsing_algorithm: ParsingAlgorithm,
+        destination: SimpleDestination<'_>,
     ) {
         let reaction_stack = document.custom_element_reaction_stack();
         let mut attributes = html.attributes.into_iter();
-        let mut parent = DomRoot::from_ref(target);
-        let append = |cx: &mut JSContext, child: &Node, parent: &Node| {
-            if parsing_algorithm == ParsingAlgorithm::Fragment {
-                Node::append_in_parser_fragment(cx, document, parent, child);
+        let (parsing_algorithm, target) = match destination {
+            SimpleDestination::Body(body) => (ParsingAlgorithm::Normal, Some(body)),
+            SimpleDestination::Fragment(fragment) => (ParsingAlgorithm::Fragment, Some(fragment)),
+            SimpleDestination::ReplaceChildren(_) => (ParsingAlgorithm::Fragment, None),
+        };
+        let mut parent = target.map(DomRoot::from_ref);
+        rooted_vec!(let mut roots);
+        let mut append = |cx: &mut JSContext, child: &Node, parent: Option<&Node>| {
+            if let Some(parent) = parent {
+                if parsing_algorithm == ParsingAlgorithm::Fragment {
+                    Node::append_in_parser_fragment(cx, document, parent, child);
+                } else {
+                    Node::insert(cx, child, parent, None, SuppressObserver::Unsuppressed);
+                }
             } else {
-                Node::insert(cx, child, parent, None, SuppressObserver::Unsuppressed);
+                roots.push(Dom::from_ref(child));
             }
         };
         for step in html.steps {
@@ -459,17 +495,20 @@ impl ServoParser {
                         false,
                     );
                     let element = DomRoot::upcast::<Node>(element);
-                    append(cx, &element, &parent);
-                    parent = element;
+                    append(cx, &element, parent.as_deref());
+                    parent = Some(element);
                 },
                 simple_html::Step::Text(text) => {
                     let text = Text::new(cx, DOMString::from(text.into_owned()), document);
-                    append(cx, text.upcast(), &parent);
+                    append(cx, text.upcast(), parent.as_deref());
                 },
                 simple_html::Step::Close => {
-                    parent = parent.GetParentNode().expect("Closes match opens");
+                    parent = parent.as_ref().expect("Closes match opens").GetParentNode();
                 },
             }
+        }
+        if let SimpleDestination::ReplaceChildren(context) = destination {
+            Node::replace_with_parser_roots(cx, context, roots.as_ref_slice());
         }
     }
 
