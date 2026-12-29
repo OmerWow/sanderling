@@ -113,7 +113,7 @@ class Browser:
         text = self.call("evaluate", script=script)["text"]
         return json.loads(text.splitlines()[1])
 
-    def measure(self, url, out):
+    def measure(self, url, out, *, compact=False):
         self.call("open", url=url)
         time.sleep(1)
         title, address, width, height, scale = self.evaluate(
@@ -121,6 +121,9 @@ class Browser:
         )
         require(title == "Speedometer 3.1" and address.split("#")[0] == url, "Wrong benchmark")
         require(width >= 850 and height >= 650, "Viewport too small")
+        if compact:
+            require((width, height) == (850, 650), "Compact viewport did not settle")
+        self.viewport = [width, height, scale]
         self.check_focus()
         self.evaluate('document.querySelector(".start-tests-button").click(); true')
         start = time.monotonic()
@@ -151,8 +154,11 @@ class Browser:
         return rows, dict(display=score, interval=delta, viewport=[width, height, scale])
 
     def check_focus(self):
-        require(self.evaluate('document.visibilityState === "visible" && document.hasFocus()'),
-                "Benchmark window lost focus")
+        state = self.evaluate(
+            '[document.visibilityState, document.hasFocus(), innerWidth, innerHeight, devicePixelRatio]'
+        )
+        require(state[:2] == ["visible", True], "Benchmark window lost focus")
+        require(state[2:] == self.viewport, "Viewport changed during benchmark")
 
 
 class Server(ThreadingHTTPServer):
@@ -173,7 +179,7 @@ class Page(SimpleHTTPRequestHandler):
         pass
 
 
-def run(exe, source, out, *, left_monitor=False):
+def run(exe, source, out, *, left_monitor=False, compact=False):
     out.mkdir(parents=True, exist_ok=False)
     digest = hashlib.sha256(exe.read_bytes()).hexdigest()
     with tempfile.TemporaryDirectory() as temp:
@@ -198,7 +204,11 @@ def run(exe, source, out, *, left_monitor=False):
                     stdout=subprocess.PIPE, stderr=log, text=True, encoding="utf8"
                 ) as proc:
                     try:
-                        rows, info = Browser(proc).measure(url, out)
+                        browser = Browser(proc)
+                        if compact:
+                            from bench_window import compact_window
+                            compact_window(proc.pid)
+                        rows, info = browser.measure(url, out, compact=compact)
                     finally:
                         proc.stdin.close()
                         try:
@@ -227,5 +237,10 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path, help="New directory for the results")
     parser.add_argument("--left-monitor", action="store_true",
                         help="Start the visible browser on the leftmost monitor")
+    parser.add_argument("--compact", action="store_true",
+                        help="Use an 850 x 650 viewport in the lower-left corner (Windows)")
     options = parser.parse_args()
-    run(options.exe, options.source, options.output, left_monitor=options.left_monitor)
+    if options.compact and os.name != "nt":
+        parser.error("--compact requires Windows")
+    run(options.exe, options.source, options.output,
+        left_monitor=options.left_monitor, compact=options.compact)
