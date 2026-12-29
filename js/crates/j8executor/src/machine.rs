@@ -1304,30 +1304,6 @@ impl Callees {
         self.table.get_or_init(|| (0..Self::SIZE).map(|_| Self::none().into()).collect()).as_ptr().cast()
     }
 
-    /// Only calls into this function can still point at its previous entry.
-    /// The data stays put across recompilations. Collections and code eviction
-    /// still clear both caches in full before any addresses can be reused.
-    ///
-    /// # Safety
-    /// As for `forget`. Neither cache is being read by machine code.
-    unsafe fn replaced(&self, prepared: &ExecutionData) {
-        let target = core::ptr::from_ref(prepared);
-        for slot in self.table.get().into_iter().flatten() {
-            // SAFETY: the caller has exclusive use of the table.
-            let callee = unsafe { &mut *slot.get() };
-            if callee.data == target.addr() as u64 {
-                *callee = Self::none();
-            }
-        }
-        for calls in &*self.calls.borrow() {
-            for call in &**calls {
-                if call.data.get() == target {
-                    call.forget();
-                }
-            }
-        }
-    }
-
     /// Lets go of what is known of the functions: their code may go.
     ///
     /// # Safety
@@ -1345,42 +1321,6 @@ impl Callees {
     fn none() -> Callee {
         Callee { direct: 0, data: 0, code: Callee::NONE, func: 0, registers: 0, params: 0, wraps_this: false }
     }
-}
-
-#[test]
-fn replacing_one_target_keeps_other_calls_until_collection() {
-    let cache = Callees::default();
-    let code = Arc::new(Code::default());
-    let first = ExecutionData::new(&code);
-    let other = ExecutionData::new(&code);
-    let targets = [&first, &other, &first];
-    let sites: Arc<[Direct]> = (0..3).map(|i| Direct::new(i, Insn::dab(Op::Call, 2, 0, 2))).collect();
-    cache.calls.borrow_mut().push(Arc::clone(&sites));
-    cache.of(1);
-    let table = cache.table.get().unwrap();
-    for (i, target) in targets.into_iter().enumerate() {
-        let data = core::ptr::from_ref(target);
-        sites[i].data.set(data);
-        sites[i].others.set(3);
-        sites[i].word.set(42);
-        // SAFETY: this test owns the cache. No machine code runs.
-        unsafe {
-            (*table[i].get()).data = data.addr() as u64;
-            (*table[i].get()).code = 42;
-        }
-    }
-    // SAFETY: no thread is using the cache.
-    unsafe { cache.replaced(&first) };
-    for (i, expected) in [Callee::NONE, 42, Callee::NONE].into_iter().enumerate() {
-        assert_eq!(sites[i].word.get(), expected);
-        assert_eq!(sites[i].others.get(), if i == 1 { 3 } else { 0 });
-        // SAFETY: this test owns the cache.
-        assert_eq!(unsafe { (*table[i].get()).code }, expected);
-    }
-    cache.of(2);
-    assert!(sites.iter().all(|site| site.word.get() == Callee::NONE && site.others.get() == 0));
-    // SAFETY: this test owns the cache.
-    assert!(table.iter().all(|slot| unsafe { (*slot.get()).code } == Callee::NONE));
 }
 
 /// How a property instruction found what it last looked for, for the compiler to make code for that only.
@@ -2285,7 +2225,7 @@ impl Executor<'_> {
                     heat.sites.set(machine.sites.as_ptr());
                 } else {
                     // SAFETY: the machine code that has the executor do this reads nothing there meanwhile.
-                    unsafe { self.callees.replaced(prepared) };
+                    unsafe { self.callees.forget() };
                     // The older code goes on with the numbers it knows.
                     let sites: Box<[Site]> = machines.by_ref().flat_map(|m| &m.sites).map(Site::again).collect();
                     heat.sites.set(sites.as_ptr());
