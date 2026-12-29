@@ -2240,7 +2240,6 @@ impl Executor<'_> {
     /// Runs machine code from the instruction at hand, one of its entries.
     #[inline]
     pub(crate) fn run_machine<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, loaded: &Loaded, prepared: &ExecutionData, budget: &mut Budget<'_>, kept: &mut Option<MachineCtx>) -> Result<Flow<'scope>, Error> {
-        let _layer = crate::sample_layers::layer(2);
         let next = prepared.heat.entry(st.f().insn);
         debug_assert!(next.is_some(), "an entry of machine code");
         let launcher = self.launcher.get().expect("came with the machine code");
@@ -2682,7 +2681,6 @@ impl Executor<'_> {
     native! {
         /// See [`Helpers::call`].
         fn machine_call[](ctx: *mut MachineCtx, pc: u32, win: u32, argc: u32, ret: u32) -> usize {
-            let _layer = crate::sample_layers::layer(8);
             let (win, mut argc, ret) = (win as usize, argc as usize, ret as usize);
             // SAFETY: the machine code's.
             unsafe {
@@ -2730,7 +2728,6 @@ impl Executor<'_> {
     native! {
         /// See [`Helpers::construct`].
         fn machine_construct[](ctx: *mut MachineCtx, pc: u32, win: u32, argc: u32, ret: u32) -> usize {
-            let _layer = crate::sample_layers::layer(8);
             let (win, argc, ret) = (win as usize, argc as usize, ret as usize);
             // SAFETY: the machine code's.
             unsafe {
@@ -2857,7 +2854,6 @@ impl Executor<'_> {
     native! {
         /// See [`Helpers::getter`].
         fn machine_getter[](ctx: *mut MachineCtx, pc: u32, x: u32, registers: u32, ret: u32) -> usize {
-            let _layer = crate::sample_layers::layer(8);
             // SAFETY: the machine code's.
             unsafe {
                 if x & Helpers::IN_PLACE != 0 {
@@ -2920,7 +2916,6 @@ impl Executor<'_> {
     native! {
         /// See [`Helpers::find`].
         fn machine_find[](ctx: *mut MachineCtx, pc: u32, of: u64) -> u64 {
-            let _layer = crate::sample_layers::layer(9);
             // SAFETY: the machine code's, which gives a value.
             let (exe, a, prepared, of) = unsafe {
                 let ctx = &*ctx;
@@ -2933,7 +2928,6 @@ impl Executor<'_> {
     native! {
         /// See [`Helpers::find_in`].
         fn machine_find_in[](ctx: *mut MachineCtx, at: u64, of: u64) -> u64 {
-            let _layer = crate::sample_layers::layer(9);
             // SAFETY: the machine code's, which got the address from the site of the function, and gives a value.
             let (exe, a, prepared, of) = unsafe {
                 let prepared = core::ptr::with_exposed_provenance::<ExecutionData>((at & ((1 << Helpers::PC_SHIFT) - 1)) as usize);
@@ -3005,7 +2999,6 @@ impl Executor<'_> {
     native! {
         /// See [`Helpers::quick`].
         fn machine_quick[](ctx: *mut MachineCtx, argc: u32, window: u64) -> u64 {
-            let _layer = crate::sample_layers::layer(5);
             // SAFETY: the machine code's, whose window has the callee, the receiver and that many arguments. A quick function runs no script, so that
             // the registers stay where they are.
             let window = unsafe { core::slice::from_raw_parts(core::ptr::with_exposed_provenance::<j8framework::Value<'_>>(usize::try_from(window).unwrap_or(0)), 2 + argc as usize) };
@@ -3105,7 +3098,6 @@ impl Executor<'_> {
     native! {
         /// See [`Helpers::keyed`].
         fn machine_keyed[const TYPED: bool](ctx: *mut MachineCtx, of: u64, key: u64) -> u64 {
-            let _layer = crate::sample_layers::layer(9);
             // SAFETY: the machine code's, which gives values.
             let (exe, a, of, key) = unsafe {
                 let ctx = &*ctx;
@@ -3140,7 +3132,6 @@ impl Executor<'_> {
     native! {
         /// See [`Helpers::set_keyed`].
         fn machine_set_keyed[](ctx: *mut MachineCtx, places: u32, window: u64, key: u64) -> u64 {
-            let _layer = crate::sample_layers::layer(9);
             // SAFETY: the machine code's, whose window has these registers. Nothing here runs a script, so that they stay where they are.
             let (exe, a, [value, of, key]) = unsafe {
                 let window = core::ptr::with_exposed_provenance::<j8framework::Value<'_>>(usize::try_from(window).unwrap_or(0));
@@ -3274,7 +3265,6 @@ impl Executor<'_> {
     native! {
         /// See [`Helpers::site`].
         fn machine_site[](ctx: *mut MachineCtx, number: u32, win: u32) -> usize {
-            let _layer = crate::sample_layers::layer(10);
             // SAFETY: the machine code's, which has a site of that number.
             unsafe {
                 let ctx = &*ctx;
@@ -3346,7 +3336,6 @@ impl Executor<'_> {
     native! {
         /// See [`Helpers::apart`].
         fn machine_apart[](ctx: *mut MachineCtx, pc: u32, number: u32) -> usize {
-            let _layer = crate::sample_layers::layer(10);
             // SAFETY: the machine code's, which runs in a frame and has written all registers of the functions at the site and those that it is in.
             unsafe {
                 let ctx = &mut *ctx;
@@ -3401,7 +3390,6 @@ impl Executor<'_> {
     native! {
         /// See [`Helpers::stray`].
         fn machine_stray[](ctx: *mut MachineCtx, pc: u32) -> u32 {
-            let _layer = crate::sample_layers::layer(10);
             // SAFETY: the machine code's, which runs in a frame.
             unsafe {
                 let ctx = &mut *ctx;

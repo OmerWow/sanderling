@@ -18,7 +18,6 @@ use j8framework::{
 };
 use j8lockfree::SegVec;
 
-pub mod sample_layers;
 mod bindings;
 mod cache;
 mod debug;
@@ -1358,7 +1357,6 @@ impl Executor<'_> {
     /// native may collect from inside (see [`Invoke::collect`]).
     #[inline]
     fn native_in<'scope, 'x, R>(&self, a: &mut Scope<'scope, 'x>, level: usize, new_target: Value<'scope>, collectible: bool, f: impl FnOnce(&mut Scope<'scope, 'x>) -> R) -> R {
-        let _layer = crate::sample_layers::layer(5);
         let _depth = self.at_depth(level);
         let outer = core::mem::replace(&mut a.new_target, new_target);
         // Only a value that a collection may move has to be kept where that finds it.
@@ -1423,7 +1421,6 @@ impl Executor<'_> {
     #[cold]
     #[inline(never)]
     fn compile_deferred(&self, mc: &j8framework::Mutation<'_>, loaded: &Loaded) {
-        let _layer = crate::sample_layers::layer(7);
         let deferred = loaded.deferred.as_ref().expect("only a deferred function has no body");
         let mut functions = deferred.compile().functions.into_iter();
         let own = functions.next().expect("the function itself");
@@ -2661,7 +2658,6 @@ impl Executor<'_> {
     }
 
     fn run<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, budget: &mut Budget<'_>) -> Result<Option<Outcome<'scope>>, Error> {
-        let _layer = crate::sample_layers::layer(1);
         loop {
             if budget.tick <= 0 {
                 self.sample(st);

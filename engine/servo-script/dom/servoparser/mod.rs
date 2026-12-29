@@ -352,7 +352,6 @@ impl ServoParser {
         document: &Document,
         target: &Node,
     ) -> bool {
-        let _layer = js::sample_layers::layer(14);
         if *context.namespace() != ns!(html) ||
             !simple_html::is_simple_context(context.local_name())
         {
@@ -423,7 +422,6 @@ impl ServoParser {
         target: &Node,
         parsing_algorithm: ParsingAlgorithm,
     ) {
-        let _layer = js::sample_layers::layer(14);
         let reaction_stack = document.custom_element_reaction_stack();
         let mut attributes = html.attributes.into_iter();
         let mut parent = DomRoot::from_ref(target);
@@ -2431,7 +2429,6 @@ fn create_element_for_token(
     custom_element_reaction_stack: &CustomElementReactionStack,
     had_duplicate_attributes: bool,
 ) -> DomRoot<Element> {
-    let _layer = js::sample_layers::layer(15);
     // Step 1. If the active speculative HTML parser is not null, then return the result
     // of creating a speculative mock element given namespace, token's tag name, and
     // token's attributes.

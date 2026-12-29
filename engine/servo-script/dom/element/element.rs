@@ -2337,7 +2337,6 @@ impl Element {
         namespace: Namespace,
         prefix: Option<Prefix>,
     ) {
-        let _layer = js::sample_layers::layer(16);
         // Build ContentAttributeData on the stack. We keep the original on the
         // stack for the AttrRef (used by handle_attribute_changes / attribute_mutated),
         // and push a clone into the RefCell. This avoids holding a RefCell borrow
