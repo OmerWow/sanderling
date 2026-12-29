@@ -58,9 +58,9 @@ impl Objects {
     }
 
     fn require_object<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>, method: &str) -> Result<JsObject<'scope>, Error> {
-        match v.kind() {
-            ValueKind::Object(o) => Ok(o),
-            _ => Err(a.throw(ErrorKind::Type, &alloc::format!("Object.{method} called on non-object"))),
+        match a.as_any_object(v) {
+            Some(o) => Ok(o),
+            None => Err(a.throw(ErrorKind::Type, &alloc::format!("Object.{method} called on non-object"))),
         }
     }
 
@@ -392,7 +392,7 @@ impl Objects {
         Ok(groups)
     }
 
-    fn to_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+    pub(crate) fn to_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let builtin = match this.kind() {
             ValueKind::Undefined | ValueKind::Uninit => 10,
             ValueKind::Null => 11,
@@ -615,23 +615,8 @@ impl Objects {
         let proto = a.get_prototype_of(target)?;
         let bound = Bound { target: this, this: args.at(0), args: pre.clone() };
         let f = ObjectData { kind: ObjectKind::Bound(Box::new(bound)), proto, ..ObjectData::default() }.alloc(a.mc);
-        let mut length = 0.0;
-        if a.has_own_property(target, Key::Str("length"))?
-            && let ValueKind::Number(n) = (a.get_named(this, "length")?).kind()
-        {
-            {
-                let n = if n == f64::INFINITY {
-                    n
-                } else if n == f64::NEG_INFINITY {
-                    0.0
-                } else {
-                    a.to_integer_or_infinity(n.into())?
-                };
-                #[expect(clippy::cast_precision_loss, reason = "argument count is far below 2^53")]
-                let k = pre.len() as f64;
-                length = (n - k).max(0.0);
-            }
-        }
+        #[expect(clippy::cast_precision_loss, reason = "argument count is far below 2^53")]
+        let length = (a.length_of_function(this)? - pre.len() as f64).max(0.0);
         const BOUND: &str = "bound ";
         let mut short = [0; 32];
         let name = match (a.get_named(this, "name")?).kind() {

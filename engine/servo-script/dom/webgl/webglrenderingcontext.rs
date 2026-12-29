@@ -1417,6 +1417,15 @@ impl WebGLRenderingContext {
         Some(WebGLVertexArrayObject::new(cx, self, Some(id)))
     }
 
+    /// Added for Sanderling, for `WEBGL_debug_shaders`.
+    pub(crate) fn translated_shader_source(&self, shader: &WebGLShader) -> DOMString {
+        if let Err(error) = self.validate_ownership(shader) {
+            self.webgl_error(error);
+            return DOMString::new();
+        }
+        shader.translated_source(self.webgl_version, &self.limits, &self.extension_manager)
+    }
+
     pub(crate) fn delete_vertex_array(
         &self,
         cx: &mut JSContext,

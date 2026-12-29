@@ -17,7 +17,7 @@ use embedder_traits::{
 use paint_api::rendering_context::RenderingContext;
 use servo_base::generic_channel::{GenericCallback, GenericSender, SendError};
 use servo_base::id::PipelineId;
-use servo_constellation_traits::EmbedderToConstellationMessage;
+use servo_constellation_traits::{EmbedderToConstellationMessage, NavigationRequestId};
 use tokio::sync::mpsc::UnboundedSender as TokioSender;
 use tokio::sync::oneshot::Sender;
 use url::Url;
@@ -36,6 +36,8 @@ pub struct NavigationRequest {
     /// Sanderling: whether it is for the page of the whole tab, and not for one in a frame.
     pub is_top_level: bool,
     pub(crate) pipeline_id: PipelineId,
+    /// Sanderling: so that the answer counts for no other request of the page.
+    pub(crate) request_id: NavigationRequestId,
     pub(crate) constellation_proxy: ConstellationProxy,
     pub(crate) response_sent: bool,
 }
@@ -46,6 +48,7 @@ impl NavigationRequest {
         self.constellation_proxy
             .send(EmbedderToConstellationMessage::AllowNavigationResponse(
                 self.pipeline_id,
+                self.request_id,
                 true,
             ));
         self.response_sent = true;
@@ -56,6 +59,7 @@ impl NavigationRequest {
         self.constellation_proxy
             .send(EmbedderToConstellationMessage::AllowNavigationResponse(
                 self.pipeline_id,
+                self.request_id,
                 false,
             ));
         self.response_sent = true;
@@ -68,6 +72,7 @@ impl Drop for NavigationRequest {
             self.constellation_proxy
                 .send(EmbedderToConstellationMessage::AllowNavigationResponse(
                     self.pipeline_id,
+                    self.request_id,
                     true,
                 ));
         }
@@ -987,6 +992,10 @@ pub trait WebViewDelegate {
     /// Sanderling: another page has taken the place of the one that was there, or the same one was
     /// loaded again. Comes before anything that the new page asks for, unlike the load status.
     fn notify_page_changed(&self, _webview: WebView) {}
+
+    /// Sanderling: this [`WebView`] is on its way to another page, or not any more. Meanwhile the
+    /// load status is that of the page which is still there.
+    fn notify_leaving(&self, _webview: WebView, _is_leaving: bool) {}
 
     /// Sanderling: the page wants to make or use a passkey of its site.
     fn request_passkey(&self, _webview: WebView, _request: PasskeyRequest) {}

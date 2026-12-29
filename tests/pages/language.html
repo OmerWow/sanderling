@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>waiting</title>
+<iframe id="frame"></iframe>
+<script type="module">
+  // Runs when a name of it is first asked for.
+  import defer * as later from "data:text/javascript,globalThis.ran = (globalThis.ran ?? 0) + 1; export const answer = 42;";
+
+  const wrong = [];
+  const check = (what, got, want) => { if (!Object.is(got, want)) wrong.push(`${what}: ${got}`); };
+  const thrown = async (f) => { try { await f(); return "nothing"; } catch (e) { return e.name; } };
+
+  check("not run yet", globalThis.ran, undefined);
+  check("deferred", later.answer, 42);
+  check("run once", globalThis.ran, 1);
+
+  const text = "data:text/javascript,export default 1";
+  check("import()", (await import(text)).default, 1);
+  check("import.source()", await thrown(() => import.source(text)), "SyntaxError");
+  check("import.defer()", (await import.defer(text)).default, 1);
+
+  check("Temporal", Temporal.PlainDate.from("2026-12-29").add({ days: 3 }).toString(), "2027-01-01");
+  check("time zone", Temporal.Now.timeZoneId(), new Intl.DateTimeFormat().resolvedOptions().timeZone);
+  check("German date", new Date(1970, 0, 2).toLocaleDateString("de"), "2.1.1970");
+  check("raw JSON", JSON.stringify([JSON.rawJSON("1e1000")]), "[1e1000]");
+  check("reviver", JSON.parse("[1.0]", (key, value, about) => about.source ?? value)[0], "1.0");
+
+  // For hosts that ask for it, which pages are not.
+  check("ShadowRealm", typeof ShadowRealm, "undefined");
+
+  // Each frame has its own classes, and a class made for one inherits from it.
+  const other = document.getElementById("frame").contentWindow;
+  const target = new other.Function();
+  target.prototype = null;
+  check("prototype", Object.getPrototypeOf(Reflect.construct(Temporal.Duration, [], target)) === other.Temporal.Duration.prototype, true);
+  const rejected = other.Promise.reject(new other.Error("caught")).catch((e) => e instanceof other.Error);
+  check("jobs", await rejected, true);
+
+  // A call at the end of a strict function takes no room.
+  const down = (n) => (n === 0 ? "end" : down(n - 1));
+  check("tail calls", down(300000), "end");
+
+  document.title = wrong.length ? wrong.join("; ") : "language ready";
+</script>

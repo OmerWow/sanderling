@@ -201,6 +201,69 @@
   }
 
   // Acid3 asks for rules that have changed since.
+  // Libraries for pop-ups wait for one of these before they take a pop-up away.
+  async function oldEventNames() {
+    const style = document.createElement("style");
+    style.textContent = "@keyframes old-names { to { opacity: 0 } }";
+    document.head.append(style);
+    const heard = [];
+    const run = (listen) => new Promise((resolve) => {
+      const element = document.createElement("div");
+      document.body.append(element);
+      listen(element, (event) => {
+        heard.push(event.type);
+        resolve();
+      });
+      element.style.animation = "old-names 20ms";
+      setTimeout(resolve, 3000);
+    });
+    await run((element, hear) => element.addEventListener("webkitAnimationEnd", hear));
+    await run((element, hear) => (element.onwebkitanimationend = hear));
+    await run((element, hear) => {
+      element.addEventListener("webkitAnimationEnd", () => heard.push("old name too"));
+      element.addEventListener("animationend", hear);
+    });
+    await run((element, hear) => {
+      element.addEventListener("webkitanimationend", () => heard.push("small letters"));
+      element.addEventListener("animationend", hear);
+    });
+    same("old event names", heard.join(), "webkitAnimationEnd,webkitAnimationEnd,animationend,animationend");
+  }
+
+  // Collections keep what they have found while only texts and attributes change.
+  function collections() {
+    const root = document.createElement("div");
+    root.innerHTML = "<x-a></x-a><p><x-a></x-a></p><x-a></x-a>";
+    document.body.append(root);
+    const found = root.getElementsByTagName("x-a");
+    const children = root.children;
+    const named = root.getElementsByClassName("yes");
+    const seen = [];
+    for (let i = 0; i < found.length; i++) {
+      found[i].textContent = i;
+      found[i].className = "yes";
+      seen.push(found[i].textContent + found.length + children.length + named.length);
+    }
+    same("texts in a collection", seen.join(), "0331,1332,2333");
+    const last = found[2];
+    found[1].innerHTML = "<x-a>new</x-a>";
+    same("new element", found.length + found[2].textContent + (found[3] === last), "4newtrue");
+    root.firstChild.remove();
+    same("gone element", found.length + found[0].localName + children[0].localName, "3x-ap");
+    root.prepend(last);
+    same("moved element", (found[0] === last) + "" + (children[0] === last) + children.length, "truetrue2");
+    last.append("text", document.createComment("x-a"));
+    same("new text", found.length + "" + children.length, "32");
+    const many = document.createElement("div");
+    many.innerHTML = "<p>text</p>".repeat(20000);
+    const start = performance.now();
+    for (let i = 0; i < many.children.length; i++) many.children[i].textContent = i;
+    same("many texts", many.lastChild.textContent, "19999");
+    // It was more than ten seconds.
+    same("many texts in time", performance.now() - start < 3000, true);
+    root.remove();
+  }
+
   function oldRules() {
     const error = (action) => {
       try {
@@ -258,6 +321,8 @@
       media();
       objects();
       oldRules();
+      await oldEventNames();
+      collections();
       await changedObject();
       same("good XML", (await request("good.xml"))?.documentElement.textContent, "é");
       same("XML with wrong bytes", await request("latin.xml"), null);

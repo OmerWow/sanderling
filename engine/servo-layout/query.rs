@@ -12,7 +12,7 @@ use std::sync::Arc;
 use app_units::Au;
 use bitflags::bitflags;
 use embedder_traits::UntrustedNodeAddress;
-use euclid::{Point2D, Rect, Size2D};
+use euclid::{Point2D, Rect, Size2D, Vector2D};
 use layout_api::{
     AxesOverflow, BoxAreaType, CSSPixelRectVec, DangerousStyleElementOf, LayoutElement,
     LayoutElementType, LayoutNode, LayoutNodeType, OffsetParentResponse, ScrollContainerQueryFlags,
@@ -49,7 +49,7 @@ use style::values::generics::position::AspectRatio;
 use style::values::specified::GenericGridTemplateComponent;
 use style::values::specified::box_::DisplayInside;
 use style_traits::{CSSPixel, ParsingMode, ToCss};
-use webrender_api::units::LayoutPixel;
+use webrender_api::units::{LayoutPixel, LayoutVector2D};
 
 use crate::cell::RefOrAtomicRef;
 use crate::display_list::{ClosestFragmentSearch, StackingContextTree, au_rect_to_length_rect};
@@ -63,15 +63,22 @@ use crate::layout_impl::LayoutThread;
 use crate::style_ext::ComputedValuesExt;
 use crate::taffy::{SpecificTaffyGridInfo, subgrid};
 
+/// Sanderling: how the boxes of a node are moved from where layout has put them.
+pub(crate) enum Movement<'a> {
+    /// Only by scrolling, together by this much. Finding this out does not need a scroll tree.
+    Scrolled(LayoutVector2D),
+    /// By all that is in the scroll tree.
+    ByTree(&'a StackingContextTree),
+}
+
 /// Calculate the cumulative transform from the root scroll node for `fragments`.
-/// Sanderling: The `scroll_tree` can only be left out if [`is_moved_by_scroll_tree`] is false and
-/// nothing is scrolled.
 fn root_transform_for_fragments(
-    scroll_tree: Option<&ScrollTree>,
+    movement: &Movement<'_>,
     fragments: &[Fragment],
 ) -> Option<FastLayoutTransform> {
-    let Some(scroll_tree) = scroll_tree else {
-        return Some(FastLayoutTransform::identity());
+    let scroll_tree = match movement {
+        Movement::Scrolled(offset) => return Some(FastLayoutTransform::Offset(-*offset)),
+        Movement::ByTree(tree) => &tree.paint_info.scroll_tree,
     };
     let scroll_tree_node_id = fragments.first()?.spatial_tree_node()?;
     Some(scroll_tree.cumulative_node_to_root_transform(scroll_tree_node_id))
@@ -98,7 +105,7 @@ bitflags! {
 
 pub(crate) fn process_box_area_request(
     layout_thread: &LayoutThread,
-    scroll_tree: Option<&ScrollTree>,
+    movement: &Movement<'_>,
     node: ServoLayoutNode<'_>,
     area: BoxAreaType,
     inclusion: BoxAreaInclusion,
@@ -124,7 +131,7 @@ pub(crate) fn process_box_area_request(
             return Some(rect_union);
         }
 
-        let Some(transform) = root_transform_for_fragments(scroll_tree, fragments) else {
+        let Some(transform) = root_transform_for_fragments(movement, fragments) else {
             return Some(Rect::new(rect_union.origin, Size2D::zero()));
         };
 
@@ -134,12 +141,12 @@ pub(crate) fn process_box_area_request(
 
 pub(crate) fn process_box_areas_request(
     layout_thread: &LayoutThread,
-    scroll_tree: Option<&ScrollTree>,
+    movement: &Movement<'_>,
     node: ServoLayoutNode<'_>,
     area: BoxAreaType,
 ) -> CSSPixelRectVec {
     let fragments = node.fragments_for_pseudo(None);
-    let transform = root_transform_for_fragments(scroll_tree, &fragments);
+    let transform = root_transform_for_fragments(movement, &fragments);
 
     let rects = fragments
         .into_iter()
@@ -495,14 +502,10 @@ fn resolve_grid_template(
     };
 
     let (is_subgridded, axis) = match longhand_id {
-        LonghandId::GridTemplateRows => (
-            grid_info.subgridded_axes.height,
-            taffy::AbstractAxis::Block,
-        ),
-        _ => (
-            grid_info.subgridded_axes.width,
-            taffy::AbstractAxis::Inline,
-        ),
+        LonghandId::GridTemplateRows => {
+            (grid_info.subgridded_axes.height, taffy::AbstractAxis::Block)
+        },
+        _ => (grid_info.subgridded_axes.width, taffy::AbstractAxis::Inline),
     };
 
     match computed_value {
@@ -691,6 +694,14 @@ pub(crate) fn is_moved_by_scroll_tree(node: ServoLayoutNode<'_>, by_transforms: 
         if is_moved.unwrap_or_default() {
             return true;
         }
+        // Only its fragment has the transform that puts it into the drawing.
+        if by_transforms &&
+            node.as_html_element().is_none() &&
+            node.as_element()
+                .is_some_and(|element| &**element.local_name() == "foreignObject")
+        {
+            return true;
+        }
         #[expect(unsafe_code)]
         let parent = unsafe { node.dangerous_flat_tree_parent_considering_pseudos() };
         next = parent;
@@ -843,33 +854,68 @@ fn containing_block_for_node<'a>(node: ServoLayoutNode<'a>) -> Option<ServoLayou
     None
 }
 
+/// Sanderling: the scroll offsets of all that `node` is in, together, or `None` if only the scroll
+/// tree can tell. `offset_of` has the offset of one element, or of the viewport if it gets `None`.
+/// With `inclusive`, this is for what is in `node`, not for its own box.
+///
+/// This is only right if [`is_moved_by_scroll_tree`] is false.
+pub(crate) fn scroll_offset_around(
+    node: ServoLayoutNode<'_>,
+    inclusive: bool,
+    offset_of: impl Fn(Option<ServoLayoutNode<'_>>) -> Option<LayoutVector2D>,
+) -> Option<LayoutVector2D> {
+    let mut offset = LayoutVector2D::zero();
+    if inclusive {
+        offset += offset_of(Some(node))?;
+    }
+    let mut current = node;
+    loop {
+        let (position, is_in_top_layer) = current.with_layout_box_base(|base| {
+            (base.style.get_box().position, base.style.in_top_layer())
+        })?;
+        if is_in_top_layer {
+            return None;
+        }
+        match containing_block_for_node(current) {
+            Some(containing_block) => {
+                offset += offset_of(Some(containing_block))?;
+                current = containing_block;
+            },
+            None if position == Position::Fixed => return Some(offset),
+            None => return Some(offset + offset_of(None)?),
+        }
+    }
+}
+
 fn containing_block_fragment(
     node: ServoLayoutNode,
     fragment: &BoxFragment,
 ) -> Option<Arc<BoxFragment>> {
     let containing_block_node = containing_block_for_node(node)?;
-    containing_block_node.with_layout_box_base(|layout_box_base| {
-        let fragments = layout_box_base.fragments();
+    containing_block_node
+        .with_layout_box_base(|layout_box_base| {
+            let fragments = layout_box_base.fragments();
 
-        // When there is more than a single fragment the containing block has been fragmented,
-        // so we need to search for the fragment that contains the one we are looking for.
-        if fragments.len() > 1 {
-            for potential_fragment in fragments.iter() {
-                if let Some(potential_box_fragment) = potential_fragment.retrieve_box_fragment() &&
-                    potential_box_fragment
-                        .children
-                        .iter()
-                        .any(|child_fragment| child_fragment.is_box_fragment(fragment))
-                {
-                    return Some(potential_box_fragment.clone());
+            // When there is more than a single fragment the containing block has been fragmented,
+            // so we need to search for the fragment that contains the one we are looking for.
+            if fragments.len() > 1 {
+                for potential_fragment in fragments.iter() {
+                    if let Some(potential_box_fragment) = potential_fragment.retrieve_box_fragment()
+                        && potential_box_fragment
+                            .children
+                            .iter()
+                            .any(|child_fragment| child_fragment.is_box_fragment(fragment))
+                    {
+                        return Some(potential_box_fragment.clone());
+                    }
                 }
             }
-        }
 
-        // Fall back to the first fragment which is necessary for the case of inline
-        // formatting contexts which establish containing blocks for their nested contents.
-        Some(fragments.first()?.retrieve_box_fragment()?.clone())
-    }).flatten()
+            // Fall back to the first fragment which is necessary for the case of inline
+            // formatting contexts which establish containing blocks for their nested contents.
+            Some(fragments.first()?.retrieve_box_fragment()?.clone())
+        })
+        .flatten()
 }
 
 /// An implementation of `scrollParent` that can also be used to for `scrollIntoView`:
@@ -992,7 +1038,9 @@ pub fn get_the_text_steps(node: ServoLayoutNode<'_>) -> String {
     // Added for Sanderling: a `select` asked for its own text has the same one as inside another element.
     let is_select = matches!(
         node.type_id(),
-        Some(LayoutNodeType::Element(LayoutElementType::HTMLSelectElement))
+        Some(LayoutNodeType::Element(
+            LayoutElementType::HTMLSelectElement
+        ))
     );
     if is_select {
         collect_text_of_options(node, &mut results);
@@ -1514,11 +1562,32 @@ pub fn find_caret_place_in_fragment_descendants(
     search.into_caret_place()
 }
 
+/// The closest block around a text, with its fragments.
+pub(crate) fn block_around_text(
+    text: ServoLayoutNode<'_>,
+) -> Option<(ServoLayoutNode<'_>, Vec<Fragment>)> {
+    let mut ancestor = text;
+    #[expect(unsafe_code)]
+    while let Some(parent) = unsafe { ancestor.dangerous_flat_tree_parent_considering_pseudos() } {
+        ancestor = parent;
+        let fragments = ancestor.fragments_for_pseudo(None);
+        let is_block = fragments.first().is_some_and(|fragment| {
+            fragment
+                .retrieve_box_fragment()
+                .is_some_and(|fragment| !fragment.with_style().is_inline_box())
+        });
+        if is_block {
+            return Some((ancestor, fragments));
+        }
+    }
+    None
+}
+
 /// Sanderling: The areas of a part of a text, see `Layout::query_text_areas`. Text fragments do
 /// not know where they are in the page, so this starts at the closest box around them that does.
 pub(crate) fn process_text_areas_request(
     layout_thread: &LayoutThread,
-    stacking_context_tree: &StackingContextTree,
+    movement: &Movement<'_>,
     node: ServoLayoutNode<'_>,
     range: RangeAny<Utf32CodeUnits>,
 ) -> CSSPixelRectVec {
@@ -1570,42 +1639,33 @@ pub(crate) fn process_text_areas_request(
         }
     }
 
-    let mut ancestor = node;
-    #[expect(unsafe_code)]
-    while let Some(parent) = unsafe { ancestor.dangerous_flat_tree_parent_considering_pseudos() } {
-        ancestor = parent;
-        let fragments = ancestor.fragments_for_pseudo(None);
-        let is_block = fragments.first().is_some_and(|fragment| {
-            fragment
-                .retrieve_box_fragment()
-                .is_some_and(|fragment| !fragment.with_style().is_inline_box())
-        });
-        if !is_block {
+    let Some((_, fragments)) = block_around_text(node) else {
+        return Vec::new();
+    };
+    let mut areas = Vec::new();
+    for fragment in &fragments {
+        let Some(area) =
+            fragment.cumulative_box_area_rect(BoxAreaType::Content, layout_thread.into())
+        else {
             continue;
-        }
-
-        let mut areas = Vec::new();
-        for fragment in &fragments {
-            let Some(area) =
-                fragment.cumulative_box_area_rect(BoxAreaType::Content, layout_thread.into())
-            else {
-                continue;
-            };
-            if let Some(children) = fragment.children() {
-                let origin = area.origin - stacking_context_tree.scroll_offset_in(fragment);
-                collect(&children, origin, node.opaque(), range, &mut areas);
-            }
-        }
-        let scroll_tree = &stacking_context_tree.paint_info.scroll_tree;
-        let Some(transform) = root_transform_for_fragments(Some(scroll_tree), &fragments) else {
-            return Vec::new();
         };
-        return areas
-            .into_iter()
-            .filter_map(|area| transform_au_rectangle(area, transform))
-            .collect();
+        if let Some(children) = fragment.children() {
+            let scroll_offset = match movement {
+                // This has the offset of the block already.
+                Movement::Scrolled(..) => Vector2D::zero(),
+                Movement::ByTree(tree) => tree.scroll_offset_in(fragment),
+            };
+            let origin = area.origin - scroll_offset;
+            collect(&children, origin, node.opaque(), range, &mut areas);
+        }
     }
-    Vec::new()
+    let Some(transform) = root_transform_for_fragments(movement, &fragments) else {
+        return Vec::new();
+    };
+    areas
+        .into_iter()
+        .filter_map(|area| transform_au_rectangle(area, transform))
+        .collect()
 }
 
 pub fn process_containing_block_query(node: ServoLayoutNode) -> Option<UntrustedNodeAddress> {

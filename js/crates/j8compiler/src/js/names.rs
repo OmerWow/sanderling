@@ -6,7 +6,7 @@ use j8bytecode::{Constant, Context, ContextVariable, Op, ScopeInfo, ScopeType, V
 use j8framework::Error;
 use oxc_ast::ast::Expression;
 
-use super::{Binding, Bound, Compiler, DebugInfo, Level, Place, Resolved};
+use super::{Binding, Bound, Compiler, DebugInfo, Level, Place, Resolved, Span};
 use crate::emit::Reg;
 use crate::names::Names;
 use crate::scope::{Decl, DeclKind, Decls, THIS};
@@ -57,12 +57,13 @@ impl<'a> Compiler<'a, '_> {
             };
             names.push(Bound { name: self.lasting(d.name), binding, constant: matches!(d.kind, DeclKind::Const), ready: d.ready, self_name: matches!(d.kind, DeclKind::SelfName) });
         }
+        self.check_slots(slots as usize)?;
         // An `eval` right in the function needs a place for what it declares.
         let dynamic = scope_type == ScopeType::FunctionScope && self.frame().sloppy_eval;
         let mut scope = None;
         let context = if slots > 0 || dynamic {
             let info = ScopeInfo { scope_type: Some(scope_type), variables: variables.into(), has_extension: false };
-            let k = self.constant(Constant::Scope(info.clone().into()));
+            let k = self.near(Constant::Scope(info.clone().into()));
             scope = Some(k);
             let parent = self.context();
             let r = self.temp();
@@ -164,6 +165,13 @@ impl<'a> Compiler<'a, '_> {
     pub(super) fn given_by(&self, e: &Expression<'_>) -> Option<u16> {
         let Expression::Identifier(id) = e else { return None };
         self.given(id.name.as_str()).map(i16::cast_unsigned)
+    }
+
+    pub(super) fn check_slots(&self, variables: usize) -> Result<(), Error> {
+        if variables > (1 << 16) - Context::MIN_SLOTS as usize {
+            return Err(self.unsupported(Span::default(), "a scope with more than 65536 variables that functions in it can use"));
+        }
+        Ok(())
     }
 
     fn slot(slot: u32) -> u16 {

@@ -17,7 +17,7 @@ use style::selector_parser::RestyleDamage;
 use style::traversal::{DomTraversal, recalc_style_at};
 
 use crate::BoxTree;
-use crate::container_queries::{children_await_layout, has_to_await_layout};
+use crate::container_queries::{children_await_layout, has_to_await_layout, note_containers};
 use crate::context::LayoutContext;
 use crate::dom::{DOMLayoutData, NodeExt};
 use crate::layout_root::LayoutRoot;
@@ -60,6 +60,23 @@ fn svg_looks_different(old: &ComputedValues, new: &ComputedValues) -> bool {
         old_font.font_weight != new_font.font_weight ||
         old_font.font_style != new_font.font_style ||
         old.get_position() != new.get_position()
+}
+
+/// Whether HTML can be in this element of a drawing, see `foreign_objects`.
+fn may_move_foreign_objects<'dom, E: DangerousStyleElement<'dom> + TElement>(element: E) -> bool {
+    matches!(
+        &**element.local_name(),
+        "foreignObject" | "g" | "a" | "svg" | "switch"
+    )
+}
+
+/// Whether the last layout found HTML in the drawing whose outer element this is.
+fn has_foreign_objects<'dom, E: DangerousStyleElement<'dom> + TElement>(svg: E) -> bool {
+    svg.layout_element()
+        .as_node()
+        .layout_data()
+        .and_then(|data| data.as_any().downcast_ref::<DOMLayoutData>())
+        .is_some_and(DOMLayoutData::has_foreign_objects)
 }
 
 impl<'dom, E> DomTraversal<E> for RecalcStyle<'_>
@@ -124,6 +141,11 @@ where
             self.context.has_containers.store(true, Ordering::Relaxed);
         }
 
+        note_containers(
+            dangerous_style_element,
+            element_data.styles.get_primary().map(|style| &**style),
+        );
+
         let is_moving = element_data.damage == RestyleDamage::RECALCULATE_OVERFLOW;
         if let Some(old_styles) = &old_styles &&
             (is_moving || element_data.damage == RestyleDamage::REPAINT)
@@ -136,6 +158,14 @@ where
             );
         }
 
+        // Sanderling: whether elements in a drawing have only now come into sight, or are gone.
+        let has_display_changed = is_in_svg &&
+            old_svg_style.as_ref().is_some_and(|old_style| {
+                element_data
+                    .styles
+                    .get_primary()
+                    .is_some_and(|new| new.get_box().display != old_style.get_box().display)
+            });
         let looks_different = has_svg_changed ||
             old_svg_style.is_some_and(|old_style| {
                 element_data
@@ -161,6 +191,14 @@ where
                 self.context
                     .image_resolver
                     .queue_svg_for_serialization(root.as_node().opaque());
+                // The boxes of HTML in the drawing are made together with that of the outer element.
+                if is_in_svg &&
+                    may_move_foreign_objects(dangerous_style_element) &&
+                    (has_display_changed || has_foreign_objects(root))
+                {
+                    dangerous_style_element.mutate_data().unwrap().damage =
+                        RestyleDamage::reconstruct();
+                }
             }
         }
     }

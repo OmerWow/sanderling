@@ -79,6 +79,8 @@ pub enum ObjectKind<'scope> {
     Proxy(ProxyData<'scope>),
     IteratorHelper(Box<IteratorHelper<'scope>>),
     WrappedIterator(crate::IterRecord<'scope>),
+    /// What `JSON.rawJSON` gives: `JSON.stringify` writes its text as it is.
+    RawJson,
     AsyncFromSyncIterator(crate::IterRecord<'scope>),
     ArrayBuffer(Box<BufferData>),
     Date(f64),
@@ -100,8 +102,12 @@ pub enum ObjectKind<'scope> {
         by: &'static dyn crate::Exotic,
     },
     ModuleNamespace(Vec<(JsString<'scope>, crate::ResolvedBinding<'scope>)>),
+    /// The namespace of the module with this number, which is evaluated when it is first asked for an export.
+    DeferredNamespace(#[collect(require_static)] u32),
     WeakRef(crate::WeakTarget<'scope>),
     DisposableStack(Box<crate::Disposables<'scope>>),
+    /// A `ShadowRealm`, with the number that marks the objects of its realm.
+    ShadowRealm(#[collect(require_static)] u16),
     FinalizationRegistry {
         cleanup: Value<'scope>,
         cells: Vec<crate::RegistryCell<'scope>>,
@@ -115,6 +121,12 @@ pub enum ObjectKind<'scope> {
     },
     TypedArray(ElementKind, ViewData<'scope>),
     DataView(ViewData<'scope>),
+    /// An ordinary object of this realm whose properties `make` defines when one of them is first asked for: see [`crate::Scope::make`].
+    Unmade {
+        realm: ScopeLocal<'scope, crate::Context<'scope>>,
+        #[collect(require_static)]
+        make: crate::Make,
+    },
 }
 
 impl ObjectKind<'_> {
@@ -124,9 +136,11 @@ impl ObjectKind<'_> {
             ObjectKind::Proxy(_)
                 | ObjectKind::Exotic { .. }
                 | ObjectKind::Resolving { .. }
+                | ObjectKind::Unmade { .. }
                 | ObjectKind::Array
                 | ObjectKind::TypedArray(..)
                 | ObjectKind::ModuleNamespace(_)
+                | ObjectKind::DeferredNamespace(_)
                 | ObjectKind::Arguments(_)
         ) || matches!(self, ObjectKind::Primitive(v) if matches!(v.kind(), ValueKind::String(_))))
     }
@@ -316,7 +330,7 @@ impl<'scope> ObjectState<'scope> {
 impl fmt::Debug for ObjectState<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self.kind {
-            ObjectKind::Ordinary | ObjectKind::Arguments(_) | ObjectKind::CollectionEra { .. } => "Object",
+            ObjectKind::Ordinary | ObjectKind::Unmade { .. } | ObjectKind::RawJson | ObjectKind::Arguments(_) | ObjectKind::CollectionEra { .. } => "Object",
             ObjectKind::Error(_) => "Error",
             ObjectKind::Array => "Array",
             ObjectKind::Function(_) | ObjectKind::Native(_) | ObjectKind::Bound(_) | ObjectKind::Resolver { .. } | ObjectKind::NativeClosure(_) => "Function",
@@ -324,9 +338,10 @@ impl fmt::Debug for ObjectState<'_> {
             ObjectKind::ArrayBuffer(_) => "ArrayBuffer",
             ObjectKind::Date(_) => "Date",
             ObjectKind::Host(_) | ObjectKind::Embedded(_) | ObjectKind::Hosting | ObjectKind::Resolving { .. } | ObjectKind::Exotic { .. } => "Host",
-            ObjectKind::ModuleNamespace(_) => "Module",
+            ObjectKind::ModuleNamespace(_) | ObjectKind::DeferredNamespace(_) => "Module",
             ObjectKind::WeakRef(_) => "WeakRef",
             ObjectKind::DisposableStack(_) => "DisposableStack",
+            ObjectKind::ShadowRealm(_) => "ShadowRealm",
             ObjectKind::FinalizationRegistry { .. } => "FinalizationRegistry",
             ObjectKind::RegExpStringIterator { .. } => "RegExp String Iterator",
             ObjectKind::TypedArray(..) => "TypedArray",
@@ -483,7 +498,7 @@ impl Class {
         let bit = |b: bool, v: u8| if b { v } else { 0 };
         bit(matches!(kind, ObjectKind::Array), Self::ARRAY)
             | bit(kind.has_ordinary_properties(), Self::ORDINARY)
-            | bit(!matches!(kind, ObjectKind::Proxy(_) | ObjectKind::Exotic { .. } | ObjectKind::TypedArray(..) | ObjectKind::ModuleNamespace(_)), Self::PLAIN)
+            | bit(!matches!(kind, ObjectKind::Proxy(_) | ObjectKind::Exotic { .. } | ObjectKind::Unmade { .. } | ObjectKind::TypedArray(..) | ObjectKind::ModuleNamespace(_) | ObjectKind::DeferredNamespace(_)), Self::PLAIN)
             | bit(kind.is_callable(), Self::CALLABLE)
     }
 }

@@ -586,12 +586,14 @@ pub(crate) fn module_meta<'scope>(
     }
 }
 
-/// `import(specifier, options)` in the script `script`.
+/// `import(specifier, options)` in the script `script`. `import.defer()` loads and runs the module at once, as Servo loads none later;
+/// `import.source()` finds no module that has a source.
 pub(crate) fn dynamic_import<'scope>(
     _: &mut f::Scope<'scope, '_>,
     script: u32,
     specifier: f::Value<'scope>,
     options: f::Value<'scope>,
+    phase: f::ImportPhase,
 ) -> Result<f::Value<'scope>, f::Error> {
     let cx = current();
     let _raw = cx.raw();
@@ -603,6 +605,10 @@ pub(crate) fn dynamic_import<'scope>(
     };
     let promise = cx.scope().new_promise();
     let r = request_of(cx, specifier, options);
+    let r = match phase {
+        f::ImportPhase::Source => r.and_then(|_| Err(cx.scope().throw(f::ErrorKind::Syntax, "the module has no source object"))),
+        _ => r,
+    };
     match cx.checked(r) {
         Some((specifier, kind)) => unsafe {
             let request = new_request(cx, specifier, kind, ptr::null_mut(), 0);

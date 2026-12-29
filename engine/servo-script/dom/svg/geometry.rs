@@ -4,7 +4,8 @@
 
 //! Sanderling: where the elements inside an inline `<svg>` are.
 //!
-//! They have no boxes in the layout, as the whole drawing is one image. Scripts ask for their
+//! They have no boxes in the layout, as the whole drawing is one image, except for
+//! `<foreignObject>` and the HTML in it. Scripts ask for their
 //! size and place all the same, charts to make room for their labels for example, and expect the
 //! element below the mouse as the target of an event, not the whole drawing.
 
@@ -65,7 +66,10 @@ fn viewport_size(cx: &mut JSContext, svg: &SVGSVGElement) -> (f64, f64) {
             .upcast::<Node>()
             .content_box(cx)
             .map_or((0., 0.), |content| {
-                (content.size.width.to_f64_px(), content.size.height.to_f64_px())
+                (
+                    content.size.width.to_f64_px(),
+                    content.size.height.to_f64_px(),
+                )
             }),
         Some(outer) => {
             let outer = viewport_size(cx, &outer);
@@ -118,11 +122,9 @@ fn outline(element: &Element, style: &Style, viewport: (f64, f64)) -> Option<Bez
     let (width, height) = viewport;
     let diagonal = ((width * width + height * height) / 2.).sqrt();
     let attribute = |name, basis| attribute_length(element, name, basis).unwrap_or(0.);
-    let property = |name, longhand, basis| {
-        property_length(element, style, (name, longhand), basis)
-    };
+    let property = |name, longhand, basis| property_length(element, style, (name, longhand), basis);
     Some(match &**element.local_name() {
-        "rect" | "image" => {
+        "rect" | "image" | "foreignObject" => {
             let x = property("x", LonghandId::X, width).unwrap_or(0.);
             let y = property("y", LonghandId::Y, height).unwrap_or(0.);
             let width = property("width", LonghandId::Width, width).unwrap_or(0.);
@@ -190,6 +192,7 @@ fn is_drawn(element: &Element) -> bool {
         &**element.local_name(),
         "a" | "circle" |
             "ellipse" |
+            "foreignObject" |
             "g" |
             "image" |
             "line" |
@@ -310,9 +313,25 @@ fn own_transform(cx: &mut JSContext, element: &Element, viewport: (f64, f64)) ->
             return Affine::new(matrix.map(f64::from));
         }
     }
-    transform_attribute(element)
+    product(&transform_attribute(element))
+}
+
+fn product(items: &[TransformItem]) -> Affine {
+    items
         .iter()
         .fold(Affine::IDENTITY, |all, item| all * item.matrix())
+}
+
+/// The matrix that an attribute `transform` with this value stands for.
+pub(crate) fn matrix_of_attribute(value: &str) -> Affine {
+    product(&parse_transforms(value))
+}
+
+fn parse_transforms(value: &str) -> Vec<TransformItem> {
+    TransformListParser::from(value)
+        .map(|token| token.map(TransformItem))
+        .collect::<Result<_, _>>()
+        .unwrap_or_default()
 }
 
 /// One function in the attribute `transform`.
@@ -354,10 +373,7 @@ pub(crate) fn transform_attribute(element: &Element) -> Vec<TransformItem> {
     let Some(value) = element.get_attribute_string_value(&LocalName::from(name)) else {
         return Vec::new();
     };
-    TransformListParser::from(&*value)
-        .map(|token| token.map(TransformItem))
-        .collect::<Result<_, _>>()
-        .unwrap_or_default()
+    parse_transforms(&value)
 }
 
 /// From the units inside `element` to those of the nearest `<svg>`, or to the pixels of the
@@ -505,15 +521,11 @@ fn is_hit(
     };
     let mode = pointer_events(element);
     let mode = mode.as_deref().unwrap_or("auto");
-    if mode == "none" ||
-        style_values.get_inherited_ui().pointer_events == PointerEvents::None
-    {
+    if mode == "none" || style_values.get_inherited_ui().pointer_events == PointerEvents::None {
         return false;
     }
     let ignores_visibility = matches!(mode, "all" | "fill" | "stroke" | "painted");
-    if !ignores_visibility &&
-        style_values.get_inherited_box().visibility != Visibility::Visible
-    {
+    if !ignores_visibility && style_values.get_inherited_box().visibility != Visibility::Visible {
         return false;
     }
 
@@ -546,7 +558,7 @@ fn is_hit(
     if !box_with_stroke.contains(point) {
         return false;
     }
-    if name == "image" {
+    if matches!(name, "image" | "foreignObject") {
         return true;
     }
     if fill && name != "line" && is_inside(&outline, style, point) {

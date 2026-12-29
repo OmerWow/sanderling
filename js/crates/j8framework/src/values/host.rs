@@ -120,6 +120,9 @@ pub trait Exotic: Sync {
     }
 }
 
+/// Defines the properties of the objects that are [`crate::ObjectKind::Unmade`] together, and makes them ordinary ones.
+pub type Make = for<'scope> fn(&crate::Mutation<'scope>, crate::ScopeLocal<'scope, crate::Context<'scope>>);
+
 /// Properties of an object that the embedder makes when they are first asked for.
 pub trait Resolver: Sync {
     /// The object has no property `key`: define it, if the embedder has one.

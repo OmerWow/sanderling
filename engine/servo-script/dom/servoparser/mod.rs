@@ -94,6 +94,7 @@ use crate::dom::reporting::reportingendpoint::ReportingEndpoint;
 use crate::dom::security::csp::CspReporting;
 use crate::dom::security::xframeoptions::check_a_navigation_response_adherence_to_x_frame_options;
 use crate::dom::shadowroot::IsUserAgentWidget;
+use crate::dom::svg::svgstyleelement::SVGStyleElement;
 use crate::dom::text::Text;
 use crate::dom::types::{HTMLElement, HTMLMediaElement, HTMLOptionElement};
 use crate::event_loop::document_loader::{DocumentLoader, LoadType};
@@ -962,11 +963,7 @@ impl ServoParser {
         error
             .upcast::<Node>()
             .set_text_content_for_element(cx, Some(message.into()));
-        Node::replace_all(
-            cx,
-            Some(error.upcast()),
-            self.document.upcast::<Node>(),
-        );
+        Node::replace_all(cx, Some(error.upcast()), self.document.upcast::<Node>());
     }
 
     /// Whether `document` only says that its text was not XML.
@@ -1765,11 +1762,9 @@ impl ParserContext {
         if let Some(error) = error {
             let page = match error {
                 // Changed for Sanderling: pages that say what is wrong, in place of Servo's.
-                NetworkError::SslValidation(reason, secret) => {
-                    include_str!("bad_certificate.html")
-                        .replace("${secret}", &escaped(&String::from_utf8_lossy(&secret)))
-                        .replace("${reason}", &escaped(&reason))
-                },
+                NetworkError::SslValidation(reason, secret) => include_str!("bad_certificate.html")
+                    .replace("${secret}", &escaped(&String::from_utf8_lossy(&secret)))
+                    .replace("${reason}", &escaped(&reason)),
                 NetworkError::HttpError(reason) => failed_page(&reason, true),
                 NetworkError::BlobURLStoreError(reason) |
                 NetworkError::WebsocketConnectionFailure(reason) |
@@ -1808,9 +1803,7 @@ impl ParserContext {
                 NetworkError::LocalDirectoryError |
                 NetworkError::PartialResponseToNonRangeRequestError |
                 NetworkError::ProtocolHandlerSubstitutionError |
-                NetworkError::DecompressionError => {
-                    failed_page(&format!("{:?}", error), false)
-                },
+                NetworkError::DecompressionError => failed_page(&format!("{:?}", error), false),
                 NetworkError::LoadCancelled => {
                     // The next load will show a page
                     return;
@@ -2040,6 +2033,10 @@ pub(crate) struct Sink {
     document: Dom<Document>,
     current_line: Cell<u64>,
     script: MutNullableDom<HTMLScriptElement>,
+    /// Sanderling: the `<style>` of an SVG whose text is being read. The parser does not say when
+    /// an element ends that is not HTML, so it is over once something else comes. Without this,
+    /// the stylesheet would be read again after each of its lines.
+    open_svg_style: MutNullableDom<SVGStyleElement>,
     parsing_algorithm: ParsingAlgorithm,
     #[conditional_malloc_size_of]
     custom_element_reaction_stack: Rc<CustomElementReactionStack>,
@@ -2055,6 +2052,12 @@ impl Sink {
 
     fn has_parent_node(&self, node: &Dom<Node>) -> bool {
         node.GetParentNode().is_some()
+    }
+
+    fn close_svg_style(&self, cx: &mut JSContext) {
+        if let Some(style) = self.open_svg_style.take() {
+            style.style_block().popped(cx, style.upcast());
+        }
     }
 }
 
@@ -2111,6 +2114,7 @@ impl TreeSink for Sink {
         // TODO: https://github.com/servo/servo/issues/42839
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;
+        self.close_svg_style(cx);
         let attrs = attrs
             .into_iter()
             .map(|attr| ElementAttribute::new(attr.name, DOMString::from(String::from(attr.value))))
@@ -2130,6 +2134,10 @@ impl TreeSink for Sink {
             &self.custom_element_reaction_stack,
             flags.had_duplicate_attributes,
         );
+        if let Some(style) = element.downcast::<SVGStyleElement>() {
+            style.style_block().set_open();
+            self.open_svg_style.set(Some(style));
+        }
         Dom::from_ref(element.upcast())
     }
 
@@ -2138,6 +2146,7 @@ impl TreeSink for Sink {
         // TODO: https://github.com/servo/servo/issues/42839
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;
+        self.close_svg_style(cx);
         let comment = Comment::new(
             cx,
             DOMString::from(String::from(text)),
@@ -2236,6 +2245,15 @@ impl TreeSink for Sink {
         // TODO: https://github.com/servo/servo/issues/42839
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;
+
+        // Text that is not for it.
+        if matches!(child, NodeOrText::AppendText(_)) &&
+            self.open_svg_style
+                .get()
+                .is_some_and(|style| *style.upcast::<Node>() != **parent)
+        {
+            self.close_svg_style(cx);
+        }
 
         insert(
             cx,
@@ -2353,6 +2371,7 @@ impl TreeSink for Sink {
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;
 
+        self.close_svg_style(cx);
         let node = DomRoot::from_ref(&**node);
         vtable_for(&node).pop(cx);
     }

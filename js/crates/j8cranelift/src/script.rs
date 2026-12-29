@@ -6852,11 +6852,12 @@ impl<'a> Script<'a> {
                 self.arithmetic(op, d, a, a, |s, a, _| s.b.ins().fneg(a));
             }
             // A number stays one until the parts of its template are joined.
-            Op::ToNumber | Op::ToNumeric | Op::ToString if self.known(x).number => {
+            Op::ToNumber | Op::ToNumeric | Op::ToString | Op::ToName if self.known(x).number && (op != Op::ToName || y != 0) => {
                 let float = self.float(x);
                 self.put(d, float, self.known(x));
             }
-            Op::ToString => {
+            // A key stays one too, and else the interpreter also looks at the object.
+            Op::ToString | Op::ToName if op == Op::ToString || y != 0 => {
                 // Read before the common case parts from the others.
                 let word = self.word(x);
                 self.common_or_step(op, |s, other| {

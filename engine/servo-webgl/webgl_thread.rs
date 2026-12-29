@@ -53,7 +53,14 @@ use webrender_api::{
 use crate::webgl_limits;
 
 /// Where the painter finds the last finished picture of each canvas.
-pub type WebGLFronts = Arc<RwLock<FxHashMap<WebGLContextId, Front>>>;
+pub type WebGLFronts = Arc<RwLock<FxHashMap<WebGLContextId, WebGLFront>>>;
+
+/// What the painter knows of a context.
+#[derive(Clone)]
+pub struct WebGLFront {
+    pub pictures: Front,
+    pub alpha: bool,
+}
 
 /// Programs of which nobody has asked yet how linking went.
 type PendingLinks = FxHashMap<WebGLProgramId, GenericSender<ProgramLinkInfo>>;
@@ -377,7 +384,11 @@ impl WebGLThread {
                 .next_id(WebRenderImageHandlerType::WebGl)
                 .0,
         );
-        self.fronts.write().insert(context_id, gl.front());
+        let front = WebGLFront {
+            pictures: gl.front(),
+            alpha: attributes.alpha,
+        };
+        self.fronts.write().insert(context_id, front);
         self.contexts.insert(
             context_id,
             ContextData {

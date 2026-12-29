@@ -928,6 +928,7 @@ impl ServoInner {
             ConstellationToEmbedderMsg::AllowNavigationRequest(
                 webview_id,
                 pipeline_id,
+                request_id,
                 servo_url,
                 is_top_level,
             ) => {
@@ -936,6 +937,7 @@ impl ServoInner {
                         url: servo_url.into_url(),
                         is_top_level,
                         pipeline_id,
+                        request_id,
                         constellation_proxy: self.constellation_proxy.clone(),
                         response_sent: false,
                     };
@@ -955,6 +957,11 @@ impl ServoInner {
             ConstellationToEmbedderMsg::PageChanged(webview_id) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.delegate().notify_page_changed(webview);
+                }
+            },
+            ConstellationToEmbedderMsg::IsLeaving(webview_id, is_leaving) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.delegate().notify_leaving(webview, is_leaving);
                 }
             },
             ConstellationToEmbedderMsg::WebViewClosed(webview_id) => {

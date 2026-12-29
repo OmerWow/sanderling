@@ -38,6 +38,8 @@ pub struct Importer {
     gl: Arc<glow::Context>,
     sharing: Result<Sharing, String>,
     chains: HashMap<u64, Entry>,
+    /// See [`nothing`](Self::nothing).
+    nothing: Option<glow::NativeTexture>,
 }
 
 /// What OpenGL has of one chain.
@@ -79,6 +81,7 @@ impl Importer {
             gl,
             sharing,
             chains: HashMap::new(),
+            nothing: None,
         }
     }
 
@@ -131,6 +134,15 @@ impl Importer {
         };
         entry.locks += 1;
         Some(shown)
+    }
+
+    /// A see-through texture of one pixel, for a canvas that nothing was drawn in yet. None if
+    /// OpenGL has no memory for it.
+    pub fn nothing(&mut self) -> Option<glow::NativeTexture> {
+        if self.nothing.is_none() {
+            self.nothing = upload(&self.gl, None, [1, 1], &[0; 4], 4).ok();
+        }
+        self.nothing
     }
 
     /// Call it once for each [`lock`](Self::lock) that returned a picture, after the last command
@@ -186,6 +198,10 @@ impl Importer {
         for (_, mut entry) in self.chains.drain() {
             entry.let_go();
             entry.clear(&self.gl, &self.sharing);
+        }
+        if let Some(nothing) = self.nothing.take() {
+            // SAFETY: the texture is from this context and is deleted once.
+            unsafe { self.gl.delete_texture(nothing) };
         }
     }
 }

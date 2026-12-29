@@ -322,7 +322,7 @@ impl MachineCtx {
         if st.frames.capacity() - st.frames.len() < Self::SPARE {
             st.frames.reserve(2 * Self::SPARE);
         }
-        (st.frames.capacity() - Self::SPARE).min((crate::STACK_LIMIT - 1).saturating_sub(st.outer))
+        (st.frames.capacity() - Self::SPARE).min((Executor::MANY - 1).saturating_sub(st.outer))
     }
 
     /// Where the registers of a frame may end, so that there are [`Self::MERGED`] after them. They do now.

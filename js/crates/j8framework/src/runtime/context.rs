@@ -111,6 +111,14 @@ pub struct Context<'scope> {
     pub finalization_registry_proto: JsObject<'scope>,
     pub disposable_stack_proto: JsObject<'scope>,
     pub async_disposable_stack_proto: JsObject<'scope>,
+    pub shadow_realm_proto: JsObject<'scope>,
+    pub temporal: JsObject<'scope>,
+    /// The prototypes of the classes of `Temporal`, in the order of their names.
+    pub temporal_protos: [JsObject<'scope>; 8],
+    /// The prototypes of the constructors of `Intl`, in the order in which they are made.
+    pub intl_protos: [JsObject<'scope>; 10],
+    /// Where the object that `Intl.NumberFormat` or `Intl.DateTimeFormat` was called on, without `new`, keeps the formatter.
+    pub intl_symbol: JsSymbol<'scope>,
     pub regexp_string_iterator_proto: JsObject<'scope>,
     pub array_buffer_proto: JsObject<'scope>,
     pub shared_array_buffer_proto: JsObject<'scope>,
@@ -124,8 +132,9 @@ pub struct Context<'scope> {
     pub(crate) modules: GcCell<'scope, alloc::vec::Vec<crate::ModuleRecord<'scope>>>,
     pub symbol_registry: ScopeLocal<'scope, Cow<'scope, alloc::vec::Vec<(JsString<'scope>, JsSymbol<'scope>)>>>,
     pub random_state: AtomicU64,
-    pub jobs: GcQueue<'scope, Job<'scope>>,
-    pub rejections: GcQueue<'scope, JsObject<'scope>>,
+    /// One queue for all realms of the agent, as the next.
+    pub jobs: ScopeLocal<'scope, GcQueue<'scope, Job<'scope>>>,
+    pub rejections: ScopeLocal<'scope, GcQueue<'scope, JsObject<'scope>>>,
     pub weak: GcCell<'scope, crate::WeakState<'scope>>,
     pub templates: Cow<'scope, alloc::collections::BTreeMap<(u32, u32), JsObject<'scope>>>,
     pub script_contexts: Cow<'scope, Vec<crate::JsEnv<'scope>>>,
@@ -145,6 +154,10 @@ pub struct Context<'scope> {
     pub array_makers: Cow<'scope, Option<[JsObject<'scope>; 2]>>,
     /// `Date.prototype[Symbol.toPrimitive]` as it was made.
     pub date_primitive: Cow<'scope, Option<JsObject<'scope>>>,
+    /// `JSON.parse` as it was made.
+    pub json_parse: Cow<'scope, Option<JsObject<'scope>>>,
+    /// `%AbstractModuleSource%`, once it was asked for.
+    pub module_source_ctor: Cow<'scope, Option<JsObject<'scope>>>,
     /// The object behind `document.all` ([`Value::DocumentAll`]), once the embedder made it.
     pub document_all: Cow<'scope, Option<JsObject<'scope>>>,
     /// `TypedArray.prototype[Symbol.iterator]` as it was made, and the getter `TypedArray[Symbol.species]`.
@@ -529,6 +542,11 @@ impl<'scope> Context<'scope> {
             weak_ref_proto: derived(object_proto),
             disposable_stack_proto: derived(object_proto),
             async_disposable_stack_proto: derived(object_proto),
+            shadow_realm_proto: derived(object_proto),
+            temporal: derived(object_proto),
+            temporal_protos: core::array::from_fn(|_| derived(object_proto)),
+            intl_protos: core::array::from_fn(|_| derived(object_proto)),
+            intl_symbol: mc.alloc(SymbolData { description: Some("IntlLegacyConstructedSymbol".into()), private: false }),
             finalization_registry_proto: derived(object_proto),
             regexp_string_iterator_proto: derived(iterator_proto),
             array_buffer_proto: derived(object_proto),
@@ -582,8 +600,8 @@ impl<'scope> Context<'scope> {
                 dispose: symbol("dispose"),
                 async_dispose: symbol("asyncDispose"),
             },
-            jobs: GcQueue::new(mc),
-            rejections: GcQueue::new(mc),
+            jobs: mc.alloc(GcQueue::new(mc)),
+            rejections: mc.alloc(GcQueue::new(mc)),
             regexp_cache: core::array::from_fn(|_| Slot::default()),
             regexp_literals: core::array::from_fn(|_| Slot::default()),
             last_match: LastMatch::default(),
@@ -595,6 +613,8 @@ impl<'scope> Context<'scope> {
             twins: Cow::new(mc, None),
             array_makers: Cow::new(mc, None),
             date_primitive: Cow::new(mc, None),
+            json_parse: Cow::new(mc, None),
+            module_source_ctor: Cow::new(mc, None),
             document_all: Cow::new(mc, None),
             typed_makers: Cow::new(mc, None),
             thrower: Cow::new(mc, None),
@@ -638,6 +658,27 @@ impl<'scope> Context<'scope> {
 
     fn no_eval<'g>(a: &mut crate::Scope<'g, '_>, _: Value<'g>, _: &[Value<'g>]) -> Result<Value<'g>, crate::Error> {
         Err(a.throw(ErrorKind::Type, "eval is not available in this realm"))
+    }
+
+    /// `%ThrowTypeError%`, the getter and setter of what strict functions and their `arguments` don't tell. For functions that aren't strict,
+    /// see `Invoke::told_of`.
+    pub fn throw_type_error(&self, mc: &Mutation<'scope>) -> JsObject<'scope> {
+        fn throws<'g>(a: &mut crate::Scope<'g, '_>, this: Value<'g>, _: &[Value<'g>]) -> Result<Value<'g>, crate::Error> {
+            if let Some(told) = this.as_object().and_then(|function| a.invoke.told_of(a, function)) {
+                return Ok(told);
+            }
+            Err(a.throw(ErrorKind::Type, "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"))
+        }
+        if let Some(thrower) = *self.thrower.get() {
+            return thrower;
+        }
+        let thrower = self.native(mc, throws);
+        let fixed = |v: Value<'scope>| Property { slot: crate::Slot::Data(v), enumerable: false, writable: false, configurable: false };
+        thrower.define(mc, "length", fixed(0.0.into()));
+        thrower.define(mc, "name", fixed(self.empty.into()));
+        thrower.set_non_extensible(mc, true);
+        self.thrower.set(mc, Some(thrower));
+        thrower
     }
 
     pub fn error_proto(&self, kind: ErrorKind) -> JsObject<'scope> {
@@ -751,7 +792,7 @@ impl<'scope> Context<'scope> {
 }
 
 pub trait Intrinsics {
-    fn install<'scope>(&self, mc: &Mutation<'scope>, context: &Context<'scope>);
+    fn install<'scope>(&self, mc: &Mutation<'scope>, context: ScopeLocal<'scope, Context<'scope>>);
 }
 
 impl<'scope> Context<'scope> {
@@ -761,19 +802,67 @@ impl<'scope> Context<'scope> {
         self.outer_global.get().unwrap_or(self.global)
     }
 
+    /// The prototypes that constructors give to what they make, always in the same order.
+    fn protos(&self) -> alloc::vec::Vec<JsObject<'scope>> {
+        let mut all = alloc::vec![
+            self.object_proto,
+            self.function_proto,
+            self.array_proto,
+            self.string_proto,
+            self.number_proto,
+            self.boolean_proto,
+            self.symbol_proto,
+            self.iterator_proto,
+            self.generator_proto,
+            self.generator_function_proto,
+            self.async_function_proto,
+            self.async_generator_function_proto,
+            self.async_generator_proto,
+            self.promise_proto,
+            self.regexp_proto,
+            self.bigint_proto,
+            self.map_proto,
+            self.set_proto,
+            self.weakmap_proto,
+            self.weakset_proto,
+            self.date_proto,
+            self.weak_ref_proto,
+            self.finalization_registry_proto,
+            self.disposable_stack_proto,
+            self.async_disposable_stack_proto,
+            self.shadow_realm_proto,
+            self.array_buffer_proto,
+            self.shared_array_buffer_proto,
+            self.data_view_proto,
+        ];
+        all.extend(self.error_protos);
+        all.extend(self.typed_protos);
+        all.extend(self.temporal_protos);
+        all.extend(self.intl_protos);
+        all
+    }
+
+    /// The prototype that `proto` of this realm is in the realm `other`: none if no constructor of the language gives it.
+    pub fn counterpart(&self, other: &Self, proto: JsObject<'scope>) -> Option<JsObject<'scope>> {
+        let place = self.protos().iter().position(|&p| ScopeLocal::ptr_eq(p, proto))?;
+        other.protos().get(place).copied()
+    }
+
     /// Another realm of the agent that `other` belongs to: well-known and registered symbols are the same ones.
     pub fn create_beside(mc: &Mutation<'scope>, other: &Self, intrinsics: &dyn Intrinsics) -> ScopeLocal<'scope, Self> {
         let mut new = Self::new(mc);
         new.symbols = other.symbols;
         new.symbol_registry = other.symbol_registry;
+        new.jobs = other.jobs;
+        new.rejections = other.rejections;
         let context = mc.alloc(new);
-        intrinsics.install(mc, context.get());
+        intrinsics.install(mc, context);
         context
     }
 
     pub fn create(mc: &Mutation<'scope>, intrinsics: &dyn Intrinsics) -> ScopeLocal<'scope, Self> {
         let context = mc.alloc(Self::new(mc));
-        intrinsics.install(mc, context.get());
+        intrinsics.install(mc, context);
         context
     }
 }

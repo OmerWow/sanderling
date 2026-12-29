@@ -1,7 +1,7 @@
 //! Checks that going somewhere else, also back, works while a slow server has not answered yet, or
 //! answers at that moment. All in one test, because a process can have only one Servo.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::rc::Rc;
@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use servo::{
-    DevicePoint, InputEvent, LoadStatus, MouseButton, MouseButtonAction, MouseButtonEvent,
+    CreateNewWebViewRequest, DevicePoint, InputEvent, LoadStatus, MouseButton, MouseButtonAction, MouseButtonEvent,
     Preferences, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
     WebViewBuilder, WebViewDelegate,
 };
@@ -73,11 +73,27 @@ const CLOSING: Duration = Duration::from_secs(5);
 #[derive(Default)]
 struct Page {
     titles: RefCell<Vec<String>>,
+    /// Whether it is on its way to another page.
+    is_leaving: Cell<bool>,
+    /// For the tabs that it opens, and those with their pages.
+    context: RefCell<Option<Rc<SoftwareRenderingContext>>>,
+    opened: RefCell<Vec<(WebView, Rc<Page>)>>,
 }
 
 impl WebViewDelegate for Page {
     fn notify_new_frame_ready(&self, webview: WebView) {
         webview.paint();
+    }
+
+    fn notify_leaving(&self, _: WebView, is_leaving: bool) {
+        self.is_leaving.set(is_leaving);
+    }
+
+    fn request_create_new(&self, _: WebView, request: CreateNewWebViewRequest) {
+        let page = Rc::new(Page::default());
+        let context = self.context.borrow().clone().unwrap();
+        let tab = request.builder(context).delegate(page.clone()).build();
+        self.opened.borrow_mut().push((tab, page));
     }
 
     fn notify_page_title_changed(&self, _: WebView, title: Option<String>) {
@@ -88,13 +104,19 @@ impl WebViewDelegate for Page {
 /// The path of a page whose server waits, and whether the browser is still there.
 type Held = (String, bool);
 
+#[track_caller]
 fn wait_for_held(servo: &Servo, held: &Receiver<Held>, path: &str, is_open: bool) {
+    assert_eq!(next_held(servo, held), (path.to_owned(), is_open));
+}
+
+#[track_caller]
+fn next_held(servo: &Servo, held: &Receiver<Held>) -> Held {
     let deadline = Instant::now() + CLOSING;
     loop {
         if let Ok(news) = held.try_recv() {
-            return assert_eq!(news, (path.to_owned(), is_open));
+            return news;
         }
-        assert!(Instant::now() < deadline, "{path}: not {is_open}");
+        assert!(Instant::now() < deadline, "no connection was opened or closed");
         wait_milliseconds(servo, 5);
     }
 }
@@ -295,6 +317,47 @@ fn the_latest_navigation_wins() {
     webview.load(at("elsewhere"));
     wait_for_held(&servo, &held, "/held-unanswered?left", false);
     wait_for(&servo, &page, "/elsewhere");
+    // The same in a new tab, which has no page yet, also when it changes its mind twice.
+    let new_page = Rc::new(Page::default());
+    let tab = WebViewBuilder::new(&servo, other_context.clone())
+        .delegate(new_page.clone())
+        .url(at("/held-unanswered?first"))
+        .build();
+    wait_for_held(&servo, &held, "/held-unanswered?first", true);
+    tab.load(at("/held-unanswered?second"));
+    // In any order.
+    let mut news = [next_held(&servo, &held), next_held(&servo, &held)];
+    news.sort();
+    let first = ("/held-unanswered?first".to_owned(), false);
+    assert_eq!(news, [first, ("/held-unanswered?second".to_owned(), true)]);
+    tab.load(at("instead"));
+    wait_for_held(&servo, &held, "/held-unanswered?second", false);
+    wait_for(&servo, &new_page, "/instead");
+    wait_a_little(&servo);
+    assert_eq!(tab.url(), Some(at("instead")));
+    assert_eq!(tab.load_status(), LoadStatus::Complete);
+    assert!(!tab.can_go_back());
+    drop(tab);
+    // A link opens a tab. The empty page that it starts with is complete at once, but the tab is
+    // still on its way, and can be stopped.
+    page.context.replace(Some(other_context.clone()));
+    let path = "/held-unanswered?opened";
+    webview.evaluate_javascript(format!("window.open('{path}'); 0"), |_| {});
+    wait_for_held(&servo, &held, path, true);
+    wait_a_little(&servo);
+    let (tab, new_page) = page.opened.borrow_mut().pop().unwrap();
+    assert_eq!(tab.load_status(), LoadStatus::Complete);
+    assert!(new_page.is_leaving.get());
+    tab.stop_loading();
+    wait_for_held(&servo, &held, path, false);
+    wait_a_little(&servo);
+    assert!(!new_page.is_leaving.get());
+    // Once there, it is on its way no more.
+    tab.load(at("arrived"));
+    wait_for(&servo, &new_page, "/arrived");
+    wait_a_little(&servo);
+    assert!(!new_page.is_leaving.get() && !page.is_leaving.get());
+    drop(tab);
     // And closing the tab.
     let other = WebViewBuilder::new(&servo, other_context)
         .delegate(Rc::new(Page::default()))

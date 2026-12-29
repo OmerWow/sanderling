@@ -1,3 +1,4 @@
+mod cldr;
 mod collator;
 mod datetime;
 mod displaynames;
@@ -6,6 +7,7 @@ mod ilocale;
 mod listformat;
 mod locale;
 mod number;
+mod patterns;
 mod plural;
 mod relativetime;
 mod segmenter;
@@ -24,9 +26,10 @@ pub(crate) use collator::{Cases, Collators};
 use datetime::DateTimeFormat;
 pub(crate) use datetime::DateTimeFormats;
 use displaynames::{DisplayNames, DisplayNamesBuiltins};
-use durationformat::DurationFormats;
+pub(crate) use durationformat::DurationFormats;
 use ilocale::Locales;
 use listformat::ListFormats;
+pub(crate) use locale::Options;
 use locale::Tags;
 use number::NumberFormat;
 pub(crate) use number::NumberFormats;
@@ -48,7 +51,7 @@ impl Intl {
         let mut sorted: Vec<String> = match key.as_str() {
             "calendar" => DateTimeFormat::calendars().iter().map(|s| String::from(*s)).collect(),
             "collation" => Collation::types().iter().map(|s| String::from(*s)).collect(),
-            "numberingSystem" => NumberFormat::numbering_systems().iter().map(|s| String::from(*s)).collect(),
+            "numberingSystem" => NumberFormat::numbering_systems().map(String::from).collect(),
             "unit" => NumberFormat::units().iter().map(|s| String::from(*s)).collect(),
             "timeZone" => Zone::names(),
             "currency" => DisplayNames::currencies(),
@@ -60,10 +63,10 @@ impl Intl {
 }
 
 impl<'scope> Installer<'_, 'scope> {
-    fn service(&self, intl: JsObject<'scope>, name: &str, construct: j8framework::ClosureFn, supported: Option<j8framework::NativeFn>, tag: &str, length: u32) -> JsObject<'scope> {
+    fn service(&self, intl: JsObject<'scope>, place: usize, name: &str, construct: j8framework::ClosureFn, supported: Option<j8framework::NativeFn>, tag: &str, length: u32) -> JsObject<'scope> {
         let a = self.context;
-        let proto = self.plain();
-        let closure = NativeClosure { f: construct, slots: alloc::vec![proto.into()], constructor: true, constant: false };
+        let proto = a.intl_protos[place];
+        let closure = NativeClosure { f: construct, slots: alloc::vec![], constructor: true, constant: false };
         let ctor = ObjectData { kind: ObjectKind::NativeClosure(closure), proto: Some(a.function_proto), ..ObjectData::default() }.alloc(self.mc);
         a.name_function(self.mc, ctor, name, Some(length));
         ctor.define(self.mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
@@ -86,35 +89,35 @@ impl<'scope> Installer<'_, 'scope> {
         self.method(intl, "getCanonicalLocales", Intl::get_canonical_locales, 1);
         self.method(intl, "supportedValuesOf", Intl::supported_values_of, 1);
 
-        let collator = self.service(intl, "Collator", Collators::construct, Some(Tags::supported_locales_of), "Intl.Collator", 0);
+        let collator = self.service(intl, 0, "Collator", Collators::construct, Some(Tags::supported_locales_of), "Intl.Collator", 0);
         self.getter(collator, "compare", Collators::compare);
         self.method(collator, "resolvedOptions", Collators::resolved_options, 0);
 
-        let number = self.service(intl, "NumberFormat", NumberFormats::construct, Some(Tags::supported_locales_of), "Intl.NumberFormat", 0);
+        let number = self.service(intl, 1, "NumberFormat", NumberFormats::construct, Some(Tags::supported_locales_of), "Intl.NumberFormat", 0);
         self.getter(number, "format", NumberFormats::format);
         self.method(number, "formatToParts", NumberFormats::format_to_parts, 1);
         self.method(number, "formatRange", NumberFormats::format_range, 2);
         self.method(number, "formatRangeToParts", NumberFormats::format_range_to_parts, 2);
         self.method(number, "resolvedOptions", NumberFormats::resolved_options, 0);
 
-        let date = self.service(intl, "DateTimeFormat", DateTimeFormats::construct, Some(Tags::supported_locales_of), "Intl.DateTimeFormat", 0);
+        let date = self.service(intl, 2, "DateTimeFormat", DateTimeFormats::construct, Some(Tags::supported_locales_of), "Intl.DateTimeFormat", 0);
         self.getter(date, "format", DateTimeFormats::format);
         self.method(date, "formatToParts", DateTimeFormats::format_to_parts, 1);
         self.method(date, "formatRange", DateTimeFormats::format_range, 2);
         self.method(date, "formatRangeToParts", DateTimeFormats::format_range_to_parts, 2);
         self.method(date, "resolvedOptions", DateTimeFormats::resolved_options, 0);
 
-        let plural = self.service(intl, "PluralRules", PluralRulesBuiltins::construct, Some(Tags::supported_locales_of), "Intl.PluralRules", 0);
+        let plural = self.service(intl, 3, "PluralRules", PluralRulesBuiltins::construct, Some(Tags::supported_locales_of), "Intl.PluralRules", 0);
         self.method(plural, "select", PluralRulesBuiltins::select, 1);
         self.method(plural, "selectRange", PluralRulesBuiltins::select_range, 2);
         self.method(plural, "resolvedOptions", PluralRulesBuiltins::resolved_options, 0);
 
-        let list = self.service(intl, "ListFormat", ListFormats::construct, Some(Tags::supported_locales_of), "Intl.ListFormat", 0);
+        let list = self.service(intl, 4, "ListFormat", ListFormats::construct, Some(Tags::supported_locales_of), "Intl.ListFormat", 0);
         self.method(list, "format", ListFormats::format, 1);
         self.method(list, "formatToParts", ListFormats::format_to_parts, 1);
         self.method(list, "resolvedOptions", ListFormats::resolved_options, 0);
 
-        let segmenter = self.service(intl, "Segmenter", Segmenters::construct, Some(Tags::supported_locales_of), "Intl.Segmenter", 0);
+        let segmenter = self.service(intl, 5, "Segmenter", Segmenters::construct, Some(Tags::supported_locales_of), "Intl.Segmenter", 0);
         let segments = self.plain();
         self.method(segments, "containing", Segmenters::containing, 1);
         let iterator = ObjectData { proto: Some(r.iterator_proto), ..ObjectData::default() }.alloc(self.mc);
@@ -132,16 +135,16 @@ impl<'scope> Installer<'_, 'scope> {
         self.set(segmenter, "segment", segment.into());
         self.method(segmenter, "resolvedOptions", Segmenters::resolved_options, 0);
 
-        let relative = self.service(intl, "RelativeTimeFormat", RelativeTimeFormats::construct, Some(Tags::supported_locales_of), "Intl.RelativeTimeFormat", 0);
+        let relative = self.service(intl, 6, "RelativeTimeFormat", RelativeTimeFormats::construct, Some(Tags::supported_locales_of), "Intl.RelativeTimeFormat", 0);
         self.method(relative, "format", RelativeTimeFormats::format, 2);
         self.method(relative, "formatToParts", RelativeTimeFormats::format_to_parts, 2);
         self.method(relative, "resolvedOptions", RelativeTimeFormats::resolved_options, 0);
 
-        let names = self.service(intl, "DisplayNames", DisplayNamesBuiltins::construct, Some(Tags::supported_locales_of), "Intl.DisplayNames", 2);
+        let names = self.service(intl, 7, "DisplayNames", DisplayNamesBuiltins::construct, Some(Tags::supported_locales_of), "Intl.DisplayNames", 2);
         self.method(names, "of", DisplayNamesBuiltins::of, 1);
         self.method(names, "resolvedOptions", DisplayNamesBuiltins::resolved_options, 0);
 
-        let duration = self.service(intl, "DurationFormat", DurationFormats::construct, Some(Tags::supported_locales_of), "Intl.DurationFormat", 0);
+        let duration = self.service(intl, 8, "DurationFormat", DurationFormats::construct, Some(Tags::supported_locales_of), "Intl.DurationFormat", 0);
         self.method(duration, "format", DurationFormats::format, 1);
         self.method(duration, "formatToParts", DurationFormats::format_to_parts, 1);
         self.method(duration, "resolvedOptions", DurationFormats::resolved_options, 0);
@@ -151,7 +154,7 @@ impl<'scope> Installer<'_, 'scope> {
 
     fn intl_locale(&self, intl: JsObject<'scope>) {
         let r = self.context;
-        let locale = self.service(intl, "Locale", Locales::construct, None, "Intl.Locale", 1);
+        let locale = self.service(intl, 9, "Locale", Locales::construct, None, "Intl.Locale", 1);
         for (name, f) in [("maximize", Locales::maximize as j8framework::ClosureFn), ("minimize", Locales::minimize)] {
             let c = ObjectData { kind: ObjectKind::NativeClosure(NativeClosure { f, slots: alloc::vec![locale.into()], constructor: false, constant: false }), proto: Some(r.function_proto), ..ObjectData::default() }
                 .alloc(self.mc);

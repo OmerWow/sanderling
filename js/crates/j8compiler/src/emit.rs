@@ -52,7 +52,7 @@ pub struct JumpTable {
 pub enum Overflow {
     /// A forward branch is out of the 16-bit range: compile again in long mode.
     Branches,
-    /// More than 65536 registers or pool entries.
+    /// More than 65536 registers, or pool entries that instructions name with 16 bits.
     Limits,
 }
 
@@ -82,6 +82,8 @@ impl Shared {
 pub struct Emitter {
     insns: Vec<Insn>,
     constants: Vec<Constant>,
+    /// The constants from [`Self::FAR`] on, which instructions name with 32 bits: a function that holds a whole program can have hundreds of thousands.
+    far: Vec<Constant>,
     /// Where each shared constant is in the pool: dedup without scanning it (bundles put thousands of names in one
     /// function, and a linear scan per insert made compiling quadratic).
     shared: HashMap<Shared, usize, rustc_hash::FxBuildHasher>,
@@ -107,12 +109,19 @@ pub struct Emitter {
 }
 
 impl Emitter {
+    /// The first place in the pool that 16 bits cannot name.
+    const FAR: usize = 1 << 16;
+
+    /// So many constants come before that place if either will do. The others are left for what has to be there.
+    const EITHER: usize = if cfg!(feature = "far-constants") { 0 } else { Self::FAR - (1 << 13) };
+
     /// `params` declared parameters followed by `locals` local registers.
     pub fn new(params: u16, locals: u16, long: bool) -> Self {
         let first = 2 + u32::from(params) + u32::from(locals);
         Self {
             insns: Vec::new(),
             constants: Vec::new(),
+            far: Vec::new(),
             shared: HashMap::default(),
             handlers: Vec::new(),
             positions: Vec::new(),
@@ -135,7 +144,7 @@ impl Emitter {
     }
 
     /// The finished code, or why it has to be compiled again.
-    pub fn finish(self) -> Result<Code, Overflow> {
+    pub fn finish(mut self) -> Result<Code, Overflow> {
         debug_assert_eq!(self.unbound, 0, "every label is bound");
         if let Some(o) = self.overflow {
             return Err(o);
@@ -143,6 +152,10 @@ impl Emitter {
         // What a setter returns goes to a register that nobody reads: see `Code::unread`.
         let sets = self.insns.iter().any(|w| matches!(w.op(), Some(Op::SetNamed | Op::SetNamedSloppy | Op::SetKeyed | Op::SetKeyedSloppy)));
         let registers = u16::try_from(self.max + u32::from(sets)).map_err(|_| Overflow::Limits)?;
+        if !self.far.is_empty() {
+            self.constants.resize(Self::FAR, Constant::Number(0.0));
+            self.constants.append(&mut self.far);
+        }
         let debug = (!self.statements.is_empty() || !self.variables.is_empty()).then(|| Box::new(DebugTable { statements: self.statements, locals: self.variables }));
         Ok(Code { insns: self.insns.into(), constants: self.constants.into(), handlers: self.handlers.into(), positions: self.positions.into(), debug, params: self.params, registers, kinds: Table::default() })
     }
@@ -227,22 +240,52 @@ impl Emitter {
         })
     }
 
-    pub fn constant(&mut self, c: Constant) -> u16 {
-        let i = match Shared::of(&c) {
-            Some(key) => *self.shared.entry(key).or_insert_with(|| {
-                self.constants.push(c);
-                self.constants.len() - 1
-            }),
-            None => {
-                self.constants.push(c);
-                self.constants.len() - 1
-            }
+    pub fn constant_at(&self, k: u16) -> Option<&Constant> {
+        self.constants.get(usize::from(k))
+    }
+
+    /// The place of `c` in the pool, for an instruction that names it with 32 bits.
+    pub fn constant(&mut self, c: Constant) -> u32 {
+        let key = Shared::of(&c);
+        if let Some(&i) = key.as_ref().and_then(|key| self.shared.get(key)) {
+            return u32::try_from(i).unwrap_or(u32::MAX);
+        }
+        let i = if self.constants.len() < Self::EITHER {
+            self.constants.push(c);
+            self.constants.len() - 1
+        } else {
+            self.far.push(c);
+            Self::FAR + self.far.len() - 1
         };
+        if let Some(key) = key {
+            self.shared.insert(key, i);
+        }
+        u32::try_from(i).unwrap_or(u32::MAX)
+    }
+
+    /// The place of `c` in the pool, for an instruction that has only 16 bits for it.
+    pub fn near(&mut self, c: Constant) -> u16 {
+        let key = Shared::of(&c);
+        if let Some(&i) = key.as_ref().and_then(|key| self.shared.get(key)).filter(|&&i| i < Self::FAR) {
+            return self.index(i);
+        }
+        self.constants.push(c);
+        let i = self.constants.len() - 1;
+        if let Some(key) = key {
+            self.shared.insert(key, i);
+        }
         self.index(i)
     }
 
-    pub fn name(&mut self, s: &str) -> u16 {
+    pub fn name(&mut self, s: &str) -> u32 {
         self.constant(Constant::String(s.into()))
+    }
+
+    /// `d = ` the constant `k`, ahead of the instruction that it is for: the place in the source is that one's.
+    pub fn operand(&mut self, d: Reg, k: u32) {
+        let latent = (self.latent.take(), self.latent_is_statement, self.latent_is_own);
+        self.wide(Op::LoadConst, d, k);
+        (self.latent, self.latent_is_statement, self.latent_is_own) = latent;
     }
 
     // ---- instructions ----
@@ -603,5 +646,22 @@ mod tests {
         assert_eq!(e.name("x"), 0);
         assert_eq!(e.name("y"), 1);
         assert_eq!(e.name("x"), 0);
+    }
+
+    #[test]
+    fn more_constants_than_16_bits_can_name() {
+        let mut e = Emitter::new(0, 0, false);
+        let places: Vec<u32> = (0..100_000).map(|i| e.constant(Constant::Number(f64::from(i) + 0.5))).collect();
+        assert!(places[99_999] > 0xffff);
+        // Found again, and brought near for an instruction that needs that.
+        assert_eq!(e.constant(Constant::Number(99_999.5)), places[99_999]);
+        let near = e.near(Constant::Number(99_999.5));
+        assert_eq!(e.near(Constant::Number(99_999.5)), near);
+        assert_eq!(e.constant(Constant::Number(99_999.5)), u32::from(near));
+        let code = e.finish().expect("it fits");
+        for (i, &k) in (0..).zip(&places) {
+            assert_eq!(code.constants[k as usize], Constant::Number(f64::from(i) + 0.5));
+        }
+        assert_eq!(code.constants[usize::from(near)], Constant::Number(99_999.5));
     }
 }

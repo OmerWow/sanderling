@@ -82,7 +82,8 @@
                 return element;
             };
             const root = document.createElement("div");
-            root.className = "box inline";
+            // Without a container around everything, only some of the page has any.
+            root.className = seed % 2 ? "box inline" : "box";
             root.style.width = "400px";
             outside.replaceChildren(root);
             root.append(make(4), make(4));
@@ -91,7 +92,7 @@
                     check(root, step);
                     const all = [...root.querySelectorAll(".box")];
                     const element = all[random(all.length)];
-                    switch (random(6)) {
+                    switch (random(7)) {
                         case 0:
                             root.style.width = 100 + random(500) + "px";
                             break;
@@ -100,6 +101,10 @@
                             break;
                         case 2:
                             if (all.length > 5) element.remove();
+                            break;
+                        case 3:
+                            const place = all[random(all.length)];
+                            if (place && !element.contains(place)) place.append(element);
                             break;
                         default:
                             element?.classList.toggle(CLASSES[random(CLASSES.length)]);

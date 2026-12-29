@@ -30,6 +30,9 @@ pub struct ContainerQueryData {
     size: AtomicU64,
     /// Whether the style of this element or its pseudo-elements depends on the size of a container.
     depends_on_size: AtomicBool,
+    /// Whether there may be a container among the descendants. This is never false if there is one,
+    /// so that whoever looks for containers can leave out the rest of the page.
+    has_containers_inside: AtomicBool,
 }
 
 impl Default for ContainerQueryData {
@@ -37,6 +40,7 @@ impl Default for ContainerQueryData {
         Self {
             size: AtomicU64::new(Self::UNKNOWN),
             depends_on_size: AtomicBool::new(false),
+            has_containers_inside: AtomicBool::new(false),
         }
     }
 }
@@ -79,5 +83,14 @@ impl ContainerQueryData {
 
     pub fn set_depends_on_size(&self) {
         self.depends_on_size.store(true, Ordering::Relaxed);
+    }
+
+    pub fn has_containers_inside(&self) -> bool {
+        self.has_containers_inside.load(Ordering::Relaxed)
+    }
+
+    /// Returns what it was before.
+    pub fn set_has_containers_inside(&self) -> bool {
+        self.has_containers_inside.swap(true, Ordering::Relaxed)
     }
 }

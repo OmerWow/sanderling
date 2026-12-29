@@ -507,6 +507,9 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                 Fragment::IFrame(iframe_fragment) => {
                     self.handler.visit_iframe(state, iframe_fragment);
                 },
+                // Sanderling: the HTML in a drawing has a transform, and so a stacking context,
+                // which is painted by itself.
+                Fragment::Box(box_fragment) if box_fragment.stacking_context_type().is_some() => {},
                 Fragment::Box(box_fragment) => {
                     self.traverse_stacking_container(
                         &state.without_text_decorations(),

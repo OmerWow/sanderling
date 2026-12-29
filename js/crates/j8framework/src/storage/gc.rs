@@ -432,6 +432,7 @@ impl<'scope, T: Trace + 'scope> GcCell<'scope, T> {
         self.try_borrow_mut_or(mc, || unreachable!("borrowed an empty GcCell mutably without an initial value"))
     }
 
+    #[inline]
     pub(crate) fn try_borrow_mut_or<'c>(&'c self, mc: &Mutation<'scope>, init: impl FnOnce() -> T) -> Option<CellMut<'c, T>> {
         let Some(mut snap) = self.snap.get() else {
             let snap = Self::snap(mc, init(), WRITING);

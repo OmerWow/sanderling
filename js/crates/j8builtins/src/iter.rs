@@ -100,16 +100,20 @@ impl Iters {
     /// The next value of a generator, for a loop over it, which sees no result object.
     fn generator_step<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>) -> Result<Option<Value<'scope>>, Error> {
         let mc = a.mc;
-        let plainly = |to| o.on_coroutine_mut(mc, |c| core::mem::replace(&mut c.plainly, to)).unwrap_or_default();
         // One that runs already throws, and is not to notice.
-        let asks = o.on_coroutine(|c| c.promise.is_none() && c.requests.is_none() && c.state == CoroutineState::Suspended) == Some(true);
+        let asks = o.on_coroutine_mut(mc, |c| {
+            let asks = c.promise.is_none() && c.requests.is_none() && c.state == CoroutineState::Suspended;
+            if asks {
+                c.plainly = Plainly::Asked;
+            }
+            asks
+        }) == Some(true);
         if !asks {
             let r = Self::resume(a, o.into(), Resume::Next, Value::Undefined)?;
             return Self::taken_apart(a, r);
         }
-        plainly(Plainly::Asked);
         let step = a.resume(o, Resume::Next, Value::Undefined);
-        let given = plainly(Plainly::No) == Plainly::Given;
+        let given = o.on_coroutine_mut(mc, |c| core::mem::take(&mut c.plainly)) == Some(Plainly::Given);
         match step? {
             Step::Yield(v) if given => Ok(Some(v)),
             Step::Yield(r) => Self::taken_apart(a, r),

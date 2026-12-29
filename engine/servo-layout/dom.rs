@@ -402,6 +402,22 @@ impl WeakLayoutBox {
 #[derive(Default, MallocSizeOf)]
 pub struct DOMLayoutData(AtomicRefCell<InnerDOMLayoutData>);
 
+impl DOMLayoutData {
+    /// Sanderling: whether this is of an inline `<svg>` that had HTML in it in the last layout.
+    pub(crate) fn has_foreign_objects(&self) -> bool {
+        let data = self.0.borrow();
+        let layout_box = data.self_box.borrow();
+        layout_box
+            .as_ref()
+            .and_then(|layout_box| {
+                layout_box.with_independent_formatting_context(|context| {
+                    Some(context.has_foreign_objects())
+                })
+            })
+            .unwrap_or_default()
+    }
+}
+
 // The implementation of this trait allows the data to be stored in the DOM.
 impl LayoutDataTrait for DOMLayoutData {}
 impl GenericLayoutDataTrait for DOMLayoutData {
@@ -873,7 +889,8 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
             ),
             LayoutBox::TaffyItemBox(..) => true,
             LayoutBox::Text(..) => unreachable!("An element should never be a text node"),
-            LayoutBox::Widget(..) => unreachable!("Widgets are always pseudo-elements."),
+            // Sanderling: a `<foreignObject>`. It is built together with the `<svg>`.
+            LayoutBox::Widget(..) => false,
         }
     }
 
@@ -1062,7 +1079,8 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
             },
             LayoutBox::TaffyItemBox(..) => false,
             LayoutBox::Text(..) => unreachable!("An element should never be a text node"),
-            LayoutBox::Widget(..) => unreachable!("Widgets are always pseudo-elements."),
+            // Sanderling: a `<foreignObject>`. It is built together with the `<svg>`.
+            LayoutBox::Widget(..) => false,
         }
     }
 

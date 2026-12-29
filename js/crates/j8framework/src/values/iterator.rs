@@ -27,6 +27,26 @@ pub enum HelperKind {
     Take,
     Drop,
     FlatMap,
+    /// `f` is the list of what is still to come: each time a method and the object it is called on.
+    Concat,
+    /// `f` is the list of the values that wait, `remaining` the size.
+    Chunks,
+    Windows {
+        partial: bool,
+    },
+    /// `f` is a list with four values for each iterator: itself (null once it ended), its `next`, what stands for it after its end and its name in the results.
+    Zip {
+        mode: ZipMode,
+        keyed: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Collect)]
+#[collect(require_static)]
+pub enum ZipMode {
+    Shortest,
+    Longest,
+    Strict,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Collect)]

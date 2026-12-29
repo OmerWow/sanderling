@@ -5,7 +5,7 @@
 
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::{Block, BlockArg, BlockCall, Function, Inst, InstructionData, Opcode, Type, Value, ValueDef};
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use rustc_hash::FxHashMap as HashMap;
 
 use crate::window::order;
 
@@ -144,10 +144,11 @@ pub fn unload(func: &mut Function) {
             }
         }
     }
-    let mut live: HashSet<Value> = HashSet::default();
+    // Value numbers are dense and this pass creates no new values.
+    let mut live = vec![false; dfg.num_values()];
     while let Some(v) = used.pop() {
         let v = dfg.resolve_aliases(v);
-        if !live.insert(v) {
+        if core::mem::replace(&mut live[v.as_u32() as usize], true) {
             continue;
         }
         match dfg.value_def(v) {
@@ -156,15 +157,16 @@ pub fn unload(func: &mut Function) {
             _ => {}
         }
     }
-    let dead: Vec<Inst> = func.layout.blocks().flat_map(|block| func.layout.block_insts(block)).filter(|&inst| goes(inst) && !live.contains(&dfg.first_result(inst))).collect();
+    let is_live = |v: Value| live[v.as_u32() as usize];
+    let dead: Vec<Inst> = func.layout.blocks().flat_map(|block| func.layout.block_insts(block)).filter(|&inst| goes(inst) && !is_live(dfg.first_result(inst))).collect();
     let entry = func.layout.entry_block();
     // Which parameters stay, of blocks where not all do.
     let short: HashMap<Block, Vec<bool>> = func
         .layout
         .blocks()
         .filter(|&block| Some(block) != entry)
-        .map(|block| (block, dfg.block_params(block).iter().map(|v| live.contains(v)).collect::<Vec<_>>()))
-        .filter(|(_, stay)| stay.contains(&false))
+        .filter(|&block| dfg.block_params(block).iter().any(|&v| !is_live(v)))
+        .map(|block| (block, dfg.block_params(block).iter().copied().map(is_live).collect()))
         .collect();
     for inst in dead {
         func.layout.remove_inst(inst);

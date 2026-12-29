@@ -5,12 +5,13 @@ use j8bytecode::{Amid, ArrayBoilerplate, Constant, LiteralValue, ObjectBoilerpla
 use j8framework::Error;
 use oxc_ast::ast::{
     ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator, ChainElement,
-    ComputedMemberExpression, Expression, LogicalOperator, MemberExpression, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind, PropertyKind, StaticMemberExpression, TemplateElement, TemplateLiteral,
+    ComputedMemberExpression, Expression, LogicalOperator, MemberExpression, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind, PropertyKind, SimpleAssignmentTarget, StaticMemberExpression, TemplateElement, TemplateLiteral,
     UnaryOperator, UpdateExpression, UpdateOperator,
 };
 use oxc_span::{GetSpan, Span};
 use rustc_hash::FxHashSet as HashSet;
 
+use super::pattern::Target;
 use super::{Compiler, Frame};
 use crate::class_info::Private;
 use crate::emit::{Label, Reg};
@@ -18,6 +19,8 @@ use crate::flavor::{Flavor, Kind};
 use crate::scope::{Decls, Hidden, NEW_TARGET, THIS};
 
 const DYNAMIC_IMPORT_ARGS: u16 = 3;
+const IMPORT_PHASE_SOURCE: i32 = 0;
+const IMPORT_PHASE_DEFER: i32 = 1;
 const IMPORT_PHASE_EVALUATION: i32 = 2;
 const REGEXP_FLAGS: [(char, u16); 9] = [('g', 1), ('i', 1 << 1), ('m', 1 << 2), ('y', 1 << 3), ('u', 1 << 4), ('s', 1 << 5), ('l', 1 << 6), ('d', 1 << 7), ('v', 1 << 8)];
 
@@ -142,7 +145,7 @@ impl<'a> Compiler<'a, '_> {
         }
     }
 
-    pub(super) fn string_const(&mut self, s: oxc_str::JSStr<'_>) -> u16 {
+    pub(super) fn string_const(&mut self, s: oxc_str::JSStr<'_>) -> u32 {
         match s.as_str() {
             Some(t) => match j8framework::HiddenSurrogates::reveal(t).filter(|_| self.hidden) {
                 Some(units) => self.constant(Constant::Utf16(units.into())),
@@ -152,7 +155,7 @@ impl<'a> Compiler<'a, '_> {
         }
     }
 
-    fn quasi(&mut self, q: &TemplateElement<'a>) -> Result<u16, Error> {
+    fn quasi(&mut self, q: &TemplateElement<'a>) -> Result<u32, Error> {
         let cooked = q.value.cooked.ok_or_else(|| self.unsupported(q.span, "a template with an invalid escape"))?;
         Ok(self.string_const(cooked))
     }
@@ -215,6 +218,16 @@ impl<'a> Compiler<'a, '_> {
         #[expect(clippy::cast_possible_truncation, reason = "checked to round-trip exactly")]
         let i = n.value as i16;
         (f64::from(i).to_bits() == n.value.to_bits()).then_some(i)
+    }
+
+    /// Whether no script can run while `e` is evaluated.
+    fn is_quiet(e: &Expression<'_>) -> bool {
+        match e.without_parentheses() {
+            Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_) | Expression::ThisExpression(_) => true,
+            Expression::ObjectExpression(o) => o.properties.is_empty(),
+            Expression::ArrayExpression(a) => a.elements.is_empty(),
+            e => e.is_literal(),
+        }
     }
 
     /// Whether evaluating `e` cannot assign a variable that lives in a register.
@@ -362,8 +375,8 @@ impl<'a> Compiler<'a, '_> {
             Expression::RegExpLiteral(r) => {
                 let text = &r.regex.pattern.text;
                 let pattern = match j8framework::HiddenSurrogates::reveal(text).filter(|_| self.hidden) {
-                    Some(units) => self.constant(Constant::Utf16(units.into())),
-                    None => self.name(text),
+                    Some(units) => self.near(Constant::Utf16(units.into())),
+                    None => self.near(Constant::String(text.as_str().into())),
                 };
                 let text = r.regex.flags.to_string();
                 let flags = REGEXP_FLAGS.iter().filter(|(c, _)| text.contains(*c)).fold(0, |a, (_, b)| a | b);
@@ -522,7 +535,12 @@ impl<'a> Compiler<'a, '_> {
                 let args = self.temps(n);
                 self.mov(args, Reg::CALLEE);
                 self.expr(&i.source, args.offset(1))?;
-                self.int(args.offset(2), IMPORT_PHASE_EVALUATION);
+                let phase = match i.phase {
+                    Some(oxc_ast::ast::ImportPhase::Source) => IMPORT_PHASE_SOURCE,
+                    Some(oxc_ast::ast::ImportPhase::Defer) => IMPORT_PHASE_DEFER,
+                    None => IMPORT_PHASE_EVALUATION,
+                };
+                self.int(args.offset(2), phase);
                 if let Some(o) = &i.options {
                     self.expr(o, args.offset(DYNAMIC_IMPORT_ARGS))?;
                 }
@@ -632,7 +650,12 @@ impl<'a> Compiler<'a, '_> {
             }
         }
         let name = Self::identifier_ref(a.span.start, &a.left);
-        let t = self.target(t)?;
+        let t = match t {
+            // Nothing happens before it gets its value.
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) if a.operator == AssignmentOperator::Assign && Self::is_quiet(&a.right) => Target::Name(id.name.as_str(), id.span.start),
+            t if a.operator == AssignmentOperator::Assign => self.target(t)?,
+            t => self.target_for_update(t)?,
+        };
         match a.operator {
             AssignmentOperator::Assign => {
                 match name {
@@ -742,7 +765,7 @@ impl<'a> Compiler<'a, '_> {
             }
             return Ok(());
         }
-        let t = self.target(&u.argument)?;
+        let t = self.target_for_update(&u.argument)?;
         self.target_load(&t, d);
         if u.prefix || discard {
             self.op_n(Op::AddImm, d, d, step);
@@ -1204,7 +1227,8 @@ impl<'a> Compiler<'a, '_> {
                     let (get, set) = if mkind == MethodDefinitionKind::Get { (args.offset(2), args.offset(3)) } else { (args.offset(3), args.offset(2)) };
                     self.closure(get, n);
                     self.null(set);
-                    self.int(args.offset(4), 0);
+                    // Whether the function gets its name from the key.
+                    self.int(args.offset(4), i32::from(self.static_name(&p.key, p.computed).is_none()));
                     self.runtime(Runtime::DefineAccessorPropertyUnchecked, args, 5);
                     self.release(args);
                     continue;

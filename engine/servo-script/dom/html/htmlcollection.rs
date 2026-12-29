@@ -27,8 +27,28 @@ use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::window::Window;
 
+thread_local! {
+    /// How often an element has got or lost its place in a tree, in any document of this thread.
+    static MOVED_ELEMENTS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Changed for Sanderling: `child` gets or loses its parent.
+pub(crate) fn note_moved_child(child: &Node) {
+    if child.is::<Element>() {
+        MOVED_ELEMENTS.set(MOVED_ELEMENTS.get() + 1);
+    }
+}
+
 pub(crate) trait CollectionFilter: JSTraceable + MallocSizeOf {
     fn filter<'a>(&self, elem: &'a Element, root: &'a Node) -> bool;
+
+    /// Changed for Sanderling: whether only the names of elements and their places in the tree
+    /// count, and not their attributes or texts. Such a collection keeps what it has found when
+    /// something else changes, for example while a script gives each of its elements a new text.
+    /// Starting over each time made that take time with the square of their number.
+    fn is_about_places(&self) -> bool {
+        false
+    }
 
     /// Changed for Sanderling: whether `elem` or something below it may pass the filter. If not, the
     /// collection skips all of it. See [`Element::subtree_may_have`].
@@ -94,6 +114,8 @@ pub(crate) struct HTMLCollection {
     // the length of the collection, and a cursor into the collection.
     // FIXME: make the cached cursor element a weak pointer
     cached_version: Cell<u64>,
+    /// [`MOVED_ELEMENTS`] at that time.
+    cached_moved_elements: Cell<u64>,
     cached_cursor_element: MutNullableDom<Element>,
     cached_cursor_index: Cell<OptionU32>,
     cached_length: Cell<OptionU32>,
@@ -107,6 +129,7 @@ impl HTMLCollection {
             kind,
             // Default values for the cache
             cached_version: Cell::new(root.inclusive_descendants_version()),
+            cached_moved_elements: Cell::new(MOVED_ELEMENTS.get()),
             cached_cursor_element: MutNullableDom::new(None),
             cached_cursor_index: Cell::new(OptionU32::none()),
             cached_length: Cell::new(OptionU32::none()),
@@ -209,8 +232,15 @@ impl HTMLCollection {
         let cached_version = self.cached_version.get();
         let curr_version = self.root.inclusive_descendants_version();
         if curr_version != cached_version {
-            // Default values for the cache
             self.cached_version.set(curr_version);
+            let moved_elements = MOVED_ELEMENTS.get();
+            if self.cached_moved_elements.replace(moved_elements) == moved_elements &&
+                let CollectionKind::Filter(filter) = &self.kind &&
+                filter.is_about_places()
+            {
+                return;
+            }
+            // Default values for the cache
             self.cached_cursor_element.set(None);
             self.cached_length.set(OptionU32::none());
             self.cached_cursor_index.set(OptionU32::none());
@@ -246,6 +276,10 @@ impl HTMLCollection {
                 fn filter(&self, _elem: &Element, _root: &Node) -> bool {
                     true
                 }
+
+                fn is_about_places(&self) -> bool {
+                    true
+                }
             }
             return HTMLCollection::create(cx, window, root, Box::new(AllFilter));
         }
@@ -269,6 +303,10 @@ impl HTMLCollection {
                     // case 2 and 3
                     HTMLCollection::match_element(elem, &self.qualified_name)
                 }
+            }
+
+            fn is_about_places(&self) -> bool {
+                true
             }
 
             fn subtree_may_pass(&self, elem: &Element) -> bool {
@@ -332,6 +370,10 @@ impl HTMLCollection {
                 ((self.qname.ns == namespace_url!("*")) || (self.qname.ns == *elem.namespace())) &&
                     ((self.qname.local == local_name!("*")) ||
                         (self.qname.local == *elem.local_name()))
+            }
+
+            fn is_about_places(&self) -> bool {
+                true
             }
 
             fn subtree_may_pass(&self, elem: &Element) -> bool {
@@ -403,9 +445,18 @@ impl HTMLCollection {
         window: &Window,
         root: &Node,
     ) -> DomRoot<HTMLCollection> {
-        HTMLCollection::new_with_filter_fn(cx, window, root, |element, root| {
-            root.is_parent_of(element.upcast())
-        })
+        #[derive(JSTraceable, MallocSizeOf)]
+        struct ChildFilter;
+        impl CollectionFilter for ChildFilter {
+            fn filter(&self, element: &Element, root: &Node) -> bool {
+                root.is_parent_of(element.upcast())
+            }
+
+            fn is_about_places(&self) -> bool {
+                true
+            }
+        }
+        HTMLCollection::create(cx, window, root, Box::new(ChildFilter))
     }
 
     /// Iterate forwards from a node, filtering by a [`CollectionFilter`].

@@ -255,9 +255,17 @@ pub struct ScrollableNodeInfo {
 
 impl ScrollableNodeInfo {
     fn scroll_range(&self) -> (LayoutVector2D, LayoutVector2D) {
+        Self::scroll_range_of(&self.content_rect, &self.clip_rect)
+    }
+
+    /// The smallest and the largest offset of something with this content that shows this much.
+    pub fn scroll_range_of(
+        content_rect: &LayoutRect,
+        clip_rect: &LayoutRect,
+    ) -> (LayoutVector2D, LayoutVector2D) {
         (
-            (self.content_rect.min - self.clip_rect.min).min(LayoutVector2D::zero()),
-            (self.content_rect.max - self.clip_rect.max).max(LayoutVector2D::zero()),
+            (content_rect.min - clip_rect.min).min(LayoutVector2D::zero()),
+            (content_rect.max - clip_rect.max).max(LayoutVector2D::zero()),
         )
     }
 
@@ -623,7 +631,9 @@ impl ScrollTree {
             // can scroll in a fixed bar, such as the question about cookies on nba.com.
             result = self
                 .node_with_external_scroll_node_id(ExternalScrollId(0, external_id.1))
-                .and_then(|root| self.scroll_node_or_ancestor_inner(root, scroll_location, context));
+                .and_then(|root| {
+                    self.scroll_node_or_ancestor_inner(root, scroll_location, context)
+                });
         }
         if result.is_some() {
             self.invalidate_cached_transforms();

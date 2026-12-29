@@ -34,7 +34,9 @@ use crate::geom::{LogicalRect, LogicalSides1D};
 use crate::positioned::{PositioningContext, relative_adjustement};
 use crate::sizing::{
     ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, SizeConstraint,
+    TransferredInlineSize,
 };
+use crate::style_ext::ComputedValuesExt;
 use crate::traversal::ElementDamageSet;
 
 /// A box tree node that handles containing information about style and the original DOM
@@ -107,10 +109,12 @@ impl LayoutBoxBase {
     ) -> InlineContentSizesResult {
         // Sanderling: the size of a container does not depend on what is in it.
         if !self.style.used_container_type().is_empty() {
-            return InlineContentSizesResult {
+            let mut result = InlineContentSizesResult {
                 sizes: ContentSizes::zero(),
                 depends_on_block_constraints: false,
             };
+            self.transfer_block_size(constraint_space, &mut result);
+            return result;
         }
 
         let mut cache = self.cached_inline_content_size.borrow_mut();
@@ -126,14 +130,51 @@ impl LayoutBoxBase {
             // TODO: Should we keep multiple caches for various block sizes?
         }
 
-        let result =
+        let mut result =
             layout_box.compute_inline_content_sizes_with_fixup(layout_context, constraint_space);
+        self.transfer_block_size(constraint_space, &mut result);
         *cache = Some(Box::new((
             constraint_space.maybe_quirky_block_size,
             constraint_space.has_quirky_block_size,
             result,
         )));
         result
+    }
+
+    /// Added for Sanderling: the content sizes of a box with a preferred aspect ratio follow from its
+    /// block size, if it has one. Like in other browsers, the box still has room for what is in it,
+    /// unless `min-width` or `overflow` say otherwise.
+    fn transfer_block_size(
+        &self,
+        constraint_space: &ConstraintSpace,
+        result: &mut InlineContentSizesResult,
+    ) {
+        let Some(transferred) = TransferredInlineSize::new(
+            constraint_space.preferred_aspect_ratio,
+            constraint_space.maybe_quirky_block_size,
+        ) else {
+            return;
+        };
+        result.depends_on_block_constraints = true;
+        if constraint_space.has_quirky_block_size.0 {
+            return;
+        }
+        let style = &self.style;
+        let has_automatic_minimum = style
+            .min_box_size(style.writing_mode)
+            .inline
+            .is_initial() &&
+            !style.establishes_scroll_container(self.base_fragment_info.flags);
+        let sizes = &mut result.sizes;
+        let least = if has_automatic_minimum {
+            sizes.min_content
+        } else {
+            Au::zero()
+        };
+        *sizes = ContentSizes {
+            min_content: transferred.apply(sizes.min_content).max(least),
+            max_content: transferred.apply(sizes.max_content).max(least),
+        };
     }
 
     pub(crate) fn fragments(&self) -> AtomicRef<'_, Vec<Fragment>> {
@@ -253,6 +294,7 @@ impl LayoutBoxBase {
         &self,
         positioning_context: &mut PositioningContext,
         containing_block_for_children: &ContainingBlock<'_>,
+        fixed_block_size: Option<Au>,
     ) -> Result<IndependentFormattingContextLayoutResult, Option<Au>> {
         if self.cached_layout_result_dirty.load(Ordering::Relaxed) {
             return Err(None);
@@ -270,7 +312,8 @@ impl LayoutBoxBase {
         if !cache.applicable_for_block_size(
             containing_block_for_children.maybe_quirky_block_size(),
             containing_block_for_children.size.has_quirky_block_size,
-        ) {
+        ) || !cache.applicable_for_fixed_block_size(fixed_block_size)
+        {
             return Err(cache.content_block_size_under_default_constraint);
         }
 
@@ -283,6 +326,8 @@ impl LayoutBoxBase {
         containing_block_for_children: &ContainingBlock<'_>,
         child_positioning_context: &PositioningContext,
         content_block_size_under_default_constraint: Option<Au>,
+        fixed_block_size: Option<Au>,
+        resolved_block_size: Option<Au>,
         result: &IndependentFormattingContextLayoutResult,
     ) {
         self.cached_layout_result_dirty
@@ -292,12 +337,15 @@ impl LayoutBoxBase {
             positioning_context: child_positioning_context.clone(),
             containing_block_for_children_size: containing_block_for_children.size.clone(),
             content_block_size_under_default_constraint,
+            has_fixed_block_size: fixed_block_size.is_some(),
+            resolved_block_size,
         };
         if content_block_size_under_default_constraint.is_none() &&
             result_and_inputs.applicable_for_block_size(
                 SizeConstraint::default(),
                 HasQuirkyBlockSize::default(),
-            )
+            ) &&
+            result_and_inputs.applicable_for_fixed_block_size(None)
         {
             result_and_inputs.content_block_size_under_default_constraint =
                 Some(result.content_block_size);
@@ -471,9 +519,29 @@ pub(crate) struct IndependentFormattingContextLayoutResultAndInputs {
     /// direct output either. Also note it's not necessarily computed from
     /// the current inputs, can be reused from previous compatible ones.
     content_block_size_under_default_constraint: Option<Au>,
+
+    /// Added for Sanderling: whether the block size of the box was already decided before this
+    /// layout, as for an item that a flex container made longer or shorter. The block size in
+    /// [`Self::containing_block_for_children_size`] can be indefinite then, so it doesn't say.
+    has_fixed_block_size: bool,
+
+    /// Added for Sanderling: the block size of the box after this layout.
+    resolved_block_size: Option<Au>,
 }
 
 impl IndependentFormattingContextLayoutResultAndInputs {
+    /// Added for Sanderling: whether this is also the result for a box whose block size is already
+    /// decided, or is not. A result for a size that came from the contents can be used for a box
+    /// that is given that very size, which is what happens to most flex items.
+    #[inline]
+    fn applicable_for_fixed_block_size(&self, fixed_block_size: Option<Au>) -> bool {
+        !self.result.depends_on_block_constraints ||
+            match fixed_block_size {
+                Some(_) => self.resolved_block_size == fixed_block_size,
+                None => !self.has_fixed_block_size,
+            }
+    }
+
     #[inline]
     fn applicable_for_inline_size(&self, inline_size: Au) -> bool {
         self.containing_block_for_children_size.inline_size == inline_size

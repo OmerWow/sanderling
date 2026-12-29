@@ -329,7 +329,7 @@ impl Reads {
     /// What works out each of the functions of `Math` that take more than a few instructions, of numbers. Those that are not given are NaN.
     pub const WORKS: [fn(f64, f64, f64) -> f64; 16] = [
         |x, _, _| libm::cbrt(x),
-        |x, _, _| libm::exp(x),
+        |x, _, _| crate::exp(x),
         |x, _, _| libm::expm1(x),
         |x, _, _| libm::log(x),
         |x, _, _| libm::log2(x),

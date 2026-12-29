@@ -491,6 +491,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
 
         match self.cur_kind() {
             Kind::In => {
+                let init_expression = self.call_as_target(init_expression);
                 let target = AssignmentTarget::cover(init_expression, self);
                 let for_stmt_left = ForStatementLeft::from(target);
                 self.parse_for_in_loop(for_start, parenthesis_opening_span, r#await, for_stmt_left)
@@ -504,6 +505,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                     // `for (let of ...)`, `for (let.something of ...)` is not allowed
                     self.error(diagnostics::for_loop_let_reserved_word(self.end_span(expr_start)));
                 }
+                let init_expression = self.call_as_target(init_expression);
                 let target = AssignmentTarget::cover(init_expression, self);
                 let for_stmt_left = ForStatementLeft::from(target);
                 self.parse_for_of_loop(for_start, parenthesis_opening_span, r#await, for_stmt_left)

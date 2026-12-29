@@ -1,11 +1,12 @@
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::TypeId;
 use core::fmt;
 use core::ptr::NonNull;
 
-use j8framework::{ClosureFn, Error, ErrorKind, GcCell, Host, HostObject, JsObject, NativeClosure, ObjectData, ObjectKind, Scope, ScopeLocal, Trace, Tracer, Value, ValueKind};
+use j8framework::{ClosureFn, Descriptor, Key, Error, ErrorKind, GcCell, Host, HostObject, JsObject, NativeClosure, ObjectData, ObjectKind, Scope, Trace, Tracer, Value, ValueKind};
 use writeable::{Part, PartsWrite, Writeable};
 
 use super::collator::Collation;
@@ -21,17 +22,17 @@ use super::segmenter::{SegmentCursor, Segmented, Segmenter};
 
 pub(crate) enum Service<'scope> {
     Collator(Box<Collation<'scope>>),
-    Number(Box<NumberFormat>),
-    DateTime(Box<DateTimeFormat>),
+    Number(Arc<NumberFormat>),
+    DateTime(Arc<DateTimeFormat>),
     Plural(Box<Plurals>),
     List(Box<Lists>),
     Duration(Box<Durations>),
     DisplayNames(Box<DisplayNames>),
     RelativeTime(Box<RelativeTimes>),
     Segmenter(Box<Segmenter>),
-    Segments(alloc::sync::Arc<Segmented>),
+    Segments(Arc<Segmented>),
     SegmentIterator(Box<SegmentCursor>),
-    Locale(Box<icu_locale_core::Locale>),
+    Locale(Box<super::locale::Tag>),
 }
 
 struct Brand;
@@ -59,8 +60,6 @@ unsafe impl<'scope> HostObject<'scope> for Hosted<'scope> {
     }
 }
 
-pub(crate) const PROTO_SLOT: usize = 0;
-
 pub(crate) const TARGET_SLOT: usize = 0;
 
 impl<'scope> Hosted<'scope> {
@@ -77,14 +76,37 @@ impl<'scope> Hosted<'scope> {
         f(unsafe { p.cast::<Self>().as_mut() })
     }
 
+    /// The prototype for what the constructor `ctor` makes: `this` has the right one if there is a `new`.
     pub(crate) fn proto(a: &Scope<'scope, '_>, ctor: JsObject<'scope>, this: Value<'scope>) -> JsObject<'scope> {
-        let intrinsic = Self::slot(ctor, PROTO_SLOT).and_then(Value::as_object).unwrap_or(a.context.object_proto);
-        let given = this.as_object().and_then(|o| o.proto());
-        let explicit = a.new_target.as_object().and_then(|t| t.own(a.mc, "prototype")).and_then(Value::as_object);
-        match given {
-            Some(p) if a.new_target.as_object().is_some() && (!ScopeLocal::ptr_eq(p, a.context.object_proto) || explicit.is_some()) => p,
-            _ => intrinsic,
+        let given = if a.new_target == Value::Undefined { None } else { this.as_object().and_then(|o| o.proto()) };
+        given.or_else(|| ctor.own(a.mc, "prototype").and_then(Value::as_object)).unwrap_or(a.context.object_proto)
+    }
+
+    /// What a constructor returns that made `made`: old programs call it without `new` on an object that inherits from its prototype, which then
+    /// holds the formatter.
+    pub(crate) fn chained(a: &mut Scope<'scope, '_>, ctor: JsObject<'scope>, this: Value<'scope>, made: JsObject<'scope>) -> Result<Value<'scope>, Error> {
+        if a.new_target != Value::Undefined || !a.ordinary_has_instance(ctor.into(), this)? {
+            return Ok(made.into());
         }
+        let Some(o) = this.as_object() else { return Ok(made.into()) };
+        let symbol = Key::Sym(a.context.intl_symbol);
+        a.define_property_or_throw(o, symbol, Descriptor { writable: Some(false), enumerable: Some(false), configurable: Some(false), ..Descriptor::value(made.into()) })?;
+        Ok(this)
+    }
+
+    /// The formatter that `this` is or, after [`Self::chained`], holds. `proto` is what its class inherits from.
+    pub(crate) fn unchained(a: &mut Scope<'scope, '_>, this: Value<'scope>, proto: JsObject<'scope>, is_one: impl Fn(&Service<'scope>) -> bool) -> Result<Value<'scope>, Error> {
+        let Some(mut o) = this.as_object() else { return Ok(this) };
+        if Self::with(a, this, |h| is_one(&h.service).then_some(())).is_some() {
+            return Ok(this);
+        }
+        while let Some(next) = a.get_prototype_of(o)? {
+            if j8framework::ScopeLocal::ptr_eq(next, proto) {
+                return a.get_symbol(this, a.context.intl_symbol, this);
+            }
+            o = next;
+        }
+        Ok(this)
     }
 
     pub(crate) fn slot(f: JsObject<'scope>, i: usize) -> Option<Value<'scope>> {

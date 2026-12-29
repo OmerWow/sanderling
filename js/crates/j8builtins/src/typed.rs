@@ -815,9 +815,17 @@ impl Typed {
                 let (first, last) = (start as usize, end as usize);
                 let size = kind.size();
                 let from = view.offset + first * size..view.offset + last * size;
-                if Self::copy_owned_bytes(a, view.buffer, from, out_view.buffer, out_view.offset, Overlap::Forward) {
+                if Self::copy_owned_bytes(a, view.buffer, from.clone(), out_view.buffer, out_view.offset, Overlap::Forward) {
                     return Ok(out.into());
                 }
+                // Byte by byte, so that numbers that are none stay the same too.
+                let room = Scope::view_length(&out_view, size).unwrap_or(0) * size;
+                for (to, at) in from.enumerate().take(room) {
+                    if let Some(byte) = Scope::read_raw(view.buffer, at, ElementKind::Uint8) {
+                        a.write_raw(out_view.buffer, out_view.offset + to, ElementKind::Uint8, &byte);
+                    }
+                }
+                return Ok(out.into());
             }
             let mut k = start;
             let mut n = 0.0;

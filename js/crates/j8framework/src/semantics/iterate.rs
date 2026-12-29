@@ -88,12 +88,14 @@ impl<'scope> Scope<'scope, '_> {
             return Err(self.throw(ErrorKind::Type, "next method called on an incompatible receiver"));
         };
         let Some(target) = target else { return Ok(None) };
+        // Asking for the length may run a script that asks this iterator, too.
+        let at = index;
         let finished = index >= self.iterated_length(target)?;
         if let ObjectKind::Iterator(IteratorState::Array { target, index, .. }) = &mut o.borrow_mut(self.mc).kind {
             if finished {
                 *target = None;
             } else {
-                *index += 1;
+                *index = at + 1;
             }
         }
         if finished {
@@ -398,11 +400,25 @@ impl<'scope> Scope<'scope, '_> {
         }
         let r = self.call(it.next, it.iterator, &[])?;
         if r.as_object().is_none() {
-            let what = self.to_string(r)?;
-            return Err(self.throw(ErrorKind::Type, &format!("Iterator result {} is not an object", &**what)));
+            let what = self.describe(r);
+            return Err(self.throw(ErrorKind::Type, &format!("Iterator result {what} is not an object")));
         }
         let done = self.get_named(r, "done")?;
         if self.to_boolean(done) { Ok(None) } else { Ok(Some(self.get_named(r, "value")?)) }
+    }
+
+    /// Whether another value comes, which stays unread.
+    pub fn iterator_more(&mut self, it: IterRecord<'scope>) -> Result<bool, Error> {
+        if let Some(step) = self.builtin_step(it.iterator, it.next) {
+            return Ok(step?.is_some());
+        }
+        let r = self.call(it.next, it.iterator, &[])?;
+        if r.as_object().is_none() {
+            let what = self.describe(r);
+            return Err(self.throw(ErrorKind::Type, &format!("Iterator result {what} is not an object")));
+        }
+        let done = self.get_named(r, "done")?;
+        Ok(!self.to_boolean(done))
     }
 
     pub fn iterator_close(&mut self, iterator: Value<'scope>) -> Result<(), Error> {

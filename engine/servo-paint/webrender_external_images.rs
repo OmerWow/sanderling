@@ -59,11 +59,7 @@ impl WebRenderExternalImageApi for WebGLExternalImages {
                 locked.size,
             );
         }
-        // Without a picture, WebRender draws texture 0, which is nothing.
-        let nothing = (ExternalImageSource::NativeTexture(0), Size2D::zero());
-        let Some(front) = self.fronts.read().get(&WebGLContextId(id)).cloned() else {
-            return nothing;
-        };
+        let front = self.fronts.read().get(&WebGLContextId(id)).cloned();
         let mut importer = self.importer.borrow_mut();
         let importer = importer.get_or_insert_with(|| {
             let context = &self.rendering_context;
@@ -71,8 +67,18 @@ impl WebRenderExternalImageApi for WebGLExternalImages {
                 context.get_proc_address(name)
             })
         });
-        let Some((texture, size)) = importer.lock(&front) else {
-            return nothing;
+        // Texture 0 is black, as a canvas without transparency has to be until something is drawn.
+        let has_alpha = front.as_ref().is_none_or(|front| front.alpha);
+        let Some((front, (texture, size))) = front.and_then(|front| {
+            let picture = importer.lock(&front.pictures)?;
+            Some((front.pictures, picture))
+        }) else {
+            let nothing = importer.nothing().filter(|_| has_alpha);
+            let nothing = nothing.map_or(0, |texture| texture.0.get());
+            return (
+                ExternalImageSource::NativeTexture(nothing),
+                Size2D::new(1, 1),
+            );
         };
         let (texture, size) = (texture.0.get(), Size2D::from(size));
         self.locked.insert(

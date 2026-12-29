@@ -43,7 +43,7 @@ impl LocalZone {
     /// How far local time is ahead of UTC at `t`, in milliseconds.
     #[cfg(feature = "intl")]
     fn offset_at(a: &Scope<'_, '_>, t: f64) -> f64 {
-        f64::from(crate::intl::Zone::host_offset(a.platform.time_zone(), t)) * MS_PER_SECOND
+        f64::from(crate::intl::Zone::host_offset(|known| a.platform.is_time_zone(known), || a.platform.time_zone(), t)) * MS_PER_SECOND
     }
 
     #[cfg(not(feature = "intl"))]
@@ -342,7 +342,7 @@ impl Dates {
         let new_target = a.new_target;
         if new_target == Value::Undefined {
             let s = Self::to_date_string_of(a, Self::now(a));
-            return Ok(a.string(&s).into());
+            return Ok(a.string_from(&s, s.is_ascii()).into());
         }
         let tv = match args {
             [] => Self::now(a),
@@ -513,7 +513,7 @@ impl Dates {
     fn text<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, f: fn(&Scope<'_, '_>, f64) -> String) -> Result<Value<'scope>, Error> {
         let (_, t) = Self::this_time(a, this)?;
         let s = if t.is_nan() { String::from("Invalid Date") } else { f(a, t) };
-        Ok(a.string(&s).into())
+        Ok(a.string_from(&s, s.is_ascii()).into())
     }
 
     fn to_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -543,7 +543,7 @@ impl Dates {
         if t.is_nan() {
             return Err(a.throw(ErrorKind::Range, "Invalid time value"));
         }
-        Ok(a.string(&Self::iso_string(t)).into())
+        Ok(a.string_from(&Self::iso_string(t), true).into())
     }
 
     fn to_json<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -587,11 +587,9 @@ impl Dates {
     }
 }
 
+/// A time of day.
 #[cfg(feature = "intl")]
-pub(crate) struct Civil {
-    pub(crate) year: i32,
-    pub(crate) month: u8,
-    pub(crate) day: u8,
+pub(crate) struct Clock {
     pub(crate) hour: u8,
     pub(crate) minute: u8,
     pub(crate) second: u8,
@@ -599,14 +597,10 @@ pub(crate) struct Civil {
 }
 
 #[cfg(feature = "intl")]
-impl From<f64> for Civil {
+impl From<f64> for Clock {
     fn from(t: f64) -> Self {
         let small = |f: Field| u8::try_from(Dates::int(Dates::field(t, f))).unwrap_or(0);
-        let (m, d) = Dates::month_and_date(t);
         Self {
-            year: i32::try_from(Dates::int(Dates::year_from_time(t))).unwrap_or(0),
-            month: u8::try_from(Dates::int(m) + 1).unwrap_or(1),
-            day: u8::try_from(Dates::int(d)).unwrap_or(1),
             hour: small(Field::Hours),
             minute: small(Field::Minutes),
             second: small(Field::Seconds),

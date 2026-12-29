@@ -152,6 +152,10 @@ impl Platform for DefaultPlatform {
         self.host.time_zone.clone()
     }
 
+    fn is_time_zone(&self, known: Option<&str>) -> bool {
+        self.host.time_zone.as_deref() == known
+    }
+
     fn print(&self, line: &str) {
         println!("{line}");
     }

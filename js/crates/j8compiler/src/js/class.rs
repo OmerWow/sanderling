@@ -12,7 +12,7 @@ use crate::class_info::{ClassInfo, Private};
 use crate::emit::{Label, Reg};
 use crate::eval::EvalCaller;
 use crate::flavor::{Body, Flavor, Kind};
-use crate::scope::{Decls, Hidden, NEW_TARGET, THIS};
+use crate::scope::{Decls, Field, Hidden, NEW_TARGET, THIS};
 
 impl<'a> Compiler<'a, '_> {
     /// The key as a string when it is known statically.
@@ -24,6 +24,7 @@ impl<'a> Compiler<'a, '_> {
             PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
             PropertyKey::StringLiteral(s) => s.value.as_str(),
             PropertyKey::NumericLiteral(n) => Some(self.alloc.alloc_str(ryu_js::Buffer::new().format(n.value))),
+            PropertyKey::BigIntLiteral(b) => Some(b.value.as_str()),
             PropertyKey::PrivateIdentifier(id) => Some(Hidden::private(self.alloc, id)),
             _ => None,
         }
@@ -39,7 +40,7 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// The pool index of a statically known key.
-    pub(super) fn static_key(&mut self, key: &'a PropertyKey<'a>, computed: bool) -> Option<Result<u16, Error>> {
+    pub(super) fn static_key(&mut self, key: &'a PropertyKey<'a>, computed: bool) -> Option<Result<u32, Error>> {
         if computed {
             return None;
         }
@@ -50,6 +51,7 @@ impl<'a> Compiler<'a, '_> {
                 None => self.string_const(s.value),
             }),
             PropertyKey::NumericLiteral(n) => Ok(self.name(ryu_js::Buffer::new().format(n.value))),
+            PropertyKey::BigIntLiteral(b) => Ok(self.name(b.value.as_str())),
             PropertyKey::PrivateIdentifier(id) => Err(self.unsupported(id.span, "private names")),
             _ => return None,
         })
@@ -93,14 +95,14 @@ impl<'a> Compiler<'a, '_> {
                         None => info.privates.push((name, if get || set { Private::Accessor { statik, get, set } } else { Private::Method { statik } })),
                     }
                 }
-                ClassElement::PropertyDefinition(p) => {
-                    info.fields |= !p.r#static;
-                    if let PropertyKey::PrivateIdentifier(id) = &p.key {
+                ClassElement::StaticBlock(_) => {}
+                e => {
+                    let p = Field::of(e).ok_or_else(|| self.unsupported(e.span(), "class element"))?;
+                    info.fields |= !p.statik;
+                    if let PropertyKey::PrivateIdentifier(id) = p.key {
                         info.privates.push((Hidden::private(self.names_alloc(), id), Private::Field));
                     }
                 }
-                ClassElement::StaticBlock(_) => {}
-                e => return Err(self.unsupported(e.span(), "class element")),
             }
         }
         Ok(info)
@@ -187,12 +189,6 @@ impl<'a> Compiler<'a, '_> {
         }
         for e in &c.body.body {
             match e {
-                ClassElement::PropertyDefinition(p) => {
-                    if let PropertyKey::PrivateIdentifier(id) = &p.key {
-                        let n = Hidden::private(self.alloc, id);
-                        self.private_symbol(Runtime::CreatePrivateNameSymbol, n, n);
-                    }
-                }
                 ClassElement::MethodDefinition(m) if matches!(m.kind, MethodDefinitionKind::Method) => {
                     if let PropertyKey::PrivateIdentifier(id) = &m.key {
                         let n = Hidden::private(self.alloc, id);
@@ -203,7 +199,16 @@ impl<'a> Compiler<'a, '_> {
                         self.release(t);
                     }
                 }
-                _ => {}
+                e => {
+                    let Some(p) = Field::of(e) else { continue };
+                    if let PropertyKey::PrivateIdentifier(id) = p.key {
+                        let n = Hidden::private(self.alloc, id);
+                        self.private_symbol(Runtime::CreatePrivateNameSymbol, n, n);
+                    } else if p.accessor {
+                        let n = Hidden::storage(self.alloc, p.span);
+                        self.private_symbol(Runtime::CreatePrivateNameSymbol, "accessor storage", n);
+                    }
+                }
             }
         }
         let ctor = self.temp();
@@ -261,20 +266,43 @@ impl<'a> Compiler<'a, '_> {
                     self.closure(v, n);
                     members.push(ClassMember { name: key.map(Into::into), kind: mkind, statik: m.r#static });
                 }
-                ClassElement::PropertyDefinition(p) => {
-                    statics |= p.r#static;
-                    if p.computed && !matches!(p.key, PropertyKey::PrivateIdentifier(_)) {
+                ClassElement::StaticBlock(_) => statics = true,
+                e => {
+                    let Some(p) = Field::of(e) else { continue };
+                    statics |= p.statik;
+                    let key = if p.computed && !matches!(p.key, PropertyKey::PrivateIdentifier(_)) {
                         let k = self.temp();
-                        self.property_key_into(&p.key, true, k)?;
-                        if p.r#static {
+                        self.property_key_into(p.key, true, k)?;
+                        if p.statik {
                             self.static_prototype_check(k);
                         }
                         self.store(Hidden::field_key(self.alloc, p.span), true, k);
-                        members.push(ClassMember { name: None, kind: MemberKind::Field, statik: p.r#static });
+                        Some(k)
+                    } else {
+                        None
+                    };
+                    if p.accessor {
+                        let name = self.static_name(p.key, p.computed);
+                        for (kind, word) in [(MemberKind::Getter, "get"), (MemberKind::Setter, "set")] {
+                            // Each takes the key, unless that is known.
+                            if let Some(key) = key.filter(|_| kind == MemberKind::Setter) {
+                                let again = self.temp();
+                                self.mov(again, key);
+                            }
+                            let v = self.temp();
+                            let args = self.temps(3);
+                            self.load(Hidden::storage(self.alloc, p.span), args);
+                            self.boolean(args.offset(1), kind == MemberKind::Setter);
+                            self.string(args.offset(2), &format!("{word} {}", name.unwrap_or_default()));
+                            self.runtime(Runtime::CreateAutoAccessor, args, 3);
+                            self.mov(v, args);
+                            self.release(args);
+                            members.push(ClassMember { name: name.map(Into::into), kind, statik: p.statik });
+                        }
+                    } else if key.is_some() {
+                        members.push(ClassMember { name: None, kind: MemberKind::Field, statik: p.statik });
                     }
                 }
-                ClassElement::StaticBlock(_) => statics = true,
-                _ => {}
             }
         }
         let k = self.constant(Constant::Class(ClassBoilerplate { members }));
@@ -342,10 +370,13 @@ impl<'a> Compiler<'a, '_> {
         self.load(THIS, this);
         for e in &class.body.body {
             match e {
-                ClassElement::PropertyDefinition(p) if p.r#static == statik => {
-                    let fname = self.static_name(&p.key, p.computed);
-                    let key = match &p.key {
+                ClassElement::StaticBlock(b) if statik => self.scoped(&Decls::static_block(&b.body), |c| c.statements(&b.body))?,
+                e => {
+                    let Some(p) = Field::of(e).filter(|p| p.statik == statik) else { continue };
+                    let fname = self.static_name(p.key, p.computed);
+                    let key = match p.key {
                         PropertyKey::PrivateIdentifier(id) => Some(Hidden::private(self.alloc, id)),
+                        _ if p.accessor => Some(Hidden::storage(self.alloc, p.span)),
                         _ if p.computed => Some(Hidden::field_key(self.alloc, p.span)),
                         _ => None,
                     };
@@ -356,7 +387,7 @@ impl<'a> Compiler<'a, '_> {
                         k
                     });
                     let v = self.temp();
-                    let anonymous = match &p.value {
+                    let anonymous = match p.value {
                         Some(value) => {
                             match fname {
                                 Some(n) => self.expr_named(value, n, v)?,
@@ -369,8 +400,15 @@ impl<'a> Compiler<'a, '_> {
                             false
                         }
                     };
+                    if p.accessor && p.computed && anonymous {
+                        let args = self.temps(2);
+                        self.mov(args, v);
+                        self.load(Hidden::field_key(self.alloc, p.span), args.offset(1));
+                        self.runtime(Runtime::SetFunctionName, args, 2);
+                        self.release(args);
+                    }
                     match k {
-                        Some(k) if matches!(p.key, PropertyKey::PrivateIdentifier(_)) => {
+                        Some(k) if p.accessor || matches!(p.key, PropertyKey::PrivateIdentifier(_)) => {
                             self.e().op_private(Op::DefineKeyed, v, this, k);
                         }
                         Some(k) => self.op(if anonymous && fname.is_none() { Op::DefineKeyedNamed } else { Op::DefineKeyed }, v, this, k),
@@ -378,8 +416,6 @@ impl<'a> Compiler<'a, '_> {
                     }
                     self.release_to(mark);
                 }
-                ClassElement::StaticBlock(b) if statik => self.scoped(&Decls::static_block(&b.body), |c| c.statements(&b.body))?,
-                _ => {}
             }
         }
         self.release(this);
@@ -488,7 +524,7 @@ impl<'a> Compiler<'a, '_> {
     pub(super) fn super_named_get(&mut self, receiver: Reg, name: &str, d: Reg) {
         let home = self.temp();
         self.load_home(home);
-        let k = self.name(name);
+        let k = self.near(Constant::String(name.into()));
         self.mov(d, receiver);
         self.op_n(Op::GetNamedSuper, d, home, k);
         self.release(home);

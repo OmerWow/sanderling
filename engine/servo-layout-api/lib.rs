@@ -402,7 +402,12 @@ pub trait Layout {
 
     /// Get the scroll offset of the given scroll node with id of [`ExternalScrollId`] or `None` if it does
     /// not exist in the tree.
-    fn scroll_offset(&self, id: ExternalScrollId) -> Option<LayoutVector2D>;
+    /// Sanderling: `node` is what `id` belongs to, or `None` for the viewport.
+    fn scroll_offset(
+        &self,
+        id: ExternalScrollId,
+        node: Option<TrustedNodeAddress>,
+    ) -> Option<LayoutVector2D>;
 
     /// Returns true if this layout needs to produce a new display list for rendering updates.
     fn needs_new_display_list(&self) -> bool;
@@ -692,6 +697,7 @@ pub enum QueryMsg {
     ResolvedStyleQuery(PropertyId),
     ScrollingAreaOrOffsetQuery,
     StyleQuery,
+    TextAreasQuery,
     TextIndexOrSegmentQuery,
     PaddingQuery,
     FlushForUpdateTheRenderingQuery,

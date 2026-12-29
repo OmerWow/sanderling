@@ -1393,6 +1393,10 @@ fn invoke(
             atom!("transitionrun") => atom!("webkitTransitionRun"),
             _ => return,
         };
+        // Sanderling: `listeners` only has those for the original type. As published, listeners for
+        // the old names were never called, and pop-ups that wait for one before they go stayed,
+        // invisible, and took all clicks.
+        rooted!(&in(cx) let listeners = segment.invocation_target.get_listeners_for(&legacy_type));
         *event.type_.borrow_mut() = legacy_type;
 
         // Step 9.3 Inner invoke with event, listeners, phase, invocationTargetInShadowTree,

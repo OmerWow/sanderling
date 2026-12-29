@@ -443,6 +443,18 @@ pub struct EventTarget {
     handlers: DomRefCell<Option<Box<EventListenerMap>>>,
 }
 
+/// Sanderling: the type of the events that the handler `on{name}` is for. As published, those for
+/// the old names never ran, because their events have capital letters.
+fn handler_event_type(name: &str) -> Atom {
+    match name {
+        "webkitanimationend" => atom!("webkitAnimationEnd"),
+        "webkitanimationiteration" => atom!("webkitAnimationIteration"),
+        "webkitanimationstart" => atom!("webkitAnimationStart"),
+        "webkittransitionend" => atom!("webkitTransitionEnd"),
+        _ => Atom::from(name),
+    }
+}
+
 impl EventTarget {
     pub(crate) fn new_inherited() -> EventTarget {
         EventTarget {
@@ -681,7 +693,7 @@ impl EventTarget {
             url,
         };
         self.set_inline_event_listener(
-            Atom::from(ty),
+            handler_event_type(ty),
             &mut Some(InlineEventListener::Uncompiled(handler)),
         );
     }
@@ -730,7 +742,7 @@ impl EventTarget {
 
         // Step 3.9
 
-        let name = CString::new(format!("on{}", &**ty)).unwrap();
+        let name = CString::new(format!("on{}", ty.to_ascii_lowercase())).unwrap();
 
         // Step 3.9, subsection ParameterList
         const ARG_NAMES: &[*const c_char] = &[c"event".as_ptr()];
@@ -812,7 +824,10 @@ impl EventTarget {
                 EventHandlerNonNull::new(cx, listener.callback()).to_traced()
             }))
         }));
-        self.set_inline_event_listener(Atom::from(ty), event_listener.as_mut_ref(cx.no_gc()));
+        self.set_inline_event_listener(
+            handler_event_type(ty),
+            event_listener.as_mut_ref(cx.no_gc()),
+        );
     }
 
     #[expect(unsafe_code)]
@@ -827,7 +842,10 @@ impl EventTarget {
                 OnErrorEventHandlerNonNull::new(cx, listener.callback()).to_traced()
             }))
         }));
-        self.set_inline_event_listener(Atom::from(ty), event_listener.as_mut_ref(cx.no_gc()));
+        self.set_inline_event_listener(
+            handler_event_type(ty),
+            event_listener.as_mut_ref(cx.no_gc()),
+        );
     }
 
     #[expect(unsafe_code)]
@@ -842,7 +860,10 @@ impl EventTarget {
                 OnBeforeUnloadEventHandlerNonNull::new(cx, listener.callback()).to_traced()
             }))
         }));
-        self.set_inline_event_listener(Atom::from(ty), event_listener.as_mut_ref(cx.no_gc()));
+        self.set_inline_event_listener(
+            handler_event_type(ty),
+            event_listener.as_mut_ref(cx.no_gc()),
+        );
     }
 
     #[expect(unsafe_code)]
@@ -851,7 +872,7 @@ impl EventTarget {
         cx: &mut JSContext,
         ty: &str,
     ) -> Option<RootedCallback<T>> {
-        rooted!(&in(cx) let listener = self.get_inline_event_listener(cx, &Atom::from(ty)));
+        rooted!(&in(cx) let listener = self.get_inline_event_listener(cx, &handler_event_type(ty)));
         unsafe {
             listener
                 .as_ref(cx.no_gc())

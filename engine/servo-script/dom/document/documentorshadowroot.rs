@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use std::fmt;
 
 use embedder_traits::UntrustedNodeAddress;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use layout_api::HitTestFlags;
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
@@ -364,6 +364,29 @@ impl DocumentOrShadowRoot {
             },
             &guard,
         );
+    }
+
+    /// Sanderling: the first of `stylesheets` that comes after the one of `owner_node`, if any. They
+    /// are in the order of their elements, with constructed ones at the end. Servo compared all of
+    /// them with the new one, which took long on pages with hundreds of icons that have a `<style>`.
+    pub(crate) fn stylesheet_after<'a>(
+        no_gc: &NoGC,
+        stylesheets: impl Iterator<Item = &'a ServoStylesheetInDocument>,
+        owner_node: &Element,
+    ) -> Option<ServoStylesheetInDocument> {
+        let is_before = |sheet: &ServoStylesheetInDocument| match &sheet.owner {
+            StylesheetSource::Element(other_node) => !owner_node
+                .upcast::<Node>()
+                .is_before(no_gc, other_node.upcast()),
+            StylesheetSource::Constructed(_) => false,
+        };
+        let stylesheets: Vec<_> = stylesheets.collect();
+        // Most often it is the last one, as the parser goes through the page in order.
+        if stylesheets.last().is_none_or(|last| is_before(last)) {
+            return None;
+        }
+        let index = stylesheets.partition_point(|sheet| is_before(sheet));
+        stylesheets.get(index).map(|sheet| (*sheet).clone())
     }
 
     /// Add a stylesheet owned by `owner` to the list of document sheets, in the

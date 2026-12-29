@@ -1,18 +1,18 @@
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 
 use fixed_decimal::{Decimal, FloatPrecision, Sign};
 use icu_experimental::relativetime::options::Numeric as IcuNumeric;
 use icu_experimental::relativetime::{RelativeTimeFormatter, RelativeTimeFormatterOptions, RelativeTimeFormatterPreferences};
 use icu_locale_core::Locale;
-use icu_locale_core::extensions::unicode::Value as Keyword;
-use icu_locale_core::preferences::extensions::unicode::keywords::NumberingSystem;
 use icu_provider::DataError;
 use j8framework::{Error, ErrorKind, JsObject, Scope, Value, ValueKind};
-use writeable::{Part, Writeable};
+use writeable::Part;
 
 use super::locale::{ExtKey, LocaleData, Options, Tags, choices};
-use super::number::{CompactDisplay, Digits, Notation, NumberFormat};
+use super::cldr::Cldr;
+use super::number::{Figures, CompactDisplay, Digits, Notation, NumberFormat};
 use super::service::{Hosted, LITERAL, Pieces, Service};
 use crate::Args;
 
@@ -81,17 +81,18 @@ impl LocaleData for RelData {
     }
 
     fn supports(_: ExtKey, value: &str, _: &Locale) -> bool {
-        NumberFormat::numbering_systems().contains(&value)
+        NumberFormat::has_numbering(value)
     }
 }
 
 pub(crate) struct RelativeTimes {
     locale: String,
     numbering_system: String,
+    figures: Figures,
     style: RelStyle,
     numeric: RelNumeric,
     prefs: RelativeTimeFormatterPreferences,
-    rounding: NumberFormat,
+    rounding: Arc<NumberFormat>,
 }
 
 impl RelativeTimes {
@@ -109,10 +110,11 @@ impl RelativeTimes {
         let numbering_system = String::from(resolved.value(KEY_NUMBERING).unwrap_or("latn"));
         let base = Locale::from(resolved.locale.id.clone());
         let mut prefs = RelativeTimeFormatterPreferences::from(&base);
-        prefs.numbering_system = Keyword::try_from_str(&numbering_system).ok().and_then(|k| NumberingSystem::try_from(&k).ok());
+        let (system, figures) = NumberFormat::numbering(&numbering_system, Cldr::new(&resolved.locale));
+        prefs.numbering_system = system;
         let digits = Digits::read(a, Options::coerce(a, Value::Undefined)?, 0, MAX_FRACTION, Notation::Standard)?;
         let rounding = NumberFormat::rounding(a, &base, digits, Notation::Standard, CompactDisplay::Short)?;
-        Ok(Self { locale: resolved.tag(), numbering_system, style, numeric, prefs, rounding })
+        Ok(Self { locale: resolved.tag(), figures, numbering_system, style, numeric, prefs, rounding })
     }
 
     fn constructor(&self, unit: Unit) -> Constructor {
@@ -177,12 +179,13 @@ impl RelativeTimes {
     fn pieces(&self, x: f64, unit: Unit) -> Option<Pieces> {
         let f = self.formatter(unit)?;
         let w = f.format(self.value(x)?);
-        Some(Pieces::collect(&w, Self::part))
+        let mut pieces = Pieces::collect(&w, Self::part);
+        self.figures.apply(&mut pieces);
+        Some(pieces)
     }
 
     fn text(&self, x: f64, unit: Unit) -> Option<String> {
-        let f = self.formatter(unit)?;
-        Some(f.format(self.value(x)?).write_to_string().into_owned())
+        Some(self.pieces(x, unit)?.0.into_iter().map(|(_, text)| text).collect())
     }
 }
 

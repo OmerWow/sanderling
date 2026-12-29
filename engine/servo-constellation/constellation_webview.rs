@@ -44,6 +44,9 @@ pub(crate) struct ConstellationWebView {
     /// we store a `SessionHistoryChange` object for the navigation in progress.
     pub pending_changes: Vec<SessionHistoryChange>,
 
+    /// Added for Sanderling: what the embedder has heard last about [`Self::is_leaving`].
+    pub(crate) was_leaving: bool,
+
     /// The [`BrowsingContextGroup`] associated with this [`ConstellationWebView`]. Every
     /// `WebView` has a single [`BrowsingContextGroup`], but that group may be shared amongst
     /// multiple `WebView`s in the case of `window.open()`.
@@ -123,6 +126,7 @@ impl ConstellationWebView {
             active_top_level_pipeline_id: None,
             active_top_level_pipeline_epoch: Epoch::default(),
             pending_changes: Default::default(),
+            was_leaving: false,
             browsing_context_group,
             focused_browsing_context_id,
             hovered_browsing_context_id: None,
@@ -429,6 +433,15 @@ impl ConstellationWebView {
                 change.browsing_context_id == browsing_context_id
             })
             .collect()
+    }
+
+    /// Added for Sanderling: whether another page is to take the place of the one of the whole tab,
+    /// and has not come yet.
+    pub(crate) fn is_leaving(&self) -> bool {
+        self.pending_changes.iter().any(|change| {
+            change.browsing_context_id == self.webview_id &&
+                change.new_browsing_context_info.is_none()
+        })
     }
 
     /// Added for Sanderling: all but those for frames that have no page at all yet, whose parents

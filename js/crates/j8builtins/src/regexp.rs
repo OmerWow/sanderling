@@ -599,8 +599,9 @@ impl Regexps {
         Ok(Self::regexp(v).is_some())
     }
 
-    fn is_regexp_ctor(v: Value<'_>) -> bool {
-        matches!(v.kind(), ValueKind::Object(f) if matches!(f.borrow().kind, ObjectKind::Native(n) if core::ptr::fn_addr_eq(n.f, Self::construct as j8framework::NativeFn)))
+    /// Whether it is the constructor of the running realm.
+    fn is_regexp_ctor<'scope>(a: &Scope<'scope, '_>, v: Value<'scope>) -> bool {
+        matches!(v.kind(), ValueKind::Object(f) if ScopeLocal::ptr_eq(f, a.context.regexp_ctor))
     }
 
     fn initialize<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, pattern: Value<'scope>, flags: Value<'scope>) -> Result<(), Error> {
@@ -614,7 +615,7 @@ impl Regexps {
 
     fn alloc<'scope>(a: &mut Scope<'scope, '_>, new_target: Value<'scope>) -> Result<JsObject<'scope>, Error> {
         let proto = a.proto_from_ctor(new_target, a.context.regexp_proto)?;
-        let legacy = new_target == Value::Undefined || Self::is_regexp_ctor(new_target);
+        let legacy = new_target == Value::Undefined || Self::is_regexp_ctor(a, new_target);
         let empty = a.string("");
         let compiled = Self::compiled(a, "", "")?;
         let kind = ObjectKind::RegExp(RegExpData { source: empty, flags: empty, compiled, legacy });
@@ -647,7 +648,7 @@ impl Regexps {
         if new_target == Value::Undefined {
             if pattern_is_regexp && flags == Value::Undefined {
                 let ctor = a.get_named(pattern, "constructor")?;
-                if Self::is_regexp_ctor(ctor) {
+                if Self::is_regexp_ctor(a, ctor) {
                     return Ok(pattern);
                 }
             }
@@ -670,7 +671,7 @@ impl Regexps {
 
     fn compile_method<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let o = Self::this(a, this)?;
-        if !matches!(&o.borrow().kind, ObjectKind::RegExp(d) if d.legacy) {
+        if !matches!(&o.borrow().kind, ObjectKind::RegExp(d) if d.legacy) || a.is_elsewhere(o) {
             return Err(a.throw(ErrorKind::Type, "RegExp.prototype.compile cannot be used on RegExp subclass instances"));
         }
         let (p, f) = match Self::regexp(args.at(0)) {
@@ -2285,7 +2286,7 @@ impl Regexps {
 
     fn method_of<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>, sym: j8framework::JsSymbol<'scope>) -> Result<Option<Value<'scope>>, Error> {
         let f = a.get_symbol(v, sym, v)?;
-        if f.is_nullish() {
+        if f.is_nullish() && !f.is_document_all() {
             return Ok(None);
         }
         if !a.is_callable(f) {
@@ -2297,7 +2298,7 @@ impl Regexps {
 
     fn dispatch<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, arg: Value<'scope>, sym: j8framework::JsSymbol<'scope>, flags: Value<'scope>) -> Result<Value<'scope>, Error> {
         let o = Self::subject(a, this)?;
-        if arg.as_object().is_some()
+        if a.as_any_object(arg).is_some()
             && let Some(f) = Self::method_of(a, arg, sym)?
         {
             return a.call(f, arg, &[o]);
@@ -2340,7 +2341,7 @@ impl Regexps {
     fn match_all<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let arg = args.at(0);
         let recv = Self::subject(a, this)?;
-        if arg.as_object().is_some()
+        if a.as_any_object(arg).is_some()
             && !matches!(recv.kind(), ValueKind::Object(_))
             && let Some((rx, _)) = Self::open(a, arg, true)
             && Self::symbol_holds(a, SYM_MATCH_ALL)
@@ -2355,7 +2356,7 @@ impl Regexps {
             };
             return Self::match_all_symbol(a, arg, &[s.into()]);
         }
-        if arg.as_object().is_some() {
+        if a.as_any_object(arg).is_some() {
             Self::require_global(a, arg, "matchAll")?;
         }
         let g = a.string("g");
@@ -2365,7 +2366,7 @@ impl Regexps {
     fn replace_impl<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>], all: bool) -> Result<Value<'scope>, Error> {
         let o = Self::subject(a, this)?;
         let (search, with) = (args.at(0), args.at(1));
-        if search.as_object().is_some() {
+        if a.as_any_object(search).is_some() {
             if all {
                 Self::require_global(a, search, "replaceAll")?;
             }
@@ -2493,7 +2494,7 @@ impl Regexps {
         {
             return Self::fast_split(a, rx, s, lim);
         }
-        if sep.as_object().is_some()
+        if a.as_any_object(sep).is_some()
             && let Some(f) = Self::method_of(a, sep, a.context.symbols.split)?
         {
             return a.call(f, sep, &[o, args.at(1)]);

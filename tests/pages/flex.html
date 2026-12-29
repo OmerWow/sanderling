@@ -77,5 +77,21 @@ for (const [name, content, expected] of cases) {
 headline.innerHTML = Array(12).fill(word(40)).join(" ");
 const width = column.firstElementChild.getBoundingClientRect().width;
 if (width != 300) errors.push(`the column is ${width} wide`);
+// The front page of vercel.com: an item that was made longer than its content passes its height
+// on to the items in it, whatever the basis of those is.
+for (const style of ["flex:1", "flex:1 1 0px", "flex:1 1 auto", "flex:1;display:block", "flex:1;padding:20px 0"]) {
+    const page = document.createElement("div");
+    page.style.cssText = "display:flex;flex-direction:column;min-height:300px;width:200px";
+    page.innerHTML = `<div style="display:flex;flex-direction:column;flex:1;min-height:0">
+        <div style="min-height:0;display:flex;${style}">${word(40)}</div></div><div style="height:40px"></div>`;
+    document.body.append(page);
+    // Twice, as the second time some of it is taken from the first.
+    for (const [least, expected] of [[300, 260], [400, 360]]) {
+        page.style.minHeight = `${least}px`;
+        const height = page.firstElementChild.firstElementChild.getBoundingClientRect().height;
+        if (height != expected) errors.push(`an item with ${style} is ${height} instead of ${expected} high`);
+    }
+    page.remove();
+}
 document.title = errors.length ? errors.join("; ") : "flex ready";
 </script>

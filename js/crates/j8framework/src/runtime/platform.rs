@@ -123,6 +123,17 @@ pub trait Platform: Sync + Pool {
         Err(scope.module_not_found("", path))
     }
 
+    /// The name of a file that is asked for with an import attribute that says it is no script, and its bytes.
+    fn load_module_data(&self, scope: &mut crate::Scope<'_, '_>, referrer: &str, specifier: &str) -> Result<(alloc::string::String, alloc::vec::Vec<u8>), crate::Error> {
+        self.load_module(scope, referrer, specifier).map(|(path, text)| (path, text.into_bytes()))
+    }
+
+    /// The object for the source of the module that `load_module_with_cache` answered with `ModuleLoad::Host`, if it has one. Its prototypes should
+    /// have that of `%AbstractModuleSource%` among them.
+    fn module_source<'scope>(&self, _scope: &mut crate::Scope<'scope, '_>, _path: &str) -> Result<Option<crate::JsObject<'scope>>, crate::Error> {
+        Ok(None)
+    }
+
     fn locale(&self) -> Option<alloc::string::String> {
         None
     }
@@ -134,6 +145,11 @@ pub trait Platform: Sync + Pool {
 
     fn time_zone(&self) -> Option<alloc::string::String> {
         None
+    }
+
+    /// Whether that is `known`: dates ask for each of their parts.
+    fn is_time_zone(&self, known: Option<&str>) -> bool {
+        self.time_zone().as_deref() == known
     }
 
     fn print(&self, line: &str);
@@ -153,6 +169,12 @@ pub trait Platform: Sync + Pool {
     /// Makes the realm the current one that was it before the last [`Self::enter_realm`].
     fn leave_realm(&self, scope: &mut crate::Scope<'_, '_>) {
         let _ = scope;
+    }
+
+    /// Makes a realm beside the current one, for [`Self::enter_realm`]: the number that marks its objects. None if the embedder has no such realms.
+    fn new_realm(&self, scope: &mut crate::Scope<'_, '_>) -> Option<u16> {
+        let _ = scope;
+        None
     }
 
     /// Takes a microtask into a queue of the embedder's own, or gives it back for the engine's.

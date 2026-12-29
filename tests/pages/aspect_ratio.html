@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>ratios running</title>
+<!-- Boxes with an aspect ratio of 3 to 2. The expected sizes are Chrome's. The page shows "ratios
+     ready" there too. -->
+<style>
+    body { margin: 0 }
+    .outer { position: relative; width: 600px; height: 120px }
+    .inner { aspect-ratio: 3/2 }
+    span { display: inline-block; height: 10px }
+</style>
+<body><script>
+const W = "<span style='width: 300px'></span>";
+const N = "<span style='width: 30px'></span><span style='width: 30px'></span>";
+// Each case: the styles of the outer and the inner box, what is in it, then its width and height.
+const cases = [
+    ["", "float:left;height:80px", "", 120, 80],
+    ["", "display:inline-block;height:80px", "", 120, 80],
+    ["", "display:inline-block;height:50%", "", 90, 60],
+    ["", "height:80px", "", 120, 80],
+    ["", "height:80px;width:fit-content", "", 120, 80],
+    ["", "height:80px;width:min-content", N, 120, 80],
+    ["", "height:80px;width:max-content", N, 120, 80],
+    ["display:flex", "height:80px", "", 120, 80],
+    ["display:flex;align-items:start", "height:80px", "", 120, 80],
+    ["display:flex", "", "", 180, 120],
+    ["display:flex;flex-direction:column;align-items:start", "height:80px", "", 120, 80],
+    ["display:flex;flex-direction:column;align-items:center", "flex:1", "", 180, 120],
+    ["display:grid", "height:80px", "", 120, 80],
+    ["display:grid;justify-items:start", "height:80px", "", 120, 80],
+    ["", "position:absolute;height:100%", W, 300, 120],
+    ["", "position:absolute;height:100%;overflow:hidden", W, 180, 120],
+    ["", "position:absolute;height:100%;min-width:0", W, 180, 120],
+    ["", "position:absolute;height:100%", N, 180, 120],
+    ["", "position:absolute;height:100%;max-width:100px", W, 100, 120],
+    ["", "float:left;height:80px", W, 300, 80],
+    ["", "display:inline-block;height:80px", W, 300, 80],
+    ["", "height:80px", W, 300, 80],
+    ["display:flex", "height:80px", W, 300, 80],
+    ["", "position:absolute;height:100%;display:flex", N, 180, 120],
+    ["", "position:absolute;height:100%;display:grid", N, 180, 120],
+    ["", "position:absolute", N, 60, 40],
+    ["", "position:absolute;inset:0;margin:auto;height:60px", "", 90, 60],
+    ["", "position:absolute;top:0;bottom:0;right:0", "", 180, 120],
+    ["", "position:absolute;left:0;right:0;height:60px;justify-self:stretch", "", 600, 60],
+    ["", "position:absolute;inset:0;max-height:90px", "", 135, 90],
+    ["", "position:absolute;inset:0;width:90px", "", 90, 60],
+    ["", "position:absolute;inset:0;align-self:stretch", "", 180, 120],
+    ["", "position:absolute;height:100%;aspect-ratio:auto 3/2", "", 180, 120],
+    ["", "max-height:90px", "", 135, 90],
+    ["height:auto", "min-height:500px", "", 750, 500],
+    ["", "max-height:90px;overflow:hidden", "", 135, 90],
+    ["", "height:80px;overflow:hidden", W, 120, 80],
+    ["", "height:80px;justify-self:stretch", "", 600, 80],
+    ["", "height:80px;max-width:50px", "", 50, 80],
+    ["", "height:80px;min-width:200px", "", 200, 80],
+    ["", "height:80px;padding:10px", "", 140, 100],
+    ["", "height:80px;padding:10px;box-sizing:border-box", "", 120, 80],
+    ["", "height:100%", "", 180, 120],
+    ["height:auto", "height:100%", "", 600, 400],
+    ["", "position:absolute;max-height:60px;height:100%", "", 90, 60],
+    ["", "position:absolute;inset:0;min-height:500px", "", 750, 500],
+    ["", "float:left;height:80px;min-width:0", W, 120, 80],
+    ["", "float:left;max-height:30px", N, 45, 30],
+    ["display:flex;width:100px", "height:80px", "", 120, 80],
+    ["display:flex;width:100px", "height:80px;min-width:0", "", 100, 80],
+    ["display:flex;width:100px", "height:80px", N, 120, 80],
+    ["display:flex;align-items:center;justify-content:center", "height:80px;aspect-ratio:1;display:flex", N, 80, 80],
+    ["", "display:inline-flex;height:80px;aspect-ratio:1", N, 80, 80],
+    ["display:grid;grid-template-columns:auto 1fr", "height:80px", "", 120, 80],
+    ["display:grid;grid-template-columns:auto 1fr", "height:100%", "", 180, 120],
+    ["", "height:100%;aspect-ratio:1;border-radius:50%;flex-shrink:0", N, 120, 120],
+    ["display:flex", "height:80px;min-width:0", W, 120, 80],
+    ["display:flex", "flex:1;height:80px", N, 600, 80],
+    ["display:flex", "overflow:hidden", W, 180, 120],
+    ["display:flex;height:60px", "", N, 90, 60],
+    ["display:flex;flex-direction:column", "height:50%", W, 600, 60],
+    ["display:flex;flex-direction:column", "width:90px", N, 90, 60],
+    ["display:flex;flex-direction:column;align-items:center", "height:100%;min-height:0;max-width:100%", N, 180, 120],
+    ["", "height:80px;overflow:hidden;width:min-content", W, 120, 80],
+    ["", "height:80px;margin:0 auto", "", 120, 80],
+    ['', 'margin-top:10px;height:80px', '<p style="margin:10px">x</p>', 120, 80],
+    ["", "position:absolute;height:100%", "", 180, 120],
+    ["", "position:absolute;height:100%;left:50%;top:50%", "", 180, 120],
+    ["", "position:absolute;height:80px", "", 120, 80],
+    ["", "position:absolute;height:calc(100% - 20px)", "", 150, 100],
+    ["", "position:absolute;height:100%;max-height:90px", "", 135, 90],
+    ["", "position:absolute;top:0;bottom:0", "", 180, 120],
+    ["", "position:absolute;top:10px;bottom:10px;left:0", "", 150, 100],
+    ["", "position:absolute;inset:0", "", 600, 400],
+    ["", "position:absolute;height:100%;max-width:100px", "", 100, 120],
+    ["", "position:absolute;height:100%;min-width:300px", "", 300, 120],
+    ["", "position:absolute;width:90px", "", 90, 60],
+    ["", "position:absolute;width:90px;height:50px", "", 90, 50],
+    ["", "position:absolute;height:100%;width:fit-content", "", 180, 120],
+    ["", "position:absolute;height:100%;left:0;right:0", "", 180, 120],
+    ["", "position:absolute;height:stretch", "", 180, 120],
+    ["", "position:absolute;height:100%;box-sizing:border-box;padding:10px", "", 180, 120],
+    ["", "position:absolute;height:100%;padding:10px", "", 200, 140],
+    ["", "position:absolute;height:100%;max-width:none;width:auto", "", 180, 120],
+    ["", "position:absolute;min-height:60px", "", 90, 60],
+    ["", "position:absolute;height:100%;max-width:50%;max-height:80%", "", 144, 96],
+];
+const errors = [];
+const check = (name, element, ...expected) => {
+    const { width, height } = element.getBoundingClientRect();
+    if (Math.abs(width - expected[0]) > .5 || Math.abs(height - expected[1]) > .5)
+        errors.push(`${name}: ${width} x ${height} instead of ${expected.join(" x ")}`);
+};
+for (const [outer, inner, content, ...expected] of cases) {
+    const box = document.createElement("div");
+    box.className = "outer";
+    box.style.cssText = outer;
+    box.innerHTML = `<div class="inner" style="${inner}">${content}</div>`;
+    document.body.append(box);
+    check(`${outer} | ${inner}`, box.firstChild, ...expected);
+    box.remove();
+}
+
+// What is around the box or in it.
+document.body.insertAdjacentHTML("beforeend", `
+    <div id="around" style="width: fit-content"><div class="inner" style="height: 80px"></div></div>
+    <div class="outer"><div class="inner" style="position: absolute; width: 90px">
+        <div id="half" style="height: 50%"></div></div></div>
+    <div style="display: flow-root; width: 600px"><div style="float: left; width: 100px; height: 50px"></div>
+        <div id="beside" class="inner" style="height: 80px; overflow: hidden"></div></div>`);
+check("around", around, 120, 80);
+check("half", half, 90, 30);
+check("beside a float", beside, 120, 80);
+
+// The front page of vercel.com.
+document.body.insertAdjacentHTML("beforeend", `<div class="outer" style="height: 720px">
+    <div class="inner" style="position: absolute; height: 100%; max-height: 720px; max-width: 1080px">
+    <div style="position: absolute; left: 50%; height: 100%; aspect-ratio: 1" id="square"></div></div></div>`);
+check("vercel.com", square, 720, 720);
+document.title = errors.length ? errors.join("; ") : "ratios ready";
+</script>

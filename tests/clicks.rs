@@ -6,9 +6,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use servo::{
-    DevicePoint, InputEvent, JSValue, LoadStatus, Modifiers, MouseButton, MouseButtonAction,
-    MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, Servo, ServoBuilder,
-    SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate,
+    DeviceIntRect, DeviceIntSize, DevicePoint, InputEvent, JSValue, LoadStatus, Modifiers,
+    MouseButton, MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent,
+    RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder,
+    WebViewDelegate,
 };
 use url::Url;
 use winit::dpi::PhysicalSize;
@@ -20,6 +21,7 @@ const PAGE: &str = r##"<!DOCTYPE html>
 <style>
   body { margin: 0 }
   div { width: 200px; height: 50px }
+  #film { background: #0f0 }
   #item b { display: block; height: 50px }
 </style>
 <div id="menu"><a id="link" href="#home">Home</a></div>
@@ -46,16 +48,24 @@ const PAGE: &str = r##"<!DOCTYPE html>
   }
 </script>"##;
 
-#[derive(Default)]
+/// Places in the window and their colours, once everything is painted.
+const SHOWN: [(u32, u32, [u8; 4]); 1] = [(15, 120, [0, 255, 0, 255])];
+
 struct Page {
+    context: Rc<SoftwareRenderingContext>,
     is_loaded: Cell<bool>,
-    is_painted: Cell<bool>,
+    is_shown: Cell<bool>,
 }
 
 impl WebViewDelegate for Page {
     fn notify_new_frame_ready(&self, webview: WebView) {
         webview.paint();
-        self.is_painted.set(self.is_loaded.get());
+        let window = DeviceIntRect::from_size(DeviceIntSize::new(400, 400));
+        let picture = self.context.read_to_image(window).unwrap();
+        let is_shown = SHOWN
+            .iter()
+            .all(|(x, y, color)| picture.get_pixel(*x, *y).0 == *color);
+        self.is_shown.set(is_shown);
     }
 
     fn notify_load_status_changed(&self, _: WebView, status: LoadStatus) {
@@ -135,7 +145,11 @@ impl Browser {
 fn clicks() {
     let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(400, 400)).unwrap());
     let servo = ServoBuilder::default().build();
-    let page = Rc::new(Page::default());
+    let page = Rc::new(Page {
+        context: context.clone(),
+        is_loaded: Cell::new(false),
+        is_shown: Cell::new(false),
+    });
     let mut url = Url::parse("data:text/html,").unwrap();
     let text: String = url::form_urlencoded::byte_serialize(PAGE.as_bytes()).collect();
     url.set_path(&format!("text/html,{}", text.replace('+', "%20")));
@@ -146,9 +160,8 @@ fn clicks() {
     webview.show();
     let browser = Browser { servo, webview };
     browser.wait_until(|| page.is_loaded.get());
-    // A click finds only what has been painted.
-    browser.text("document.body.style.color = 'navy'");
-    browser.wait_until(|| page.is_painted.get());
+    // A click finds only what has been painted, and the first pictures can be empty ones.
+    browser.wait_until(|| page.is_shown.get());
 
     // The mouse leaves for less than a frame and is back with a press.
     let (x, y) = (15.0, 10.0);
