@@ -437,15 +437,19 @@ impl Compiler {
     fn tiered_script(&mut self, quick: &OwnedTargetIsa, job: &MachineJob) -> Option<(Vec<u8>, Box<[u32]>)> {
         // A page-local recompilation has a working version while the worker
         // prepares its replacement. Leave persisted extension code alone.
-        if job.again && job.shelf.is_none()
+        // Page scripts become eligible for the in-memory shelf on repeat loads.
+        // Their first reusable version may serve many more realms.
+        let repeat = job.shelf.as_ref().is_some_and(|shelf| !shelf.lasts());
+        if (repeat || job.again && job.shelf.is_none())
             && let Some(optimized) = backend(true, true)
             && let Some(code) = self.script(optimized, job)
         {
             // Emit a single marker when opted in by the correctness harness.
-            static PROMOTED: std::sync::Once = std::sync::Once::new();
-            PROMOTED.call_once(|| {
+            static REPORTED: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+            REPORTED[usize::from(repeat)].call_once(|| {
                 if std::env::var_os("J8_TRACE_BACKENDS").is_some() {
-                    eprintln!("J8 compiled optimized page code");
+                    let kind = if repeat { "reusable" } else { "page" };
+                    eprintln!("J8 compiled optimized {kind} code");
                 }
             });
             return Some(code);
