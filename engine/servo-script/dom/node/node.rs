@@ -2964,6 +2964,33 @@ impl Node {
         Ok(DomRoot::from_ref(node))
     }
 
+    /// Append a new leaf inside the simple parser's private DocumentFragment.
+    /// Only the parser owns these same-document nodes. Its grammar excludes slots,
+    /// custom elements and `is`, and void elements never receive children.
+    /// No script can have observed this tree or placed a selection in it.
+    /// Publication still goes through the ordinary insertion algorithm.
+    pub(crate) fn append_in_parser_fragment(
+        cx: &mut JSContext,
+        document: &Document,
+        parent: &Node,
+        leaf: &Node,
+    ) {
+        debug_assert!(!parent.is_connected() && !parent.is_in_a_shadow_tree());
+        debug_assert!(parent.downcast::<Element>().and_then(Element::shadow_root).is_none());
+        debug_assert!(leaf.GetFirstChild().is_none());
+        debug_assert!(&**leaf.owner_doc_unrooted(cx.no_gc()) == document);
+        debug_assert!(&**parent.owner_doc_unrooted(cx.no_gc()) == document);
+
+        document.add_script_and_layout_blocker();
+        let previous = parent.GetLastChild();
+        parent.add_child(cx, MoveOrInsert::Insert, leaf, None);
+        vtable_for(parent).children_changed(
+            cx,
+            &ChildrenMutation::insert(previous.as_deref(), None),
+        );
+        document.remove_script_and_layout_blocker(cx);
+    }
+
     /// <https://dom.spec.whatwg.org/#concept-node-insert>
     pub(crate) fn insert(
         cx: &mut JSContext,

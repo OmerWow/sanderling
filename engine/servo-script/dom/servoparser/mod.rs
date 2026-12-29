@@ -425,6 +425,13 @@ impl ServoParser {
         let reaction_stack = document.custom_element_reaction_stack();
         let mut attributes = html.attributes.into_iter();
         let mut parent = DomRoot::from_ref(target);
+        let append = |cx: &mut JSContext, child: &Node, parent: &Node| {
+            if parsing_algorithm == ParsingAlgorithm::Fragment {
+                Node::append_in_parser_fragment(cx, document, parent, child);
+            } else {
+                Node::insert(cx, child, parent, None, SuppressObserver::Unsuppressed);
+            }
+        };
         for step in html.steps {
             match step {
                 simple_html::Step::Open {
@@ -452,18 +459,12 @@ impl ServoParser {
                         false,
                     );
                     let element = DomRoot::upcast::<Node>(element);
-                    Node::insert(cx, &element, &parent, None, SuppressObserver::Unsuppressed);
+                    append(cx, &element, &parent);
                     parent = element;
                 },
                 simple_html::Step::Text(text) => {
                     let text = Text::new(cx, DOMString::from(text.into_owned()), document);
-                    Node::insert(
-                        cx,
-                        text.upcast(),
-                        &parent,
-                        None,
-                        SuppressObserver::Unsuppressed,
-                    );
+                    append(cx, text.upcast(), &parent);
                 },
                 simple_html::Step::Close => {
                     parent = parent.GetParentNode().expect("Closes match opens");
