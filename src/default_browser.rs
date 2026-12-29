@@ -114,7 +114,15 @@ mod system {
             .stdin(Stdio::null())
             .status();
         match status {
-            Ok(status) if status.success() => Ok(()),
+            Ok(status) if status.success() => {
+                // That was for links. Web pages in files are up to their type, and if this does not
+                // work, the rest still does.
+                let _ = Command::new("xdg-mime")
+                    .args(["default", ENTRY, "text/html", "application/xhtml+xml"])
+                    .stdin(Stdio::null())
+                    .status();
+                Ok(())
+            }
             _ => Err("The system did not take Sanderling as the default browser.".into()),
         }
     }

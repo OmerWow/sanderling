@@ -374,6 +374,9 @@ pub struct ScriptThread {
 
     /// A vector containing parser contexts which have not yet been fully processed
     incomplete_parser_contexts: IncompleteParserContexts,
+    /// Added for Sanderling: the requests for pages whose content has not arrived whole.
+    #[no_trace]
+    page_fetches: RefCell<FxHashMap<PipelineId, FetchController>>,
 
     /// An [`ImageCacheFactory`] to use for creating [`ImageCache`]s for all of the
     /// child `Pipeline`s.
@@ -1162,6 +1165,7 @@ impl ScriptThread {
                     stopped_early: Default::default(),
                     incomplete_loads: DomRefCell::new(vec![]),
                     incomplete_parser_contexts: IncompleteParserContexts(RefCell::new(vec![])),
+                    page_fetches: Default::default(),
                     senders,
                     receivers,
                     image_cache_factory,
@@ -4229,6 +4233,8 @@ impl ScriptThread {
         // Abort the parser, if any,
         // to prevent any further incoming networking messages from being handled.
         let document = self.documents.borrow_mut().remove(pipeline_id);
+        // Added for Sanderling: nobody waits for the rest of the page any more.
+        Self::abort_page_fetch(pipeline_id);
         if let Some(document) = document {
             // We should never have a pipeline that's still an incomplete load, but also has a Document.
             debug_assert!(
@@ -5242,14 +5248,27 @@ impl ScriptThread {
             .push((incomplete.pipeline_id, context));
 
         let request_builder = incomplete.request_builder();
-        incomplete.controller = FetchController::new(
-            request_builder.id,
-            false,
-            self.resource_threads.core_thread.clone(),
-        );
+        self.note_page_fetch(incomplete.pipeline_id, request_builder.id);
         NavigationListener::new(request_builder, self.senders.self_sender.clone())
             .initiate_fetch(&self.resource_threads.core_thread, None);
         self.incomplete_loads.borrow_mut().push(incomplete);
+    }
+
+    fn note_page_fetch(&self, id: PipelineId, request: RequestId) {
+        let core_thread = self.resource_threads.core_thread.clone();
+        let controller = FetchController::new(request, false, core_thread);
+        self.page_fetches.borrow_mut().insert(id, controller);
+    }
+
+    /// Added for Sanderling: lets go of the connection that a page comes through, if it has not
+    /// arrived whole. The page hears that its content has ended.
+    pub(crate) fn abort_page_fetch(id: PipelineId) {
+        with_script_thread(|script_thread| {
+            let controller = script_thread.page_fetches.borrow_mut().remove(&id);
+            if let Some(mut controller) = controller {
+                controller.abort();
+            }
+        })
     }
 
     fn handle_navigation_response(
@@ -5322,6 +5341,7 @@ impl ScriptThread {
         eof: Result<(), NetworkError>,
         timing: ResourceFetchTiming,
     ) {
+        self.page_fetches.borrow_mut().remove(&id);
         let idx = self
             .incomplete_parser_contexts
             .0
@@ -5466,11 +5486,7 @@ impl ScriptThread {
                 .unwrap_or(200),
         });
 
-        incomplete_load.controller = FetchController::new(
-            request_builder.id,
-            false,
-            self.resource_threads.core_thread.clone(),
-        );
+        self.note_page_fetch(id, request_builder.id);
         NavigationListener::new(request_builder, self.senders.self_sender.clone())
             .initiate_fetch(&self.resource_threads.core_thread, response_init);
     }

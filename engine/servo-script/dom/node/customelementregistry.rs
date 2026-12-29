@@ -195,21 +195,16 @@ impl CustomElementRegistry {
             return None;
         }
 
-        // Step 3. If registry's custom element definition set contains an item
-        // with name and local name both equal to localName, then return that
-        // item.
-        // Step 4. If registry's custom element definition set contains an item
-        // with name equal to is and local name equal to localName, then return
-        // that item.
-        // Step 5. Return null.
-        registry
-            .definitions
-            .borrow()
-            .0
-            .values()
-            .find(|definition| {
-                definition.local_name == *local_name &&
-                    (definition.name == *local_name || Some(&definition.name) == is)
+        // Definitions are indexed by their registered name. A customized
+        // built-in must still match its local name, even when `is` matches.
+        let definitions = registry.definitions.borrow();
+        definitions
+            .get(local_name)
+            .filter(|definition| definition.local_name == *local_name)
+            .or_else(|| {
+                definitions
+                    .get(is?)
+                    .filter(|definition| definition.local_name == *local_name)
             })
             .cloned()
     }
@@ -1203,6 +1198,13 @@ fn run_upgrade_constructor(
 
 /// <https://html.spec.whatwg.org/multipage/#concept-try-upgrade>
 pub(crate) fn try_upgrade_element(cx: &JSContext, element: &Element) {
+    // A definition name always contains a hyphen. Built-in tags
+    // without an is value cannot match either form of definition.
+    let is = element.get_is();
+    if is.is_none() && !element.local_name().contains('-') {
+        return;
+    }
+
     // Step 1. Let definition be the result of looking up a custom element
     // definition given element's custom element registry, element's namespace,
     // element's local name, and element's is value.
@@ -1225,7 +1227,7 @@ pub(crate) fn try_upgrade_element(cx: &JSContext, element: &Element) {
         lookup_registry.as_deref(),
         element.namespace(),
         element.local_name(),
-        element.get_is().as_ref(),
+        is.as_ref(),
     ) {
         // Step 2. If definition is not null, then enqueue a custom element
         // upgrade reaction given element and definition.

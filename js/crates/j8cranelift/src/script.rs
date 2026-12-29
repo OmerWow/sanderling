@@ -1319,7 +1319,8 @@ impl<'a> Script<'a> {
         let zero = b.ins().iconst(I64, 0);
         b.def_var(turns, zero);
         let loops = |code: &Source| code.code.insns.iter().any(|w| w.op() == Some(Op::ForInNext));
-        let names = (loops(source) || merged(job).into_iter().any(|merged| loops(&merged.called.source))).then(|| {
+        let callees = merged(job);
+        let names = (loops(source) || callees.iter().any(|merged| loops(&merged.called.source))).then(|| {
             let [object, name, place] = [(); 3].map(|()| {
                 let var = b.declare_var(I64);
                 b.def_var(var, zero);
@@ -1329,7 +1330,7 @@ impl<'a> Script<'a> {
         });
         let facts = Facts::of_none();
         let mut by_call = BTreeMap::<_, Vec<_>>::new();
-        for (merged, site) in merged(job).into_iter().zip(job.sites..) {
+        for (merged, site) in callees.into_iter().zip(job.sites..) {
             by_call.entry((merged.by, merged.called.pc as usize)).or_default().push((site, merged));
         }
         Some(Self {
@@ -5531,6 +5532,8 @@ impl<'a> Script<'a> {
                 self.b.ins().jump(ask, &[]);
                 self.b.switch_to_block(ask);
                 self.call(Op::CallNamed);
+                // What goes on has the number there, not the function.
+                self.forget_from(win, win);
                 return Some(true);
             }
         }
@@ -7312,6 +7315,7 @@ impl<'a> Script<'a> {
                 self.restore(before);
                 if self.inner.is_some() && !self.frames {
                     self.call(op);
+                    self.forget_from(y, d);
                 } else {
                     self.call_other(MachineCtx::CALL, w.b(), w.a(), w.d());
                 }

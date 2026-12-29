@@ -49,6 +49,11 @@ const ASLEEP: &str = "about:blank#sanderling-asleep";
 /// also waits until the user has done nothing for as long as `CALM`.
 const RELEASE_AFTER: Duration = Duration::from_secs(4);
 const CALM: Duration = Duration::from_secs(2);
+/// How long pages have to draw nothing before the textures go that are only needed for drawing. That
+/// is quick, and so is making them again.
+const REST_AFTER: Duration = Duration::from_secs(3);
+/// How long the one picture that this causes may take.
+const SETTLING: Duration = Duration::from_millis(500);
 /// While the page in view is loading, that would hold it up, so it waits up to this much longer.
 const RELEASE_LIMIT: Duration = Duration::from_secs(20);
 /// Answers with where a page is scrolled to, or with null if it has something that would be lost.
@@ -378,6 +383,10 @@ pub struct Tabs {
     pub sleep_after: Cell<Option<Duration>>,
     /// When to give memory back to the system.
     release_at: Cell<Option<Instant>>,
+    /// When a page last drew something, until the memory that this took is given back.
+    drew_at: Cell<Option<Instant>>,
+    /// When that was last done, which paints once more.
+    rested_at: Cell<Option<Instant>>,
     /// When the user last touched the window, also only by moving the mouse over it.
     used_at: Cell<Instant>,
     /// For tests: when to write down next what takes the memory.
@@ -443,6 +452,8 @@ impl Tabs {
             zoom: Cell::new(1.0),
             sleep_after: Cell::default(),
             release_at: Cell::default(),
+            drew_at: Cell::default(),
+            rested_at: Cell::default(),
             used_at: Cell::new(Instant::now()),
             report_at: Cell::new(memory::report_file().map(|_| Instant::now())),
         })
@@ -916,6 +927,16 @@ impl Tabs {
                 self.release_at.set(None);
                 self.servo.release_memory();
                 servo_allocator::release_memory();
+            }
+        }
+        if let Some(drew_at) = self.drew_at.get() {
+            let rests_at = drew_at + REST_AFTER;
+            if rests_at > now {
+                at(rests_at);
+            } else {
+                self.drew_at.set(None);
+                self.rested_at.set(Some(now));
+                self.servo.release_render_targets();
             }
         }
         if let Some(mut report_at) = self.report_at.get() {
@@ -1460,6 +1481,11 @@ impl WebViewDelegate for Tabs {
 
     fn notify_new_frame_ready(&self, _: WebView) {
         memory::note_picture();
+        // The picture that giving back memory causes is not a reason to do it again.
+        let now = Instant::now();
+        if (self.rested_at.get()).is_none_or(|rested_at| rested_at + SETTLING < now) {
+            self.drew_at.set(Some(now));
+        }
         self.is_frame_ready.set(true);
         self.window.request_redraw();
     }

@@ -1559,7 +1559,9 @@ impl RenderBackend {
         // doc.can_render() is false, as in that case a frame build can't happen anyway.
         // We want to ensure we do this because even if the doc doesn't have pixels it
         // can still try to access stale texture cache items.
-        let build_frame = (render_frame && !doc.frame_is_valid && doc.has_pixels()) ||
+        // Sanderling: cleared render targets go with a new frame, even if it looks like the last.
+        let is_frame_needed = !doc.frame_is_valid || self.resource_cache.has_dropped_render_targets();
+        let build_frame = (render_frame && is_frame_needed && doc.has_pixels()) ||
             (requires_frame_build && doc.can_render());
 
         // Request composite is true when we want to composite frame even when

@@ -1405,6 +1405,39 @@ impl<'scope> Object<'scope> {
         if self.has_gaps() { self.elements.all_between_gaps().into_iter().map(|(i, _)| i).collect() } else { Vec::new() }
     }
 
+    /// How much there is to look at for [`Self::far_indices`].
+    pub fn far_count(&self) -> usize {
+        self.props.len() + if self.has_gaps() { self.elements.among_gaps() } else { 0 }
+    }
+
+    /// The indices, in order, of the elements that come after those in one piece from the start. None if this is no array, if it inherits elements, or if
+    /// reading one could run code.
+    pub fn far_indices(&self) -> Option<Vec<u32>> {
+        if !self.is_array() || !self.no_indexed_protos() {
+            return None;
+        }
+        if !self.digit_keys() {
+            return Some(Vec::new());
+        }
+        let near = self.elements.len();
+        let mut far = self.indices_between_gaps();
+        let mut plain = true;
+        self.props.each_key(|name, _| {
+            if !plain || !name.starts_with(|c: char| c.is_ascii_digit()) {
+                return;
+            }
+            let data = self.props.position(name).is_some_and(|i| matches!(self.props.slot(i), Slot::Data(_)));
+            match crate::index_of_str(name) {
+                Some(i) if data => far.push(i),
+                // Larger than any index, and still what a method can come to
+                _ => plain = false,
+            }
+        });
+        far.retain(|&i| i as usize >= near);
+        far.sort_unstable();
+        plain.then_some(far)
+    }
+
     /// Lets this array have gaps, if it can. Those that others inherit from had better not.
     fn open_gaps(&self, mc: &Mutation<'scope>) -> bool {
         if self.has_gaps() {

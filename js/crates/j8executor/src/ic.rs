@@ -753,8 +753,12 @@ impl Ic {
     #[inline(always)]
     pub fn get_near<'scope>(&self, o: JsObject<'scope>) -> Option<Value<'scope>> {
         let d = o.get();
-        if addr(d) != self.shape.get() || !d.is_plain() {
+        let shape = addr(d);
+        if !d.is_plain() {
             return None;
+        }
+        if shape != self.shape.get() {
+            return self.other_own(d, shape);
         }
         let slot = self.slot.get() as usize;
         let depth = usize::from(self.depth.get());
@@ -769,6 +773,21 @@ impl Ic {
             }
         }
         holder.props().read_near(slot)
+    }
+
+    /// An own data slot at a polymorphic read. The other shapes are traced
+    /// with this instruction. Never reuse a prototype or an accessor here.
+    #[inline]
+    fn other_own<'scope>(&self, d: &Object<'scope>, shape: usize) -> Option<Value<'scope>> {
+        let others = self.far.get()?.others.borrow();
+        if others.is_empty() || others.len() > CASES || shape == DICT || !d.has_ordinary_properties() {
+            return None;
+        }
+        let found = &others.iter().find(|m| m.found.shape == shape)?.found;
+        if found.kind != Kind::Data || found.depth != 0 {
+            return None;
+        }
+        d.props().read_near(found.slot as usize)
     }
 
     /// The accessor that a load or store found the last time, if `o` still leads to one there.

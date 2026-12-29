@@ -3896,29 +3896,49 @@ impl CascadeData {
         }
     }
 
+    /// Sanderling: `last_roots` is for the next rule that is matched against the same element, as
+    /// those of one `@scope` block mostly follow each other.
     pub(crate) fn find_scope_proximity_if_matching<E: TElement>(
         &self,
         rule: &Rule,
         element: E,
         context: &mut MatchingContext<E::Impl>,
+        last_roots: &mut Option<(ScopeConditionId, bool, ScopeRootCandidates)>,
     ) -> ScopeProximity {
         context
             .extra_data
             .cascade_input_flags
             .insert(ComputedValueFlags::CONSIDERED_NONTRIVIAL_SCOPED_STYLE);
 
+        // Sanderling: this does not depend on the root, and is much faster than to look for one.
+        if context
+            .bloom_filter
+            .is_some_and(|filter| !selector_may_match(&rule.hashes, filter))
+        {
+            return ScopeProximity::infinity();
+        }
+
         // Whether the scope root matches a shadow host mostly olny depends on scope-intrinsic
         // parameters (i.e. bounds/implicit scope) - except for the use of `::parts`, where
         // matching crosses the shadow boundary.
-        let result = scope_root_candidates(
-            &self.scope_conditions,
-            rule.scope_condition_id,
-            &element,
-            rule.selector.is_part(),
-            &self.scope_subject_map,
-            context,
-        );
-        for candidate in result.candidates {
+        let is_part = rule.selector.is_part();
+        if !last_roots.as_ref().is_some_and(|(id, was_part, _)| {
+            *id == rule.scope_condition_id && *was_part == is_part
+        }) {
+            let roots = scope_root_candidates(
+                &self.scope_conditions,
+                rule.scope_condition_id,
+                &element,
+                is_part,
+                &self.scope_subject_map,
+                context,
+            );
+            *last_roots = Some((rule.scope_condition_id, is_part, roots));
+        }
+        let candidates = last_roots
+            .iter()
+            .flat_map(|(_, _, roots)| &roots.candidates);
+        for candidate in candidates {
             if context.nest_for_scope(Some(candidate.root), |context| {
                 rule.matches_selector(element, context)
             }) {

@@ -1658,6 +1658,8 @@ pub(crate) struct Heat {
     enter: Cell<Option<Enter>>,
     /// The registers it has at least, its parameters among them.
     registers: Cell<u16>,
+    /// The turns of loops since it was last hot that were taken together, see `batch_counted`.
+    pub(crate) batched: Cell<u16>,
     pub(crate) count: Cell<u32>,
     /// How often it was hot and not compiled out of patience.
     waits: Cell<u8>,
@@ -1701,7 +1703,7 @@ pub(crate) struct Heat {
 impl Default for Heat {
     fn default() -> Self {
         // The first call is the first look.
-        Self { count: Cell::new(u32::MAX - 1), waits: Cell::new(0), looks: Cell::new(0), stage: core::cell::RefCell::default(), enter: Cell::new(None), registers: Cell::new(0), entries: Cell::new(&[]), sites: Cell::new(core::ptr::null()), strays: Cell::new(0), unrun: Cell::new(0), used: Cell::new(false), seen: Cell::new(0), all: core::cell::RefCell::default(), all_sites: core::cell::RefCell::default(), kept: core::cell::RefCell::default(), reaches: core::cell::RefCell::default(), calls: core::cell::RefCell::default(), missed: core::cell::RefCell::default(), misses: Cell::new(0), apart: Cell::new(false), guesses: Cell::new(false), merged: core::cell::RefCell::default(), held: Cell::new(false), rests: Cell::new(0), simple: Cell::new(false), samples: Cell::new(0) }
+        Self { batched: Cell::new(0), count: Cell::new(u32::MAX - 1), waits: Cell::new(0), looks: Cell::new(0), stage: core::cell::RefCell::default(), enter: Cell::new(None), registers: Cell::new(0), entries: Cell::new(&[]), sites: Cell::new(core::ptr::null()), strays: Cell::new(0), unrun: Cell::new(0), used: Cell::new(false), seen: Cell::new(0), all: core::cell::RefCell::default(), all_sites: core::cell::RefCell::default(), kept: core::cell::RefCell::default(), reaches: core::cell::RefCell::default(), calls: core::cell::RefCell::default(), missed: core::cell::RefCell::default(), misses: Cell::new(0), apart: Cell::new(false), guesses: Cell::new(false), merged: core::cell::RefCell::default(), held: Cell::new(false), rests: Cell::new(0), simple: Cell::new(false), samples: Cell::new(0) }
     }
 }
 
@@ -2045,14 +2047,22 @@ impl Executor<'_> {
     #[cold]
     fn hot(&self, loaded: &Loaded, prepared: &ExecutionData) {
         let heat = &prepared.heat;
+        let batched = heat.batched.replace(0);
+        if self.waits_for_batches(prepared, batched) && !self.lasts(loaded) {
+            return heat.count.set(0);
+        }
         if matches!(*heat.stage.borrow(), Stage::New) {
             let machine = self.shelf_of(loaded).and_then(|shelf| shelf.find(loaded.bytecode(), loaded.nature()));
             /// So often a function runs before it gets the machine code that was kept, for what better one is to go by.
             const LEARN: u32 = 16;
             let found = machine.is_some();
-            let made = Arc::new(OnceBox::default());
-            made.get_or_init(|| machine);
-            heat.stage.replace(if found { Stage::Asked(made) } else { Stage::Interpreted });
+            if found {
+                let made = Arc::new(OnceBox::default());
+                made.get_or_init(|| machine);
+                heat.stage.replace(Stage::Asked(made));
+            } else {
+                heat.stage.replace(Stage::Interpreted);
+            }
             if found && self.machine_threshold.0 > LEARN && !self.lasts(loaded) && self.debug.is_none() {
                 prepared.watch();
                 prepared.record_calls(loaded.bytecode());
@@ -2081,6 +2091,21 @@ impl Executor<'_> {
             self.ask(loaded, prepared);
         }
         self.take_up(loaded, prepared);
+    }
+
+    /// Whether a function that got hot by its only loop, most turns of which were taken together, can wait: machine code takes long to pay for itself then,
+    /// and other functions need the threads that make it. Not for ever, as it is faster in the end.
+    fn waits_for_batches(&self, prepared: &ExecutionData, batched: u16) -> bool {
+        /// So many times hot, it waits no longer.
+        const TIMES: u32 = 64;
+        let threshold = self.machine_threshold.0;
+        batched != 0
+            && threshold >= 100
+            && u32::from(batched) >= threshold.div_ceil(2)
+            && matches!(&*prepared.loops, [turns] if turns.get() < threshold.saturating_mul(TIMES))
+            && self.debug.is_none()
+            && prepared.calls.get().is_none()
+            && matches!(*prepared.heat.stage.borrow(), Stage::Interpreted)
     }
 
     /// Has the function compiled.

@@ -201,6 +201,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         if let Some(index) = index.checked_sub(self.source_child_nodes.len()) {
             // This also changes boxes inside of a subgrid that may have been laid out ahead.
             self.look_ahead.discard_full_layouts(|_| true);
+            self.look_ahead.measured = None;
             return compute_child_layout(
                 &mut self.items_of_subgrids[index].borrow_mut(),
                 self.layout_context,
@@ -208,6 +209,9 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                 inputs,
             )
             .output;
+        }
+        if let Some(size) = self.look_ahead.reuse_measurement(index, inputs) {
+            return taffy::LayoutOutput::from_outer_size(size);
         }
         let ChildLayout {
             output,
@@ -230,6 +234,13 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         if inputs.run_mode == RunMode::PerformLayout {
             self.look_ahead.finished[index] = true;
             self.child_specific_layout_infos[index] = specific_layout_info;
+        } else if self.look_ahead.enabled &&
+            inputs.run_mode == RunMode::ComputeSize &&
+            inputs.axis == RequestedAxis::Vertical &&
+            inputs.available_space.height == AvailableSpace::MinContent
+        {
+            let recent = self.look_ahead.measured.get_or_insert_with(|| Box::new([None; RECENT]));
+            recent[index % RECENT] = Some((index, inputs, output.size));
         }
         output
     }
@@ -257,7 +268,12 @@ struct LookAhead {
     /// Children that have had their full layout. They must keep it, so they are left out.
     finished: Vec<bool>,
     enabled: bool,
+    measured: Option<Box<[Option<Measurement>; RECENT]>>,
 }
+
+// Keep a small window of measurements within this grid layout only.
+const RECENT: usize = 32;
+type Measurement = (usize, taffy::LayoutInput, taffy::Size<f32>);
 
 struct Run {
     inputs: taffy::LayoutInput,
@@ -277,10 +293,27 @@ impl LookAhead {
         Self {
             runs: Default::default(),
             oldest_run: 0,
+            measured: None,
             finished: vec![false; child_count],
             enabled: layout_context.allow_parallel_layout &&
                 child_count >= 2 * Self::FIRST_BATCH_SIZE,
         }
+    }
+
+    /// The grid asks for both intrinsic heights of the same row. The vertical
+    /// ComputeSize path below never reads the available height and returns
+    /// only an outer size. Match every other input and consume it once.
+    fn reuse_measurement(
+        &mut self,
+        index: usize,
+        mut inputs: taffy::LayoutInput,
+    ) -> Option<taffy::Size<f32>> {
+        let (child, measured, size) = self.measured.as_mut()?[index % RECENT].take()?;
+        if child != index || inputs.available_space.height != AvailableSpace::MaxContent {
+            return None;
+        }
+        inputs.available_space.height = AvailableSpace::MinContent;
+        (measured == inputs).then_some(size)
     }
 
     fn run(&mut self, inputs: &taffy::LayoutInput) -> Option<&mut Run> {
@@ -369,6 +402,13 @@ impl TaffyContainerContext<'_> {
         }
         self.look_ahead
             .discard_full_layouts(|index| range.contains(&index));
+        if let Some(recent) = self.look_ahead.measured.as_mut() {
+            for entry in recent.iter_mut() {
+                if entry.is_some_and(|(index, _, _)| range.contains(&index)) {
+                    *entry = None;
+                }
+            }
+        }
 
         let layout_context = self.layout_context;
         let containing_block = self.content_box_size_override;
@@ -647,6 +687,8 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
         area_width: f32,
     ) {
         if self.purpose.needs(axis) {
+            // A subgrid measured before has other tracks now.
+            self.look_ahead.measured = None;
             self.set_tracks_of_subgrid(usize::from(child), axis, tracks, area_width);
         }
     }

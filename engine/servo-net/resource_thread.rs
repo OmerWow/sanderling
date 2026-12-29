@@ -46,6 +46,7 @@ use servo_base::generic_channel::{
     self, CallbackSetter, GenericReceiver, GenericReceiverSet, GenericSelectionResult,
     GenericSender,
 };
+use servo_base::id::WebViewId;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::Mutex as TokioMutex;
 
@@ -173,6 +174,7 @@ pub fn new_core_resource_thread(
                 ignore_certificate_errors,
                 cancellation_listeners: Default::default(),
                 link_guesses: None,
+                early_pages: Vec::new(),
             };
 
             mem_profiler_chan.run_with_memory_reporting(
@@ -206,6 +208,9 @@ struct ResourceChannelManager {
     cancellation_listeners: FxHashMap<RequestId, Weak<CancellationListener>>,
     /// Added for Sanderling, with the state of all but private windows.
     link_guesses: Option<(SharedGuesses, Arc<HttpState>)>,
+    /// Added for Sanderling: the requests for pages behind links that nobody had opened yet, with the
+    /// tab.
+    early_pages: Vec<(WebViewId, ServoUrl, Weak<CancellationListener>)>,
 }
 
 /// This returns a tuple HttpState and a private HttpState.
@@ -409,6 +414,35 @@ impl ResourceChannelManager {
         cancellation_listener
     }
 
+    /// Sanderling: for a request that is made before the user has opened the page.
+    fn note_early_page(&mut self, request: &RequestBuilder) -> Arc<CancellationListener> {
+        let listener = Arc::default();
+        self.early_pages
+            .retain(|(_, _, early)| early.strong_count() > 0);
+        if request.destination == Destination::Document &&
+            let Some(tab) = request.target_webview_id
+        {
+            let early = (tab, request.url.url(), Arc::downgrade(&listener));
+            self.early_pages.push(early);
+        }
+        listener
+    }
+
+    /// Sanderling: the page has been opened, and waits for the answer to its early request.
+    fn join_early_page(&mut self, request: &RequestBuilder, listener: &CancellationListener) {
+        if request.destination != Destination::Document {
+            return;
+        }
+        let url = request.url.url();
+        let early = self.early_pages.iter().rev().find_map(|(tab, address, early)| {
+            let is_same = Some(*tab) == request.target_webview_id && *address == url;
+            is_same.then(|| early.upgrade()).flatten()
+        });
+        if let Some(early) = early {
+            listener.set_early(early);
+        }
+    }
+
     /// Returns false if the thread should exit.
     /// `None` for private windows.
     fn link_guesses(&self, http_state: &Arc<HttpState>) -> Option<SharedGuesses> {
@@ -434,6 +468,7 @@ impl ResourceChannelManager {
                     }
                     let cancellation_listener =
                         self.get_or_create_cancellation_listener(request_builder.id);
+                    self.join_early_page(&request_builder, &cancellation_listener);
                     self.resource_manager.fetch(
                         request_builder,
                         None,
@@ -466,12 +501,13 @@ impl ResourceChannelManager {
                     {
                         let guess = guesses.lock().come(tab, &request_builder.url.url(), since);
                         if let Some(guess) = guess {
+                            let early = self.note_early_page(&request_builder);
                             self.resource_manager.fetch(
                                 request_builder,
                                 None,
                                 DiscardFetch,
                                 http_state,
-                                Arc::new(Default::default()),
+                                early,
                                 protocols,
                                 Some((guesses, guess)),
                             );
@@ -484,15 +520,18 @@ impl ResourceChannelManager {
                         let Some(guesses) = self.link_guesses(http_state) &&
                         guesses.lock().press(tab, &request_builder.url.url()) => {},
                 FetchChannels::Prefetch if !note_early_request(&request_builder) => {},
-                FetchChannels::Prefetch => self.resource_manager.fetch(
-                    request_builder,
-                    None,
-                    DiscardFetch,
-                    http_state,
-                    Arc::new(Default::default()),
-                    protocols,
-                    None,
-                ),
+                FetchChannels::Prefetch => {
+                    let early = self.note_early_page(&request_builder);
+                    self.resource_manager.fetch(
+                        request_builder,
+                        None,
+                        DiscardFetch,
+                        http_state,
+                        early,
+                        protocols,
+                        None,
+                    )
+                },
             },
             CoreResourceMsg::LeaveLink(tab, time) => {
                 if let Some(guesses) = self.link_guesses(http_state) {
