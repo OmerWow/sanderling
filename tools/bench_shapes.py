@@ -14,6 +14,7 @@ from bench_windows import LABELS
 
 
 CASES = [
+    ("j8-paired-calls.js", [12288, 8192, 8192, 4096]),
     ("j8-property-keys.js", "keys ok"),
     ("j8-fast-paths.js", [98800, 4701, 2000, 12000]),
     ("j8-dispatch.js", [16384, 8192, 2048, 16444, 58691878]),
