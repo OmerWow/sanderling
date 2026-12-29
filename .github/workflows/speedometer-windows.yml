@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: speedometer-windows-engine
@@ -13,7 +14,7 @@ concurrency:
 
 jobs:
   build:
-    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    if: "!startsWith(github.event.head_commit.message, '[page checks]') && github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false"
     runs-on: windows-2022
     timeout-minutes: 210
     strategy:
@@ -68,7 +69,9 @@ jobs:
 
   compare:
     needs: build
-    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    if: >-
+      !cancelled() && github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped')
     runs-on: windows-2022
     timeout-minutes: 210
     defaults:
@@ -77,6 +80,7 @@ jobs:
     env:
       PYTHONUTF8: "1"
       GALLIUM_DRIVER: llvmpipe
+      PAGES_ONLY: ${{ needs.build.result == 'skipped' }}
     steps:
       - name: Check the interactive desktop and record host details
         run: |
@@ -105,10 +109,15 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: harness
-          sparse-checkout: tools
+          sparse-checkout: |
+            tools
+            metrics
+            tests
+            pages
           persist-credentials: false
 
       - name: Get the unmodified Speedometer release
+        if: env.PAGES_ONLY != 'true'
         uses: actions/checkout@v4
         with:
           repository: WebKit/Speedometer
@@ -134,8 +143,20 @@ jobs:
           }
 
       - name: Collect the three builds from this run
+        if: env.PAGES_ONLY != 'true'
         uses: actions/download-artifact@v4
         with:
+          pattern: engine-*
+          path: engines
+
+      # One-time recovery of the separate page checks. The initial run
+      # completed all 16 Speedometer sessions before the missing fixture.
+      - name: Reuse the original binaries for the missing checks
+        if: env.PAGES_ONLY == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52475598307'
           pattern: engine-*
           path: engines
 
@@ -179,6 +200,7 @@ jobs:
           }
 
       - name: Measure Speedometer 3.1 in four balanced rounds
+        if: env.PAGES_ONLY != 'true'
         timeout-minutes: 175
         run: python -u harness/tools/bench_windows.py
 
