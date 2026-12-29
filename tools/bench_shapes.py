@@ -34,10 +34,18 @@ def check(label, url):
     tests = Path(__file__).resolve().parents[1] / "tests"
     with log.open("wb") as err, subprocess.Popen(
         [str(build.resolve()), "--mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=err, encoding="utf8", text=True,
+        stderr=err, encoding="utf8", text=True, env=dict(os.environ, J8_TRACE_BACKENDS="1"),
     ) as proc:
         try:
             browser = Browser(proc)
+            for visit in range(4):
+                browser.call("open", url=url + "tiers")
+                if browser.evaluate("document.title") != "tiers ok":
+                    raise ValueError(f"{label} failed on script load {visit}")
+                for attempt in range(3):
+                    if browser.evaluate("window.checkTiers()") != "tiers ok":
+                        raise ValueError(f"{label} failed on visit {visit}, attempt {attempt}")
+                print(label, "tiers ok", visit, flush=True)
             for name, expected in CASES:
                 browser.call("open", url=url)
                 value = browser.evaluate((tests / name).read_text(encoding="utf-8-sig"))
@@ -74,6 +82,9 @@ def check(label, url):
                 raise
     if proc.returncode or b"panicked at" in log.read_bytes():
         raise RuntimeError(f"{label} failed to exit normally")
+    for line in log.read_text(encoding="utf8", errors="replace").splitlines():
+        if "J8 compiled optimized" in line:
+            print(label, line, flush=True)
 
 
 if __name__ == "__main__":
@@ -81,6 +92,9 @@ if __name__ == "__main__":
         sys.exit("Run these checks in the Windows benchmark workflow.")
     with HTTPServer(("127.0.0.1", 0), Page) as server:
         server.pages = {"/": b"<!doctype html><title>Property checks</title><body></body>"}
+        script = Path(__file__).resolve().parents[1] / "tests" / "j8-recompiled.js"
+        server.pages["/tiers"] = (b"<!doctype html><meta charset=utf-8><title>Loading</title><body><script>"
+                                  + script.read_bytes() + b"</script>")
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             for key in "ABC":

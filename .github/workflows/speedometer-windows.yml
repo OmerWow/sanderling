@@ -1,4 +1,4 @@
-name: Speedometer 3.1 Windows profile comparison
+name: Speedometer 3.1 tiered compiler comparison
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -9,7 +9,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: speedometer-windows-profiles
+  group: speedometer-windows-tiers
   cancel-in-progress: false
 
 jobs:
@@ -18,10 +18,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: fresh
-            revision: 03696adb2455a0e33c06fe672d6c66886ad73245
-          - label: mixed
-            revision: 03696adb2455a0e33c06fe672d6c66886ad73245
+          - label: promoted
+            revision: 475cc6d240f36be3ac8d51f8a6ab98cd265d75d5
+          - label: reused
+            revision: f8b193bdf70c62e91a8e6cb1e90eb2ec98bf7f31
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 210
@@ -41,44 +41,7 @@ jobs:
             target
           key: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
           restore-keys: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
-      - name: Get profile counters from the three independent pages
-        uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 52608545960
-          name: profile-record
-          path: training
-      - name: Select profile data while keeping the source and code generation options fixed
-        shell: pwsh
-        run: |
-          $source = 'packaging/profile/often.profdata.xz'
-          $stock = (Get-FileHash $source).Hash
-          $fresh = (Get-FileHash training/windows.profdata).Hash
-          if ($fresh -ne '3F9D887421C186AF31DF72417A28D379213544311FBF5B0BAC30CAC3BD8A66B6') { throw 'Profile digest mismatch' }
-          $recorder = Get-Content training/trace.json -Raw | ConvertFrom-Json
-          if ($stock -ne $recorder.profile -or $recorder.revision -ne (git rev-parse HEAD) -or $recorder.rust -ne (rustc --version)) { throw 'Wrong training inputs' }
-          $variant = '${{ matrix.label }}'
-          if ($variant -eq 'mixed') {
-            $root = rustc --print sysroot
-            $prof = Join-Path $root 'lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-profdata.exe'
-            if (!(Test-Path $prof)) {
-              rustup component add llvm-tools-preview
-              if ($LASTEXITCODE) { throw 'Could not get llvm-profdata' }
-            }
-            python -c "from pathlib import Path; import lzma,sys; Path('training/stock.profdata').write_bytes(lzma.decompress(Path(sys.argv[1]).read_bytes()))" $source
-            if ($LASTEXITCODE) { throw 'Could not read the shared profile' }
-            & $prof merge --sparse -o training/selected.profdata training/stock.profdata training/windows.profdata
-            if ($LASTEXITCODE) { throw 'Could not merge profiles' }
-            & $prof show training/selected.profdata
-            if ($LASTEXITCODE) { throw 'Invalid merged profile' }
-          } elseif ($variant -eq 'fresh') {
-            Copy-Item training/windows.profdata training/selected.profdata
-          } else { throw 'Bad profile choice' }
-          python -c "from pathlib import Path; import lzma,sys; Path(sys.argv[1]).write_bytes(lzma.compress(Path('training/selected.profdata').read_bytes()))" $source
-          if ($LASTEXITCODE) { throw 'Could not pack profile' }
-          git diff --exit-code -- js engine Cargo.toml Cargo.lock
-          if ($LASTEXITCODE) { throw 'Unexpected source changes' }
-      - name: Build with the selected profile
+      - name: Build with the project's existing profile
         shell: pwsh
         run: |
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a hosted VM' }
@@ -90,9 +53,6 @@ jobs:
           [ordered]@{
             revision = (git rev-parse HEAD)
             profile = (Get-FileHash packaging/profile/often.profdata.xz).Hash
-            training = (Get-FileHash training/windows.profdata).Hash
-            stock = (Get-Content training/trace.json -Raw | ConvertFrom-Json).profile
-            variant = '${{ matrix.label }}'
             lock = (Get-FileHash Cargo.lock).Hash
             sha256 = (Get-FileHash $exe).Hash
             rust = (rustc --version)
@@ -184,7 +144,7 @@ jobs:
           name: engine-main
           path: engines/engine-main
 
-      - name: Get the two profile builds
+      - name: Get the JIT builds
         uses: actions/download-artifact@v4
         with:
           pattern: engine-*
@@ -194,10 +154,10 @@ jobs:
         run: |
           $refs = @{
             main = '03696adb2455a0e33c06fe672d6c66886ad73245'
-            fresh = '03696adb2455a0e33c06fe672d6c66886ad73245'
-            mixed = '03696adb2455a0e33c06fe672d6c66886ad73245'
+            promoted = '475cc6d240f36be3ac8d51f8a6ab98cd265d75d5'
+            reused = 'f8b193bdf70c62e91a8e6cb1e90eb2ec98bf7f31'
           }
-          $metadata = foreach ($key in 'main','fresh','mixed') {
+          $metadata = foreach ($key in 'main','promoted','reused') {
             $base = Resolve-Path "engines/engine-$key"
             $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
             if ($info.revision -ne $refs[$key]) { throw "Wrong revision for $key" }
@@ -208,12 +168,7 @@ jobs:
             if (Test-Path "$source/extensions") { Copy-Item "$source/extensions" -Destination $base -Recurse }
             $info
           }
-          if (@($metadata.profile | Sort-Object -Unique).Count -ne 3) { throw 'Expected three distinct profiles' }
-          foreach ($key in @('fresh','mixed')) {
-            $info = Get-Content "results/$key.json" -Raw | ConvertFrom-Json
-            if ($info.variant -ne $key -or $info.training -ne '3F9D887421C186AF31DF72417A28D379213544311FBF5B0BAC30CAC3BD8A66B6' -or $info.stock -ne $metadata[0].profile) { throw 'Inconsistent profile sources' }
-          }
-          foreach ($field in 'lock','rust') {
+          foreach ($field in 'profile','lock','rust') {
             if (@($metadata.$field | Sort-Object -Unique).Count -ne 1) { throw "Mismatched $field" }
           }
 
@@ -240,7 +195,7 @@ jobs:
             Copy-Item -LiteralPath "$mesa\opengl32.dll","$mesa\libgallium_wgl.dll",$loader.FullName -Destination (Split-Path $exe)
           }
 
-      - name: Check parser DOM state, layout, screenshots and JS behavior
+      - name: Check repeated scripts, JS behavior, DOM state and screenshots
         timeout-minutes: 8
         run: python -u harness/tools/bench_shapes.py
 
@@ -252,7 +207,7 @@ jobs:
         timeout-minutes: 20
         run: |
           $builds = @()
-          foreach ($entry in @('preview11','preview14','main','fresh','mixed')) {
+          foreach ($entry in @('preview11','preview14','main','promoted','reused')) {
             $source = if ($entry -like 'preview*') {
               [Environment]::GetEnvironmentVariable($entry.ToUpperInvariant())
             } else { "engines/engine-$entry/sanderling.exe" }
@@ -269,7 +224,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: speedometer-windows-profiles
+          name: speedometer-windows-tiers
           overwrite: true
           path: results/
           if-no-files-found: warn
