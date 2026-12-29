@@ -303,7 +303,7 @@ impl<'a> Compiler<'a, '_> {
                 let v = self.temp();
                 match &r.argument {
                     Some(e) => {
-                        self.expr(e, v)?;
+                        self.fresh_expr(e, v)?;
                         if self.frame().async_generator {
                             self.await_value(v, v);
                         }

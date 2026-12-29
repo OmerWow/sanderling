@@ -51,7 +51,7 @@ impl<'a> Compiler<'a, '_> {
     fn grow_arguments(&mut self, args: &'a [Argument<'a>]) -> Result<Spread, Error> {
         for arg in args {
             let slot = self.temp();
-            self.expr(arg.as_expression().expect("no spread"), slot)?;
+            self.fresh_expr(arg.as_expression().expect("no spread"), slot)?;
         }
         Ok(Spread::None)
     }
@@ -80,7 +80,7 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// `d = c`.
-    pub(super) fn call(&mut self, c: &'a CallExpression<'a>, d: Reg) -> Result<(), Error> {
+    pub(super) fn call(&mut self, c: &'a CallExpression<'a>, d: Reg, fresh: bool) -> Result<(), Error> {
         if let Expression::Super(_) = &c.callee {
             return self.super_call(c, d);
         }
@@ -94,7 +94,15 @@ impl<'a> Compiler<'a, '_> {
             n = 1;
         }
         let amid = Self::amid(c.arguments.iter().map(Element::from)).filter(|_| spread && !evals && !matches!(c.arguments.last(), Some(Argument::SpreadElement(_))));
-        let w = self.temps(if spread { amid.unwrap_or(n) + 2 } else { 2 });
+        let mark = self.mark();
+        // The callee dies at the call. Its slot can receive the result when the
+        // expression owns an unused temporary at the top of the register stack.
+        let w = if fresh && !spread && !c.optional && !c.callee.without_parentheses().is_specific_id("eval") && mark == u32::from(d.0) + 1 {
+            self.temp(); // receiver
+            d
+        } else {
+            self.temps(if spread { amid.unwrap_or(n) + 2 } else { 2 })
+        };
         let after_receiver = self.mark();
         let receiver = w.offset(1);
         let mut fused = Fused::None;
@@ -102,7 +110,7 @@ impl<'a> Compiler<'a, '_> {
         let fusible = !c.optional && !spread && self.inert_arguments(&c.arguments);
         match callee {
             Expression::StaticMemberExpression(m) if fusible && !matches!(m.object, Expression::Super(_)) => {
-                self.expr(&m.object, receiver)?;
+                self.fresh_expr(&m.object, receiver)?;
                 self.optional(m.optional, m.span, receiver)?;
                 fused = Fused::Named(m.property.name.as_str());
             }
@@ -177,7 +185,7 @@ impl<'a> Compiler<'a, '_> {
             (Fused::None, Spread::Last) => _ = self.e().op3(Op::CallSpread, d.0, n, w.0),
             (Fused::None, Spread::None) => self.call_window(d, w, n),
         }
-        self.release(w);
+        self.release_to(mark);
         Ok(())
     }
 

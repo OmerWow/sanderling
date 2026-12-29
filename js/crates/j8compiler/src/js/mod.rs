@@ -1167,6 +1167,15 @@ mod tests {
     }
 
     #[test]
+    fn returning_a_method_result_needs_no_copy() {
+        let unit = compile("function f(o) { return o.read(3); }");
+        let insns = &unit.functions[1].code.insns;
+        let call = insns.iter().position(|w| w.op() == Some(j8bytecode::Op::CallNamed)).expect("method call");
+        assert_eq!(insns[call + 1].op(), Some(j8bytecode::Op::Return));
+        assert_eq!(insns[call + 1].a(), insns[call].b());
+    }
+
+    #[test]
     fn three_address_arithmetic() {
         let unit = compile("function f(a, b) { return a + b * 2; }");
         let text = listing(&unit, 1);

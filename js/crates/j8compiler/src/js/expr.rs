@@ -260,13 +260,24 @@ impl<'a> Compiler<'a, '_> {
         }
     }
 
+    /// Only for temporary destinations whose previous value is dead even if
+    /// evaluating the callee or any argument throws.
+    pub(super) fn fresh_expr(&mut self, e: &'a Expression<'a>, d: Reg) -> Result<(), Error> {
+        if let Expression::CallExpression(c) = e {
+            self.check_stack()?;
+            self.call(c, d, true)
+        } else {
+            self.expr(e, d)
+        }
+    }
+
     /// A register holding the value of `e`: the variable's own register, or a new temporary.
     pub(super) fn value(&mut self, e: &'a Expression<'a>) -> Result<Reg, Error> {
         if let Some(r) = self.in_register(e) {
             return Ok(r);
         }
         let t = self.temp();
-        self.expr(e, t)?;
+        self.fresh_expr(e, t)?;
         Ok(t)
     }
 
@@ -278,7 +289,7 @@ impl<'a> Compiler<'a, '_> {
             return Ok(r);
         }
         let t = self.temp();
-        self.expr(e, t)?;
+        self.fresh_expr(e, t)?;
         Ok(t)
     }
 
@@ -304,7 +315,7 @@ impl<'a> Compiler<'a, '_> {
                 self.release(t);
                 return self.effect(&p.expression);
             }
-            _ => self.expr(e, t)?,
+            _ => self.fresh_expr(e, t)?,
         }
         self.release(t);
         Ok(())
@@ -458,7 +469,7 @@ impl<'a> Compiler<'a, '_> {
             }
             Expression::AssignmentExpression(a) => self.assignment(a, d)?,
             Expression::UpdateExpression(u) => self.update(u, false, d)?,
-            Expression::CallExpression(c) => self.call(c, d)?,
+            Expression::CallExpression(c) => self.call(c, d, false)?,
             Expression::StaticMemberExpression(m) if matches!(m.object, Expression::Super(_)) => {
                 let receiver = self.temp();
                 self.load(THIS, receiver);
@@ -495,7 +506,7 @@ impl<'a> Compiler<'a, '_> {
             Expression::ChainExpression(c) => {
                 self.chains.push(Label::default());
                 match &c.expression {
-                    ChainElement::CallExpression(call) => self.call(call, d)?,
+                    ChainElement::CallExpression(call) => self.call(call, d, false)?,
                     ChainElement::StaticMemberExpression(m) => self.static_member(m, d)?,
                     ChainElement::ComputedMemberExpression(m) => self.computed_member(m, d)?,
                     ChainElement::PrivateFieldExpression(p) => {
