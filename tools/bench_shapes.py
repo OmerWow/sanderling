@@ -16,6 +16,7 @@ from bench_windows import LABELS
 
 
 CASES = [
+    ("j8-loop-helpers.js", "helpers ok"),
     ("j8-call-windows.js", "windows ok"),
     ("j8-string-conversion.js", "conversion ok"),
     ("j8-paired-calls.js", [12288, 8192, 8192, 4096]),
