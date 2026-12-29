@@ -860,7 +860,6 @@ struct State<'scope> {
     frames: Vec<Frame>,
     message: Value<'scope>,
     outer: usize,
-    looked: tails::Looked,
 }
 
 impl<'scope> State<'scope> {
@@ -1182,6 +1181,8 @@ pub struct Executor<'p> {
     owed: Cell<usize>,
     /// See [`Executor::refuse`].
     refused: Cell<Option<(ErrorKind, &'static str)>>,
+    /// See [`Executor::drop_done`]. Not in `State`, which is moved for each value of a generator.
+    looked: Cell<tails::Looked>,
     /// Set by an embedder whose objects refer to others from memory of its own, which the heap is not told about when it is written. A collection of
     /// the young objects only would miss those that old objects refer to that way, so every collection is a full one.
     pub unseen_writes: Cell<bool>,
@@ -2323,7 +2324,8 @@ impl Executor<'_> {
         match (base.as_object(), base.as_context()) {
             (Some(o), _) => Self::store_to_object(a, o, name, v, strict),
             (_, env @ Some(_)) => self.lookup_store(a, env, name, v, strict),
-            _ => Self::store_nowhere(a, name, v, strict),
+            // The name was nowhere, but it may have become a global variable since.
+            _ => self.lookup_store(a, None, name, v, strict),
         }
     }
 
@@ -2666,7 +2668,7 @@ impl Executor<'_> {
                 return Ok(None);
             }
             if Self::at_the_end(st) && self.tier.is_none() {
-                Self::drop_done(st);
+                self.drop_done(st);
             }
             // A collection may move the code: everything below is reloaded after one.
             if self.tier.is_some() && st.f().pc == 0 && self.tier_enter(a, st, budget)? {
@@ -3761,21 +3763,22 @@ impl Executor<'_> {
         use j8framework::{CoroutineState as S, Settlement, Waiting as W};
         let level = self.deeper(a)?;
         a.check_stack()?;
-        let (state, waiting, async_generator) = Self::coroutine_mut(a, co, |c| (c.state, core::mem::replace(&mut c.waiting, W::Nothing), c.requests.is_some()));
-        let (mut mode, mut rethrow) = (mode, false);
-        match waiting {
-            W::Yield(_) if mode == Resume::Next => return Ok(Resumed::Step(Step::Yield(value))),
-            W::Yield(_) => rethrow = true,
-            W::Return => mode = if mode == Resume::Next { Resume::Return } else { Resume::Throw },
-            W::Nothing | W::Await(_) | W::Rethrow => {
-                if async_generator && mode == Resume::Return && state != S::Running {
-                    Self::coroutine_mut(a, co, |c| c.waiting = W::Return);
-                    return Ok(Resumed::Step(Step::Await(value)));
+        let mut mode = mode;
+        let (state, step, callee) = Self::coroutine_mut(a, co, |c| {
+            let (state, callee) = (c.state, c.frame.closure);
+            let mut rethrow = false;
+            match core::mem::replace(&mut c.waiting, W::Nothing) {
+                W::Yield(_) if mode == Resume::Next => return (state, Some(Step::Yield(value)), callee),
+                W::Yield(_) => rethrow = true,
+                W::Return => mode = if mode == Resume::Next { Resume::Return } else { Resume::Throw },
+                W::Nothing | W::Await(_) | W::Rethrow => {
+                    if c.requests.is_some() && mode == Resume::Return && state != S::Running {
+                        c.waiting = W::Return;
+                        return (state, Some(Step::Await(value)), callee);
+                    }
                 }
             }
-        }
-        if state == S::Suspended {
-            Self::coroutine_mut(a, co, |c| {
+            if state == S::Suspended {
                 c.state = S::Running;
                 c.mode = mode;
                 c.input = value;
@@ -3783,7 +3786,11 @@ impl Executor<'_> {
                 if rethrow {
                     c.waiting = W::Rethrow;
                 }
-            });
+            }
+            (state, None, callee)
+        });
+        if let Some(step) = step {
+            return Ok(Resumed::Step(step));
         }
         match (state, mode) {
             (S::Suspended, _) => {}
@@ -3792,7 +3799,6 @@ impl Executor<'_> {
             (S::Completed, Resume::Return) => return Ok(Resumed::Step(Step::Done(value))),
             (S::Completed, Resume::Throw) => return Err(a.throw_value(value)),
         }
-        let callee = Self::coroutine(co, |c| c.frame.closure);
         let Some(closure) = callee.as_object().and_then(|o| o.closure()) else { unreachable!("a generator's function") };
         if let Some(st) = self.open_again(a, co, self.function(closure.func), closure.func) {
             return Ok(Resumed::Frame(st, level));
