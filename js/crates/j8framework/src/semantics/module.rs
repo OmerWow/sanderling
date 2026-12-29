@@ -10,6 +10,19 @@ use crate::{Error, ErrorKind, FuncId, JsEnv, JsObject, JsString, Key, ObjectKind
 pub enum ImportName {
     Named(Box<str>),
     Namespace,
+    /// The namespace that evaluates the module when it is first asked for an export.
+    Deferred,
+    /// The object that stands for the source of the module.
+    Source,
+}
+
+/// How far a module that is asked for is taken.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImportPhase {
+    #[default]
+    Evaluation,
+    Defer,
+    Source,
 }
 
 #[derive(Clone, Debug)]
@@ -24,6 +37,7 @@ pub struct ModuleInfo {
     pub requests: Vec<Box<str>>,
     /// The `type` in the import attributes of each request.
     pub types: Vec<Option<Box<str>>>,
+    pub phases: Vec<ImportPhase>,
     /// An import attribute other than `type`.
     pub unsupported_attribute: Option<Box<str>>,
     pub imports: Vec<ImportEntry>,
@@ -32,6 +46,8 @@ pub struct ModuleInfo {
     pub star_exports: Vec<usize>,
     pub slots: u16,
     pub lexical: Vec<u16>,
+    /// The functions it declares, each with the slot of its name and its number in the unit. They are there before any module runs.
+    pub functions: Vec<(u16, u32)>,
     pub top_level_await: bool,
 }
 
@@ -43,6 +59,12 @@ pub enum ModuleKind {
     Source,
     /// A platform's `ModuleLoad::Host`. Only another host load of the same path gets this record.
     Host,
+    /// What a file with JSON in it exports: its value.
+    Json,
+    /// The text of a file.
+    Text,
+    /// The bytes of a file.
+    Bytes,
     /// A host's entry module (`ScriptKind::Entry`). No load finds it by path, so nothing script registers or
     /// imports can stand in for it or reach it.
     Entry,
@@ -72,6 +94,8 @@ pub struct Evaluation {
 pub enum ResolvedBinding<'scope> {
     Slot(JsEnv<'scope>, u16),
     Namespace(u32),
+    Deferred(u32),
+    Source(u32),
 }
 
 #[derive(Clone, Collect)]
@@ -94,6 +118,9 @@ pub struct ModuleRecord<'scope> {
     pub requested: Vec<u32>,
     pub imports: Vec<ResolvedBinding<'scope>>,
     pub namespace: Option<JsObject<'scope>>,
+    pub deferred_namespace: Option<JsObject<'scope>>,
+    /// What stands for its source, once that was asked for.
+    pub source: Option<JsObject<'scope>>,
     pub meta: Option<JsObject<'scope>>,
 }
 
@@ -114,7 +141,7 @@ impl ResolvedBinding<'_> {
     fn same(self, other: Self) -> bool {
         match (self, other) {
             (ResolvedBinding::Slot(e1, s1), ResolvedBinding::Slot(e2, s2)) => ScopeLocal::ptr_eq(e1, e2) && s1 == s2,
-            (ResolvedBinding::Namespace(x), ResolvedBinding::Namespace(y)) => x == y,
+            (ResolvedBinding::Namespace(x), ResolvedBinding::Namespace(y)) | (ResolvedBinding::Deferred(x), ResolvedBinding::Deferred(y)) | (ResolvedBinding::Source(x), ResolvedBinding::Source(y)) => x == y,
             _ => false,
         }
     }
@@ -176,6 +203,8 @@ impl<'scope> Scope<'scope, '_> {
             let target = requested[*req];
             return match import {
                 ImportName::Namespace => Resolution::Found(ResolvedBinding::Namespace(target)),
+                ImportName::Deferred => Resolution::Found(ResolvedBinding::Deferred(target)),
+                ImportName::Source => Resolution::Found(ResolvedBinding::Source(target)),
                 ImportName::Named(n) => self.resolve_export(target, n, seen),
             };
         }
@@ -221,7 +250,56 @@ impl<'scope> Scope<'scope, '_> {
                 v => Ok(v.into()),
             },
             ResolvedBinding::Namespace(m) => Ok(self.module_namespace(m).into()),
+            ResolvedBinding::Deferred(m) => Ok(self.deferred_namespace(m).into()),
+            ResolvedBinding::Source(m) => match self.module_source(m)? {
+                Some(source) => Ok(source.into()),
+                None => Err(self.throw(ErrorKind::Reference, &alloc::format!("the module of '{name}' has no source object"))),
+            },
         }
+    }
+
+    /// The object that stands for the source of `m`, if the host has one for it.
+    pub fn module_source(&mut self, m: u32) -> Result<Option<JsObject<'scope>>, Error> {
+        let (known, kind, path) = {
+            let r = &self.modules()[m as usize];
+            (r.source, r.kind, r.path)
+        };
+        if known.is_some() || kind != ModuleKind::Host {
+            return Ok(known);
+        }
+        let platform = self.platform;
+        let source = platform.module_source(self, &path)?;
+        self.update_module(m, |r| r.source = source);
+        Ok(source)
+    }
+
+    pub fn deferred_namespace(&mut self, m: u32) -> JsObject<'scope> {
+        let ns = self.modules()[m as usize].deferred_namespace;
+        if let Some(ns) = ns {
+            return ns;
+        }
+        let ns = crate::ObjectData { kind: ObjectKind::DeferredNamespace(m), proto: None, non_extensible: true, ..crate::ObjectData::default() }.alloc(self.mc);
+        let tag = self.string("Deferred Module");
+        ns.borrow_mut(self.mc).define_symbol(self.context.symbols.to_string_tag, Property { slot: Slot::Data(tag.into()), enumerable: false, writable: false, configurable: false });
+        self.update_module(m, |r| r.deferred_namespace = Some(ns));
+        ns
+    }
+
+    /// If `o` is a deferred namespace and `key` could be an export: the module's own namespace, once the module is evaluated. An object whose properties are not defined yet gets them.
+    #[inline]
+    pub(crate) fn undeferred(&mut self, o: JsObject<'scope>, key: Option<Key<'_, 'scope>>) -> Result<Option<JsObject<'scope>>, Error> {
+        if o.is_plain() { Ok(None) } else { self.undeferred_if_any(o, key) }
+    }
+
+    #[inline(never)]
+    fn undeferred_if_any(&mut self, o: JsObject<'scope>, key: Option<Key<'_, 'scope>>) -> Result<Option<JsObject<'scope>>, Error> {
+        self.make(o);
+        if o.is_plain() || matches!(key, Some(Key::Sym(_) | Key::Str("then"))) {
+            return Ok(None);
+        }
+        let ObjectKind::DeferredNamespace(m) = o.borrow().kind else { return Ok(None) };
+        self.evaluate_deferred(m)?;
+        Ok(Some(self.module_namespace(m)))
     }
 
     pub fn module_namespace(&mut self, m: u32) -> JsObject<'scope> {
@@ -273,7 +351,7 @@ impl<'scope> Scope<'scope, '_> {
     pub fn namespace_value(o: JsObject<'scope>, i: usize, name: &str) -> Option<Value<'scope>> {
         match Self::namespace_slot(o, i, name)? {
             ResolvedBinding::Slot(env, slot) => Some(env.load(usize::from(slot))).filter(|v| !matches!(v.kind(), ValueKind::Uninit)),
-            ResolvedBinding::Namespace(_) => None,
+            _ => None,
         }
     }
 

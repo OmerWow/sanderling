@@ -51,7 +51,7 @@ use crate::positioned::{
 };
 use crate::sizing::{
     self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize, Size,
-    SizeConstraint, Sizes, compute_ratio_dependent_block_size,
+    SizeConstraint, Sizes, TransferredInlineSize, compute_ratio_dependent_block_size,
 };
 use crate::style_ext::{
     AspectRatio, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle, PaddingBorderMargin,
@@ -291,9 +291,17 @@ impl BlockLevelBox {
                 .replace_if_indefinite_with(containing_block.maybe_quirky_block_size());
         }
 
+        let preferred_aspect_ratio =
+            style.preferred_aspect_ratio_for_non_replaced(&pbm.padding_border_sums);
+        let (automatic_inline_size, inline_stretch_size) = automatic_inline_size(
+            AlignFlags::NORMAL,
+            None, /* context */
+            &content_box_sizes,
+            preferred_aspect_ratio,
+            tentative_block_size,
+            inline_stretch_size,
+        );
         let get_inline_content_sizes = || {
-            // TODO: support preferred aspect ratios on non-replaced boxes
-            let preferred_aspect_ratio = None;
             let constraint_space = if has_quirky_block_size {
                 ConstraintSpace::new_quirky(tentative_block_size, style, preferred_aspect_ratio)
             } else {
@@ -304,7 +312,7 @@ impl BlockLevelBox {
         };
         let inline_size = content_box_sizes.inline.resolve(
             LogicalAxis::Inline,
-            Size::Stretch,
+            automatic_inline_size,
             Au::zero,
             inline_stretch_size,
             get_inline_content_sizes,
@@ -785,7 +793,10 @@ fn compute_inline_content_sizes_for_block_level_boxes(
                     false,               /* is_replaced */
                     !is_anonymous_block, /* establishes_containing_block */
                     skippable_for_block_percentage_quirk(layout_context, base, None),
-                    |_| None, /* TODO: support preferred aspect ratios on non-replaced boxes */
+                    |padding_border_sums| {
+                        base.style
+                            .preferred_aspect_ratio_for_non_replaced(padding_border_sums)
+                    },
                     |constraint_space| {
                         base.inline_content_sizes(layout_context, constraint_space, contents)
                     },
@@ -1524,12 +1535,19 @@ impl IndependentFormattingContext {
         };
 
         let justify_self = resolve_justify_self(style, containing_block.style, has_inline_parent);
-        let automatic_inline_size = automatic_inline_size(justify_self, Some(self));
         let compute_inline_size = |cache: &mut Cache, stretch_size| {
             let stretch_size = Some(stretch_size);
             if cache.depends_on_stretch_size {
                 update_cache(cache, stretch_size);
             }
+            let (automatic_inline_size, stretch_size) = automatic_inline_size(
+                justify_self,
+                Some(self),
+                &content_box_sizes,
+                preferred_aspect_ratio,
+                cache.tentative_block_size,
+                stretch_size,
+            );
             content_box_sizes.inline.resolve(
                 LogicalAxis::Inline,
                 automatic_inline_size,
@@ -1907,9 +1925,17 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
         })
     };
     let justify_self = resolve_justify_self(style, containing_block.style, has_inline_parent);
+    let (automatic_inline_size, inline_stretch_size) = automatic_inline_size(
+        justify_self,
+        context,
+        &content_box_sizes,
+        preferred_aspect_ratio,
+        tentative_block_size,
+        inline_stretch_size,
+    );
     let inline_size = content_box_sizes.inline.resolve(
         LogicalAxis::Inline,
-        automatic_inline_size(justify_self, context),
+        automatic_inline_size,
         Au::zero,
         inline_stretch_size,
         get_inline_content_sizes,
@@ -2031,11 +2057,18 @@ fn resolve_justify_self(
 
 /// Determines the automatic size for the inline axis of an in-flow block-level box.
 /// <https://drafts.csswg.org/css-sizing-3/#automatic-size>
+///
+/// Changed for Sanderling: a preferred aspect ratio and the block size can decide it. Also returns the
+/// stretch size to go with it.
 #[inline]
-fn automatic_inline_size<T>(
+fn automatic_inline_size(
     justify_self: AlignFlags,
     context: Option<&IndependentFormattingContext>,
-) -> Size<T> {
+    sizes: &LogicalVec2<Sizes>,
+    preferred_aspect_ratio: Option<AspectRatio>,
+    tentative_block_size: SizeConstraint,
+    stretch_size: Option<Au>,
+) -> (Size<Au>, Option<Au>) {
     let normal_stretches = || {
         !context.is_some_and(|context| {
             context
@@ -2047,9 +2080,22 @@ fn automatic_inline_size<T>(
         })
     };
     match justify_self {
-        AlignFlags::STRETCH => Size::Stretch,
-        AlignFlags::NORMAL if normal_stretches() => Size::Stretch,
-        _ => Size::FitContent,
+        AlignFlags::STRETCH => (Size::Stretch, stretch_size),
+        AlignFlags::NORMAL if normal_stretches() => {
+            if !sizes.inline.preferred.is_initial() {
+                return (Size::Stretch, stretch_size);
+            }
+            match TransferredInlineSize::new(preferred_aspect_ratio, tentative_block_size) {
+                Some(transferred) if !transferred.is_definite() => (
+                    Size::Stretch,
+                    stretch_size.map(|size| transferred.apply(size)),
+                ),
+                // Only the quirk for `<html>` and `<body>` makes an automatic block size definite.
+                Some(_) if !sizes.block.preferred.is_initial() => (Size::FitContent, stretch_size),
+                _ => (Size::Stretch, stretch_size),
+            }
+        },
+        _ => (Size::FitContent, stretch_size),
     }
 }
 

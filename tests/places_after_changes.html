@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<!-- Changes and scrolls panels at random, and asks right after each change where elements are. Then
+     it asks for the place of a sticky element, for which the browser works out how everything in
+     the page is moved, and asks again: the answers have to be the same. See
+     places_after_changes.rs. -->
+<style>
+    body { margin: 5px }
+    .box { padding: 2px; border: 1px solid }
+    .panel { overflow: auto; height: 90px }
+    .wide { overflow: scroll; width: 150px; white-space: nowrap }
+    .hidden { overflow: hidden; max-height: 70px }
+    .clip { overflow: clip; max-height: 70px }
+    .relative { position: relative; top: 7px }
+    .absolute { position: absolute; left: 40px; top: 30px }
+    .static-place { position: absolute }
+    .fixed { position: fixed; left: 60px; top: 50px }
+    .holds-fixed { will-change: transform }
+    .paint { contain: paint }
+    .filter { filter: opacity(0.9) }
+    .turned { transform: translate(11px, 4px) }
+    .sticky { position: sticky; top: 0 }
+    .inline { display: inline }
+    .inline-block { display: inline-block }
+    .flex { display: flex }
+    .grid { display: grid; grid-template-columns: 1fr 1fr }
+    .float { float: left }
+    .gone { display: none }
+    .contents { display: contents }
+    .rtl { direction: rtl }
+    .vertical { writing-mode: vertical-rl }
+</style>
+<div id="outside"></div>
+<div id="stick" style="position: sticky; top: 0">stick</div>
+<script>
+    const CLASSES = ["panel", "panel", "panel", "wide", "hidden", "clip", "relative", "relative",
+        "absolute", "absolute", "static-place", "fixed", "holds-fixed", "paint", "filter",
+        "turned", "sticky", "inline", "inline-block", "flex", "grid", "float", "gone", "contents",
+        "rtl", "vertical"];
+    const outside = document.getElementById("outside");
+    const stick = document.getElementById("stick");
+
+    function placesOf(element) {
+        const places = rects => [...rects].map(
+            rect => [rect.x, rect.y, rect.width, rect.height].map(n => Math.round(n * 20) / 20));
+        const range = document.createRange();
+        if (element.firstChild) range.selectNode(element.firstChild);
+        return JSON.stringify({
+            box: places([element.getBoundingClientRect()]),
+            boxes: places(element.getClientRects()),
+            text: places(range.getClientRects()),
+            scrolled: [element.scrollLeft, element.scrollTop, scrollX, scrollY],
+            offset: [element.offsetLeft, element.offsetTop, element.offsetParent?.className],
+            whole: [element.scrollWidth, element.scrollHeight],
+        });
+    }
+
+    // Returns "ok", or what is wrong.
+    function run(seeds, steps) {
+        for (let seed = 1; seed <= seeds; seed++) {
+            let state = seed * 7919;
+            const random = limit => {
+                state = (state * 1103515245 + 12345) % 2147483648;
+                return Math.floor(state / 2147483648 * limit);
+            };
+            outside.replaceChildren();
+            const all = [outside];
+            const add = () => {
+                const element = document.createElement(random(4) ? "div" : "span");
+                element.append("some words ".repeat(1 + random(12)));
+                element.className = "box";
+                for (let i = random(3); i > 0; i--) {
+                    element.classList.add(CLASSES[random(CLASSES.length)]);
+                }
+                const place = all[random(all.length)];
+                if (random(9)) {
+                    place.append(element);
+                } else {
+                    place.insertAdjacentHTML("beforeend", `<svg width=120 height=90
+                        viewBox="0 0 60 45"><foreignObject x=5 y=4 width=50 height=40>`);
+                    place.lastChild.firstChild.append(element);
+                }
+                all.push(element);
+            };
+            for (let i = 0; i < 25; i++) add();
+            for (let step = 0; step < steps; step++) {
+                for (let i = random(3); i > 0; i--) {
+                    const scrolled = all[random(all.length)];
+                    scrolled.scrollTop = random(200);
+                    scrolled.scrollLeft = random(200) - 100;
+                }
+                if (!random(4)) scrollTo(random(30), random(400));
+                stick.getBoundingClientRect();
+
+                const element = all[1 + random(all.length - 1)];
+                switch (random(6)) {
+                    case 0: add(); break;
+                    case 1: element.classList.toggle(CLASSES[random(CLASSES.length)]); break;
+                    case 2: element.firstChild.data = "other words ".repeat(random(20)); break;
+                    case 3: element.style.height = random(2) ? `${random(300)}px` : ""; break;
+                    case 4: element.style.marginTop = `${random(30)}px`; break;
+                    case 5:
+                        const place = all[random(all.length)];
+                        if (!element.contains(place)) place.prepend(element);
+                }
+                if (element.firstChild?.nodeType != Node.TEXT_NODE) element.prepend("text");
+                const asked = Array.from({ length: 4 }, () => all[random(all.length)]);
+                const first = asked.map(placesOf);
+                stick.getBoundingClientRect();
+                const second = asked.map(placesOf);
+                for (const i in asked) {
+                    if (first[i] == second[i]) continue;
+                    const way = [];
+                    for (let e = asked[i]; e != outside.parentNode; e = e.parentNode) {
+                        way.push(e.className);
+                    }
+                    return `seed ${seed}, step ${step}: ${first[i]} instead of ${second[i]} for ` +
+                        way.join(" in ");
+                }
+            }
+        }
+        return "ok";
+    }
+</script>

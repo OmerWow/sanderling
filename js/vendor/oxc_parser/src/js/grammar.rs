@@ -26,6 +26,23 @@ impl<'a, C: Config> CoverGrammar<'a, Expression<'a>, C> for AssignmentTarget<'a>
     }
 }
 
+impl<'a, C: Config> ParserImpl<'a, C> {
+    /// "Runtime Errors for Function Call Assignment Targets": outside of strict code, `f() = 1` calls `f` and then throws. Such a call is wrapped in a
+    /// `TSNonNullExpression`, which nothing else in a script has, and reported: only who knows that the code is not strict may ignore that.
+    pub(crate) fn call_as_target(&mut self, expr: Expression<'a>) -> Expression<'a> {
+        let mut inner = &expr;
+        while let Expression::ParenthesizedExpression(e) = inner {
+            inner = &e.expression;
+        }
+        if !matches!(inner, Expression::CallExpression(_)) || self.source_type.is_typescript() {
+            return expr;
+        }
+        let span = expr.span();
+        self.error(diagnostics::call_as_target(span));
+        Expression::new_ts_non_null_expression(span, expr, self)
+    }
+}
+
 impl<'a, C: Config> CoverGrammar<'a, Expression<'a>, C> for SimpleAssignmentTarget<'a> {
     fn cover(expr: Expression<'a>, p: &mut ParserImpl<'a, C>) -> Self {
         match expr {
@@ -66,7 +83,8 @@ impl<'a, C: Config> CoverGrammar<'a, Expression<'a>, C> for SimpleAssignmentTarg
                 }
             }
             Expression::TSNonNullExpression(expr) => match expr.expression.get_inner_expression() {
-                Expression::Identifier(_)
+                Expression::CallExpression(_)
+                | Expression::Identifier(_)
                 | Expression::StaticMemberExpression(_)
                 | Expression::ComputedMemberExpression(_)
                 | Expression::PrivateFieldExpression(_) => {
@@ -171,6 +189,12 @@ impl<'a, C: Config> CoverGrammar<'a, AssignmentExpression<'a>, C>
     for AssignmentTargetWithDefault<'a>
 {
     fn cover(expr: AssignmentExpression<'a>, p: &mut ParserImpl<'a, C>) -> Self {
+        // What `call_as_target` lets through is no target in a pattern.
+        if let AssignmentTarget::TSNonNullExpression(e) = &expr.left
+            && !p.source_type.is_typescript()
+        {
+            p.error(diagnostics::invalid_assignment(e.span));
+        }
         AssignmentTargetWithDefault::new(expr.span, expr.left, expr.right, p)
     }
 }

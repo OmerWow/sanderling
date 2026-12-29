@@ -13,9 +13,7 @@ use script_bindings::codegen::GenericBindings::WindowBinding::ScrollBehavior;
 use script_bindings::str::DOMString;
 use style::attr::AttrValue;
 use style::parser::ParserContext;
-use style::properties::{
-    PropertyDeclaration, PropertyId, SourcePropertyDeclaration, longhands,
-};
+use style::properties::{PropertyDeclaration, PropertyId, SourcePropertyDeclaration, longhands};
 use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::values::generics::NonNegative;
 use style::values::specified;
@@ -468,16 +466,46 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
         // Parse geometry attributes based on element type
         // <circle>: https://svgwg.org/svg2-draft/shapes.html#CircleElement
         if element.downcast::<SVGCircleElement>().is_some() {
-            self.parse_svg_attribute(&mut parser_context, "cx", longhands::cx::parse_declared, push);
-            self.parse_svg_attribute(&mut parser_context, "cy", longhands::cy::parse_declared, push);
+            self.parse_svg_attribute(
+                &mut parser_context,
+                "cx",
+                longhands::cx::parse_declared,
+                push,
+            );
+            self.parse_svg_attribute(
+                &mut parser_context,
+                "cy",
+                longhands::cy::parse_declared,
+                push,
+            );
             self.parse_svg_attribute(&mut parser_context, "r", longhands::r::parse_declared, push);
         }
         // <ellipse>: https://svgwg.org/svg2-draft/shapes.html#EllipseElement
         if element.downcast::<SVGEllipseElement>().is_some() {
-            self.parse_svg_attribute(&mut parser_context, "cx", longhands::cx::parse_declared, push);
-            self.parse_svg_attribute(&mut parser_context, "cy", longhands::cy::parse_declared, push);
-            self.parse_svg_attribute(&mut parser_context, "rx", longhands::rx::parse_declared, push);
-            self.parse_svg_attribute(&mut parser_context, "ry", longhands::ry::parse_declared, push);
+            self.parse_svg_attribute(
+                &mut parser_context,
+                "cx",
+                longhands::cx::parse_declared,
+                push,
+            );
+            self.parse_svg_attribute(
+                &mut parser_context,
+                "cy",
+                longhands::cy::parse_declared,
+                push,
+            );
+            self.parse_svg_attribute(
+                &mut parser_context,
+                "rx",
+                longhands::rx::parse_declared,
+                push,
+            );
+            self.parse_svg_attribute(
+                &mut parser_context,
+                "ry",
+                longhands::ry::parse_declared,
+                push,
+            );
         }
         // <rect>: https://svgwg.org/svg2-draft/shapes.html#RectElement
         if element.downcast::<SVGRectElement>().is_some() {
@@ -495,11 +523,24 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
                 longhands::height::parse_declared,
                 push,
             );
-            self.parse_svg_attribute(&mut parser_context, "rx", longhands::rx::parse_declared, push);
-            self.parse_svg_attribute(&mut parser_context, "ry", longhands::ry::parse_declared, push);
+            self.parse_svg_attribute(
+                &mut parser_context,
+                "rx",
+                longhands::rx::parse_declared,
+                push,
+            );
+            self.parse_svg_attribute(
+                &mut parser_context,
+                "ry",
+                longhands::ry::parse_declared,
+                push,
+            );
         }
         // <image>: https://svgwg.org/svg2-draft/embedded.html#ImageElement
-        if element.downcast::<SVGImageElement>().is_some() {
+        // <foreignObject>: https://svgwg.org/svg2-draft/embedded.html#ForeignObjectElement
+        if element.downcast::<SVGImageElement>().is_some() ||
+            &**element.local_name() == "foreignObject"
+        {
             self.parse_svg_attribute(&mut parser_context, "x", longhands::x::parse_declared, push);
             self.parse_svg_attribute(&mut parser_context, "y", longhands::y::parse_declared, push);
             self.parse_svg_attribute(

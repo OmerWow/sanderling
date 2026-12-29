@@ -9,7 +9,7 @@ use oxc_ast::ast::{
     CatchClause, ChainElement, Class, ClassElement, Declaration, ExportDefaultDeclarationKind, Expression, ForStatementInit, ForStatementLeft, FormalParameters, Function, MemberExpression,
     MethodDefinitionKind, ObjectPropertyKind, PrivateIdentifier, PropertyKey, PropertyKind, SimpleAssignmentTarget, Statement, VariableDeclaration, VariableDeclarationKind,
 };
-use oxc_span::Span;
+use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::UnaryOperator;
 
 use crate::early::{self, Place, Supers};
@@ -296,13 +296,23 @@ impl<'a> Decls<'a> {
         }
     }
 
+    /// The function that the statement declares, which may have labels in code that is not strict.
+    fn declared(mut s: &'a Statement<'a>) -> Option<&'a Function<'a>> {
+        while let Statement::LabeledStatement(l) = s {
+            s = &l.body;
+        }
+        if let Statement::FunctionDeclaration(f) = s { Some(f) } else { None }
+    }
+
     pub fn lexical(&mut self, stmts: &'a [Statement<'a>]) {
         for s in stmts {
             match s {
                 Statement::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Let => self.declarators(d, DeclKind::Let),
                 Statement::VariableDeclaration(d) if d.kind != VariableDeclarationKind::Var => self.declarators(d, DeclKind::Const),
-                Statement::FunctionDeclaration(f) => {
-                    if let Some(id) = &f.id {
+                Statement::FunctionDeclaration(_) | Statement::LabeledStatement(_) => {
+                    if let Some(f) = Self::declared(s)
+                        && let Some(id) = &f.id
+                    {
                         self.add(Self::ident(id, DeclKind::Function(f)));
                     }
                 }
@@ -345,9 +355,7 @@ impl<'a> Decls<'a> {
             ps.pattern(&r.rest.argument, DeclKind::Var, None);
         }
         outer.extend(ps.0.iter().map(|d| d.name));
-        let mut found = Self::annexb(stmts, outer);
-        found.retain(|f| f.id.as_ref().is_some_and(|id| id.name != ARGUMENTS));
-        found
+        Self::annexb(stmts, outer)
     }
 
     pub fn annexb_globals(&mut self, hoisted: &[&'a Function<'a>]) {
@@ -375,6 +383,7 @@ impl<'a> Decls<'a> {
                 }
             }
             Statement::WhileStatement(w) => Self::annexb_stmt(&w.body, stack, out),
+            Statement::WithStatement(w) => Self::annexb_stmt(&w.body, stack, out),
             Statement::DoWhileStatement(w) => Self::annexb_stmt(&w.body, stack, out),
             Statement::ForStatement(f) => {
                 let mut head = Self::default();
@@ -432,10 +441,7 @@ impl<'a> Decls<'a> {
         for p in parts {
             lexical.lexical(p);
         }
-        for f in parts.iter().flat_map(|p| p.iter()).filter_map(|s| match s {
-            Statement::FunctionDeclaration(f) if !f.generator && !f.r#async => Some(f),
-            _ => None,
-        }) {
+        for f in parts.iter().flat_map(|p| p.iter()).filter_map(Self::declared).filter(|f| !f.generator && !f.r#async) {
             let Some(id) = &f.id else { continue };
             let name = id.name.as_str();
             let other_lexical = lexical.0.iter().any(|d| d.name == name && !matches!(d.kind, DeclKind::Function(_)));
@@ -484,6 +490,57 @@ impl<'a> Decls<'a> {
         d
     }
 
+    /// The names of the head of a loop as what it goes over sees them, if that may use any: without a value.
+    pub fn for_right(text: &str, left: &'a ForStatementLeft<'a>, right: &Expression<'_>) -> Option<Self> {
+        let ForStatementLeft::VariableDeclaration(v) = left else { return None };
+        if v.kind == VariableDeclarationKind::Var {
+            return None;
+        }
+        let mut d = Self::for_head(left);
+        if !d.0.iter().any(|d| Self::may_name(text, right.span(), d.name)) {
+            return None;
+        }
+        d.0 = d.0.iter().map(|d| Decl { ready: Some(u32::MAX), ..*d }).collect();
+        Some(d)
+    }
+
+    /// Whether the code at `span` may use `name`: it has the word, or one that is written in another way, or can run a text that has.
+    fn may_name(text: &str, span: Span, name: &str) -> bool {
+        let Some(code) = text.get(span.start as usize..span.end as usize) else { return true };
+        let part = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '\u{200C}' | '\u{200D}'));
+        let word = |word: &str| code.match_indices(word).any(|(at, _)| !part(code[..at].chars().next_back()) && !part(code[at + word.len()..].chars().next()));
+        word(name) || word("eval") || code.contains("\\u")
+    }
+
+    /// Whether the parameters and the body of a function have variables apart: those of the body are not there for the expressions among the parameters,
+    /// which only shows if one of them has a name that these use.
+    pub fn are_apart(text: &str, params: Option<&'a FormalParameters<'a>>, stmts: &'a [Statement<'a>]) -> bool {
+        fn has_expression(p: &BindingPattern<'_>) -> bool {
+            match p {
+                BindingPattern::BindingIdentifier(_) => false,
+                BindingPattern::ObjectPattern(o) => o.properties.iter().any(|p| p.computed || has_expression(&p.value)) || o.rest.as_ref().is_some_and(|r| has_expression(&r.argument)),
+                BindingPattern::ArrayPattern(a) => a.elements.iter().flatten().any(has_expression) || a.rest.as_ref().is_some_and(|r| has_expression(&r.argument)),
+                BindingPattern::AssignmentPattern(_) => true,
+            }
+        }
+        let Some(params) = params else { return false };
+        let expressions = params.items.iter().any(|p| p.initializer.is_some() || has_expression(&p.pattern)) || params.rest.as_ref().is_some_and(|r| has_expression(&r.rest.argument));
+        expressions && Self::of_body(params, stmts, true).0.iter().any(|d| Self::may_name(text, params.span, d.name))
+    }
+
+    /// The variables of a function's body, when they are apart from the parameters.
+    pub fn of_body(params: &'a FormalParameters<'a>, stmts: &'a [Statement<'a>], sloppy: bool) -> Self {
+        let mut d = Self::default();
+        d.1.adding = Adding::Body;
+        d.vars(stmts);
+        d.lexical(stmts);
+        d.1.adding = Adding::Implied;
+        if sloppy {
+            d.annexb_vars(stmts, Some(params));
+        }
+        d
+    }
+
     pub fn catch_param(c: &'a CatchClause<'a>) -> Self {
         let mut d = Self::default();
         if let Some(p) = &c.param {
@@ -509,12 +566,19 @@ impl<'a> Decls<'a> {
                         d.add(hidden(Hidden::private(alloc, id), id.span));
                     }
                 }
-                ClassElement::PropertyDefinition(p) => match &p.key {
-                    PropertyKey::PrivateIdentifier(id) => d.add(hidden(Hidden::private(alloc, id), id.span)),
-                    _ if p.computed => d.add(hidden(Hidden::field_key(alloc, p.span), p.span)),
-                    _ => {}
-                },
-                _ => {}
+                e => {
+                    let Some(p) = Field::of(e) else { continue };
+                    if let PropertyKey::PrivateIdentifier(id) = p.key {
+                        d.add(hidden(Hidden::private(alloc, id), id.span));
+                        continue;
+                    }
+                    if p.computed {
+                        d.add(hidden(Hidden::field_key(alloc, p.span), p.span));
+                    }
+                    if p.accessor {
+                        d.add(hidden(Hidden::storage(alloc, p.span), Span::new(p.span.start + 1, p.span.start + 1)));
+                    }
+                }
             }
         }
         d
@@ -600,6 +664,30 @@ impl<'a> Decls<'a> {
     }
 }
 
+/// `x = value` or `accessor x = value` in a class. With a private name both do the same: `#x` is known to nobody else.
+pub(crate) struct Field<'a> {
+    pub span: Span,
+    pub key: &'a PropertyKey<'a>,
+    pub value: Option<&'a Expression<'a>>,
+    pub computed: bool,
+    pub statik: bool,
+    /// The value is kept under a private name, for a getter and a setter.
+    pub accessor: bool,
+}
+
+impl<'a> Field<'a> {
+    pub fn of(e: &'a ClassElement<'a>) -> Option<Self> {
+        Some(match e {
+            ClassElement::PropertyDefinition(p) => Self { span: p.span, key: &p.key, value: p.value.as_ref(), computed: p.computed, statik: p.r#static, accessor: false },
+            ClassElement::AccessorProperty(p) => {
+                let accessor = !matches!(p.key, PropertyKey::PrivateIdentifier(_));
+                Self { span: p.span, key: &p.key, value: p.value.as_ref(), computed: p.computed, statik: p.r#static, accessor }
+            }
+            _ => return None,
+        })
+    }
+}
+
 pub(crate) struct Hidden;
 
 impl Hidden {
@@ -632,6 +720,11 @@ impl Hidden {
 
     pub fn private<'a>(alloc: &'a Allocator, id: &PrivateIdentifier<'_>) -> &'a str {
         alloc.alloc_str(&format!("#{}", id.name.as_str()))
+    }
+
+    /// The private name under which `accessor x` keeps its value.
+    pub fn storage(alloc: &Allocator, span: Span) -> &str {
+        alloc.alloc_str(&format!("#accessor@{}", span.start))
     }
 
     pub fn field_key(alloc: &Allocator, span: Span) -> &str {
@@ -731,6 +824,8 @@ pub(crate) struct Resolver<'a> {
     pub(super) stack_outer: usize,
     /// The symbols assigned in exactly one place (`for` counters, see `Compiler::counter`).
     pub written_once: HashSet<u32>,
+    /// See `Compiler::nameless`.
+    nameless: bool,
     /// Where the native stack ended at first, and at its deepest.
     pub(super) stack: (usize, usize),
 }
@@ -775,15 +870,17 @@ impl<'a> Resolver<'a> {
             stack_before: 0,
             stack_outer: 0,
             written_once: HashSet::default(),
+            nameless: false,
             stack: (stack_address(), usize::MAX),
         }
     }
 
     /// `evals` are the functions with a direct `eval`. Other threads may help when `levels` tells how deeply the program nests.
-    pub fn script(text: &'a str, stmts: &'a [Statement<'a>], alloc: &'a Allocator, scopes: Outer<'a, '_>, strict: bool, evals: HashMap<u32, bool>, levels: Option<usize>) -> Self {
+    pub fn script(text: &'a str, stmts: &'a [Statement<'a>], alloc: &'a Allocator, scopes: Outer<'a, '_>, strict: bool, evals: HashMap<u32, bool>, nameless: bool, levels: Option<usize>) -> Self {
         let threads = if levels.is_some() { Pieces::threads(text) } else { 0 };
         let mut r = Self::new(text, alloc, strict);
         r.evals = Arc::new(evals);
+        r.nameless = nameless;
         r.enter(scopes);
         if threads == 0 {
             r.statements(stmts);
@@ -1030,6 +1127,35 @@ impl<'a> Resolver<'a> {
         outer
     }
 
+    /// The variables of a function's body, if they are `apart` from the parameters.
+    fn enter_body(&mut self, apart: bool, params: &'a FormalParameters<'a>, stmts: &'a [Statement<'a>], eval: bool) {
+        if !apart {
+            return;
+        }
+        let d = Decls::of_body(params, stmts, !self.strict);
+        for v in d.0.iter() {
+            if self.levels.last().is_some_and(|l| l.names.get(v.name).is_some()) {
+                match v.kind {
+                    // It begins with the value of the parameter.
+                    DeclKind::Var => self.reference(v.name),
+                    // An error if the name is that of a parameter.
+                    DeclKind::Let | DeclKind::Const => self.doubt = true,
+                    _ => {}
+                }
+            }
+        }
+        self.push(&d, LevelKind::Var);
+        if eval {
+            self.capture_all();
+        }
+    }
+
+    fn leave_body(&mut self, apart: bool) {
+        if apart {
+            self.levels.pop();
+        }
+    }
+
     fn leave_function(&mut self, outer: u32) {
         self.levels.pop();
         self.func = outer;
@@ -1052,7 +1178,8 @@ impl<'a> Resolver<'a> {
         self.name(f.id.as_ref());
         let eval = self.can_eval(&f.params);
         let vars = (eval && !self.strict).then(|| Hidden::eval_vars(self.alloc, &f.params));
-        let d = Decls::function(Some(Decls::this_key(f.span)), if self_name { f.id.as_ref() } else { None }, Some(&f.params), &body.statements, !self.strict, vars);
+        let apart = Decls::are_apart(self.text, Some(&f.params), &body.statements);
+        let d = Decls::function(Some(Decls::this_key(f.span)), if self_name && !(self.nameless && f.span.start == 1) { f.id.as_ref() } else { None }, Some(&f.params), if apart { &[] } else { &body.statements }, !self.strict, vars);
         let outer = self.enter_function(&d);
         let suspends = self.enter_suspends(f.generator, f.r#async);
         if eval {
@@ -1062,7 +1189,9 @@ impl<'a> Resolver<'a> {
         let shared = core::mem::take(&mut self.shared);
         self.params(&f.params);
         self.ends_after(body.statements.last());
+        self.enter_body(apart, &f.params, &body.statements, eval);
         self.statements(&body.statements);
+        self.leave_body(apart);
         self.move_back(place);
         self.leave_suspends(&f.params, f.generator || f.r#async, suspends);
         let simple = f.params.rest.is_none() && f.params.items.iter().all(|i| i.initializer.is_none() && matches!(i.pattern, BindingPattern::BindingIdentifier(_)));
@@ -1104,7 +1233,8 @@ impl<'a> Resolver<'a> {
         }
         let eval = self.can_eval(&a.params);
         let vars = (eval && !self.strict).then(|| Hidden::eval_vars(self.alloc, &a.params));
-        let d = Decls::function(None, None, Some(&a.params), stmts, !self.strict, vars);
+        let apart = Decls::are_apart(self.text, Some(&a.params), stmts);
+        let d = Decls::function(None, None, Some(&a.params), if apart { &[] } else { stmts }, !self.strict, vars);
         let outer = self.enter_function(&d);
         let suspends = self.enter_suspends(false, a.r#async);
         if eval {
@@ -1116,7 +1246,9 @@ impl<'a> Resolver<'a> {
         match &a.body {
             ArrowFunctionBody::FunctionBody(_) => {
                 self.ends_after(stmts.last());
+                self.enter_body(apart, &a.params, stmts, eval);
                 self.statements(stmts);
+                self.leave_body(apart);
             }
             e => {
                 if let Some(e) = e.as_expression() {
@@ -1159,12 +1291,11 @@ impl<'a> Resolver<'a> {
                     let call = m.kind == MethodDefinitionKind::Constructor && c.heritage.is_some();
                     self.function(&m.value, false, if call { Supers::Call } else { Supers::Property });
                 }
-                ClassElement::PropertyDefinition(p) if p.computed => {
-                    if let Some(k) = p.key.as_expression() {
+                e => {
+                    if let Some(k) = Field::of(e).filter(|p| p.computed).and_then(|p| p.key.as_expression()) {
                         self.expr(k);
                     }
                 }
-                _ => {}
             }
         }
         for (statik, key) in [(false, Decls::this_key(c.body.span)), (true, Decls::this_key(c.span))] {
@@ -1172,18 +1303,24 @@ impl<'a> Resolver<'a> {
             let place = self.move_to(Place { supers: Supers::Property, initializer: true, statik, ..Place::default() });
             for e in &c.body.body {
                 match e {
-                    ClassElement::PropertyDefinition(p) if p.r#static == statik => {
-                        match &p.key {
+                    ClassElement::StaticBlock(b) if statik => self.scoped_as(LevelKind::Var, &Decls::static_block(&b.body), |r| r.statements(&b.body)),
+                    e => {
+                        let Some(p) = Field::of(e).filter(|p| p.statik == statik) else { continue };
+                        match p.key {
                             PropertyKey::PrivateIdentifier(id) => self.reference(Hidden::private(self.alloc, id)),
+                            _ if p.accessor => {
+                                self.reference(Hidden::storage(self.alloc, p.span));
+                                if p.computed {
+                                    self.reference(Hidden::field_key(self.alloc, p.span));
+                                }
+                            }
                             _ if p.computed => self.reference(Hidden::field_key(self.alloc, p.span)),
                             key => self.key(key),
                         }
-                        if let Some(v) = &p.value {
+                        if let Some(v) = p.value {
                             self.expr(v);
                         }
                     }
-                    ClassElement::StaticBlock(b) if statik => self.scoped_as(LevelKind::Var, &Decls::static_block(&b.body), |r| r.statements(&b.body)),
-                    _ => {}
                 }
             }
             self.move_back(place);
@@ -1501,7 +1638,10 @@ impl<'a> Resolver<'a> {
     }
 
     fn for_each(&mut self, left: &'a ForStatementLeft<'a>, right: &'a Expression<'a>, body: &'a Statement<'a>) {
-        self.expr(right);
+        match Decls::for_right(self.text, left, right) {
+            Some(names) => self.scoped(&names, |r| r.expr(right)),
+            None => self.expr(right),
+        }
         self.disposes(Using::in_head(left));
         self.scoped(&Decls::for_head(left), |r| {
             match left {
@@ -1554,6 +1694,7 @@ impl<'a> Resolver<'a> {
     fn simple_target(&mut self, t: &'a SimpleAssignmentTarget<'a>) {
         match t {
             SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => self.assigned(id.name.as_str()),
+            SimpleAssignmentTarget::TSNonNullExpression(call) => self.expr(&call.expression),
             t => match t.as_member_expression() {
                 Some(MemberExpression::StaticMemberExpression(m)) => self.expr(&m.object),
                 Some(MemberExpression::ComputedMemberExpression(m)) => {

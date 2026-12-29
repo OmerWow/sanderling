@@ -52,7 +52,7 @@ const SPANS_KEPT: usize = 16;
 
 thread_local!(static HOST: RefCell<Option<Host>> = const { RefCell::new(None) });
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum Zone {
     Utc,
     Offset(i32),
@@ -97,6 +97,11 @@ impl Zone {
     pub(crate) fn names() -> alloc::vec::Vec<String> {
         let mut names: alloc::vec::Vec<String> = jiff::tz::db().available().map(|n| String::from(n.as_str())).filter(|n| n != "Factory").collect();
         names.push(String::from(UTC));
+        // Of the names of one zone, only the first is listed.
+        names.retain(|name| {
+            let zone = temporal::TimeZone::try_from_identifier_str(name);
+            zone.is_ok_and(|zone| zone.primary_identifier().is_ok_and(|first| first == zone))
+        });
         names.sort();
         names.dedup();
         names
@@ -106,14 +111,18 @@ impl Zone {
         platform_zone.and_then(|z| Self::parse(&z)).unwrap_or(Self::Utc)
     }
 
-    /// [`Self::offset_seconds`] of the zone that [`Self::host`] gives. Dates ask for it with each of their parts.
-    pub(crate) fn host_offset(platform_zone: Option<String>, ms: f64) -> i32 {
+    /// [`Self::offset_seconds`] of the zone that [`Self::host`] gives for `platform_zone`. Dates ask for it with each of their parts, so that
+    /// `is_same` tells whether a zone is still that one.
+    pub(crate) fn host_offset(is_same: impl Fn(Option<&str>) -> bool, platform_zone: impl FnOnce() -> Option<String>, ms: f64) -> i32 {
         #[expect(clippy::cast_possible_truncation, reason = "time values are within ±8.64e15")]
         let at = ms as i64;
         HOST.with_borrow_mut(|host| {
             let kept = match host {
-                Some(kept) if kept.name == platform_zone => kept,
-                _ => host.insert(Host { zone: Self::host(platform_zone.clone()), name: platform_zone, spans: Vec::new() }),
+                Some(kept) if is_same(kept.name.as_deref()) => kept,
+                _ => {
+                    let name = platform_zone();
+                    host.insert(Host { zone: Self::host(name.clone()), name, spans: Vec::new() })
+                }
             };
             if let Some(i) = kept.spans.iter().position(|span| (span.from..span.to).contains(&at)) {
                 kept.spans[..=i].rotate_right(1);
@@ -223,21 +232,22 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
+        let offset = |name: Option<&str>, ms: f64| Zone::host_offset(|known| known == name, || name.map(String::from), ms);
         for name in Zone::names() {
             let zone = Zone::host(Some(name.clone()));
             for _ in 0..200 {
                 // Up to 10, 100, and all the years that dates have, around 1970.
                 let years = [10, 100, 20_000, 270_000][usize::try_from(random() % 4).unwrap()];
                 let ms = (random() % (years * 2 * 31_556_952_000)) as i64 - (years * 31_556_952_000) as i64;
-                assert_eq!(Zone::host_offset(Some(name.clone()), ms as f64), zone.offset_seconds(ms as f64), "{name} at {ms}");
+                assert_eq!(offset(Some(&name), ms as f64), zone.offset_seconds(ms as f64), "{name} at {ms}");
                 let span = zone.span(ms);
                 assert!((span.from..span.to).contains(&ms) || zone.offset_seconds(ms as f64) == 0, "{name} at {ms}");
                 for at in [span.from - 1, span.from, span.to - 1, span.to] {
-                    assert_eq!(Zone::host_offset(Some(name.clone()), at as f64), zone.offset_seconds(at as f64), "{name} at {at}");
+                    assert_eq!(offset(Some(&name), at as f64), zone.offset_seconds(at as f64), "{name} at {at}");
                 }
             }
         }
-        assert_eq!(Zone::host_offset(None, 0.0), 0);
-        assert_eq!(Zone::host_offset(Some(String::from("+01:00")), 0.0), 3600);
+        assert_eq!(offset(None, 0.0), 0);
+        assert_eq!(offset(Some("+01:00"), 0.0), 3600);
     }
 }

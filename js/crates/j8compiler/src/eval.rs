@@ -1,3 +1,5 @@
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use rustc_hash::FxHashSet as HashSet;
@@ -57,7 +59,7 @@ impl EvalCaller {
         matches!(self, Self::Method | Self::Derived | Self::Initializer)
     }
 
-    pub(crate) fn check(self, src: &Source<'_>, program: &Program<'_>, checked: &SemanticBuilderReturn<'_>) -> Result<(), Error> {
+    pub(crate) fn check(self, src: &Source<'_>, program: &Program<'_>, checked: &SemanticBuilderReturn<'_>, privates: &[String]) -> Result<(), Error> {
         let mut inherited_super = HashSet::default();
         let nodes = checked.semantic.nodes();
         if self.has_home() {
@@ -102,7 +104,9 @@ impl EvalCaller {
                     None => false,
                 }
             };
-            if !allowed && !is_right() {
+            // The private names of the classes around the call.
+            let is_around = || privates.iter().any(|name| d.message == format!("Private identifier '{name}' is not allowed outside class bodies") || d.message == format!("Private field '{name}' must be declared in an enclosing class"));
+            if !allowed && !is_around() && !is_right() {
                 return Err(src.syntax(d.labels.first().map(|l| l.offset() as usize), d));
             }
         }

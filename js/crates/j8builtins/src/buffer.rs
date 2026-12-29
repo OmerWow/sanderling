@@ -441,7 +441,7 @@ impl Buffers {
         let v = Self::this_view(a, this)?;
         match Scope::view_length(&v, 1) {
             Some(n) => Ok(Self::number(n)),
-            None => Err(a.throw(ErrorKind::Type, "DataView is out of bounds")),
+            None => Ok(Self::number(0)),
         }
     }
 
@@ -449,7 +449,7 @@ impl Buffers {
         let v = Self::this_view(a, this)?;
         match Scope::view_length(&v, 1) {
             Some(_) => Ok(Self::number(v.offset)),
-            None => Err(a.throw(ErrorKind::Type, "DataView is out of bounds")),
+            None => Ok(Self::number(0)),
         }
     }
 
@@ -515,13 +515,13 @@ impl Buffers {
         Ok(Value::Undefined)
     }
 
-    fn atomic_target<'scope>(a: &mut Scope<'scope, '_>, ta: Value<'scope>, index: Value<'scope>, access: AtomicAccess) -> Result<(ElementKind, JsObject<'scope>, usize), Error> {
+    fn atomic_target<'scope>(a: &mut Scope<'scope, '_>, ta: Value<'scope>, index: Value<'scope>, access: AtomicAccess) -> Result<(ElementKind, ViewData<'scope>, usize), Error> {
         let (kind, view, len) = Self::integer_array(a, ta, access == AtomicAccess::Waitable)?;
         if access == AtomicAccess::Write {
             a.require_mutable_buffer(view.buffer)?;
         }
         let at = Self::atomic_offset(a, kind, &view, len, index)?;
-        Ok((kind, view.buffer, at))
+        Ok((kind, view, at))
     }
 
     fn atomic_offset<'scope>(a: &mut Scope<'scope, '_>, kind: ElementKind, view: &ViewData<'scope>, len: usize, index: Value<'scope>) -> Result<usize, Error> {
@@ -551,10 +551,10 @@ impl Buffers {
         Ok((kind, view, len))
     }
 
-    fn revalidate<'scope>(a: &Scope<'scope, '_>, buffer: JsObject<'scope>, at: usize, kind: ElementKind) -> Result<(), Error> {
-        match Self::info(buffer).0 {
-            None => Err(a.throw(ErrorKind::Type, "TypedArray is detached")),
-            Some(len) if at + kind.size() > len => Err(a.throw(ErrorKind::Range, "Atomics access index out of range")),
+    fn revalidate<'scope>(a: &Scope<'scope, '_>, view: &ViewData<'scope>, at: usize, kind: ElementKind) -> Result<(), Error> {
+        match Scope::view_length(view, kind.size()) {
+            None => Err(a.throw(ErrorKind::Type, "TypedArray is detached or out of bounds")),
+            Some(len) if at >= view.offset + len * kind.size() => Err(a.throw(ErrorKind::Range, "Atomics access index out of range")),
             Some(_) => Ok(()),
         }
     }
@@ -570,9 +570,10 @@ impl Buffers {
     }
 
     fn rmw<'scope>(a: &mut Scope<'scope, '_>, args: &[Value<'scope>], op: Rmw) -> Result<Value<'scope>, Error> {
-        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Write)?;
+        let (kind, view, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Write)?;
         let v = Self::atomic_value(a, kind, args.at(2))?;
-        Self::revalidate(a, buffer, at, kind)?;
+        Self::revalidate(a, &view, at, kind)?;
+        let buffer = view.buffer;
         let y = Self::raw(&kind.encode(&v));
         let old = Self::update(a, buffer, at, kind.size(), |x| Some(op.apply(x, y)));
         Ok(a.element_value(kind.decode(&old.to_le_bytes()[..kind.size()])))
@@ -603,26 +604,29 @@ impl Buffers {
     }
 
     fn compare_exchange<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Write)?;
+        let (kind, view, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Write)?;
         let expected = Self::atomic_value(a, kind, args.at(2))?;
         let replacement = Self::atomic_value(a, kind, args.at(3))?;
-        Self::revalidate(a, buffer, at, kind)?;
+        Self::revalidate(a, &view, at, kind)?;
+        let buffer = view.buffer;
         let (e, r) = (Self::raw(&kind.encode(&expected)), Self::raw(&kind.encode(&replacement)));
         let old = Self::update(a, buffer, at, kind.size(), |x| (x == e).then_some(r));
         Ok(a.element_value(kind.decode(&old.to_le_bytes()[..kind.size()])))
     }
 
     fn load<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Read)?;
-        Self::revalidate(a, buffer, at, kind)?;
+        let (kind, view, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Read)?;
+        Self::revalidate(a, &view, at, kind)?;
+        let buffer = view.buffer;
         let x = if Scope::buffer_is_immutable(buffer) { u64::from_le_bytes(Self::read(buffer, at, kind.size())) } else { Self::update(a, buffer, at, kind.size(), |_| None) };
         Ok(a.element_value(kind.decode(&x.to_le_bytes()[..kind.size()])))
     }
 
     fn store<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (kind, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Write)?;
+        let (kind, view, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Write)?;
         let v = Self::atomic_value(a, kind, args.at(2))?;
-        Self::revalidate(a, buffer, at, kind)?;
+        Self::revalidate(a, &view, at, kind)?;
+        let buffer = view.buffer;
         let y = Self::raw(&kind.encode(&v));
         Self::update(a, buffer, at, kind.size(), |_| Some(y));
         Ok(match v {
@@ -660,7 +664,7 @@ impl Buffers {
     }
 
     fn notify<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let (_, buffer, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Waitable)?;
+        let (_, ViewData { buffer, .. }, at) = Self::atomic_target(a, args.at(0), args.at(1), AtomicAccess::Waitable)?;
         let limit = if args.at(2) == Value::Undefined {
             usize::MAX
         } else {

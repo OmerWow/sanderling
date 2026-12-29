@@ -26,6 +26,8 @@ struct Visit {
     module: u32,
     /// The next of the modules it imports.
     next: usize,
+    /// The modules to evaluate before it, where those are not simply the ones it imports.
+    before: Option<Vec<u32>>,
 }
 
 struct Import;
@@ -34,6 +36,7 @@ struct Import;
 impl Import {
     const NAMESPACE: usize = 0;
     const PROMISE: usize = 1;
+    const LEFT: usize = 2;
 
     fn slot(me: JsObject<'_>, i: usize) -> Value<'_> {
         match &me.borrow().kind {
@@ -45,6 +48,18 @@ impl Import {
     fn fulfilled<'scope>(a: &mut Scope<'scope, '_>, me: JsObject<'scope>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         if let Some(promise) = Self::slot(me, Self::PROMISE).as_object() {
             a.resolve_promise(promise, Self::slot(me, Self::NAMESPACE))?;
+        }
+        Ok(Value::Undefined)
+    }
+
+    /// One of several evaluations that an import waits for is over.
+    fn one_fulfilled<'scope>(a: &mut Scope<'scope, '_>, me: JsObject<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        if let Some(left) = Self::slot(me, Self::LEFT).as_object() {
+            let n = left.elements().get(0).and_then(|n| n.as_number()).unwrap_or_default() - 1.0;
+            left.elements().set(a.mc, 0, n.into());
+            if n == 0.0 {
+                return Self::fulfilled(a, me, this, args);
+            }
         }
         Ok(Value::Undefined)
     }
@@ -122,7 +137,7 @@ impl<'scope> Scope<'scope, '_> {
         let Some(m) = e.running.take() else { unreachable!("a body ran") };
         let asynchronous = self.modules()[m as usize].info.top_level_await;
         let r = match r {
-            Ok(done) if asynchronous => self.promise_resolve(done).map(|p| self.perform_then(p, Reaction::Module { module: m })),
+            Ok(done) if asynchronous => self.promise_resolve(done).map(|p| self.perform_then(p, Reaction::Module { module: m, home: p })),
             Ok(_) if e.graph => Ok(()),
             Ok(_) => self.module_evaluated(m),
             Err(error) => Err(error),
@@ -249,7 +264,10 @@ impl<'scope> Scope<'scope, '_> {
                 return Ok(None);
             };
             let m = visit.module;
-            let required = self.modules()[m as usize].requested.get(visit.next).copied();
+            let required = match &visit.before {
+                Some(before) => before.get(visit.next).copied(),
+                None => self.modules()[m as usize].requested.get(visit.next).copied(),
+            };
             if required.is_some() {
                 visit.next += 1;
                 e.entering = required;
@@ -290,8 +308,126 @@ impl<'scope> Scope<'scope, '_> {
         });
         e.index += 1;
         e.stack.push(m);
-        e.visits.push(Visit { module: m, next: 0 });
+        let before = self.evaluated_before(m);
+        e.visits.push(Visit { module: m, next: 0, before });
         Ok(true)
+    }
+
+    /// What to evaluate before `m`, if one of the modules it imports is not simply evaluated.
+    fn evaluated_before(&self, m: u32) -> Option<Vec<u32>> {
+        use crate::ImportPhase;
+        let (info, requested) = {
+            let r = &self.modules()[m as usize];
+            if r.info.phases.iter().all(|&p| p == ImportPhase::Evaluation) {
+                return None;
+            }
+            (r.info.clone(), r.requested.clone())
+        };
+        let mut list = Vec::new();
+        for (&required, &phase) in requested.iter().zip(&info.phases) {
+            let more = match phase {
+                ImportPhase::Evaluation => alloc::vec![required],
+                ImportPhase::Defer => self.awaiting_below(required),
+                ImportPhase::Source => Vec::new(),
+            };
+            for m in more {
+                if !list.contains(&m) {
+                    list.push(m);
+                }
+            }
+        }
+        Some(list)
+    }
+
+    /// The modules `m` is made of and imports, as far as they are evaluated with it.
+    fn imported(&self, m: u32) -> Vec<u32> {
+        let r = &self.modules()[m as usize];
+        r.requested.iter().zip(&r.info.phases).filter(|&(_, &p)| p != crate::ImportPhase::Source).map(|(&m, _)| m).collect()
+    }
+
+    /// Whether `m` and all that is in a cycle with it are evaluated.
+    fn cycle_evaluated(&self, m: u32) -> bool {
+        let modules = self.modules();
+        let root = modules[m as usize].evaluation.cycle_root.unwrap_or(m);
+        modules[root as usize].status == ModuleStatus::Evaluated
+    }
+
+    /// The modules with an `await` of their own that `m` needs: they cannot wait until `m` is evaluated in the middle of a script.
+    fn awaiting_below(&self, m: u32) -> Vec<u32> {
+        let (mut seen, mut found) = (Vec::new(), Vec::new());
+        let mut left = alloc::vec![m];
+        while let Some(m) = left.pop() {
+            if seen.contains(&m) {
+                continue;
+            }
+            seen.push(m);
+            if self.modules()[m as usize].status == ModuleStatus::Evaluating || self.cycle_evaluated(m) {
+                continue;
+            }
+            if self.modules()[m as usize].info.top_level_await {
+                found.push(m);
+                continue;
+            }
+            left.extend(self.imported(m).into_iter().rev());
+        }
+        found
+    }
+
+    /// Evaluates the module of a deferred namespace, unless that happened already.
+    pub(crate) fn evaluate_deferred(&mut self, m: u32) -> Result<(), Error> {
+        if self.modules()[m as usize].kind != crate::ModuleKind::Host || self.modules()[m as usize].status != ModuleStatus::Evaluated {
+            let mut seen = Vec::new();
+            let mut left = alloc::vec![m];
+            while let Some(m) = left.pop() {
+                if seen.contains(&m) {
+                    continue;
+                }
+                seen.push(m);
+                if self.cycle_evaluated(m) {
+                    continue;
+                }
+                let (status, top_level_await) = {
+                    let r = &self.modules()[m as usize];
+                    (r.status, r.info.top_level_await)
+                };
+                if status != ModuleStatus::Linked || top_level_await {
+                    return Err(self.throw(crate::ErrorKind::Type, "a deferred module cannot be evaluated while it or one that it imports is being evaluated"));
+                }
+                left.extend(self.imported(m));
+            }
+        }
+        let error = self.modules()[m as usize].error;
+        if let Some(error) = error {
+            return Err(self.throw_value(error));
+        }
+        if self.modules()[m as usize].status == ModuleStatus::Evaluated {
+            return Ok(());
+        }
+        let promise = self.evaluate_module(m)?;
+        self.set_promise_handled(promise, true);
+        match Scope::promise_state(promise.into()) {
+            Some(crate::Settled::Rejected(reason)) => Err(self.throw_value(reason)),
+            _ => Ok(()),
+        }
+    }
+
+    /// `import.defer(…)`: `promise` gets the deferred namespace once what cannot wait is evaluated.
+    pub fn start_deferred_import(&mut self, m: u32, promise: JsObject<'scope>) -> Result<(), Error> {
+        let list = self.awaiting_below(m);
+        let ns = self.deferred_namespace(m);
+        if list.is_empty() {
+            return self.resolve_promise(promise, ns.into());
+        }
+        #[expect(clippy::cast_precision_loss, reason = "few modules")]
+        let left = self.array(alloc::vec![Value::from(list.len() as f64)]);
+        let slots = alloc::vec![ns.into(), promise.into(), left.into()];
+        for dependency in list {
+            let evaluation = self.evaluate_module(dependency)?;
+            let on_fulfilled = self.import_reaction(Import::one_fulfilled, slots.clone());
+            let on_rejected = self.import_reaction(Import::rejected, slots.clone());
+            self.perform_then(evaluation, Reaction::Then { on_fulfilled: on_fulfilled.into(), on_rejected: on_rejected.into(), capability: None });
+        }
+        Ok(())
     }
 
     /// The module on top of `e` is done with `required`, one of those it imports.

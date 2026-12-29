@@ -115,14 +115,17 @@ use webrender_api::ExternalScrollId;
 use webrender_api::units::{DeviceIntSize, DevicePixel, LayoutPixel, LayoutPoint};
 
 use crate::dom::StatelessWorkletThreadPool;
+use crate::dom::barprop::BarProp;
 use crate::dom::bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
-use crate::dom::bindings::codegen::Bindings::IdleDeadlineBinding::{IdleRequestCallback, IdleRequestOptions};
 use crate::dom::bindings::codegen::Bindings::AnimationFrameProviderBinding::FrameRequestCallback;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
     DocumentMethods, DocumentReadyState, NamedPropertyValue,
 };
 use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
 use crate::dom::bindings::codegen::Bindings::HistoryBinding::History_Binding::HistoryMethods;
+use crate::dom::bindings::codegen::Bindings::IdleDeadlineBinding::{
+    IdleRequestCallback, IdleRequestOptions,
+};
 use crate::dom::bindings::codegen::Bindings::ImageBitmapBinding::{
     ImageBitmapOptions, ImageBitmapSource,
 };
@@ -149,8 +152,6 @@ use crate::dom::bindings::structuredclone;
 use crate::dom::bindings::trace::{CustomTraceable, HashMapTracedValues, JSTraceable};
 use crate::dom::bindings::utils::GlobalStaticData;
 use crate::dom::bindings::weakref::DOMTracker;
-use crate::dom::barprop::BarProp;
-use crate::dom::idledeadline::IdleDeadline;
 #[cfg(feature = "bluetooth")]
 use crate::dom::bluetooth::BluetoothExtraPermissionData;
 use crate::dom::closewatchermanager::CloseWatcherManager;
@@ -159,6 +160,7 @@ use crate::dom::csp::GlobalCspReporting;
 use crate::dom::css::cssstyledeclaration::{
     CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner,
 };
+use crate::dom::css::fontfaceset::FontFaceSet;
 use crate::dom::customelementregistry::CustomElementRegistry;
 use crate::dom::document::focus::FocusableArea;
 use crate::dom::document::{
@@ -170,16 +172,18 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::fetchlaterresult::FetchLaterResult;
 use crate::dom::geolocation::Geolocation;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::hiding::PageHiding;
 use crate::dom::history::History;
 use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmlobjectelement::HTMLObjectElement;
 use crate::dom::idbfactory::IDBFactory;
+use crate::dom::idledeadline::IdleDeadline;
 use crate::dom::inputevent::HitTestResult;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::location::Location;
 use crate::dom::medialist::MediaList;
-use crate::dom::iterators::ShadowIncluding;
 use crate::dom::mediaquerylist::{MediaQueryList, MediaQueryListMatchState};
 use crate::dom::mediaquerylistevent::MediaQueryListEvent;
 use crate::dom::messageevent::MessageEvent;
@@ -196,13 +200,11 @@ use crate::dom::selection_range::RootedSelectionBoundary;
 use crate::dom::serviceworker::cachestorage::CacheStorage;
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
 use crate::dom::storage::Storage;
+use crate::dom::svg::geometry;
 #[cfg(feature = "bluetooth")]
 use crate::dom::testrunner::TestRunner;
-use crate::dom::svg::geometry;
 use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
-use crate::dom::css::fontfaceset::FontFaceSet;
 use crate::dom::types::{FontFace, ImageBitmap, SVGSVGElement, UIEvent};
-use crate::dom::hiding::PageHiding;
 use crate::dom::userscripts::IsolatedWorld;
 use crate::dom::visualviewport::{VisualViewport, VisualViewportChanges};
 #[cfg(feature = "webgpu")]
@@ -321,6 +323,8 @@ const LIMIT_FOR_VISIBLE_AREA: Duration = Duration::from_millis(800);
 
 /// How long `requestIdleCallback` waits before it calls.
 const IDLE_CALLBACK_DELAY: Duration = Duration::from_millis(4);
+/// How long it waits again while the user types.
+const IDLE_CALLBACK_PAUSE: Duration = Duration::from_millis(50);
 
 #[dom_struct]
 pub(crate) struct Window {
@@ -354,7 +358,8 @@ pub(crate) struct Window {
     /// All of the window's bars share one object per name.
     bars: [MutNullableDom<BarProp>; 6],
     /// <https://w3c.github.io/requestidlecallback/#dfn-list-of-idle-request-callbacks>
-    idle_callbacks: DomRefCell<HashMapTracedValues<u32, TracedCallback<IdleRequestCallback>, FxBuildHasher>>,
+    idle_callbacks:
+        DomRefCell<HashMapTracedValues<u32, TracedCallback<IdleRequestCallback>, FxBuildHasher>>,
     last_idle_callback: Cell<u32>,
     session_storage: MutNullableDom<Storage>,
     local_storage: MutNullableDom<Storage>,
@@ -795,13 +800,34 @@ impl Window {
     }
 
     /// <https://w3c.github.io/requestidlecallback/#invoke-idle-callbacks-algorithm>
-    pub(crate) fn run_idle_callback(&self, cx: &mut JSContext, handle: u32) {
+    pub(crate) fn run_idle_callback(
+        &self,
+        cx: &mut JSContext,
+        handle: u32,
+        limit: Option<Instant>,
+    ) {
+        let is_late = limit.is_some_and(|limit| limit <= Instant::now());
+        // Editors do long work in these, and give it up if the next key comes first.
+        if !is_late && ScriptThread::has_just_had_input() {
+            if self.idle_callbacks.borrow().contains_key(&handle) {
+                self.schedule_idle_callback(handle, limit, IDLE_CALLBACK_PAUSE);
+            }
+            return;
+        }
         let Some(callback) = self.idle_callbacks.borrow_mut().remove(&handle) else {
             return;
         };
         let callback = callback.root(cx);
-        let deadline = IdleDeadline::new(cx, self, false);
+        let deadline = IdleDeadline::new(cx, self, is_late);
         let _ = callback.Call__(cx, &deadline, ExceptionHandling::Report);
+    }
+
+    fn schedule_idle_callback(&self, handle: u32, limit: Option<Instant>, delay: Duration) {
+        let delay = limit.map_or(delay, |limit| {
+            delay.min(limit.saturating_duration_since(Instant::now()))
+        });
+        self.as_global_scope()
+            .schedule_callback(OneshotTimerCallback::IdleCallback { handle, limit }, delay);
     }
 
     /// Get the active [`Document`] of top-level browsing context, or return [`Window`]'s [`Document`]
@@ -2127,7 +2153,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     fn RequestIdleCallback(
         &self,
         callback: RootedCallback<IdleRequestCallback>,
-        _options: &IdleRequestOptions,
+        options: &IdleRequestOptions,
     ) -> u32 {
         let handle = self.last_idle_callback.get().wrapping_add(1).max(1);
         self.last_idle_callback.set(handle);
@@ -2135,11 +2161,12 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
             .borrow_mut()
             .insert(handle, callback.to_traced());
         // There is no way to know that nothing else is waiting. A short pause lets what is already
-        // in the queue go first. It is shorter than any `timeout` that makes sense.
-        self.as_global_scope().schedule_callback(
-            OneshotTimerCallback::IdleCallback(handle),
-            IDLE_CALLBACK_DELAY,
-        );
+        // in the queue go first.
+        let limit = options
+            .timeout
+            .filter(|timeout| *timeout > 0)
+            .map(|timeout| Instant::now() + Duration::from_millis(timeout.into()));
+        self.schedule_idle_callback(handle, limit, IDLE_CALLBACK_DELAY);
         handle
     }
 
@@ -2747,14 +2774,16 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
 
 impl Window {
     pub(crate) fn scroll_offset(&self, cx: &mut JSContext) -> Vector2D<f32, LayoutPixel> {
-        self.scroll_offset_query_with_external_scroll_id(cx, self.pipeline_id().root_scroll_id())
+        self.layout_reflow(cx, QueryMsg::ScrollingAreaOrOffsetQuery);
+        self.scroll_offset_without_reflow()
     }
 
     /// Added for Sanderling: how far the page was scrolled when it was last laid out.
     pub(crate) fn scroll_offset_without_reflow(&self) -> Vector2D<f32, LayoutPixel> {
-        self.scroll_offset_query_with_external_scroll_id_no_reflow(
-            self.pipeline_id().root_scroll_id(),
-        )
+        self.layout
+            .borrow()
+            .scroll_offset(self.pipeline_id().root_scroll_id(), None)
+            .unwrap_or_default()
     }
 
     // https://heycam.github.io/webidl/#named-properties-object
@@ -3274,11 +3303,8 @@ impl Window {
         {
             self.wants_first_pictures.set(Some(true));
         }
-        self.paint_api().report_visible_area(
-            self.webview_id(),
-            self.pipeline_id(),
-            visible_area,
-        );
+        self.paint_api()
+            .report_visible_area(self.webview_id(), self.pipeline_id(), visible_area);
     }
 
     /// Added for Sanderling: whether the page was just drawn for the first time, and only fonts
@@ -3302,8 +3328,7 @@ impl Window {
 
     pub(crate) fn visible_area(&self, no_gc: &NoGC) -> VisibleArea {
         // Text in another font would move everything after it.
-        if self.font_context().web_fonts_missing_in_layout() != 0 ||
-            !self.is_visible_area_filled()
+        if self.font_context().web_fonts_missing_in_layout() != 0 || !self.is_visible_area_filled()
         {
             return VisibleArea::Unfinished;
         }
@@ -3602,25 +3627,10 @@ impl Window {
             combine_id_with_fragment_type(node.to_opaque().id(), FragmentType::FragmentBody),
             self.pipeline_id().into(),
         );
-        self.scroll_offset_query_with_external_scroll_id(cx, external_scroll_id)
-    }
-
-    fn scroll_offset_query_with_external_scroll_id(
-        &self,
-        cx: &mut JSContext,
-        external_scroll_id: ExternalScrollId,
-    ) -> Vector2D<f32, LayoutPixel> {
         self.layout_reflow(cx, QueryMsg::ScrollingAreaOrOffsetQuery);
-        self.scroll_offset_query_with_external_scroll_id_no_reflow(external_scroll_id)
-    }
-
-    fn scroll_offset_query_with_external_scroll_id_no_reflow(
-        &self,
-        external_scroll_id: ExternalScrollId,
-    ) -> Vector2D<f32, LayoutPixel> {
         self.layout
             .borrow()
-            .scroll_offset(external_scroll_id)
+            .scroll_offset(external_scroll_id, Some(node.to_trusted_node_address()))
             .unwrap_or_default()
     }
 
@@ -3801,7 +3811,7 @@ impl Window {
         node: &Node,
         range: RangeAny<Utf32CodeUnits>,
     ) -> CSSPixelRectVec {
-        self.layout_reflow(cx, QueryMsg::TextIndexOrSegmentQuery);
+        self.layout_reflow(cx, QueryMsg::TextAreasQuery);
         self.layout
             .borrow()
             .query_text_areas(node.to_trusted_node_address(), range)
@@ -3897,8 +3907,7 @@ impl Window {
         let mut node = from_opaque_node(item.node);
         // Sanderling: layout only knows the whole drawing.
         if let Some(svg) = node.downcast::<SVGSVGElement>() &&
-            let Some(element) =
-                geometry::element_at(cx, svg, point_in_frame.x, point_in_frame.y)
+            let Some(element) = geometry::element_at(cx, svg, point_in_frame.x, point_in_frame.y)
         {
             node = DomRoot::upcast(element);
         }
@@ -4521,7 +4530,10 @@ impl Window {
             sources.extend(source);
             has_changed
         });
-        for (node, update) in nodes.iter().zip(self.image_cache().update_inline_svgs(sources)) {
+        for (node, update) in nodes
+            .iter()
+            .zip(self.image_cache().update_inline_svgs(sources))
+        {
             match update {
                 InlineSvgUpdate::Redrawn => document.set_has_redrawn_inline_svg(true),
                 InlineSvgUpdate::NeedsLayout => {

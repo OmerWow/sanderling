@@ -57,6 +57,12 @@ impl PerformanceTiming {
         )
     }
 
+    fn request_time(&self, name: &str) -> u64 {
+        let global = self.global();
+        let window = global.downcast::<Window>();
+        Self::instant_to_millis(window.and_then(|window| window.Document().time_of_request(name)))
+    }
+
     fn navigation_timing(&self) -> Option<Rc<NavigationTiming>> {
         self.global()
             .downcast::<Window>()
@@ -101,27 +107,27 @@ impl PerformanceTimingMethods<crate::DomTypeHolder> for PerformanceTiming {
 
     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-fetchstart>
     fn FetchStart(&self) -> u64 {
-        self.fetch_time(|timing| timing.fetch_start)
+        self.request_time("fetchStart")
     }
 
     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-domainlookupstart>
     fn DomainLookupStart(&self) -> u64 {
-        self.fetch_time(|timing| timing.domain_lookup_start)
+        self.request_time("domainLookupStart")
     }
 
     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-domainlookupend>
     fn DomainLookupEnd(&self) -> u64 {
-        self.fetch_time(|timing| timing.connect_start)
+        self.request_time("domainLookupEnd")
     }
 
     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-connectstart>
     fn ConnectStart(&self) -> u64 {
-        self.fetch_time(|timing| timing.connect_start)
+        self.request_time("connectStart")
     }
 
     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-connectend>
     fn ConnectEnd(&self) -> u64 {
-        self.fetch_time(|timing| timing.connect_end)
+        self.request_time("connectEnd")
     }
 
     /// <https://w3c.github.io/navigation-timing#dom-performancetiming-secureconnectionstart>
@@ -131,12 +137,12 @@ impl PerformanceTimingMethods<crate::DomTypeHolder> for PerformanceTiming {
 
     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-requeststart>
     fn RequestStart(&self) -> u64 {
-        self.fetch_time(|timing| timing.request_start)
+        self.request_time("requestStart")
     }
 
     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-responsestart>
     fn ResponseStart(&self) -> u64 {
-        self.fetch_time(|timing| timing.response_start)
+        self.request_time("responseStart")
     }
 
     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-responseend>

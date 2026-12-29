@@ -2,11 +2,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use j8compiler::Compile;
 
-use j8framework::{Closure, Env, Error, ErrorKind, ImportName, JsObject, ModuleFingerprint, ModuleKind, ModuleLoad, ModuleStatus, ObjectData, Resolution, ResolvedBinding, Scope, Value};
+use j8framework::{Closure, Env, Error, ErrorKind, ImportName, ImportPhase, JsObject, ModuleFingerprint, ModuleKind, ModuleLoad, ModuleStatus, ObjectData, Resolution, ResolvedBinding, Scope, Value};
 
 use crate::Executor;
 
 pub const EVAL_FILE: &str = "[eval]";
+/// Where `Uint8Array` is among the constructors of typed arrays.
+const UINT8: usize = 1;
 const SOURCE_URL: &str = "//# sourceURL=";
 
 fn is_identifier(name: &str) -> bool {
@@ -25,8 +27,8 @@ impl Drop for ResolvingGuard<'_> {
 /// `import()` and `import.meta` for an embedder that loads modules itself. The first number of a script's functions names it.
 #[derive(Clone, Copy, Default)]
 pub struct ModuleHooks {
-    /// `import(specifier, options)` in the script whose first function is given: its promise.
-    pub import: Option<for<'scope, 'x> fn(&mut Scope<'scope, 'x>, u32, Value<'scope>, Value<'scope>) -> Result<Value<'scope>, Error>>,
+    /// `import(specifier, options)`, `import.defer(…)` or `import.source(…)` in the script whose first function is given: its promise.
+    pub import: Option<for<'scope, 'x> fn(&mut Scope<'scope, 'x>, u32, Value<'scope>, Value<'scope>, ImportPhase) -> Result<Value<'scope>, Error>>,
     /// Fills a new `import.meta` object.
     pub meta: Option<for<'scope, 'x> fn(&mut Scope<'scope, 'x>, u32, JsObject<'scope>) -> Result<(), Error>>,
 }
@@ -66,7 +68,9 @@ impl Executor<'_> {
         if kind == ModuleKind::Entry {
             return Ok(None);
         }
-        let found = a.modules().iter().enumerate().find(|(_, m)| m.kind != ModuleKind::Entry && **m.path == *path).map(|(i, m)| (i, m.kind));
+        let data = |kind| matches!(kind, ModuleKind::Json | ModuleKind::Text | ModuleKind::Bytes);
+        let shared = |other| if data(kind) || data(other) { other == kind } else { other != ModuleKind::Entry };
+        let found = a.modules().iter().enumerate().find(|(_, m)| shared(m.kind) && **m.path == *path).map(|(i, m)| (i, m.kind));
         match found {
             None => Ok(None),
             Some((i, existing)) if existing == kind => Ok(Some(u32::try_from(i).unwrap_or(u32::MAX))),
@@ -92,8 +96,11 @@ impl Executor<'_> {
         let mark = a.modules().len();
         let (index, _) = self.add_module(a, module, alloc::sync::Arc::clone(&info), path, shared, source_fingerprint, kind);
         let mut requested = Vec::with_capacity(info.requests.len());
-        for spec in &info.requests {
-            let loaded = self.request_module(a, path, spec).and_then(|load| self.load_request(a, load));
+        for (spec, kind) in info.requests.iter().zip(&info.types) {
+            let loaded = match &info.unsupported_attribute {
+                Some(key) => Err(Error::Syntax(alloc::format!("{path}: the import attribute '{key}' is not supported"), None)),
+                None => self.load_typed(a, path, spec, kind.as_deref()),
+            };
             match loaded {
                 Ok(dep) => requested.push(dep),
                 Err(e) => {
@@ -122,6 +129,11 @@ impl Executor<'_> {
         for &s in &info.lexical {
             Env::set(env, a.mc, usize::from(s), Value::Uninit);
         }
+        let base = self.function(main).body().functions.get();
+        for &(slot, n) in &info.functions {
+            let function = self.function_object(a, Closure::new(j8framework::FuncId(base.wrapping_add(n)), Some(env)));
+            Env::set(env, a.mc, usize::from(slot), function.into());
+        }
         let function = self.function_object(a, Closure::new(main, Some(env)));
         let record = j8framework::ModuleRecord {
             path: a.string(path),
@@ -140,6 +152,8 @@ impl Executor<'_> {
             requested: Vec::new(),
             imports: Vec::new(),
             namespace: None,
+            deferred_namespace: None,
+            source: None,
             meta: None,
         };
         let index = a.push_module(record);
@@ -194,6 +208,68 @@ impl Executor<'_> {
             ModuleLoad::Source { path, text, fingerprint } => self.load_module_source(a, &path, &text, fingerprint, ModuleKind::Source),
             ModuleLoad::Host { path, exports } => self.load_host_module(a, &path, &exports),
         }
+    }
+
+    /// The module for a request whose import attributes say it is of the type `kind`.
+    fn load_typed(&self, a: &mut Scope<'_, '_>, referrer: &str, specifier: &str, kind: Option<&str>) -> Result<u32, Error> {
+        let kind = match kind {
+            None => {
+                let load = self.request_module(a, referrer, specifier)?;
+                return self.load_request(a, load);
+            }
+            Some("json") => ModuleKind::Json,
+            Some("text") => ModuleKind::Text,
+            Some("bytes") => ModuleKind::Bytes,
+            Some(kind) => return Err(a.throw(ErrorKind::Type, &alloc::format!("modules of the type '{kind}' are not supported"))),
+        };
+        let platform = a.platform;
+        let (path, bytes) = {
+            let _guard = ResolvingGuard(&self.resolving);
+            self.resolving.set(true);
+            platform.load_module_data(a, referrer, specifier)?
+        };
+        if let Some(i) = Self::loaded(a, &path, kind)? {
+            return Ok(i);
+        }
+        let value = if kind == ModuleKind::Bytes {
+            Self::bytes_value(a, bytes)?
+        } else {
+            let text = String::from_utf8_lossy(&bytes);
+            let text = a.string(text.strip_prefix('\u{feff}').unwrap_or(&text));
+            match *a.context.json_parse.get() {
+                // An error in it is one of loading, as one in a script is.
+                Some(parse) if kind == ModuleKind::Json => match a.call(parse.into(), Value::Undefined, &[text.into()]) {
+                    Err(Error::Exception) => {
+                        let e = a.take_exception();
+                        let what = a.get_named(e, "message").and_then(|m| a.to_string(m))?;
+                        return Err(Error::Syntax(alloc::format!("{path}: {}", &**what), None));
+                    }
+                    r => r?,
+                },
+                _ => text.into(),
+            }
+        };
+        let mark = a.modules().len();
+        let index = self.load_module_source(a, &path, "let $0;export{$0 as default}", None, kind)?;
+        debug_assert_eq!(index as usize, mark);
+        let (info, env) = {
+            let record = &a.modules()[index as usize];
+            (alloc::sync::Arc::clone(&record.info), record.env)
+        };
+        for (_, slot) in &info.local_exports {
+            Env::set(env, a.mc, usize::from(*slot), value);
+        }
+        a.update_module(index, |r| r.status = ModuleStatus::Evaluated);
+        Ok(index)
+    }
+
+    /// A `Uint8Array` with these bytes, which no script can change.
+    fn bytes_value<'scope>(a: &mut Scope<'scope, '_>, bytes: Vec<u8>) -> Result<Value<'scope>, Error> {
+        let charge = a.charge_external(bytes.len())?;
+        let data = j8framework::BufferData::new_immutable(bytes, charge);
+        let buffer = ObjectData { kind: j8framework::ObjectKind::ArrayBuffer(alloc::boxed::Box::new(data)), proto: Some(a.context.array_buffer_proto), ..ObjectData::default() }.alloc(a.mc);
+        let ctor = Value::from(a.context.typed_ctors[UINT8]);
+        a.construct(ctor, &[buffer.into()], ctor)
     }
 
     /// A module whose exports the host binds from Rust (`ModuleLoad::Host`). Its record comes from a body that only
@@ -264,8 +340,10 @@ impl Executor<'_> {
             let r = &a.modules()[m as usize];
             (alloc::sync::Arc::clone(&r.info), r.requested.clone(), String::from(&**r.path), r.imports.len() == r.info.imports.len() && !r.info.imports.is_empty())
         };
-        for &r in &requested {
-            Self::link(a, r, seen)?;
+        for (&r, &phase) in requested.iter().zip(&info.phases) {
+            if phase != ImportPhase::Source {
+                Self::link(a, r, seen)?;
+            }
         }
         if done {
             return Ok(());
@@ -275,12 +353,19 @@ impl Executor<'_> {
             let target = requested[e.request];
             let b = match &e.name {
                 ImportName::Namespace => ResolvedBinding::Namespace(target),
+                ImportName::Deferred => ResolvedBinding::Deferred(target),
+                ImportName::Source => ResolvedBinding::Source(target),
                 ImportName::Named(n) => match a.resolve_export(target, n, &mut Vec::new()) {
                     Resolution::Found(b) => b,
                     Resolution::NotFound => return Err(Error::Syntax(alloc::format!("{path}: The requested module '{}' does not provide an export named '{n}'", info.requests[e.request]), None)),
                     Resolution::Ambiguous => return Err(Error::Syntax(alloc::format!("{path}: The requested module '{}' contains conflicting star exports for name '{n}'", info.requests[e.request]), None)),
                 },
             };
+            if let ResolvedBinding::Source(of) = b
+                && a.module_source(of)?.is_none()
+            {
+                return Err(Error::Syntax(alloc::format!("{path}: the module '{}' has no source object", info.requests[e.request]), None));
+            }
             imports.push(b);
         }
         for (name, _, _) in &info.indirect_exports {
@@ -339,13 +424,13 @@ impl Executor<'_> {
 
     pub fn import<'scope>(&self, a: &mut Scope<'scope, '_>, path: &str, text: &str) -> Result<JsObject<'scope>, Error> {
         let module = self.load_module(a, path, text)?;
-        Self::import_loaded(a, module)
+        Self::import_loaded(a, module, false)
     }
 
-    fn import_loaded<'scope>(a: &mut Scope<'scope, '_>, module: u32) -> Result<JsObject<'scope>, Error> {
+    fn import_loaded<'scope>(a: &mut Scope<'scope, '_>, module: u32, deferred: bool) -> Result<JsObject<'scope>, Error> {
         Self::link(a, module, &mut Vec::new())?;
         let promise = a.new_promise();
-        a.enqueue_job(j8framework::Job::Import { module, promise });
+        a.enqueue_job(j8framework::Job::Import { module, promise, deferred });
         Ok(promise)
     }
 
@@ -364,15 +449,58 @@ impl Executor<'_> {
         a.evaluate_module_sync(module)
     }
 
-    pub fn dynamic_import<'scope>(&self, a: &mut Scope<'scope, '_>, referrer: &str, specifier: Value<'scope>) -> Result<Value<'scope>, Error> {
+    /// The type that the second argument of `import()` asks for.
+    fn import_type<'scope>(a: &mut Scope<'scope, '_>, options: Value<'scope>) -> Result<Option<String>, Error> {
+        if options == Value::Undefined {
+            return Ok(None);
+        }
+        if a.as_any_object(options).is_none() {
+            return Err(a.throw(ErrorKind::Type, "the second argument of import() must be an object"));
+        }
+        let with = a.get_named(options, "with")?;
+        if with == Value::Undefined {
+            return Ok(None);
+        }
+        let Some(o) = a.as_any_object(with) else { return Err(a.throw(ErrorKind::Type, "the 'with' option of import() must be an object")) };
+        let mut entries = Vec::new();
+        for key in a.own_property_keys(o)? {
+            let j8framework::PropertyKey::String(name) = key else { continue };
+            let key = j8framework::Key::Str(&name);
+            if !a.get_own_property(o, key)?.is_some_and(|p| p.enumerable) {
+                continue;
+            }
+            entries.push((name, a.get_key(with, key, with)?));
+        }
+        for (name, value) in &entries {
+            if value.as_string().is_none() {
+                return Err(a.throw(ErrorKind::Type, &alloc::format!("the import attribute '{}' must be a string", &***name)));
+            }
+        }
+        let mut kind = None;
+        for (name, value) in entries {
+            if &**name != "type" {
+                return Err(a.throw(ErrorKind::Type, &alloc::format!("the import attribute '{}' is not supported", &**name)));
+            }
+            kind = value.as_string().map(|s| String::from(&**s));
+        }
+        Ok(kind)
+    }
+
+    pub fn dynamic_import<'scope>(&self, a: &mut Scope<'scope, '_>, referrer: &str, specifier: Value<'scope>, options: Value<'scope>, phase: ImportPhase) -> Result<Value<'scope>, Error> {
         let r = (|| -> Result<JsObject<'scope>, Error> {
             if self.resolving.get() {
                 return Err(a.throw(ErrorKind::Type, "cannot re-enter module loading while resolving a module specifier"));
             }
             let spec = String::from(&**a.to_string(specifier)?);
-            let load = self.request_module(a, referrer, &spec)?;
-            let module = self.load_request(a, load)?;
-            Self::import_loaded(a, module)
+            let kind = Self::import_type(a, options)?;
+            let module = self.load_typed(a, referrer, &spec, kind.as_deref())?;
+            if phase == ImportPhase::Source {
+                let Some(source) = a.module_source(module)? else { return Err(a.throw(ErrorKind::Syntax, &alloc::format!("the module '{spec}' has no source object"))) };
+                let promise = a.new_promise();
+                a.resolve_promise(promise, source.into())?;
+                return Ok(promise);
+            }
+            Self::import_loaded(a, module, phase == ImportPhase::Defer)
         })();
         let reason = match r.map_err(|e| a.raise(e)) {
             Ok(promise) => return Ok(promise.into()),

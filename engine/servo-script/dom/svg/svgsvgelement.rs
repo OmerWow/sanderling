@@ -38,9 +38,7 @@ use crate::dom::geometry::dommatrix::DOMMatrix;
 use crate::dom::geometry::dompoint::DOMPoint;
 use crate::dom::geometry::domrect::DOMRect;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{
-    ChildrenMutation, Node, NodeDamage, NodeTraits, UnbindContext,
-};
+use crate::dom::node::{ChildrenMutation, Node, NodeDamage, NodeTraits, UnbindContext};
 use crate::dom::svg::inline_svg;
 use crate::dom::svg::svganimatedlength::{SVGAnimatedLength, svg_length_attributes};
 use crate::dom::svg::svggraphicselement::{SVGGraphicsElement, new_matrix};
@@ -127,40 +125,12 @@ impl SVGSVGElement {
 
     /// <https://svgwg.org/svg2-draft/coords.html#PreserveAspectRatioAttribute>
     fn fit(&self) -> SvgFit {
-        if self.view_box_size().is_none() {
-            return SvgFit::NoViewBox;
-        }
-        let middle = SvgFit::Keep {
-            x: 0.5,
-            y: 0.5,
-            covers: false,
-        };
-        let Some(value) = self
-            .upcast::<Element>()
-            .get_attribute_string_value(&LocalName::from("preserveAspectRatio"))
-        else {
-            return middle;
-        };
-        let mut words = value.split_ascii_whitespace();
-        let Some(align) = words.next() else {
-            return middle;
-        };
-        if align == "none" {
-            return SvgFit::Stretch;
-        }
-        let part = |min: &str, mid: &str, max: &str| {
-            [(min, 0.), (mid, 0.5), (max, 1.)]
-                .into_iter()
-                .find_map(|(name, at)| align.contains(name).then_some(at))
-        };
-        match (part("xMin", "xMid", "xMax"), part("YMin", "YMid", "YMax")) {
-            (Some(x), Some(y)) => SvgFit::Keep {
-                x,
-                y,
-                covers: words.next() == Some("slice"),
-            },
-            _ => middle,
-        }
+        fit_from_attribute(
+            self.view_box_size().is_some(),
+            self.upcast::<Element>()
+                .get_attribute_string_value(&LocalName::from("preserveAspectRatio"))
+                .as_deref(),
+        )
     }
 
     /// Whether the image cache was ever told what this looks like.
@@ -198,41 +168,13 @@ impl SVGSVGElement {
         let view_box = self
             .upcast::<Element>()
             .get_attribute_string_value_with_namespace(&ns!(), &local_name!("viewBox"))?;
-        let numbers: Vec<f32> = view_box
-            .split(|c| char_is_whitespace(c) || c == ',')
-            .filter(|part| !part.is_empty())
-            .map(|part| parse_double(part).map(|number| number as f32))
-            .collect::<Result<_, _>>()
-            .ok()?;
-        let view_box: [f32; 4] = numbers.try_into().ok()?;
-        (view_box[2] > 0. && view_box[3] > 0.).then_some(view_box)
+        view_box_from_attribute(&view_box)
     }
 
     /// From the units inside this element to pixels from the corner of its box, which has the
     /// given size.
     pub(crate) fn view_box_transform(&self, width: f64, height: f64) -> Affine {
-        let Some(view_box) = self.view_box() else {
-            return Affine::IDENTITY;
-        };
-        let [x, y, box_width, box_height] = view_box.map(f64::from);
-        let (scale_x, scale_y) = (width / box_width, height / box_height);
-        let start = Affine::translate((-x, -y));
-        match self.fit() {
-            SvgFit::NoViewBox => Affine::IDENTITY,
-            SvgFit::Stretch => Affine::scale_non_uniform(scale_x, scale_y) * start,
-            SvgFit::Keep { x, y, covers } => {
-                let scale = if covers {
-                    scale_x.max(scale_y)
-                } else {
-                    scale_x.min(scale_y)
-                };
-                let rest = (
-                    (width - box_width * scale) * x as f64,
-                    (height - box_height * scale) * y as f64,
-                );
-                Affine::translate(rest) * Affine::scale(scale) * start
-            },
-        }
+        fit_view_box(self.view_box(), self.fit(), width, height)
     }
 
     /// The size in pixels that a document with this root has by itself, for another page that
@@ -290,6 +232,84 @@ impl SVGSVGElement {
     }
 }
 
+/// <https://svgwg.org/svg2-draft/coords.html#PreserveAspectRatioAttribute>
+pub(crate) fn fit_from_attribute(has_view_box: bool, value: Option<&str>) -> SvgFit {
+    if !has_view_box {
+        return SvgFit::NoViewBox;
+    }
+    let middle = SvgFit::Keep {
+        x: 0.5,
+        y: 0.5,
+        covers: false,
+    };
+    let Some(value) = value else {
+        return middle;
+    };
+    let mut words = value.split_ascii_whitespace();
+    let Some(align) = words.next() else {
+        return middle;
+    };
+    if align == "none" {
+        return SvgFit::Stretch;
+    }
+    let part = |min: &str, mid: &str, max: &str| {
+        [(min, 0.), (mid, 0.5), (max, 1.)]
+            .into_iter()
+            .find_map(|(name, at)| align.contains(name).then_some(at))
+    };
+    match (part("xMin", "xMid", "xMax"), part("YMin", "YMid", "YMax")) {
+        (Some(x), Some(y)) => SvgFit::Keep {
+            x,
+            y,
+            covers: words.next() == Some("slice"),
+        },
+        _ => middle,
+    }
+}
+
+/// The four numbers in `viewBox`, if they make sense.
+pub(crate) fn view_box_from_attribute(view_box: &str) -> Option<[f32; 4]> {
+    let numbers: Vec<f32> = view_box
+        .split(|c| char_is_whitespace(c) || c == ',')
+        .filter(|part| !part.is_empty())
+        .map(|part| parse_double(part).map(|number| number as f32))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let view_box: [f32; 4] = numbers.try_into().ok()?;
+    (view_box[2] > 0. && view_box[3] > 0.).then_some(view_box)
+}
+
+/// From the units of a `viewBox` to those of a box with the given size.
+pub(crate) fn fit_view_box(
+    view_box: Option<[f32; 4]>,
+    fit: SvgFit,
+    width: f64,
+    height: f64,
+) -> Affine {
+    let Some(view_box) = view_box else {
+        return Affine::IDENTITY;
+    };
+    let [x, y, box_width, box_height] = view_box.map(f64::from);
+    let (scale_x, scale_y) = (width / box_width, height / box_height);
+    let start = Affine::translate((-x, -y));
+    match fit {
+        SvgFit::NoViewBox => Affine::IDENTITY,
+        SvgFit::Stretch => Affine::scale_non_uniform(scale_x, scale_y) * start,
+        SvgFit::Keep { x, y, covers } => {
+            let scale = if covers {
+                scale_x.max(scale_y)
+            } else {
+                scale_x.min(scale_y)
+            };
+            let rest = (
+                (width - box_width * scale) * x as f64,
+                (height - box_height * scale) * y as f64,
+            );
+            Affine::translate(rest) * Affine::scale(scale) * start
+        },
+    }
+}
+
 impl<'dom> LayoutDom<'dom, SVGSVGElement> {
     pub(crate) fn data(self) -> SVGElementData<'dom> {
         let svg_id = self.unsafe_get().uuid;
@@ -298,11 +318,7 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
         let height = element.get_attr_for_layout(&ns!(), &local_name!("height"));
         let view_box_ratio = self.unsafe_get().viewbox_ratio.get();
         SVGElementData {
-            source: self
-                .unsafe_get()
-                .is_serialized
-                .get()
-                .then(|| Err(())),
+            source: self.unsafe_get().is_serialized.get().then(|| Err(())),
             width,
             height,
             view_box_ratio,

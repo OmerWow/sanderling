@@ -496,6 +496,22 @@ where
     }
 
     /// Build a node matching a code point `c`, optionally with case-insensitivity.
+    /// `\Z`: the end, or before the line end that comes last.
+    fn before_last_line_end(&self) -> ir::Node {
+        let char = |c: u32| ir::Node::Char { c };
+        let ends = [char(0x0A), char(0x0D), char(0x2028), char(0x2029), ir::Node::Empty];
+        let line_end = ends.into_iter().rev().reduce(|right, left| ir::Node::Alt(Box::new(left), Box::new(right))).unwrap();
+        let line_end = ir::Node::Alt(Box::new(ir::Node::Cat(vec![char(0x0D), char(0x0A)])), Box::new(line_end));
+        let end = ir::Node::Anchor { anchor_type: ir::AnchorType::EndOfLine, multiline: false };
+        ir::Node::LookaroundAssertion {
+            negate: false,
+            backwards: false,
+            start_group: self.group_count,
+            end_group: self.group_count,
+            contents: Box::new(ir::Node::Cat(vec![line_end, end])),
+        }
+    }
+
     fn char_node(&self, c: u32) -> ir::Node {
         if !self.flags.icase {
             return ir::Node::Char { c };
@@ -601,6 +617,7 @@ where
                                 invert: false,
                                 unicode_icase: self.flags.unicode && self.flags.icase,
                             });
+                            quantifier_allowed = false;
                         }
                         // Term :: Assertion :: \B
                         'B' => {
@@ -609,6 +626,29 @@ where
                                 invert: true,
                                 unicode_icase: self.flags.unicode && self.flags.icase,
                             });
+                            quantifier_allowed = false;
+                        }
+                        // [+UnicodeMode] Term :: Assertion :: \A, \z and \Z
+                        'A' if self.flags.unicode => {
+                            self.consume('A');
+                            result.push(ir::Node::Anchor {
+                                anchor_type: ir::AnchorType::StartOfLine,
+                                multiline: false,
+                            });
+                            quantifier_allowed = false;
+                        }
+                        'z' if self.flags.unicode => {
+                            self.consume('z');
+                            result.push(ir::Node::Anchor {
+                                anchor_type: ir::AnchorType::EndOfLine,
+                                multiline: false,
+                            });
+                            quantifier_allowed = false;
+                        }
+                        'Z' if self.flags.unicode => {
+                            self.consume('Z');
+                            result.push(self.before_last_line_end());
+                            quantifier_allowed = false;
                         }
                         // Term :: Atom :: \ AtomEscape :: CharacterEscape :: c AsciiLetter
                         // Term :: ExtendedAtom :: \ [lookahead = c]
@@ -1778,20 +1818,9 @@ where
                         }
                     }
                     _ => {
-                        // Unusual case of multiple groups sharing a name: the backref should try each in turn.
-                        // Lower to alternations of backreferences. Reverse to keep it right-associative: a | (b | (c | d))...
+                        // Several groups share the name. One of them at most has matched, and those that have not match nothing here: one after the other.
                         let icase = self.flags.icase;
-                        let backrefs =
-                            group_indices
-                                .iter()
-                                .rev()
-                                .map(|group_index| ir::Node::BackRef {
-                                    group: *group_index + 1,
-                                    icase,
-                                });
-                        backrefs
-                            .reduce(|right, left| ir::Node::Alt(Box::new(left), Box::new(right)))
-                            .unwrap()
+                        ir::Node::Cat(group_indices.iter().map(|group_index| ir::Node::BackRef { group: *group_index + 1, icase }).collect())
                     }
                 };
                 Ok(node)

@@ -38,7 +38,7 @@ impl Global {
             return Ok((n.trunc() + 0.0).into());
         }
         let s = a.to_string(args.at(0))?;
-        let mut t = s.trim_start();
+        let mut t = s.trim_start_matches(crate::string::Strings::is_space);
         let negative = t.starts_with('-');
         if t.starts_with(['-', '+']) {
             t = &t[1..];

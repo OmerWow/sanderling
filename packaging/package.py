@@ -75,7 +75,7 @@ def runtime_dlls(program):
 
 
 def native_licenses(target=TARGET):
-    """License files inside the packages for C and C++ code, which cargo-about does not look for."""
+    """What cargo-about does not look for: license files in the packages for C and C++ code, and that of our data."""
     metadata = json.loads(
         run("cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target)
     )
@@ -103,6 +103,9 @@ def native_licenses(target=TARGET):
         section.split("\n")[1].startswith("mozjs_sys ") for section in sections
     ):
         sys.exit("found no licenses for SpiderMonkey, so its layout must have changed")
+    # The names of days, months, units and so on in other languages are data, not a package.
+    cldr = (ROOT / "js/crates/j8builtins/src/intl/cldr.LICENSE").read_text(encoding="utf-8").strip()
+    sections.append(f"{'=' * 80}\nUnicode Common Locale Data Repository (CLDR)\n\n{cldr}\n")
     return "\n".join(sections)
 
 

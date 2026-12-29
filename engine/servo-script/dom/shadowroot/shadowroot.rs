@@ -221,20 +221,8 @@ impl ShadowRoot {
         let mut author_styles = self.author_styles.borrow_mut();
         let stylesheets = &mut author_styles.stylesheets;
 
-        // FIXME(stevennovaryo): This is almost identical with the one in Document::add_stylesheet.
-        let insertion_point = stylesheets
-            .iter()
-            .find(|sheet_in_shadow| {
-                match &sheet_in_shadow.owner {
-                    StylesheetSource::Element(other_node) => owner_node
-                        .upcast::<Node>()
-                        .is_before(no_gc, other_node.upcast()),
-                    // Non-constructed stylesheet should be ordered before the
-                    // constructed ones.
-                    StylesheetSource::Constructed(_) => true,
-                }
-            })
-            .cloned();
+        let insertion_point =
+            DocumentOrShadowRoot::stylesheet_after(no_gc, stylesheets.iter(), owner_node);
 
         DocumentOrShadowRoot::add_stylesheet(
             StylesheetSource::Element(Dom::from_ref(owner_node)),

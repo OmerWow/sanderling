@@ -66,6 +66,21 @@ pub enum Runtime {
     StepEntry,
     /// An array of the arguments, one of which is spread. Their number is an [`Amid`].
     ListAmid,
+    /// Where the name in the first argument is found from the context in the second: an object, a context, or null if it is nowhere.
+    ResolveReference,
+    /// The value of the name in the second argument where [`Self::ResolveReference`] found it. The third says whether the code is strict.
+    LoadReference,
+    /// Gives the name in the second argument the value in the third where [`Self::ResolveReference`] found it. The fourth says whether the code is strict.
+    StoreReference,
+    /// The object that `super` stands for, or null.
+    SuperBase,
+    /// As `LoadKeyedFromSuper`, with that in place of the home object.
+    LoadFromSuperBase,
+    ThrowReferenceError,
+    /// The getter or the setter of `accessor x` in a class, for the private name of its value.
+    CreateAutoAccessor,
+    /// Names a function after a key.
+    SetFunctionName,
 }
 
 /// Which of some values is spread, as instructions say it.
@@ -152,6 +167,14 @@ impl Runtime {
             51 => Self::AppendElements,
             52 => Self::StepEntry,
             53 => Self::ListAmid,
+            54 => Self::ResolveReference,
+            55 => Self::LoadReference,
+            56 => Self::StoreReference,
+            57 => Self::SuperBase,
+            58 => Self::LoadFromSuperBase,
+            59 => Self::ThrowReferenceError,
+            60 => Self::CreateAutoAccessor,
+            61 => Self::SetFunctionName,
             _ => return None,
         })
     }

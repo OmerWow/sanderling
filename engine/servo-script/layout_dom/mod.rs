@@ -26,6 +26,7 @@ mod servo_dangerous_style_node;
 mod servo_dangerous_style_shadow_root;
 mod servo_layout_element;
 mod servo_layout_node;
+mod svg_places;
 
 use std::marker::PhantomData;
 
@@ -37,6 +38,7 @@ pub use servo_dangerous_style_node::*;
 pub use servo_dangerous_style_shadow_root::*;
 pub use servo_layout_element::*;
 pub use servo_layout_node::*;
+pub use svg_places::*;
 
 pub struct ServoLayoutDomTypeBundle<'dom> {
     phantom: PhantomData<&'dom ()>,

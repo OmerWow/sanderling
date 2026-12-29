@@ -13,19 +13,19 @@ use style::context::SharedStyleContext;
 use style::logical_geometry::LogicalAxis;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
+use style::values::computed::ContainerType;
 
 use crate::containing_block::{
     ConstraintSpace, ContainingBlock, ContainingBlockSize, IndefiniteContainingBlock,
 };
 use crate::context::LayoutContext;
 use crate::disposal::dispose;
-use style::values::computed::ContainerType;
-
 use crate::dom::{LayoutBox, NodeExt, WeakLayoutBox};
 use crate::dom_traversal::{Contents, NodeAndStyleInfo, NonReplacedContents};
 use crate::flexbox::FlexContainer;
 use crate::flow::inline::InlineFormattingContext;
 use crate::flow::{BlockFormattingContext, ContentAlignment};
+use crate::foreign_objects::ForeignObjects;
 use crate::fragment_tree::{BaseFragmentInfo, FragmentFlags};
 use crate::geom::LogicalVec2;
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
@@ -74,9 +74,15 @@ pub(crate) enum IndependentFormattingContextContents {
 impl IndependentFormattingContextContents {
     fn subtree_size(&self) -> usize {
         match self {
-            IndependentFormattingContextContents::Replaced(_, widget) => widget
-                .as_ref()
-                .map_or(0, |widget| widget.borrow().subtree_size()),
+            IndependentFormattingContextContents::Replaced(replaced, widget) => {
+                widget
+                    .as_ref()
+                    .map_or(0, |widget| widget.borrow().subtree_size()) +
+                    replaced
+                        .foreign_objects
+                        .as_ref()
+                        .map_or(0, |objects| objects.subtree_size())
+            },
             IndependentFormattingContextContents::Flow(block_formatting_context) => {
                 block_formatting_context.contents.subtree_size()
             },
@@ -216,7 +222,7 @@ impl IndependentFormattingContext {
         propagated_data: PropagatedBoxTreeData,
     ) -> IndependentFormattingContextContents {
         let non_replaced_contents = match contents {
-            Contents::Replaced(contents) => {
+            Contents::Replaced(mut contents) => {
                 base_fragment_info.flags.insert(FragmentFlags::IS_REPLACED);
 
                 // Some replaced elements can have inner widgets, e.g. `<video controls>`.
@@ -227,6 +233,11 @@ impl IndependentFormattingContext {
                 let widget = should_make_widget.then(|| {
                     Self::construct_for_widget(context, node_and_style_info, propagated_data)
                 });
+
+                if contents.is_inline_svg() {
+                    contents.foreign_objects =
+                        ForeignObjects::construct(context, node, propagated_data);
+                }
 
                 return IndependentFormattingContextContents::Replaced(contents, widget);
             },
@@ -462,6 +473,15 @@ impl IndependentFormattingContext {
         )
     }
 
+    /// Sanderling: whether this is an inline `<svg>` with HTML in it.
+    pub(crate) fn has_foreign_objects(&self) -> bool {
+        matches!(
+            &self.contents,
+            IndependentFormattingContextContents::Replaced(replaced, _)
+                if replaced.foreign_objects.is_some()
+        )
+    }
+
     /// Sanderling: the grid that this is, if it is one.
     #[inline]
     pub(crate) fn grid_container(&self) -> Option<&TaffyContainer> {
@@ -562,11 +582,15 @@ impl IndependentFormattingContext {
         preferred_aspect_ratio: Option<AspectRatio>,
         lazy_block_size: &LazySize,
     ) -> (IndependentFormattingContextLayoutResult, bool) {
+        // Sanderling: a flex item can have been given its block size already, see
+        // `applicable_for_fixed_block_size()`.
+        let fixed_block_size = lazy_block_size.resolved();
         let content_block_size_under_default_constraint = match self
             .base
             .cached_independent_formatting_context_layout_if_applicable(
                 positioning_context,
                 containing_block_for_children,
+                fixed_block_size,
             ) {
             Ok(cached_layout_result) => return (cached_layout_result, true),
             Err(v) => v,
@@ -603,6 +627,8 @@ impl IndependentFormattingContext {
             containing_block_for_children,
             &child_positioning_context,
             content_block_size_under_default_constraint,
+            fixed_block_size,
+            lazy_block_size.resolved(),
             &result,
         );
         positioning_context.append(child_positioning_context);
@@ -700,7 +726,10 @@ impl IndependentFormattingContext {
 
     pub(crate) fn attached_to_tree(&self, layout_box: WeakLayoutBox) {
         match &self.contents {
-            IndependentFormattingContextContents::Replaced(_, widget) => {
+            IndependentFormattingContextContents::Replaced(replaced, widget) => {
+                if let Some(objects) = &replaced.foreign_objects {
+                    objects.attached_to_tree(layout_box.clone());
+                }
                 if let Some(widget) = widget {
                     widget.borrow_mut().base.parent_box.replace(layout_box);
                 }

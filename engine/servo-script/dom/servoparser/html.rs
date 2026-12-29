@@ -59,6 +59,7 @@ impl Tokenizer {
             document: Dom::from_ref(document),
             current_line: Cell::new(1),
             script: Default::default(),
+            open_svg_style: Default::default(),
             parsing_algorithm,
             custom_element_reaction_stack,
         };

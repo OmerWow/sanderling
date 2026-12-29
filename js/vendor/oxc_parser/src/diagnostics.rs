@@ -454,6 +454,10 @@ parser_diagnostics! {
             .with_help("Remove this `?`. The default value is an empty array")
     };
 
+    call_as_target(span: Span) => {
+        OxcDiagnostic::error("Cannot assign to a call").with_label(span)
+    };
+
     invalid_assignment(span: Span) => {
         OxcDiagnostic::error("Cannot assign to this expression").with_label(span)
     };

@@ -20,11 +20,11 @@ use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{BrowsingContextId, PipelineId};
 use servo_url::ServoUrl;
-use style::media_queries::MediaType;
 use style::Zero;
 use style::attr::AttrValue;
 use style::computed_values::object_fit::T as ObjectFit;
 use style::logical_geometry::{LogicalAxis, WritingMode};
+use style::media_queries::MediaType;
 use style::properties::ComputedValues;
 use style::url::ComputedUrl;
 use style::values::CSSFloat;
@@ -41,6 +41,7 @@ use crate::SharedStyle;
 use crate::containing_block::{ConstraintSpace, ContainingBlock};
 use crate::context::{LayoutContext, LayoutImageCacheResult};
 use crate::dom::NodeExt;
+use crate::foreign_objects::ForeignObjects;
 use crate::fragment_tree::{
     BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentAndLogicalRect,
     FragmentChildren, IFrameFragment, ImageFragment,
@@ -66,6 +67,8 @@ pub(crate) struct ReplacedContents {
     pub selected_style: SharedStyle,
     /// The natural size of this replaced content.
     natural_size: NaturalSizes,
+    /// Sanderling: see [`ForeignObjects`].
+    pub foreign_objects: Option<Box<ForeignObjects>>,
 }
 
 /// The natural dimensions of a replaced element, including a height, width, and
@@ -191,6 +194,10 @@ impl ReplacedContentKind {
 }
 
 impl ReplacedContents {
+    pub(crate) fn is_inline_svg(&self) -> bool {
+        matches!(self.kind, ReplacedContentKind::SVGElement { .. })
+    }
+
     pub fn for_element(node: ServoLayoutNode<'_>, context: &LayoutContext) -> Option<Self> {
         if let Some(ref data_attribute_string) = node.as_typeless_object_with_data_attribute() &&
             let Some(url) = try_to_parse_image_data_url(data_attribute_string)
@@ -261,6 +268,7 @@ impl ReplacedContents {
             selected: Arc::new(AtomicBool::new(paint_selection_highlight)),
             selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
             natural_size,
+            foreign_objects: None,
         })
     }
 
@@ -377,6 +385,7 @@ impl ReplacedContents {
             selected: Arc::new(AtomicBool::new(node.replaced_is_selected())),
             selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
             natural_size: NaturalSizes::from_width_and_height(width, height),
+            foreign_objects: None,
         })
     }
 
@@ -407,6 +416,7 @@ impl ReplacedContents {
             selected: Default::default(),
             selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
             natural_size: NaturalSizes::from_width_and_height(0., 0.),
+            foreign_objects: None,
         }
     }
 
@@ -772,6 +782,10 @@ impl ReplacedContents {
             block: lazy_block_size.resolve(|| content_block_size),
         }
         .to_physical_size(writing_mode);
+        let mut fragments = self.make_fragments(layout_context, &base.style, size);
+        if let Some(foreign_objects) = &self.foreign_objects {
+            fragments.extend(foreign_objects.layout(layout_context, &base.style, size));
+        }
         IndependentFormattingContextLayoutResult {
             baselines: Default::default(),
             collapsible_margins_in_children: CollapsedBlockMargins::zero(),
@@ -780,11 +794,7 @@ impl ReplacedContents {
             // The result doesn't depend on `containing_block_for_children.size.block`,
             // but it depends on `lazy_block_size`, which is probably tied to that.
             depends_on_block_constraints: true,
-            fragments: FragmentChildren::Logical(self.make_fragments(
-                layout_context,
-                &base.style,
-                size,
-            )),
+            fragments: FragmentChildren::Logical(fragments),
             specific_layout_info: None,
         }
     }

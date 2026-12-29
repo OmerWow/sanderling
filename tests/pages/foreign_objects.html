@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<style>
+    body { margin: 0; font: 20px/20px sans-serif }
+    svg { position: absolute; left: 0; width: 200px; height: 100px }
+    .square { width: 100%; height: 100%; background: rgb(0, 128, 0) }
+    .hidden { display: none }
+    .moved { transform: translate(40px, 0) }
+</style>
+<!-- Everything is twice as large as in the units of the drawing. -->
+<svg id=first style="top: 0" viewBox="0 0 100 50">
+    <rect width=100 height=50 fill=yellow />
+    <g id=group transform="translate(10, 5)">
+        <foreignObject id=object x=5 y=5 width=20 height=20><div id=inner class=square></div></foreignObject>
+    </g>
+</svg>
+<!-- As Mermaid measures: the label decides how large its foreignObject gets. -->
+<svg id=second style="top: 100px">
+    <foreignObject id=label width=0 height=0><div id=text style="display: table-cell; white-space: nowrap">Some label</div></foreignObject>
+</svg>
+<!-- What is there for software without HTML, and something that is cut off. -->
+<svg id=third style="top: 200px" viewBox="0 0 200 100">
+    <switch>
+        <foreignObject width="25%" height="50%"><div class=square style="width: 100px"></div></foreignObject>
+        <rect width=200 height=100 fill=red />
+    </switch>
+    <svg x=100 y=50 width=50 height=50 viewBox="0 0 10 10">
+        <foreignObject x=5 width=5 height=10><div class=square></div></foreignObject>
+    </svg>
+</svg>
+<!-- Changes of the elements around it. -->
+<svg id=fourth style="top: 300px">
+    <g id=styled><g id=around class=hidden><foreignObject width=20 height=20><div id=late class=square></div></foreignObject></g></g>
+</svg>
+<!-- With a stylesheet of its own, and not in a corner. -->
+<div style="position: absolute; left: 250px; top: 0; transform: translate(0)">
+    <svg id=fifth style="position: static; display: block; margin: 10px; width: 100px; height: 60px">
+        <style id=rules>#fifth p { margin: 0; color: rgb(0, 128, 0) } #fifth span { background: currentcolor }</style>
+        <foreignObject id=own width=100 height=60><p id=line><span>XXXXX</span></p></foreignObject>
+    </svg>
+</div>
+<span id=span style="position: absolute; top: 420px; white-space: nowrap">Some label</span>
+<script>
+    let loads = '';
+    for (const [parent, name] of [[third, 'svg'], [document.head, 'html']]) {
+        const style = document.createElementNS(parent.namespaceURI, 'style');
+        style.textContent = 'nothing { color: red }';
+        style.onload = () => loads += name + ' loaded';
+        parent.append(style);
+    }
+    const place = element => {
+        const { x, y, width, height } = element.getBoundingClientRect();
+        return [x, y, width, height].map(Math.round).join(' ');
+    };
+    const near = (a, b) => Math.abs(a - b) < 1;
+    const at = (x, y) => document.elementFromPoint(x, y).id;
+    const space = element => {
+        const { x, y, width, height } = element.getBBox();
+        return [x, y, width, height].join(' ');
+    };
+    // Adds stylesheets between others.
+    const order = names => {
+        for (const id of names) {
+            const style = document.createElementNS(third.namespaceURI, 'style');
+            style.id = id;
+            style.setAttribute('class', 'ordered');
+            style.textContent = `#third { --last: ${id} }`;
+            const next = [...document.querySelectorAll('.ordered')].find(other => other.id > id);
+            next ? next.before(style) : third.append(style);
+        }
+        return [...document.styleSheets].map(sheet => sheet.ownerNode.id).filter(id => id).join(' ') +
+            ', last ' + getComputedStyle(third).getPropertyValue('--last').trim();
+    };
+    const fit = () => {
+        const { width, height } = text.getBoundingClientRect();
+        label.setAttribute('width', width);
+        label.setAttribute('height', height);
+        return near(label.getBoundingClientRect().width, span.offsetWidth);
+    };
+</script>

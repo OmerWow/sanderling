@@ -49,6 +49,11 @@ impl<'scope> Scope<'scope, '_> {
         if v.is_document_all() { *self.context.document_all.get() } else { None }
     }
 
+    /// The object that `v` is, `document.all` included.
+    pub fn as_any_object(&self, v: Value<'scope>) -> Option<JsObject<'scope>> {
+        v.as_object().or_else(|| self.document_all(v))
+    }
+
     /// Makes `o` the object behind `document.all` in this realm.
     pub fn set_document_all(&self, o: JsObject<'scope>) {
         self.context.document_all.set(self.mc, Some(o));
@@ -81,7 +86,9 @@ impl<'scope> Scope<'scope, '_> {
     pub fn object_get(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>, receiver: Value<'scope>) -> Result<Value<'scope>, Error> {
         let mut cur = o;
         loop {
-            let fast = cur.has_ordinary_properties().then(|| (cur.own_slot(self.mc, key), cur.proto()));
+            // Only the length of an array is kept in another way.
+            let is_ordinary = cur.has_ordinary_properties() || (cur.is_array() && !matches!(key, Key::Str("length")));
+            let fast = is_ordinary.then(|| (cur.own_slot(self.mc, key), cur.proto()));
             match fast {
                 Some((Some(p), _)) => {
                     return match p.slot {
@@ -106,6 +113,9 @@ impl<'scope> Scope<'scope, '_> {
             }
             if let Some(i) = Self::typed_numeric(cur, key) {
                 return Ok(self.typed_get(cur, i).unwrap_or_default());
+            }
+            if let Some(o) = self.undeferred(cur, Some(key))? {
+                cur = o;
             }
             if let (Some(b), Key::Str(k)) = (Self::namespace_export(cur, key), key) {
                 return match b {
@@ -217,7 +227,7 @@ impl<'scope> Scope<'scope, '_> {
                 let (t, h) = parts?;
                 return self.proxy_set(t, h, key, value, receiver);
             }
-            if matches!(cur.borrow().kind, ObjectKind::ModuleNamespace(_)) {
+            if matches!(cur.borrow().kind, ObjectKind::ModuleNamespace(_) | ObjectKind::DeferredNamespace(_)) {
                 return Ok(false);
             }
             if let Some(i) = Self::typed_numeric(cur, key) {
@@ -291,6 +301,9 @@ impl<'scope> Scope<'scope, '_> {
             }
             if let Some(i) = Self::typed_numeric(cur, key) {
                 return Ok(Self::typed_has(cur, i));
+            }
+            if let Some(o) = self.undeferred(cur, Some(key))? {
+                cur = o;
             }
             if let Some(b) = Self::namespace_export(cur, key) {
                 return Ok(b.is_some());
@@ -374,8 +387,7 @@ impl<'scope> Scope<'scope, '_> {
             return Ok(self.unit_string(u).into());
         }
         if target.is_nullish() {
-            let k = self.to_string(key)?;
-            return Err(self.nullish_error(target, "read", &k));
+            return Err(self.no_properties(target, key));
         }
         if let (ValueKind::Object(o), ValueKind::Number(x)) = (target.kind(), key.kind())
             && let Some(i) = index_of_number(x)
@@ -442,6 +454,8 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn set_keyed(&mut self, target: Value<'scope>, key: Value<'scope>, value: Value<'scope>) -> Result<(), Error> {
+        // The error names the key, too, which may be asked for its text only once.
+        let key = if key.as_object().is_some() && !target.is_nullish() { self.to_primitive(key, crate::Hint::String)? } else { key };
         if self.try_set_keyed(target, key, value)? {
             Ok(())
         } else {
@@ -700,7 +714,7 @@ impl<'scope> Scope<'scope, '_> {
         Some(all)
     }
 
-    pub fn copy_data(&mut self, target: JsObject<'scope>, src: Value<'scope>, exclude: &[JsString<'scope>]) -> Result<(), Error> {
+    pub fn copy_data(&mut self, target: JsObject<'scope>, src: Value<'scope>, exclude: &[PropertyKey<'scope>]) -> Result<(), Error> {
         if src.is_nullish() {
             return Ok(());
         }
@@ -718,7 +732,7 @@ impl<'scope> Scope<'scope, '_> {
             if !props.is_dict() && (0..props.len()).all(|i| !props.attrs(i).enumerable() || props.read_data(i).is_some()) {
                 let shape = props.shape_ref();
                 for (i, key) in shape.into_iter().flat_map(|shape| (0..shape.len()).map(|i| (i, shape.key(i)))) {
-                    if props.attrs(i).enumerable() && !exclude.iter().any(|e| ***e == *key) {
+                    if props.attrs(i).enumerable() && !exclude.iter().any(|e| matches!(e, PropertyKey::String(e) if ***e == *key)) {
                         let v = props.read_data(i).unwrap_or_default();
                         if !self.define_plainly(target, key, v) {
                             self.create_data_property_or_throw(target, Key::Str(key), v)?;
@@ -729,9 +743,12 @@ impl<'scope> Scope<'scope, '_> {
             }
         }
         for k in self.own_property_keys(from)? {
-            if let PropertyKey::String(s) = k
-                && exclude.iter().any(|e| ***e == **s)
-            {
+            let is_it = |e: &PropertyKey<'scope>| match (e, k) {
+                (PropertyKey::String(e), PropertyKey::String(k)) => **e == *k,
+                (PropertyKey::Symbol(e), PropertyKey::Symbol(k)) => ScopeLocal::ptr_eq(*e, k),
+                _ => false,
+            };
+            if exclude.iter().any(is_it) {
                 continue;
             }
             let key = k.key();
@@ -744,10 +761,7 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn create_this(&mut self, new_target: Value<'scope>) -> Result<JsObject<'scope>, Error> {
-        let proto = match (self.get_named(new_target, "prototype")?).kind() {
-            ValueKind::Object(p) => p,
-            _ => self.context.object_proto,
-        };
+        let proto = self.proto_from_ctor(new_target, self.context.object_proto)?;
         Ok(ObjectData { proto: Some(proto), ..ObjectData::default() }.alloc(self.mc))
     }
 }

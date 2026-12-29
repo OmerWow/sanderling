@@ -15,7 +15,7 @@ const UNARY: [(&str, Unary); 20] = [
     ("trunc", libm::trunc),
     ("sqrt", libm::sqrt),
     ("cbrt", libm::cbrt),
-    ("exp", libm::exp),
+    ("exp", j8framework::exp),
     ("expm1", libm::expm1),
     ("log", libm::log),
     ("log2", libm::log2),

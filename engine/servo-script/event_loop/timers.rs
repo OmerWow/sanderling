@@ -33,11 +33,11 @@ use crate::dom::bindings::callback::ExceptionHandling::Report;
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
 use crate::dom::bindings::codegen::UnionTypes::TrustedScriptOrString;
 use crate::dom::bindings::error::Fallible;
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::{AsHandleValue, Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::csp::CspReporting;
-use crate::dom::bindings::inheritance::Castable;
 use crate::dom::document::RefreshRedirectDue;
 use crate::dom::eventsource::EventSourceTimeoutCallback;
 use crate::dom::geolocation::geolocation::GeolocationTimeoutCallback;
@@ -216,8 +216,12 @@ pub(crate) enum OneshotTimerCallback {
     #[cfg(feature = "testbinding")]
     TestBindingCallback(TestBindingCallback),
     RefreshRedirectDue(RefreshRedirectDue),
-    /// The handle of what `requestIdleCallback` was called with.
-    IdleCallback(u32),
+    /// What `requestIdleCallback` was called with.
+    IdleCallback {
+        handle: u32,
+        /// When the callback has to run at the latest.
+        limit: Option<Instant>,
+    },
     /// <https://html.spec.whatwg.org/multipage/#run-steps-after-a-timeout>
     RunStepsAfterTimeout {
         /// Step 1. timerKey
@@ -243,9 +247,9 @@ impl OneshotTimerCallback {
             #[cfg(feature = "testbinding")]
             OneshotTimerCallback::TestBindingCallback(callback) => callback.invoke(cx),
             OneshotTimerCallback::RefreshRedirectDue(callback) => callback.invoke(cx, global),
-            OneshotTimerCallback::IdleCallback(handle) => {
+            OneshotTimerCallback::IdleCallback { handle, limit } => {
                 if let Some(window) = global.downcast::<Window>() {
-                    window.run_idle_callback(cx, handle);
+                    window.run_idle_callback(cx, handle, limit);
                 }
             },
             OneshotTimerCallback::RunStepsAfterTimeout { completion, .. } => {

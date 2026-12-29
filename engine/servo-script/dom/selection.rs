@@ -1951,7 +1951,9 @@ impl<'no_gc> FlatTreeSelection<'no_gc> {
                 .following_flat_tree_nodes_unrooted(self.no_gc),
             start: start_position,
             end: end_position,
-            finished: false,
+            // Sanderling: Nothing is between two equal places. If the child there has no slot, both
+            // stand for the whole element instead, and all of its text was selected.
+            finished: self.is_collapsed() && !self.start.container.is::<CharacterData>(),
             skip_subtree: false,
         }
     }

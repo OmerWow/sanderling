@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>nothing ran</title>
+<script nonce="abc">
+  const ran = [];
+  const policy = trustedTypes.createPolicy("test", { createScript: (text) => text });
+  function add(name, prepare) {
+    const script = document.createElement("script");
+    prepare(script, policy.createScript(`ran.push("${name}")`));
+    document.head.append(script);
+  }
+  add("nonce", (script, text) => { script.nonce = "abc"; script.text = text; });
+  add("plain", (script, text) => { script.text = text; });
+  add("textContent", (script, text) => { script.textContent = text; });
+</script>
+<!-- What stands in the page itself needs the nonce. -->
+<script>ran.push("from the page");</script>
+<script nonce="wrong">ran.push("from the page with a wrong nonce");</script>
+<div id="box"></div>
+<script nonce="abc">
+  // Neither do event handlers in attributes run.
+  try { box.setAttribute("onclick", "ran.push('handler')"); } catch {}
+  box.click();
+  document.title = ran.join(" ");
+</script>

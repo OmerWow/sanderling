@@ -26,10 +26,10 @@ use fonts_traits::{StylesheetWebFontLoadFinishedCallback, WebFontSetDifference};
 use icu_locale_core::subtags::Language;
 use layout_api::{
     AccessibilityActionRequest, AccessibilityDamage, AxesOverflow, BoxAreaType, CSSPixelRectVec,
-    CaretPlace, ContainerTimingRecord, DangerousStyleNode, HitTestFlags, HitTestResult, IFrameSizes, Layout,
-    LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode, NodeRenderingType,
-    OffsetParentResponse, PendingRestyle, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun,
-    ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult,
+    CaretPlace, ContainerTimingRecord, DangerousStyleNode, HitTestFlags, HitTestResult,
+    IFrameSizes, Layout, LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode,
+    NodeRenderingType, OffsetParentResponse, PendingRestyle, PhysicalSides, QueryMsg, ReflowGoal,
+    ReflowPhasesRun, ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult,
     ReflowStatistics, RestyleReason, ScrollContainerQueryFlags, ScrollContainerResponse,
     SegmentGranularity, TrustedNodeAddress, with_layout_state,
 };
@@ -38,7 +38,7 @@ use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
 use net_traits::image_cache::ImageCache;
 use paint_api::CrossProcessPaintApi;
 use paint_api::display_list::{
-    AxesScrollSensitivity, PaintDisplayListInfo, ScrollTree, ScrollType,
+    AxesScrollSensitivity, PaintDisplayListInfo, ScrollTree, ScrollType, ScrollableNodeInfo,
 };
 use parking_lot::{Mutex, RwLock};
 use profile_traits::mem::{Report, ReportKind};
@@ -95,32 +95,31 @@ use webrender_api::ExternalScrollId;
 use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
 
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
-use crate::container_queries;
 use crate::context::{ImageResolver, LayoutContext, StyleImage};
 use crate::display_list::{
-    DisplayListBuilder, HitTest, Masks, PaintTimingHandler, StackingContextTree, TopLayerContents,
+    DisplayListBuilder, HitTest, Masks, PaintTimingHandler, StackingContextTree, ToWebRender,
+    TopLayerContents,
 };
 use crate::disposal::{collect_unused_rules, dispose};
 use crate::dom::NodeExt;
 use crate::fades::{Fades, FadingFragment, Names};
 use crate::fragment_tree::Fragment;
-use crate::has_selector;
-use crate::host_context;
 use crate::moves::{self, Move, MovingNodes};
 use crate::numbering::{CurrentNumbering, Numbering};
 use crate::query::{
-    BoxAreaInclusion, find_caret_place_in_fragment_descendants,
-    find_character_offset_in_fragment_descendants, get_the_text_steps,
-    is_moved_by_scroll_tree, process_box_area_request, process_box_areas_request,
-    process_client_rect_request, process_containing_block_descendant_query,
-    process_containing_block_query, process_current_css_zoom_query, process_text_areas_request,
-    process_effective_overflow_query, process_node_scroll_area_request,
-    process_offset_parent_query, process_padding_request, process_resolved_font_style_query,
-    process_resolved_style_request, process_scroll_container_query,
+    BoxAreaInclusion, Movement, block_around_text, find_caret_place_in_fragment_descendants,
+    find_character_offset_in_fragment_descendants, get_the_text_steps, is_moved_by_scroll_tree,
+    process_box_area_request, process_box_areas_request, process_client_rect_request,
+    process_containing_block_descendant_query, process_containing_block_query,
+    process_current_css_zoom_query, process_effective_overflow_query,
+    process_node_scroll_area_request, process_offset_parent_query, process_padding_request,
+    process_resolved_font_style_query, process_resolved_style_request,
+    process_scroll_container_query, process_text_areas_request, scroll_offset_around,
 };
 use crate::selection::PositionInInlineFormattingContext;
+use crate::style_ext::ComputedValuesExt;
 use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
-use crate::{BoxTree, FragmentTree};
+use crate::{BoxTree, FragmentTree, container_queries, has_selector, host_context};
 
 // This mutex is necessary due to syncronisation issues between two different types of thread-local storage
 // which manifest themselves when the layout thread tries to layout iframes in parallel with the main page
@@ -522,21 +521,19 @@ impl Layout for LayoutThread {
             }
 
             let node = unsafe { ServoLayoutNode::new(&node) };
-            let stacking_context_tree =
-                self.stacking_context_tree_for_query(Some(node), !exclude_transform_and_inline);
+            let mut stacking_context_tree = None;
+            let movement = if exclude_transform_and_inline {
+                Movement::Scrolled(LayoutVector2D::zero())
+            } else {
+                self.movement_of(node, false, &mut stacking_context_tree)?
+            };
             let inclusion = if exclude_transform_and_inline {
                 BoxAreaInclusion::empty()
             } else {
                 BoxAreaInclusion::Transforms | BoxAreaInclusion::Inlines
             };
 
-            process_box_area_request(
-                self,
-                scroll_tree(&stacking_context_tree),
-                node,
-                area,
-                inclusion,
-            )
+            process_box_area_request(self, &movement, node, area, inclusion)
         })
     }
 
@@ -554,13 +551,9 @@ impl Layout for LayoutThread {
             }
 
             let node = unsafe { ServoLayoutNode::new(&node) };
-            let stacking_context_tree = self.stacking_context_tree_for_query(Some(node), true);
-            Some(process_box_areas_request(
-                self,
-                scroll_tree(&stacking_context_tree),
-                node,
-                area,
-            ))
+            let mut stacking_context_tree = None;
+            let movement = self.movement_of(node, false, &mut stacking_context_tree)?;
+            Some(process_box_areas_request(self, &movement, node, area))
         })
         .unwrap_or_default()
     }
@@ -593,8 +586,13 @@ impl Layout for LayoutThread {
     fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };
-            let stacking_context_tree = self.stacking_context_tree_for_query(Some(node), false);
-            let scroll_tree = scroll_tree(&stacking_context_tree);
+            // Only sticky positioning matters here.
+            let stacking_context_tree =
+                is_moved_by_scroll_tree(node, false).then(|| self.current_stacking_context_tree());
+            let scroll_tree = stacking_context_tree
+                .as_ref()
+                .and_then(|tree| tree.as_ref())
+                .map(|tree| &tree.paint_info.scroll_tree);
             process_offset_parent_query(self, scroll_tree, node)
         })
         .unwrap_or_default()
@@ -710,7 +708,6 @@ impl Layout for LayoutThread {
     fn query_scrolling_area(&self, node: Option<TrustedNodeAddress>) -> Rect<i32, CSSPixel> {
         with_layout_state(|| {
             let node = node.map(|node| unsafe { ServoLayoutNode::new(&node) });
-            self.stacking_context_tree_for_query(None, false);
             process_node_scroll_area_request(self, node, self.fragment_tree.borrow().clone())
         })
     }
@@ -761,11 +758,13 @@ impl Layout for LayoutThread {
                 return Vec::new();
             }
             let node = unsafe { ServoLayoutNode::new(&node) };
-            let stacking_context_tree = self.stacking_context_tree_for_query(None, true);
-            let Some(stacking_context_tree) = stacking_context_tree.as_ref() else {
+            let mut stacking_context_tree = None;
+            let Some(movement) = block_around_text(node)
+                .and_then(|(block, _)| self.movement_of(block, true, &mut stacking_context_tree))
+            else {
                 return Vec::new();
             };
-            process_text_areas_request(self, stacking_context_tree, node, range)
+            process_text_areas_request(self, &movement, node, range)
         })
     }
 
@@ -932,12 +931,25 @@ impl Layout for LayoutThread {
         }
     }
 
-    fn scroll_offset(&self, id: ExternalScrollId) -> Option<LayoutVector2D> {
-        with_layout_state(|| drop(self.stacking_context_tree_for_query(None, false)));
-        self.stacking_context_tree
-            .borrow_mut()
-            .as_mut()
-            .and_then(|tree| tree.paint_info.scroll_tree.scroll_offset(id))
+    fn scroll_offset(
+        &self,
+        id: ExternalScrollId,
+        node: Option<TrustedNodeAddress>,
+    ) -> Option<LayoutVector2D> {
+        with_layout_state(|| {
+            if self.needs_stacking_context_tree() {
+                if !self.has_scrolled() {
+                    return None;
+                }
+                let node = node.map(|node| unsafe { ServoLayoutNode::new(&node) });
+                if let Some(offset) = self.scroll_offset_without_new_tree(node) {
+                    return Some(offset);
+                }
+            }
+            self.current_stacking_context_tree()
+                .as_ref()
+                .and_then(|tree| tree.paint_info.scroll_tree.scroll_offset(id))
+        })
     }
 
     fn needs_new_display_list(&self) -> bool {
@@ -1050,7 +1062,8 @@ impl LayoutThread {
             let _ = locked_script_channel
                 .lock()
                 .send(ScriptThreadMessage::WebFontLoadFinished(pipeline_id, event));
-        }) as StylesheetWebFontLoadFinishedCallback;
+        })
+            as StylesheetWebFontLoadFinishedCallback;
         // Added for Sanderling: for fonts that scripts have added and that text needs now.
         config
             .font_context
@@ -1823,28 +1836,110 @@ impl LayoutThread {
         )
     }
 
-    /// Sanderling: Get the [`StackingContextTree`] for a layout query, or `None` if the result does
-    /// not depend on it.
+    /// Sanderling: Whether the latest layout has no [`StackingContextTree`] yet.
+    fn needs_stacking_context_tree(&self) -> bool {
+        self.need_new_stacking_context_tree.get() || self.stacking_context_tree.borrow().is_none()
+    }
+
+    /// Sanderling: The [`StackingContextTree`] of the latest layout.
+    fn current_stacking_context_tree(&self) -> Ref<'_, Option<StackingContextTree>> {
+        if self.needs_stacking_context_tree() {
+            self.build_stacking_context_tree(self.viewport_details.get());
+        }
+        self.stacking_context_tree.borrow()
+    }
+
+    /// Sanderling: How the boxes of `node`, or with `inclusive` what is in them, are moved from
+    /// where layout has put them.
     ///
-    /// Building the tree is slow, and scripts ask for sizes and positions often, so this only
-    /// builds it if sticky positioning or, if asked, transforms can move `node`, or if something
-    /// is scrolled. In the last case, building it limits the scroll offsets to the new layout.
-    fn stacking_context_tree_for_query(
+    /// Building the [`StackingContextTree`] goes through the whole page, and scripts ask for sizes
+    /// and positions often, with changes in between. So this only does it if sticky positioning or
+    /// transforms can move `node`, or if a new layout limits how far something is scrolled.
+    fn movement_of<'a, 'b>(
+        &'a self,
+        node: ServoLayoutNode<'_>,
+        inclusive: bool,
+        tree: &'b mut Option<Ref<'a, StackingContextTree>>,
+    ) -> Option<Movement<'b>> {
+        if self.needs_stacking_context_tree() && !is_moved_by_scroll_tree(node, true) {
+            if !self.has_scrolled() {
+                return Some(Movement::Scrolled(LayoutVector2D::zero()));
+            }
+            let offset = scroll_offset_around(node, inclusive, |node| {
+                self.scroll_offset_without_new_tree(node)
+            });
+            if let Some(offset) = offset {
+                return Some(Movement::Scrolled(offset));
+            }
+        }
+        let current = Ref::filter_map(self.current_stacking_context_tree(), Option::as_ref).ok()?;
+        Some(Movement::ByTree(tree.insert(current)))
+    }
+
+    /// Sanderling: How far an element is scrolled, or the viewport if there is none, when the
+    /// [`StackingContextTree`] is from before the latest layout. This is `None` if that layout may
+    /// limit the offset, as only a new tree has the right one then.
+    fn scroll_offset_without_new_tree(
         &self,
         node: Option<ServoLayoutNode<'_>>,
-        by_transforms: bool,
-    ) -> Option<Ref<'_, StackingContextTree>> {
-        if self.need_new_stacking_context_tree.get() ||
-            self.stacking_context_tree.borrow().is_none()
-        {
-            if !self.has_scrolled() &&
-                !node.is_some_and(|node| is_moved_by_scroll_tree(node, by_transforms))
+    ) -> Option<LayoutVector2D> {
+        let tree = self.stacking_context_tree.borrow();
+        let paint_info = &tree.as_ref()?.paint_info;
+        let (offset, content_rect, clip_rect) = if let Some(node) = node {
+            let fragments = node.fragments_for_pseudo(None);
+            let [fragment] = &fragments[..] else {
+                return fragments.is_empty().then(LayoutVector2D::zero);
+            };
+            let Some(fragment) = fragment.retrieve_box_fragment() else {
+                return Some(LayoutVector2D::zero());
+            };
+            let with_style = fragment.with_style();
+            if !with_style
+                .style()
+                .establishes_scroll_container(fragment.base.flags)
+            {
+                return Some(LayoutVector2D::zero());
+            }
+            let id = ExternalScrollId(
+                fragment.base.tag?.to_display_list_fragment_id(),
+                paint_info.pipeline_id,
+            );
+            let offset = paint_info.scroll_tree.scroll_offset(id).unwrap_or_default();
+            if offset == LayoutVector2D::zero() {
+                return Some(offset);
+            }
+            let in_page = |rect| fragment.offset_by_cumulative_content_offset(rect, self.into());
+            (
+                offset,
+                in_page(&with_style.scrollable_overflow()).to_webrender(),
+                in_page(&fragment.padding_rect()).to_webrender(),
+            )
+        } else {
+            let id = PipelineId::from(paint_info.pipeline_id).root_scroll_id();
+            let offset = paint_info.scroll_tree.scroll_offset(id).unwrap_or_default();
+            if offset == LayoutVector2D::zero() {
+                return Some(offset);
+            }
+            let fragment_tree = self.fragment_tree.borrow();
+            let fragment_tree = fragment_tree.as_ref()?;
+            let sensitivity = &fragment_tree.viewport_scroll_sensitivity;
+            if !sensitivity.x.contains(ScrollType::Script) ||
+                !sensitivity.y.contains(ScrollType::Script)
             {
                 return None;
             }
-            self.build_stacking_context_tree(self.viewport_details.get());
-        }
-        Ref::filter_map(self.stacking_context_tree.borrow(), Option::as_ref).ok()
+            (
+                offset,
+                fragment_tree
+                    .scrollable_overflow()
+                    .union(&fragment_tree.initial_containing_block)
+                    .to_webrender(),
+                LayoutRect::from_size(self.viewport_details.get().layout_size()),
+            )
+        };
+        let (min, max) = ScrollableNodeInfo::scroll_range_of(&content_rect, &clip_rect);
+        let is_within = (min.x..=max.x).contains(&offset.x) && (min.y..=max.y).contains(&offset.y);
+        is_within.then_some(offset)
     }
 
     /// Sanderling: Whether the viewport or anything in it is scrolled.
@@ -2009,9 +2104,9 @@ impl LayoutThread {
                     Some((moving_nodes.key(self.id, node, &transform)?, transform))
                 })
                 .collect();
-            if values.is_some_and(|values| {
-                values.is_empty() || transforms::update(self.id, &values)
-            }) {
+            if values
+                .is_some_and(|values| values.is_empty() || transforms::update(self.id, &values))
+            {
                 self.need_new_display_list.set(false);
                 self.has_new_opacities.set(true);
                 return false;
@@ -2235,10 +2330,6 @@ impl LayoutThread {
         );
         self.need_containing_block_calculation.set(false)
     }
-}
-
-fn scroll_tree<'a>(tree: &'a Option<Ref<'_, StackingContextTree>>) -> Option<&'a ScrollTree> {
-    tree.as_ref().map(|tree| &tree.paint_info.scroll_tree)
 }
 
 fn to_accessibility_damage_map<'dom>(
@@ -2580,7 +2671,8 @@ impl ReflowPhases {
                 QueryMsg::PaddingQuery |
                 QueryMsg::ResolvedFontStyleQuery |
                 QueryMsg::ScrollParentQuery |
-                QueryMsg::StyleQuery => Self::empty(),
+                QueryMsg::StyleQuery |
+                QueryMsg::TextAreasQuery => Self::empty(),
             },
             ReflowGoal::UpdateScrollNode(..) | ReflowGoal::UpdateTheRendering => {
                 Self::StackingContextTreeConstruction | Self::DisplayListConstruction

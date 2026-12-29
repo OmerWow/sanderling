@@ -1285,6 +1285,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             let operator = map_update_operator(kind);
             self.bump_any();
             let argument = self.parse_unary_expression_or_higher(lhs_start);
+            let argument = self.call_as_target(argument);
             let argument = SimpleAssignmentTarget::cover(argument, self);
             return Expression::new_update_expression(
                 self.end_span(lhs_start),
@@ -1316,6 +1317,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         if post_kind.is_update_operator() && !self.cur_token().is_on_new_line() {
             let operator = map_update_operator(post_kind);
             self.bump_any();
+            let lhs = self.call_as_target(lhs);
             let lhs = SimpleAssignmentTarget::cover(lhs, self);
             return Expression::new_update_expression(
                 self.end_span(start),
@@ -1889,6 +1891,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         {
             self.error(diagnostics::assignment_is_not_simple(lhs.span()));
         }
+        let lhs = if operator.is_logical() { lhs } else { self.call_as_target(lhs) };
         let left = AssignmentTarget::cover(lhs, self);
         self.bump_any();
         let right =

@@ -45,6 +45,11 @@ use strum::IntoStaticStr;
 use webrender_api::units::LayoutVector2D;
 use webrender_api::{ExternalScrollId, ImageKey};
 
+/// Added for Sanderling: the number of a request of a page to go elsewhere. Only the constellation
+/// gives them out, and none twice.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NavigationRequestId(pub u64);
+
 /// Messages to the Constellation from the embedding layer, whether from `ServoRenderer` or
 /// from `libservo` itself.
 #[derive(IntoStaticStr)]
@@ -52,7 +57,9 @@ pub enum EmbedderToConstellationMessage {
     /// Exit the constellation.
     Exit,
     /// Whether to allow script to navigate.
-    AllowNavigationResponse(PipelineId, bool),
+    ///
+    /// Sanderling: also says which request of the page this answers.
+    AllowNavigationResponse(PipelineId, NavigationRequestId, bool),
     /// Request to load a page, with optionally additional data in [`URLRequest`].
     LoadUrl(WebViewId, UrlRequest),
     /// Request to traverse the joint session history of the provided browsing context.

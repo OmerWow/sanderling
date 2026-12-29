@@ -15,7 +15,7 @@ use icu_provider::prelude::*;
 use j8framework::{Error, ErrorKind, JsObject, Scope, Value};
 use writeable::Writeable;
 
-use super::locale::{ExtKey, LocaleData, Options, Tags, choices};
+use super::locale::{ExtKey, LocaleData, Options, Tag, Tags, choices};
 
 use super::service::{Hosted, Service, TARGET_SLOT};
 use crate::Args;
@@ -32,7 +32,7 @@ const KEY_NUMERIC: usize = 2;
 
 const DEFAULT_COLLATION: &str = "default";
 
-const COLLATION_TYPES: [&str; 12] = ["compat", "dict", "emoji", "eor", "phonebk", "phonetic", "pinyin", "searchjl", "stroke", "trad", "unihan", "zhuyin"];
+const COLLATION_TYPES: [&str; 10] = ["compat", "dict", "emoji", "eor", "phonebk", "pinyin", "stroke", "trad", "unihan", "zhuyin"];
 
 pub(crate) struct Collation<'d> {
     collator: CollatorBorrowed<'d>,
@@ -43,7 +43,7 @@ pub(crate) struct Collation<'d> {
 /// What a script asks a collator for.
 #[derive(Clone, PartialEq)]
 struct Asked {
-    requested: Vec<Locale>,
+    requested: Vec<Tag>,
     usage: Usage,
     /// The collation, whether upper or lower case comes first, and whether digits count as numbers.
     overrides: [Option<String>; 3],
@@ -195,6 +195,8 @@ impl Collation<'_> {
         let case_first = resolved.value(KEY_CASE_FIRST).and_then(|c| CaseFirst::try_from(c).ok()).unwrap_or(CaseFirst::False);
         let mut prefs = CollatorPreferences::from(&Locale::from(resolved.locale.id.clone()));
         prefs.collation_type = match usage {
+            // What German searches by is the order of its phone books, which icu4x has: "ä" beside "ae".
+            Usage::Search if resolved.locale.id.language.as_str() == "de" => Some(CollationType::Phonebk),
             Usage::Search => Some(CollationType::Search),
             Usage::Sort => Keyword::try_from_str(&collation).ok().and_then(|k| CollationType::try_from(&k).ok()),
         };

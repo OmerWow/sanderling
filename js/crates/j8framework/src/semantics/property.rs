@@ -174,6 +174,9 @@ impl<'scope> Scope<'scope, '_> {
             let (t, h) = parts?;
             return self.proxy_get_own_property(t, h, key);
         }
+        if let Some(o) = self.undeferred(o, Some(key))? {
+            return self.get_own_property(o, key);
+        }
         if let (Some(b), Key::Str(k)) = (Self::namespace_export(o, key), key) {
             return self.namespace_own(b, k);
         }
@@ -216,6 +219,15 @@ impl<'scope> Scope<'scope, '_> {
         })
     }
 
+    /// Defines the properties of `o` if that was left for now.
+    pub(crate) fn make(&self, o: JsObject<'scope>) {
+        let ObjectKind::Unmade { realm, make } = o.borrow().kind else { return };
+        let here = self.mc.owner();
+        self.mc.set_owner(o.owner());
+        make(self.mc, realm);
+        self.mc.set_owner(here);
+    }
+
     /// Lets the embedder define the property `key`, which `o` does not have, if it makes properties of `o` on demand.
     pub fn resolve_on_demand(&mut self, o: JsObject<'scope>, key: Key<'_, 'scope>) -> Result<(), Error> {
         let ObjectKind::Resolving { by, .. } = o.borrow().kind else { return Ok(()) };
@@ -250,6 +262,9 @@ impl<'scope> Scope<'scope, '_> {
         if let Some(parts) = self.proxy_parts(o) {
             let (t, h) = parts?;
             return self.proxy_define_own_property(t, h, key, desc);
+        }
+        if let Some(o) = self.undeferred(o, Some(key))? {
+            return self.define_own_property(o, key, desc);
         }
         if let (Some(b), Key::Str(k)) = (Self::namespace_export(o, key), key) {
             let Some(cur) = self.namespace_own(b, k)? else { return Ok(false) };
@@ -314,8 +329,8 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    /// The object `arguments` with `args`: of a sloppy function if it is given its `callee`, else of a strict one, for which `thrower` throws.
-    pub fn arguments_object(&mut self, map: Option<crate::ArgumentsMap<'scope>>, args: &[Value<'scope>], callee: Option<Value<'scope>>, thrower: crate::NativeFn) -> JsObject<'scope> {
+    /// The object `arguments` with `args`: of a sloppy function if it is given its `callee`, else of a strict one.
+    pub fn arguments_object(&mut self, map: Option<crate::ArgumentsMap<'scope>>, args: &[Value<'scope>], callee: Option<Value<'scope>>) -> JsObject<'scope> {
         let (mc, c, strict) = (self.mc, self.context, callee.is_none());
         let hidden = |v: Value<'scope>| Property { slot: Slot::Data(v), enumerable: false, writable: true, configurable: true };
         let len = u32::try_from(args.len()).unwrap_or(u32::MAX);
@@ -327,11 +342,7 @@ impl<'scope> Scope<'scope, '_> {
         let callee = match callee {
             Some(callee) => hidden(callee),
             None => {
-                let thrower = c.thrower.get().unwrap_or_else(|| {
-                    let thrower = c.named_native(mc, thrower, "", 0);
-                    c.thrower.set(mc, Some(thrower));
-                    thrower
-                });
+                let thrower = c.throw_type_error(mc);
                 Property { slot: Slot::Accessor { get: Some(thrower), set: Some(thrower) }, enumerable: false, writable: false, configurable: false }
             }
         };
@@ -464,6 +475,9 @@ impl<'scope> Scope<'scope, '_> {
             let (t, h) = parts?;
             return self.proxy_delete(t, h, key);
         }
+        if let Some(o) = self.undeferred(o, Some(key))? {
+            return self.delete_property(o, key);
+        }
         if let Some(b) = Self::namespace_export(o, key) {
             return Ok(b.is_none());
         }
@@ -488,6 +502,9 @@ impl<'scope> Scope<'scope, '_> {
         if let Some(parts) = self.proxy_parts(o) {
             let (t, h) = parts?;
             return self.proxy_own_keys(t, h);
+        }
+        if let Some(o) = self.undeferred(o, None)? {
+            return self.own_property_keys(o);
         }
         if let Some(keys) = Self::namespace_keys(o) {
             return Ok(keys);
@@ -565,6 +582,15 @@ impl<'scope> Scope<'scope, '_> {
             let (t, h) = parts?;
             return self.proxy_prevent_extensions(t, h);
         }
+        self.make(o);
+        // A typed array whose elements may go or come has to stay as it is.
+        if let Some((_, view)) = Self::typed_array(o)
+            && let ObjectKind::ArrayBuffer(b) = &view.buffer.borrow().kind
+            && b.max.is_some()
+            && (view.length.is_none() || !b.shared)
+        {
+            return Ok(false);
+        }
         o.set_non_extensible(self.mc, true);
         Ok(true)
     }
@@ -595,7 +621,7 @@ impl<'scope> Scope<'scope, '_> {
             let (t, h) = parts?;
             return self.proxy_set_prototype_of(t, h, proto);
         }
-        if matches!(o.borrow().kind, ObjectKind::ModuleNamespace(_)) {
+        if matches!(o.borrow().kind, ObjectKind::ModuleNamespace(_) | ObjectKind::DeferredNamespace(_)) {
             return Ok(proto.is_none());
         }
         let (current, extensible) = {

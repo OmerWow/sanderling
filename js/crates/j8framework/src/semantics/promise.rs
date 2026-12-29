@@ -85,7 +85,7 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn enqueue_job(&self, job: Job<'scope>) {
         if let Some(job) = self.platform.take_job(self, job) {
-            self.context.jobs.push(self.mc, job);
+            self.context.jobs.get().push(self.mc, job);
         }
     }
 
@@ -100,7 +100,7 @@ impl<'scope> Scope<'scope, '_> {
             (core::mem::take(waiters), *handled)
         };
         if rejected && !handled && !self.platform.rejection(self, promise, false) {
-            self.context.rejections.push(self.mc, promise);
+            self.context.rejections.get().push(self.mc, promise);
         }
         waiters.each(|reaction| self.enqueue_job(Job::Reaction { reaction, value, rejected }));
     }
@@ -343,10 +343,10 @@ impl<'scope> Scope<'scope, '_> {
                 Some(reaction) => (reaction.0)(self, value, rejected),
                 None => Ok(()),
             },
-            Job::Reaction { reaction: Reaction::Module { module }, value, rejected } => {
-                let mut evaluation = self.module_settled(module, value, rejected)?;
-                self.run_evaluation(&mut evaluation)
-            }
+            Job::Reaction { reaction: Reaction::Module { module, home }, value, rejected } => self.at_home_of(home, |a| {
+                let mut evaluation = a.module_settled(module, value, rejected)?;
+                a.run_evaluation(&mut evaluation)
+            }),
             Job::Reaction { reaction: Reaction::Then { on_fulfilled, on_rejected, capability }, value, rejected } => {
                 let handler = if rejected { on_rejected } else { on_fulfilled };
                 let mut held = capability.map_or([Value::Undefined; 3], |c| [c.promise, c.resolve, c.reject]);
@@ -360,10 +360,11 @@ impl<'scope> Scope<'scope, '_> {
                 let capability = capability.map(|_| Capability { promise: held[0], resolve: held[1], reject: held[2] });
                 self.reacted_in(capability, outcome, safe)
             }
-            Job::Import { module, promise } => {
-                let mut evaluation = self.start_import(module, promise);
-                self.run_evaluation(&mut evaluation)
-            }
+            Job::Import { module, promise, deferred: true } => self.at_home_of(promise, |a| a.start_deferred_import(module, promise)),
+            Job::Import { module, promise, deferred: false } => self.at_home_of(promise, |a| {
+                let mut evaluation = a.start_import(module, promise);
+                a.run_evaluation(&mut evaluation)
+            }),
             Job::Cleanup { registry, held } => {
                 let cleanup = match &registry.borrow().kind {
                     ObjectKind::FinalizationRegistry { cleanup, .. } => *cleanup,
@@ -423,12 +424,12 @@ impl<'scope> Scope<'scope, '_> {
 
     /// Whether a microtask or the report of a rejection waits.
     pub fn has_jobs(&self) -> bool {
-        !self.context.jobs.is_empty() || !self.context.rejections.is_empty()
+        !self.context.jobs.get().is_empty() || !self.context.rejections.get().is_empty()
     }
 
     pub fn next_job(&mut self) -> Option<Job<'scope>> {
         loop {
-            if let Some(job) = self.context.jobs.pop(self.mc) {
+            if let Some(job) = self.context.jobs.get().pop(self.mc) {
                 return Some(job);
             }
             if !self.report_rejections() && !self.finalization_due() {
@@ -454,7 +455,7 @@ impl<'scope> Scope<'scope, '_> {
     fn report_rejections(&mut self) -> bool {
         let mut reported = false;
         let platform = self.platform;
-        while let Some(promise) = self.context.rejections.pop(self.mc) {
+        while let Some(promise) = self.context.rejections.get().pop(self.mc) {
             let ObjectKind::Promise { state: Settled::Rejected(reason), handled: false, .. } = promise.borrow().kind else { continue };
             platform.unhandled_rejection(self, promise, reason);
             reported = true;

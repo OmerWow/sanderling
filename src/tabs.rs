@@ -195,6 +195,8 @@ struct Tab {
     title: String,
     icon: Option<Arc<Pixmap>>,
     is_loading: bool,
+    /// Whether another page is to come, whatever the one that is there does.
+    is_leaving: bool,
     /// Why there is no page, if the sandbox does not work.
     no_sandbox: Option<String>,
     /// Whether the `<head>` of the page that loads is there.
@@ -268,14 +270,14 @@ pub enum Seen {
 
 impl Tab {
     fn is_asking(&self) -> bool {
-        self.asking_until
-            .is_some_and(|asking_until| Instant::now() < asking_until)
+        self.is_leaving
+            || (self.asking_until).is_some_and(|asking_until| Instant::now() < asking_until)
     }
 
     /// Not yet while a click may still lead nowhere, or the button would flicker.
     fn can_stop(&self) -> bool {
         let is_on_its_way = |until| until > Instant::now() + CLICK_LIMIT;
-        self.is_loading || self.asking_until.is_some_and(is_on_its_way)
+        self.is_loading || self.is_leaving || self.asking_until.is_some_and(is_on_its_way)
     }
 
     /// It is not known how much is still to come, so this only shows what has been reached. It is
@@ -747,6 +749,7 @@ impl Tabs {
                 return;
             };
             tab.is_loading = false;
+            tab.is_leaving = false;
             tab.has_head = false;
             tab.asking_until = None;
             match &tab.webview {
@@ -1176,6 +1179,7 @@ impl Tabs {
         let count = tabs.len();
         let tab = &mut tabs[index];
         tab.is_loading = false;
+        tab.is_leaving = false;
         tab.asking_until = None;
         self.is_changed.set(true);
         if tab.has_page {
@@ -1625,6 +1629,18 @@ impl WebViewDelegate for Tabs {
         }
     }
 
+    fn notify_leaving(&self, webview: WebView, is_leaving: bool) {
+        self.update(&webview, |tab| {
+            let is_sleeping = matches!(tab.sleep, Sleep::Falling | Sleep::Asleep);
+            tab.is_leaving = is_leaving && !is_sleeping;
+            // It has come, or it was no page after all.
+            if !is_leaving {
+                tab.asking_until = None;
+            }
+        });
+        self.window.request_redraw();
+    }
+
     fn notify_page_changed(&self, webview: WebView) {
         // Reload sets Started directly. Swap logs here before the new document can log,
         // even if it runs scripts before the next browser update.
@@ -1703,6 +1719,7 @@ impl WebViewDelegate for Tabs {
             tab.no_sandbox = no_sandbox;
             tab.icon = None;
             tab.is_loading = false;
+            tab.is_leaving = false;
             if let Some(webview) = tab.webview.take() {
                 webview.hide();
                 self.leaving.borrow_mut().push(webview);

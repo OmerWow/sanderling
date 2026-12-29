@@ -29,6 +29,8 @@ hashbrown.workspace = true
 [features]
 forget-trees = []
 check-twice = []
+# For tests: constants go where only 32 bits can name them if either will do
+far-constants = []
 
 [lints]
 workspace = true

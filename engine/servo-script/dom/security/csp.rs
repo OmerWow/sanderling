@@ -10,9 +10,10 @@ pub use content_security_policy::InlineCheckType;
 pub use content_security_policy::Violation;
 use content_security_policy::{
     CheckResult, CspList, Destination, Element as CspElement, Initiator, NavigationCheckType,
-    Origin, ParserMetadata, PolicyDisposition, PolicySource, Request, Response as CspResponse,
+    Origin, ParserMetadata, Policy, PolicyDisposition, PolicySource, Request, Response as CspResponse,
     ViolationResource,
 };
+use html5ever::local_name;
 use http::header::{HeaderMap, HeaderValue, ValueIter};
 use hyper_serde::Serde;
 use js::context::JSContext;
@@ -31,12 +32,31 @@ use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::html::htmlscriptelement::HTMLScriptElement;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::reporting::reportingobserver::ReportingObserver;
 use crate::dom::security::cspviolationreporttask::CSPViolationReportTask;
 use crate::dom::trustedtypes::trustedscript::TrustedScript;
 use crate::dom::window::Window;
 use crate::tasks::task::TaskOnce;
+
+/// Whether the directive of this policy that decides about script elements has 'strict-dynamic'.
+fn trusts_added_scripts(policy: &Policy) -> bool {
+    ["script-src-elem", "script-src", "default-src"]
+        .iter()
+        .find_map(|name| {
+            policy
+                .directive_set
+                .iter()
+                .find(|directive| directive.name == *name)
+        })
+        .is_some_and(|directive| {
+            directive
+                .value
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case("'strict-dynamic'"))
+        })
+}
 
 pub(crate) trait CspReporting {
     fn is_js_evaluation_allowed(
@@ -272,14 +292,32 @@ impl CspReporting for Option<CspList> {
             return false;
         }
         let element = CspElement {
-            nonce: if el.is_nonceable() {
+            // Sanderling: a script can set the nonce with the property alone. Then there is no
+            // attribute that injected markup could have broken, so nothing else to check.
+            nonce: if el.is_nonceable() || !el.has_attribute(&local_name!("nonce")) {
                 Some(Cow::Owned(el.nonce_value().trim().to_owned()))
             } else {
                 None
             },
         };
-        let (result, violations) =
-            csp_list.should_elements_inline_type_behavior_be_blocked(&element, type_, source);
+        // Sanderling: as in Chromium, 'strict-dynamic' lets the scripts of a page that may run add
+        // others, also those with their text inside.
+        let by_script = matches!(type_, InlineCheckType::Script) &&
+            el.downcast::<HTMLScriptElement>()
+                .is_some_and(|script| !script.is_parser_inserted());
+        let (result, violations) = if by_script {
+            CspList(
+                csp_list
+                    .0
+                    .iter()
+                    .filter(|policy| !trusts_added_scripts(policy))
+                    .cloned()
+                    .collect(),
+            )
+            .should_elements_inline_type_behavior_be_blocked(&element, type_, source)
+        } else {
+            csp_list.should_elements_inline_type_behavior_be_blocked(&element, type_, source)
+        };
 
         let source_position = el.compute_source_position(current_line.saturating_sub(2).max(1));
 

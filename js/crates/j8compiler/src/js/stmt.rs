@@ -30,7 +30,7 @@ impl<'a> Compiler<'a, '_> {
         if let Some(parameters) = direct_parameters.filter(|parameters| !parameters.is_empty() && !strict) {
             // Nested sloppy direct eval uses the same variable environment as its caller.
             let scope = ScopeInfo { scope_type: Some(ScopeType::BlockScope), variables: parameters.to_vec().into(), has_extension: false };
-            let index = self.constant(Constant::Scope(scope.into()));
+            let index = self.near(Constant::Scope(scope.into()));
             self.frame().eval_parameter_scope = Some(index);
         }
         let completion = self.temp();
@@ -39,6 +39,7 @@ impl<'a> Compiler<'a, '_> {
         rw.process(program.body.iter());
         self.completion_assign = rw.assign;
         self.completion_reset = rw.reset;
+        self.completion_finally = rw.finally;
         if !(eval && direct) {
             if !eval {
                 self.tables.captured.remove(Decls::PROGRAM_THIS);
@@ -134,6 +135,7 @@ impl<'a> Compiler<'a, '_> {
                     _ => {}
                 }
             }
+            self.check_slots(variables.len())?;
             if !variables.is_empty() {
                 self.frame().scope = Some(ScopeInfo { scope_type: Some(ScopeType::ScriptScope), variables: variables.into(), has_extension: false }.into());
             }
@@ -216,9 +218,9 @@ impl<'a> Compiler<'a, '_> {
                 _ => continue,
             };
             let Some(name) = name else { continue };
+            // Whoever makes the module makes these: another module that is in a cycle with this one may call them before this one runs.
             let n = self.plain_function(f, false, inferred)?;
-            self.closure(v, n);
-            self.store(name, true, v);
+            self.declared.push((name, n));
         }
         self.disposing(Using::in_list(&program.body), |c| c.module_items(program, v))?;
         self.release(v);
@@ -334,9 +336,9 @@ impl<'a> Compiler<'a, '_> {
                 }
             }
             Statement::WhileStatement(w) => {
-                let label = self.take_label();
+                let labels = self.take_labels();
                 let header = self.e().loop_header();
-                self.push_jump(label, true, true);
+                self.push_jump(labels, true, true);
                 let mut exit = Label::default();
                 self.test(&w.test, false, &mut exit)?;
                 self.statement(&w.body)?;
@@ -345,9 +347,9 @@ impl<'a> Compiler<'a, '_> {
                 self.pop_jump();
             }
             Statement::DoWhileStatement(w) => {
-                let label = self.take_label();
+                let labels = self.take_labels();
                 let header = self.e().loop_header();
-                self.push_jump(label, true, true);
+                self.push_jump(labels, true, true);
                 self.statement(&w.body)?;
                 self.bind_continues();
                 let mut exit = Label::default();
@@ -357,7 +359,7 @@ impl<'a> Compiler<'a, '_> {
                 self.pop_jump();
             }
             Statement::ForStatement(f) => {
-                let label = self.take_label();
+                let labels = self.take_labels();
                 let init_text = match &f.init {
                     Some(ForStatementInit::VariableDeclaration(d)) => {
                         let inits: Vec<&str> = d.declarations.iter().filter_map(|v| v.init.as_ref()).map(|e| &self.src.text[e.span().start as usize..e.span().end as usize]).collect();
@@ -369,14 +371,14 @@ impl<'a> Compiler<'a, '_> {
                 let decls = Decls::for_init(f.init.as_ref());
                 self.enter(&decls, ScopeType::BlockScope)?;
                 self.for_init_text = None;
-                self.disposing(Using::in_init(f.init.as_ref()), |c| c.for_loop(f, label))?;
+                self.disposing(Using::in_init(f.init.as_ref()), |c| c.for_loop(f, labels))?;
                 self.leave();
             }
             Statement::WithStatement(w) => {
                 let object = self.temp();
                 self.expr(&w.object, object)?;
                 self.op(Op::ToObject, object, object, Reg(0));
-                let k = self.constant(Constant::Scope(ScopeInfo { scope_type: Some(ScopeType::WithScope), variables: Table::default(), has_extension: false }.into()));
+                let k = self.near(Constant::Scope(ScopeInfo { scope_type: Some(ScopeType::WithScope), variables: Table::default(), has_extension: false }.into()));
                 let mark = self.mark();
                 let ctx = self.temp();
                 let parent = self.context();
@@ -389,9 +391,14 @@ impl<'a> Compiler<'a, '_> {
                 self.release(object);
             }
             Statement::LabeledStatement(l) => {
-                let name = l.label.name.as_str();
+                let mut labels = vec![l.label.name.as_str()];
+                let mut body = &l.body;
+                while let Statement::LabeledStatement(l) = body {
+                    labels.push(l.label.name.as_str());
+                    body = &l.body;
+                }
                 if matches!(
-                    l.body,
+                    body,
                     Statement::WhileStatement(_)
                         | Statement::DoWhileStatement(_)
                         | Statement::ForStatement(_)
@@ -399,11 +406,11 @@ impl<'a> Compiler<'a, '_> {
                         | Statement::ForInStatement(_)
                         | Statement::SwitchStatement(_)
                 ) {
-                    self.frame().label = Some(name);
-                    self.statement(&l.body)?;
+                    self.frame().labels = labels;
+                    self.statement(body)?;
                 } else {
-                    self.push_jump(Some(name), false, false);
-                    self.statement(&l.body)?;
+                    self.push_jump(labels, false, false);
+                    self.statement(body)?;
                     self.pop_jump();
                 }
             }
@@ -433,6 +440,13 @@ impl<'a> Compiler<'a, '_> {
                 self.bind_pattern(&decl.id, v, true)?;
                 continue;
             };
+            let place = if decl.init.is_some() { self.binding_place(id) } else { None };
+            if let (Some(place), Some(e)) = (&place, &decl.init) {
+                self.expr_named(e, id.name.as_str(), v)?;
+                self.target_store(place, v);
+                self.target_release(place);
+                continue;
+            }
             match (&decl.init, d.kind) {
                 (Some(e), _) => self.expr_named(e, id.name.as_str(), v)?,
                 (None, VariableDeclarationKind::Let) => self.undefined(v),
@@ -446,17 +460,19 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// `for (init; test; update) body`, inside the scope of `init`.
-    fn for_loop(&mut self, f: &'a oxc_ast::ast::ForStatement<'a>, label: Option<&'a str>) -> Result<(), Error> {
+    fn for_loop(&mut self, f: &'a oxc_ast::ast::ForStatement<'a>, labels: Vec<&'a str>) -> Result<(), Error> {
         match &f.init {
             Some(ForStatementInit::VariableDeclaration(d)) => self.declaration(d)?,
             Some(init) => self.effect(init.as_expression().expect("a for-init is a declaration or an expression"))?,
             None => {}
         }
+        // The functions of `init` have variables of their own.
+        self.renew_context();
         if let Some((i, limit)) = self.counter(f) {
-            return self.counted_loop(f, label, i, limit);
+            return self.counted_loop(f, labels, i, limit);
         }
         let header = self.e().loop_header();
-        self.push_jump(label, true, true);
+        self.push_jump(labels, true, true);
         let mut exit = Label::default();
         if let Some(t) = &f.test {
             self.test(t, false, &mut exit)?;
@@ -474,7 +490,7 @@ impl<'a> Compiler<'a, '_> {
     }
 
     fn switch(&mut self, sw: &'a SwitchStatement<'a>) -> Result<(), Error> {
-        let label = self.take_label();
+        let labels = self.take_labels();
         let d = self.temp();
         self.expr(&sw.discriminant, d)?;
         self.scoped(&Decls::block(sw.cases.iter().map(|c| c.consequent.as_slice())), |c| {
@@ -494,7 +510,7 @@ impl<'a> Compiler<'a, '_> {
             }
             let mut fallback = Label::default();
             c.jump(&mut fallback);
-            c.push_jump(label, true, false);
+            c.push_jump(labels, true, false);
             let mut has_default = false;
             for (case, entry) in sw.cases.iter().zip(entries) {
                 match entry {
@@ -531,8 +547,8 @@ impl<'a> Compiler<'a, '_> {
 
     // ---- jumps ----
 
-    pub(super) fn push_jump(&mut self, label: Option<&'a str>, breakable: bool, continuable: bool) {
-        self.frame().controls.push(Control::Jump(Jump { label, breakable, continuable, breaks: Label::default(), continues: Label::default() }));
+    pub(super) fn push_jump(&mut self, labels: Vec<&'a str>, breakable: bool, continuable: bool) {
+        self.frame().controls.push(Control::Jump(Jump { labels, breakable, continuable, breaks: Label::default(), continues: Label::default() }));
     }
 
     /// `for (let i = <number>; i < n; i++)` where nothing else assigns `i` and `i` lives in a register: `i` is always a
@@ -563,10 +579,10 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// The body of a `for` loop `counter` matched: `jnlt i, n, exit; body: …; loopinc i, n, body`.
-    fn counted_loop(&mut self, f: &'a oxc_ast::ast::ForStatement<'a>, label: Option<&'a str>, i: Reg, limit: Option<Reg>) -> Result<(), Error> {
+    fn counted_loop(&mut self, f: &'a oxc_ast::ast::ForStatement<'a>, labels: Vec<&'a str>, i: Reg, limit: Option<Reg>) -> Result<(), Error> {
         use oxc_ast::ast::Expression;
         let (Some(Expression::BinaryExpression(b)), Some(u)) = (&f.test, &f.update) else { unreachable!("a counter loop has a test and an update") };
-        self.push_jump(label, true, true);
+        self.push_jump(labels, true, true);
         let n = match limit {
             Some(n) => n,
             None => {
@@ -603,8 +619,8 @@ impl<'a> Compiler<'a, '_> {
         self.bind(&mut j.breaks);
     }
 
-    pub(super) fn take_label(&mut self) -> Option<&'a str> {
-        self.frame().label.take()
+    pub(super) fn take_labels(&mut self) -> Vec<&'a str> {
+        core::mem::take(&mut self.frame().labels)
     }
 
     /// The `continue` point and the back edge of a loop.
@@ -716,7 +732,19 @@ impl<'a> Compiler<'a, '_> {
             None => s.block(&t.block),
         };
         match &t.finalizer {
-            Some(f) => self.try_finally(CatchPrediction::Uncaught, body, |s, _| s.block(f)),
+            Some(f) => self.try_finally(CatchPrediction::Uncaught, body, |s, _| {
+                let Some((completion, &sets)) = s.frame().completion.zip(s.completion_finally.get(&t.span.start)) else { return s.block(f) };
+                // What it leaves counts if it ends with a jump, and only then.
+                let before = s.temp();
+                s.mov(before, completion);
+                s.undefined(completion);
+                s.block(f)?;
+                if sets {
+                    s.mov(completion, before);
+                }
+                s.release(before);
+                Ok(())
+            }),
             None => body(self),
         }
     }
@@ -850,6 +878,11 @@ impl<'a> Compiler<'a, '_> {
     }
 
     fn catch_clause(&mut self, c: &'a CatchClause<'a>, ex: Reg) -> Result<(), Error> {
+        if let Some(completion) = self.frame().completion
+            && self.completion_reset.contains(&c.span.start)
+        {
+            self.undefined(completion);
+        }
         let Some(p) = &c.param else {
             self.clear_pending_message();
             return self.block(&c.body);
@@ -862,7 +895,7 @@ impl<'a> Compiler<'a, '_> {
         let mark = self.mark();
         let info =
             ScopeInfo { scope_type: Some(ScopeType::CatchScope), variables: vec![ContextVariable { name: name.into(), mode: VariableMode::Var, role: VariableRole::Local }].into(), has_extension: false };
-        let k = self.constant(Constant::Scope(info.into()));
+        let k = self.near(Constant::Scope(info.into()));
         let ctx = self.temp();
         let parent = self.context();
         self.mov(ctx, parent);

@@ -171,7 +171,8 @@ impl Browser {
         let setter = result.clone();
         view.evaluate_javascript(script, move |value| *setter.borrow_mut() = Some(value));
         self.wait_until(script, || result.borrow().is_some());
-        result.take().unwrap().unwrap()
+        let result = result.take().unwrap();
+        result.unwrap_or_else(|error| panic!("{script}: {error:?}"))
     }
 
     /// Runs the script until it gives this text.
@@ -273,10 +274,13 @@ fn cookies_and_sign_ins() {
         &view,
         &format!(
             "const frame = document.createElement('iframe'); frame.src = '{bank}/set/frame'; \
+                frame.onload = () => window.framed = true; \
                 document.documentElement.append(frame); undefined"
         ),
     );
     assert_eq!(cookies("/set/frame"), "none");
+    // The request comes before the answer that sets the cookies.
+    browser.wait_for(&view, "String(window.framed)", "true");
     let again = |path: &str| {
         browser.run(&view, &format!("frame.src = '{bank}{path}'; undefined"));
         cookies(path)

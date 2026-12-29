@@ -826,8 +826,7 @@ impl Arrays {
         if a.is_callable(join) {
             return a.call(join, o.into(), &[]);
         }
-        let f = a.get_named(a.context.object_proto.into(), "toString")?;
-        a.call(f, o.into(), &[])
+        crate::object::Objects::to_string(a, o.into(), &[])
     }
 
     fn to_locale_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -1799,6 +1798,9 @@ impl Arrays {
         let f = args.at(0);
         Self::comparator(a, f)?;
         let (o, len) = Self::target(a, this)?;
+        if len <= 1.0 {
+            return Ok(o.into());
+        }
         let mut items = Self::all_elements(o).unwrap_or_default();
         let mut k = f64::from(u32::try_from(items.len()).unwrap_or(u32::MAX));
         while k < len {

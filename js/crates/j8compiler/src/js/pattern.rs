@@ -3,7 +3,7 @@
 use j8bytecode::{Op, Runtime};
 use j8framework::Error;
 use oxc_ast::ast::{
-    ArrayAssignmentTarget, ArrayExpressionElement, ArrayPattern, AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingPattern, Expression, MemberExpression, PropertyKey,
+    ArrayAssignmentTarget, ArrayExpressionElement, ArrayPattern, AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingIdentifier, BindingPattern, Expression, MemberExpression, PropertyKey,
     SimpleAssignmentTarget,
 };
 use oxc_span::GetSpan;
@@ -18,17 +18,25 @@ const PARTS: usize = 8;
 /// An evaluated assignment target: the object and key registers stay live until `target_release`.
 pub(super) enum Target<'a> {
     Name(&'a str, u32),
+    /// A name whose place is found when the program runs, and that place.
+    Reference { base: Reg, name: &'a str },
     Named { obj: Reg, name: &'a str },
     Keyed { obj: Reg, key: Reg },
     Private { obj: Reg, name: &'a str },
-    SuperNamed { receiver: Reg, name: &'a str },
-    SuperKeyed { receiver: Reg, key: Reg },
+    SuperNamed { receiver: Reg, base: Reg, name: &'a str },
+    SuperKeyed { receiver: Reg, key: Reg, base: Reg },
 }
 
 impl<'a> Compiler<'a, '_> {
     /// Binds the pattern to `value`; `init` initializes declarations rather than assigning.
     pub(super) fn bind_pattern(&mut self, p: &'a BindingPattern<'a>, value: Reg, init: bool) -> Result<(), Error> {
+        self.bind_to(None, p, value, init)
+    }
+
+    /// As [`Self::bind_pattern`], with what [`Self::pre_binding`] gave for it.
+    fn bind_to(&mut self, pre: Option<&Target<'a>>, p: &'a BindingPattern<'a>, value: Reg, init: bool) -> Result<(), Error> {
         match p {
+            BindingPattern::BindingIdentifier(_) if let Some(place) = pre => self.target_store(place, value),
             BindingPattern::BindingIdentifier(id) => self.store(id.name.as_str(), init, value),
             BindingPattern::AssignmentPattern(a) => {
                 let name = match &a.left {
@@ -36,7 +44,7 @@ impl<'a> Compiler<'a, '_> {
                     _ => None,
                 };
                 let t = self.with_default(value, &a.right, name)?;
-                self.bind_pattern(&a.left, t, init)?;
+                self.bind_to(pre, &a.left, t, init)?;
                 self.release(t);
             }
             BindingPattern::ObjectPattern(o) => {
@@ -52,15 +60,21 @@ impl<'a> Compiler<'a, '_> {
                 });
                 for (i, b) in (0u16..).zip(&o.properties) {
                     let t = self.temp();
-                    match (self.static_name(&b.key, b.computed), list) {
-                        (Some(name), None) => self.get_named(t, value, name),
+                    let pre = match (self.static_name(&b.key, b.computed), list) {
+                        (Some(name), None) => {
+                            let pre = self.pre_binding(&b.value);
+                            self.get_named(t, value, name);
+                            pre
+                        }
                         (_, l) => {
                             let k = l.map_or_else(|| self.temp(), |l| l.offset(i + 1));
                             self.property_key_into(&b.key, b.computed, k)?;
+                            let pre = self.pre_binding(&b.value);
                             self.op(Op::GetKeyed, t, value, k);
+                            pre
                         }
-                    }
-                    self.bind_pattern(&b.value, t, init)?;
+                    };
+                    self.bind_to(pre.as_ref(), &b.value, t, init)?;
                     self.release(t);
                 }
                 if let (Some(r), Some(l)) = (&o.rest, list) {
@@ -81,10 +95,13 @@ impl<'a> Compiler<'a, '_> {
                 self.close_iterator_on_abrupt(iter, |c| {
                     let t = c.temp();
                     for e in &a.elements {
+                        let mark = c.mark();
+                        let pre = e.as_ref().and_then(|e| c.pre_binding(e));
                         c.iterator_next(iter, t);
                         if let Some(e) = e {
-                            c.bind_pattern(e, t, init)?;
+                            c.bind_to(pre.as_ref(), e, t, init)?;
                         }
+                        c.release_to(mark);
                     }
                     match &a.rest {
                         Some(r) => {
@@ -142,10 +159,91 @@ impl<'a> Compiler<'a, '_> {
         Ok(())
     }
 
+    /// A name to give a value to. If anything may happen to where it is before it gets that, its place is looked for now.
+    fn name_target(&mut self, name: &'a str, pos: u32) -> Target<'a> {
+        let resolved = match self.lookup(name).0 {
+            Place::Lookup(_) => true,
+            // Strict code may not make a global variable, also not one that is there by the time it gets its value.
+            Place::Global(_) => self.strict_here(),
+            _ => false,
+        };
+        if !resolved {
+            return Target::Name(name, pos);
+        }
+        let base = self.temps(2);
+        self.at(pos);
+        self.string(base, name);
+        let ctx = self.context();
+        self.mov(base.offset(1), ctx);
+        self.runtime(Runtime::ResolveReference, base, 2);
+        self.release(base.offset(1));
+        Target::Reference { base, name }
+    }
+
+    /// Where the name that `p` binds is, if a script can tell when that is looked for.
+    fn pre_binding(&mut self, p: &'a BindingPattern<'a>) -> Option<Target<'a>> {
+        let id = match p {
+            BindingPattern::BindingIdentifier(id) => id,
+            BindingPattern::AssignmentPattern(a) => match &a.left {
+                BindingPattern::BindingIdentifier(id) => id,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        self.binding_place(id)
+    }
+
+    /// As [`Self::pre_binding`], for a name.
+    pub(super) fn binding_place(&mut self, id: &'a BindingIdentifier<'a>) -> Option<Target<'a>> {
+        let name = id.name.as_str();
+        matches!(self.lookup(name).0, Place::Lookup(_)).then(|| self.name_target(name, id.span.start))
+    }
+
+    /// Makes the key of a property that is read and then written one that no script is asked for again. `object` is what has the property, if it may have none.
+    fn settle_key(&mut self, key: Reg, object: Reg, e: &Expression<'_>) {
+        let primitive = match e.without_parentheses() {
+            e if e.is_literal() => !matches!(e, Expression::RegExpLiteral(_)),
+            Expression::BinaryExpression(_) | Expression::UnaryExpression(_) | Expression::UpdateExpression(_) | Expression::TemplateLiteral(_) => true,
+            _ => false,
+        };
+        if !primitive {
+            self.op(Op::ToName, key, key, object);
+        }
+    }
+
+    /// [`Self::target`], for one whose value is asked for before it gets another.
+    pub(super) fn target_for_update(&mut self, t: &'a SimpleAssignmentTarget<'a>) -> Result<Target<'a>, Error> {
+        let target = self.target(t)?;
+        if let Some(MemberExpression::ComputedMemberExpression(m)) = t.as_member_expression() {
+            match target {
+                Target::Keyed { obj, key } => self.settle_key(key, obj, &m.expression),
+                Target::SuperKeyed { key, .. } => self.settle_key(key, Reg(0), &m.expression),
+                _ => {}
+            }
+        }
+        Ok(target)
+    }
+
+    /// What `super` stands for now.
+    fn super_base(&mut self) -> Reg {
+        let base = self.temp();
+        self.load_home(base);
+        self.runtime(Runtime::SuperBase, base, 1);
+        base
+    }
+
     /// Evaluates the object and key of a target.
     pub(super) fn target(&mut self, t: &'a SimpleAssignmentTarget<'a>) -> Result<Target<'a>, Error> {
         if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = t {
-            return Ok(Target::Name(id.name.as_str(), id.span.start));
+            return Ok(self.name_target(id.name.as_str(), id.span.start));
+        }
+        if let SimpleAssignmentTarget::TSNonNullExpression(call) = t {
+            // A call.
+            let obj = self.temp();
+            self.expr(&call.expression, obj)?;
+            self.string(obj, "Invalid left-hand side in assignment");
+            self.runtime(Runtime::ThrowReferenceError, obj, 1);
+            return Ok(Target::Named { obj, name: "" });
         }
         match t.as_member_expression() {
             Some(MemberExpression::StaticMemberExpression(m)) if !matches!(m.object, Expression::Super(_)) => {
@@ -163,14 +261,16 @@ impl<'a> Compiler<'a, '_> {
             Some(MemberExpression::StaticMemberExpression(m)) => {
                 let receiver = self.temp();
                 self.load(THIS, receiver);
-                Ok(Target::SuperNamed { receiver, name: m.property.name.as_str() })
+                let base = self.super_base();
+                Ok(Target::SuperNamed { receiver, base, name: m.property.name.as_str() })
             }
             Some(MemberExpression::ComputedMemberExpression(m)) => {
                 let receiver = self.temp();
                 self.load(THIS, receiver);
                 let key = self.temp();
                 self.expr(&m.expression, key)?;
-                Ok(Target::SuperKeyed { receiver, key })
+                let base = self.super_base();
+                Ok(Target::SuperKeyed { receiver, key, base })
             }
             Some(MemberExpression::PrivateFieldExpression(p)) => {
                 let obj = self.temp();
@@ -185,11 +285,31 @@ impl<'a> Compiler<'a, '_> {
     pub(super) fn target_load(&mut self, t: &Target<'a>, d: Reg) {
         match *t {
             Target::Name(n, pos) => self.load_at(n, pos, d),
+            Target::Reference { base, name } => {
+                let args = self.temps(3);
+                self.mov(args, base);
+                self.string(args.offset(1), name);
+                self.boolean(args.offset(2), self.strict_here());
+                self.runtime(Runtime::LoadReference, args, 3);
+                self.mov(d, args);
+                self.release(args);
+            }
             Target::Named { obj, name } => self.get_named(d, obj, name),
             Target::Keyed { obj, key } => self.op(Op::GetKeyed, d, obj, key),
             Target::Private { obj, name } => self.private_get(obj, name, d),
-            Target::SuperNamed { receiver, name } => self.super_named_get(receiver, name, d),
-            Target::SuperKeyed { receiver, key } => self.super_keyed_get(receiver, key, d),
+            Target::SuperNamed { receiver, base, .. } | Target::SuperKeyed { receiver, base, .. } => {
+                let args = self.temps(3);
+                self.mov(args, receiver);
+                self.mov(args.offset(1), base);
+                match *t {
+                    Target::SuperKeyed { key, .. } => self.mov(args.offset(2), key),
+                    Target::SuperNamed { name, .. } => self.string(args.offset(2), name),
+                    _ => {}
+                }
+                self.runtime(Runtime::LoadFromSuperBase, args, 3);
+                self.mov(d, args);
+                self.release(args);
+            }
         }
     }
 
@@ -197,25 +317,36 @@ impl<'a> Compiler<'a, '_> {
     pub(super) fn target_store(&mut self, t: &Target<'a>, v: Reg) {
         match *t {
             Target::Name(n, pos) => self.store_at(n, false, pos, v),
+            Target::Reference { base, name } => {
+                let args = self.temps(4);
+                self.mov(args, base);
+                self.string(args.offset(1), name);
+                self.mov(args.offset(2), v);
+                self.boolean(args.offset(3), self.strict_here());
+                self.runtime(Runtime::StoreReference, args, 4);
+                self.release(args);
+            }
             Target::Named { obj, name } => self.set_named(v, obj, name),
             Target::Keyed { obj, key } => self.set_keyed(v, obj, key),
             Target::Private { obj, name } => self.private_set(obj, name, v),
-            Target::SuperNamed { receiver, name } => {
-                let args = self.temps(4);
+            Target::SuperNamed { receiver, base, name } => {
+                let args = self.temps(5);
                 self.mov(args, receiver);
-                self.load_home(args.offset(1));
+                self.mov(args.offset(1), base);
                 self.string(args.offset(2), name);
                 self.mov(args.offset(3), v);
-                self.runtime(Runtime::StoreToSuper, args, 4);
+                self.boolean(args.offset(4), self.strict_here());
+                self.runtime(Runtime::StoreToSuper, args, 5);
                 self.release(args);
             }
-            Target::SuperKeyed { receiver, key } => {
-                let args = self.temps(4);
+            Target::SuperKeyed { receiver, key, base } => {
+                let args = self.temps(5);
                 self.mov(args, receiver);
-                self.load_home(args.offset(1));
+                self.mov(args.offset(1), base);
                 self.mov(args.offset(2), key);
                 self.mov(args.offset(3), v);
-                self.runtime(Runtime::StoreKeyedToSuper, args, 4);
+                self.boolean(args.offset(4), self.strict_here());
+                self.runtime(Runtime::StoreKeyedToSuper, args, 5);
                 self.release(args);
             }
         }
@@ -224,6 +355,7 @@ impl<'a> Compiler<'a, '_> {
     pub(super) fn target_release(&mut self, t: &Target<'a>) {
         match *t {
             Target::Name(..) => {}
+            Target::Reference { base, .. } => self.release(base),
             Target::Named { obj, .. } | Target::Keyed { obj, .. } | Target::Private { obj, .. } => self.release(obj),
             Target::SuperNamed { receiver, .. } | Target::SuperKeyed { receiver, .. } => self.release(receiver),
         }
@@ -250,32 +382,46 @@ impl<'a> Compiler<'a, '_> {
                             if let Some(l) = list {
                                 self.string(l.offset(i + 1), name);
                             }
+                            let mark = self.mark();
+                            let target = self.name_target(name, id.binding.span.start);
                             let v = self.temp();
                             self.get_named(v, value, name);
                             let v2 = match &id.init {
                                 Some(d) => self.with_default(v, d, Some(name))?,
                                 None => v,
                             };
-                            self.store(name, false, v2);
-                            self.release(v);
+                            self.target_store(&target, v2);
+                            self.release_to(mark);
                         }
                         AssignmentTargetProperty::AssignmentTargetPropertyProperty(pp) => {
                             let k = list.map_or_else(|| self.temp(), |l| l.offset(i + 1));
+                            let mark = self.mark();
                             self.property_key_into(&pp.name, pp.computed, k)?;
+                            let (binding, default, name) = self.with_or_without_default(&pp.binding)?;
+                            let pre = self.pre_target(binding)?;
                             let v = self.temp();
                             self.op(Op::GetKeyed, v, value, k);
-                            self.assign_maybe_default(&pp.binding, v)?;
+                            let v2 = match default {
+                                Some(d) => self.with_default(v, d, name)?,
+                                None => v,
+                            };
+                            self.put_target(pre.as_ref(), binding, v2)?;
+                            self.release_to(mark);
                             if list.is_none() {
                                 self.release(k);
-                            } else {
-                                self.release(v);
                             }
                         }
                     }
                 }
                 if let (Some(r), Some(l)) = (&o.rest, list) {
-                    self.runtime(Runtime::InlineCopyDataPropertiesWithExcludedPropertiesOnStack, l, n + 1);
-                    self.assign_target(&r.target, l)?;
+                    let pre = self.pre_target(&r.target)?;
+                    // The window ends before the target.
+                    let args = if pre.is_some() { self.temps(n + 1) } else { l };
+                    if pre.is_some() {
+                        (0..=n).for_each(|i| self.mov(args.offset(i), l.offset(i)));
+                    }
+                    self.runtime(Runtime::InlineCopyDataPropertiesWithExcludedPropertiesOnStack, args, n + 1);
+                    self.put_target(pre.as_ref(), &r.target, args)?;
                     self.release(l);
                 }
             }
@@ -312,10 +458,7 @@ impl<'a> Compiler<'a, '_> {
                     c.release(t);
                     continue;
                 };
-                let (binding, default, name) = match e {
-                    AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => (&d.binding, Some(&d.init), Self::identifier_ref(d.span.start, &d.binding)),
-                    t => (t.as_assignment_target().ok_or_else(|| c.unsupported(t.span(), "assignment target"))?, None, None),
-                };
+                let (binding, default, name) = c.with_or_without_default(e)?;
                 let mark = c.mark();
                 let pre = c.pre_target(binding)?;
                 let v = c.temp();
@@ -509,15 +652,12 @@ impl<'a> Compiler<'a, '_> {
         }
     }
 
-    fn assign_maybe_default(&mut self, e: &'a AssignmentTargetMaybeDefault<'a>, value: Reg) -> Result<(), Error> {
-        match e {
-            AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
-                let v = self.with_default(value, &d.init, Self::identifier_ref(d.span.start, &d.binding))?;
-                self.assign_target(&d.binding, v)?;
-                self.release(v);
-                Ok(())
-            }
-            t => self.assign_target(t.as_assignment_target().ok_or_else(|| self.unsupported(t.span(), "assignment target"))?, value),
-        }
+    /// The target, its default and the name that takes.
+    #[expect(clippy::type_complexity, reason = "the three parts of a target")]
+    fn with_or_without_default(&self, e: &'a AssignmentTargetMaybeDefault<'a>) -> Result<(&'a AssignmentTarget<'a>, Option<&'a Expression<'a>>, Option<&'a str>), Error> {
+        Ok(match e {
+            AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => (&d.binding, Some(&d.init), Self::identifier_ref(d.span.start, &d.binding)),
+            t => (t.as_assignment_target().ok_or_else(|| self.unsupported(t.span(), "assignment target"))?, None, None),
+        })
     }
 }

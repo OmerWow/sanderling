@@ -65,7 +65,7 @@ fn styles_follow_sizes_of_containers() {
 
     let result = Rc::new(RefCell::new(None));
     let slot = result.clone();
-    webview.evaluate_javascript("run(12, 60)", move |value| {
+    webview.evaluate_javascript("run(24, 60)", move |value| {
         *slot.borrow_mut() = Some(value);
     });
     wait_until(&servo, "the changes", || result.borrow().is_some());

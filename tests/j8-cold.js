@@ -49,6 +49,35 @@
   if (mix(0, 0, bound)[1] !== 200 || reads !== 201) return "limit coercion";
   if (mix(0, 0, 200.25)[1] !== 201 || mix(0, 0, NaN)[1] !== 0) return "fractional limit";
   if (!Object.is(mix(-0, -0, 0)[0], -0)) return "empty loop";
+  // A loop and its callee can become hot together. The next call can
+  // still replace the target or throw partway through an iteration.
+  function sum(n, read) {
+    let value = 0;
+    for (let i = 0; i < n; ++i) value += read(i);
+    return value;
+  }
+  const step = capture(1);
+  for (let i = 0; i < 48; ++i) {
+    if (sum(256, step) !== 32896) return "loop callback";
+  }
+  if (sum(256, capture(-1)) !== 32384) return "loop closure";
+  let visits = 0;
+  try {
+    sum(256, i => { ++visits; if (i === 103) throw i; return i; });
+    return "loop missed throw";
+  } catch (e) {
+    if (e !== 103 || visits !== 104) return "loop exception";
+  }
+  if (sum(256, step) !== 32896) return "loop after throw";
+  // Only the first call site has feedback when this wrapper becomes hot.
+  let fallback = capture(-3);
+  function choose(x) { return x >= 0 ? step(x) : fallback(x); }
+  for (let i = 0; i < 64; ++i) {
+    if (sum(256, choose) !== 32896) return "wrapper in loop";
+  }
+  if (choose(-4) !== -7) return "unvisited arm";
+  fallback = x => -x;
+  if (choose(-4) !== 4 || choose(2) !== 3) return "replacement on cold arm";
   // Repeated JSON records must have fresh values and the original key order.
   const sample = '{"a":1,"b":{"value":2},"__proto__":3}';
   const a = JSON.parse(sample);

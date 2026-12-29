@@ -258,6 +258,26 @@ fn javascript_property_and_call_feedback() {
 }
 
 #[test]
+fn branches_calls_and_exception_continuations() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let script = include_str!("j8-dispatch.js");
+    let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+    has(&answer, &["[16384,8192,2048,16444,58691878]"]);
+}
+
+#[test]
+fn host_strings_keep_their_contents() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let script = include_str!("j8-host-strings.js");
+    let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+    has(&answer, &["strings ok"]);
+}
+
+#[test]
 fn cold_calls_and_numeric_conversions() {
     let site = serve(None);
     let mut agent = Agent::start();

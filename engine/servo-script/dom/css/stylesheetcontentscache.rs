@@ -15,8 +15,8 @@ use style::stylesheets::{AllowImportRules, CssRule, Origin, StylesheetContents, 
 use stylo_atoms::Atom;
 
 use crate::css::stylesheet_loader::ElementStylesheetLoader;
+use crate::dom::element::Element;
 use crate::dom::node::NodeTraits;
-use crate::dom::types::HTMLElement;
 
 const MAX_LENGTH_OF_TEXT_INSERTED_INTO_TABLE: usize = 1024;
 const UNIQUE_OWNED: usize = 2;
@@ -85,7 +85,7 @@ impl StylesheetContentsCache {
         shared_lock: &SharedRwLock,
         url_data: UrlExtraData,
         quirks_mode: QuirksMode,
-        element: &HTMLElement,
+        element: &Element,
     ) -> (
         Option<StylesheetContentsCacheKey>,
         ServoArc<StylesheetContents>,

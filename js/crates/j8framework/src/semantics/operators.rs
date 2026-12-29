@@ -291,7 +291,8 @@ impl<'scope> Scope<'scope, '_> {
             return self.instance_of(v, target);
         }
         let Some(o) = v.as_object() else { return Ok(false) };
-        let Some(proto) = (self.get_named(f, "prototype")?).as_object() else {
+        let proto = self.get_named(f, "prototype")?;
+        let Some(proto) = self.as_any_object(proto) else {
             return Err(self.throw(ErrorKind::Type, "Function has non-object prototype in instanceof check"));
         };
         let mut cur = self.get_prototype_of(o)?;

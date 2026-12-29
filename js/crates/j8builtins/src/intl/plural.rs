@@ -1,14 +1,19 @@
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use fixed_decimal::{Decimal, FloatPrecision};
 use icu_locale_core::Locale;
+use icu_plurals::provider::rules::reference::ast;
+use icu_plurals::provider::rules::runtime::ast::Rule;
+use icu_plurals::provider::{PluralRulesData, PluralsCardinalV1, PluralsOrdinalV1};
 use icu_plurals::{PluralCategory, PluralOperands, PluralRuleType, PluralRules, PluralRulesOptions, PluralRulesPreferences, PluralRulesWithRanges};
+use icu_provider::prelude::*;
 use j8framework::{Error, ErrorKind, JsObject, Scope, Value, ValueKind};
 
+use super::cldr::Cldr;
 use super::locale::{ExtKey, LocaleData, Options, Tags, choices};
-use super::number::{CompactDisplay, Digits, Notation, NumberFormat};
+use super::number::{CompactDisplay, Digits, Notation, NumberFormat, Numeric};
 
 use super::service::{Hosted, Service};
 use crate::Args;
@@ -45,13 +50,84 @@ struct Settings {
     categories: Vec<&'static str>,
 }
 
+/// The plural rules of `cldr.bin` for one language, as data for icu4x.
+struct Rules<'l> {
+    language: &'l str,
+}
+
+impl Rules<'_> {
+    /// A rule such as `v = 0 and i % 10 = 1..3,5 or n != 7`.
+    fn parse(text: &str) -> Option<Rule<'static>> {
+        let value = |text: &str| text.trim().parse().ok().map(ast::Value);
+        let relation = |text: &str| {
+            let (left, operator, right) = match text.split_once("!=") {
+                Some((left, right)) => (left, ast::Operator::NotEq, right),
+                None => text.split_once('=').map(|(left, right)| (left, ast::Operator::Eq, right))?,
+            };
+            let (operand, modulus) = left.split_once('%').map_or((left, None), |(operand, modulus)| (operand, Some(modulus)));
+            let operand = match operand.trim() {
+                "n" => ast::Operand::N,
+                "i" => ast::Operand::I,
+                "v" => ast::Operand::V,
+                "w" => ast::Operand::W,
+                "f" => ast::Operand::F,
+                "t" => ast::Operand::T,
+                "c" => ast::Operand::C,
+                "e" => ast::Operand::E,
+                _ => return None,
+            };
+            let modulus = match modulus {
+                Some(modulus) => Some(value(modulus)?),
+                None => None,
+            };
+            let item = |text: &str| match text.split_once("..") {
+                Some((from, to)) => Some(ast::RangeListItem::Range(value(from)?..=value(to)?)),
+                None => value(text).map(ast::RangeListItem::Value),
+            };
+            let range_list = ast::RangeList(right.split(',').map(item).collect::<Option<Vec<_>>>()?);
+            Some(ast::Relation { expression: ast::Expression { operand, modulus }, operator, range_list })
+        };
+        let all = |text: &str| text.split(" and ").map(relation).collect::<Option<Vec<_>>>().map(ast::AndCondition);
+        let condition = ast::Condition(text.split(" or ").map(all).collect::<Option<Vec<_>>>()?);
+        Rule::try_from(&ast::Rule { condition, samples: None }).ok()
+    }
+
+    fn load(&self, kind: &str) -> PluralRulesData<'static> {
+        let rule = |category: &str| Cldr::root().get(&alloc::format!("p/{kind}/{}/{category}", self.language)).and_then(Self::parse);
+        PluralRulesData { zero: rule("zero"), one: rule("one"), two: rule("two"), few: rule("few"), many: rule("many") }
+    }
+}
+
+impl DataProvider<PluralsCardinalV1> for Rules<'_> {
+    fn load(&self, _: DataRequest<'_>) -> Result<DataResponse<PluralsCardinalV1>, DataError> {
+        Ok(DataResponse { metadata: DataResponseMetadata::default(), payload: DataPayload::from_owned(Rules::load(self, "cardinal")) })
+    }
+}
+
+impl DataProvider<PluralsOrdinalV1> for Rules<'_> {
+    fn load(&self, _: DataRequest<'_>) -> Result<DataResponse<PluralsOrdinalV1>, DataError> {
+        Ok(DataResponse { metadata: DataResponseMetadata::default(), payload: DataPayload::from_owned(Rules::load(self, "ordinal")) })
+    }
+}
+
 pub(crate) struct Plurals {
     rules: PluralRulesWithRanges<PluralRules>,
-    rounding: NumberFormat,
+    rounding: Arc<NumberFormat>,
     settings: Settings,
 }
 
 impl Plurals {
+    /// The rules of the language of `locale`. icu4x has them for the larger half of the languages.
+    pub(crate) fn rules(locale: &Locale, options: PluralRulesOptions) -> Option<PluralRulesWithRanges<PluralRules>> {
+        let prefs = PluralRulesPreferences::from(locale);
+        let known = PluralRulesWithRanges::try_new(prefs, options).ok()?;
+        if known.rules().categories().count() > 1 {
+            return Some(known);
+        }
+        let own = PluralRules::try_new_unstable(&Rules { language: locale.id.language.as_str() }, prefs, options).ok()?;
+        PluralRulesWithRanges::try_new_with_rules(prefs, own).ok()
+    }
+
     fn name(c: PluralCategory) -> &'static str {
         match c {
             PluralCategory::Zero => "zero",
@@ -78,27 +154,27 @@ impl Plurals {
             PluralType::Cardinal => PluralRuleType::Cardinal,
             PluralType::Ordinal => PluralRuleType::Ordinal,
         });
-        let rules = PluralRulesWithRanges::try_new(PluralRulesPreferences::from(&locale), opts).map_err(|_| a.throw(ErrorKind::Range, "Unsupported plural rules options"))?;
+        let rules = Self::rules(&locale, opts).ok_or_else(|| a.throw(ErrorKind::Range, "Unsupported plural rules options"))?;
         let rounding = NumberFormat::rounding(a, &locale, digits, notation, compact_display)?;
         let categories = CATEGORY_ORDER.into_iter().filter(|c| rules.rules().categories().any(|k| k == *c)).map(Self::name).collect();
         let settings = Settings { locale: resolved.tag(), kind, notation, compact_display: (notation == Notation::Compact).then_some(compact_display), digits, categories };
         Ok(Self { rules, rounding, settings })
     }
 
-    fn operands(&self, x: f64) -> Option<PluralOperands> {
-        let d = Decimal::try_from_f64(x, FloatPrecision::RoundTrip).ok()?;
-        let (rounded, exponent) = self.rounding.rounded(&d);
+    fn operands(&self, x: &Numeric) -> Option<PluralOperands> {
+        let Numeric::Finite(d) = x else { return None };
+        let (rounded, exponent) = self.rounding.rounded(d);
         Some(match u8::try_from(exponent) {
             Ok(e) if e > 0 => PluralOperands::from_significand_and_exponent(&rounded.absolute, e),
             _ => PluralOperands::from(&rounded),
         })
     }
 
-    fn select(&self, x: f64) -> &'static str {
+    fn select(&self, x: &Numeric) -> &'static str {
         self.operands(x).map_or(OTHER, |o| Self::name(self.rules.rules().category_for(o)))
     }
 
-    fn select_range(&self, x: f64, y: f64) -> &'static str {
+    fn select_range(&self, x: &Numeric, y: &Numeric) -> &'static str {
         match (self.operands(x), self.operands(y)) {
             (Some(s), Some(e)) => Self::name(self.rules.category_for_range(s, e)),
             _ => OTHER,
@@ -147,8 +223,8 @@ impl PluralRulesBuiltins {
 
     pub(crate) fn select<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         Self::with(a, this, "Intl.PluralRules.prototype.select", |_| ())?;
-        let x = a.to_number(args.at(0))?;
-        let c = Self::with(a, this, "select", |p| p.select(x))?;
+        let x = Numeric::read(a, args.at(0))?;
+        let c = Self::with(a, this, "select", |p| p.select(&x))?;
         Ok(a.string(c).into())
     }
 
@@ -157,12 +233,12 @@ impl PluralRulesBuiltins {
         if matches!(args.at(0).kind(), ValueKind::Undefined) || matches!(args.at(1).kind(), ValueKind::Undefined) {
             return Err(a.throw(ErrorKind::Type, "start and end must be defined"));
         }
-        let x = a.to_number(args.at(0))?;
-        let y = a.to_number(args.at(1))?;
-        if x.is_nan() || y.is_nan() {
+        let x = Numeric::read(a, args.at(0))?;
+        let y = Numeric::read(a, args.at(1))?;
+        if matches!((&x, &y), (Numeric::NotANumber, _) | (_, Numeric::NotANumber)) {
             return Err(a.throw(ErrorKind::Range, "start and end must be numbers"));
         }
-        let c = Self::with(a, this, "selectRange", |p| p.select_range(x, y))?;
+        let c = Self::with(a, this, "selectRange", |p| p.select_range(&x, &y))?;
         Ok(a.string(c).into())
     }
 

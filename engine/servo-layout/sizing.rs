@@ -137,6 +137,44 @@ pub(crate) fn compute_ratio_dependent_block_size(
         .map(|ratio| ratio.compute_dependent_size(LogicalAxis::Block, inline_size))
 }
 
+/// Added for Sanderling: where a box with a preferred aspect ratio gets its inline size from when it
+/// has no size of its own in that axis. A definite block size decides it, instead of the space that
+/// there is.
+/// <https://drafts.csswg.org/css-sizing-4/#aspect-ratio-automatic>
+#[derive(Clone, Copy)]
+pub(crate) struct TransferredInlineSize {
+    ratio: AspectRatio,
+    block_size: SizeConstraint,
+}
+
+impl TransferredInlineSize {
+    /// `block_size` is that of the content box. It must be definite only if it doesn't come from the
+    /// inline size.
+    pub(crate) fn new(ratio: Option<AspectRatio>, block_size: SizeConstraint) -> Option<Self> {
+        ratio.map(|ratio| Self { ratio, block_size })
+    }
+
+    pub(crate) fn is_definite(&self) -> bool {
+        self.block_size.is_definite()
+    }
+
+    /// The size that the block size asks for, or otherwise the given one, as far as the least and
+    /// the greatest block size allow it.
+    pub(crate) fn apply(&self, inline_size: Au) -> Au {
+        let transfer = |size| {
+            self.ratio
+                .compute_dependent_size(LogicalAxis::Inline, size)
+                .max(Au::zero())
+        };
+        match self.block_size {
+            SizeConstraint::Definite(size) => transfer(size),
+            SizeConstraint::MinMax(min, max) => {
+                inline_size.clamp_between_extremums(transfer(min), max.map(transfer))
+            },
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn outer_inline(
     base: &LayoutBoxBase,
@@ -896,6 +934,14 @@ impl<'a> LazySize<'a> {
                 || data.ratio_dependent_block_size,
             )
         })
+    }
+}
+
+// Added for Sanderling: for the cache in `LayoutBoxBase`.
+impl LazySize<'_> {
+    /// The size, if it has been resolved.
+    pub(crate) fn resolved(&self) -> Option<Au> {
+        self.result.get().copied()
     }
 }
 

@@ -38,7 +38,6 @@ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::document::Document;
 use crate::dom::element::Element;
-use crate::dom::html::htmlstyleelement::HTMLStyleElement;
 use crate::dom::medialist::MediaList;
 use crate::dom::node::NodeTraits;
 use crate::dom::promise::RootedPromise;
@@ -265,11 +264,9 @@ impl CSSStyleSheet {
             return;
         };
 
-        let Some(node) = node.downcast::<HTMLStyleElement>() else {
-            return;
-        };
-
-        node.will_modify_stylesheet(no_gc);
+        if let Some(style_block) = node.style_block() {
+            style_block.will_modify(no_gc, &node);
+        }
     }
 
     pub(crate) fn update_style_stylesheet(

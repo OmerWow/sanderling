@@ -1,4 +1,5 @@
 use alloc::borrow::Cow;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use j8framework::ValueKind;
@@ -142,7 +143,84 @@ struct Parser<'s, 'a, 'scope, 'x> {
     lone: bool,
 }
 
+/// What a value was made from, for a reviver.
+enum Source<'s, 'scope> {
+    Primitive(Value<'scope>, &'s str),
+    Array(Value<'scope>, Vec<Self>),
+    Object(Value<'scope>, BTreeMap<Cow<'s, str>, Self>),
+}
+
+impl<'s, 'scope> Source<'s, 'scope> {
+    fn value(&self) -> Value<'scope> {
+        match self {
+            Self::Primitive(v, _) | Self::Array(v, _) | Self::Object(v, _) => *v,
+        }
+    }
+
+    fn part(&self, key: &str) -> Option<&Self> {
+        match self {
+            Self::Primitive(..) => None,
+            Self::Array(_, parts) => parts.get(key.parse::<usize>().ok()?),
+            Self::Object(_, parts) => parts.get(key),
+        }
+    }
+}
+
 impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
+    /// Reads the text of `v`, which was read before without an error, once more.
+    fn source(&mut self, v: Value<'scope>) -> Result<Source<'s, 'scope>, Error> {
+        self.a.check_stack()?;
+        self.skip_ws();
+        let source = match self.peek() {
+            Some(b'{') => {
+                let mut parts = BTreeMap::new();
+                loop {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b'}') {
+                        break;
+                    }
+                    let key = self.string()?;
+                    self.skip_ws();
+                    self.pos += 1;
+                    let part = v.as_object().and_then(|o| o.own(self.a.mc, &key)).unwrap_or_default();
+                    let part = self.source(part)?;
+                    parts.insert(key, part);
+                    if self.peek() == Some(b'}') {
+                        break;
+                    }
+                }
+                self.pos += 1;
+                Source::Object(v, parts)
+            }
+            Some(b'[') => {
+                let mut parts = Vec::new();
+                loop {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        break;
+                    }
+                    let part = v.as_object().and_then(|o| o.elements().get(parts.len())).unwrap_or_default();
+                    parts.push(self.source(part)?);
+                    if self.peek() == Some(b']') {
+                        break;
+                    }
+                }
+                self.pos += 1;
+                Source::Array(v, parts)
+            }
+            _ => {
+                let start = self.pos;
+                let text: &'s str = self.text;
+                self.value()?;
+                Source::Primitive(v, text[start..self.pos].trim_end_matches([' ', '\t', '\n', '\r']))
+            }
+        };
+        self.skip_ws();
+        Ok(source)
+    }
+
     fn error(&self, what: &str) -> Error {
         let found = self.text[self.pos..].chars().next().map_or_else(|| String::from("end of JSON input"), |c| alloc::format!("token '{c}'"));
         self.a.throw(ErrorKind::Syntax, &alloc::format!("Unexpected {found} in JSON at position {} ({what})", self.pos))
@@ -707,6 +785,15 @@ impl<'scope> Writer<'scope> {
                 if inner.as_object().is_none() {
                     return self.write_value(a, inner, out);
                 }
+                if matches!(o.borrow().kind, ObjectKind::RawJson) {
+                    let raw = o.own(a.mc, "rawJSON").unwrap_or_default();
+                    let raw = a.to_string(raw)?;
+                    if raw.len().saturating_add(out.len()) > OUT_MAX {
+                        return Err(a.string_too_long());
+                    }
+                    out.push_str(&raw);
+                    return Ok(true);
+                }
                 a.check_stack()?;
                 if !self.stack.enter(o) {
                     return Err(a.throw(ErrorKind::Type, "Converting circular structure to JSON"));
@@ -1095,15 +1182,38 @@ impl Json {
         if !a.is_callable(reviver) {
             return Ok(v);
         }
+        // Most functions do not look at what a value was made from.
+        let looks = !a.invoke.ignores_after(a, reviver, 2);
+        if !looks {
+            let root = a.object();
+            root.set(a.mc, "", v);
+            let key = a.string("");
+            return Self::revive(a, root.into(), key, reviver, None, false);
+        }
+        a.work(text.len() / 4)?;
+        let mut p = Parser { a, text: &text, pos: 0, shapes: Vec::new(), spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new(), words: Vec::new(), lone: false };
+        let source = p.source(v)?;
         let root = a.object();
         root.set(a.mc, "", v);
         let key = a.string("");
-        Self::revive(a, root.into(), key, reviver)
+        Self::revive(a, root.into(), key, reviver, Some(&source), true)
     }
 
-    fn revive<'scope>(a: &mut Scope<'scope, '_>, holder: Value<'scope>, key: JsString<'scope>, reviver: Value<'scope>) -> Result<Value<'scope>, Error> {
+    /// `looks` is false if the reviver does not see its third argument.
+    fn revive<'scope>(a: &mut Scope<'scope, '_>, holder: Value<'scope>, key: JsString<'scope>, reviver: Value<'scope>, source: Option<&Source<'_, 'scope>>, looks: bool) -> Result<Value<'scope>, Error> {
         a.check_stack()?;
         let v = a.get_named(holder, &key)?;
+        // It says nothing any more about a value that the reviver changed.
+        let source = source.filter(|s| s.value().same_value(v));
+        let mut about = Value::Undefined;
+        if looks {
+            let o = a.object();
+            if let Some(Source::Primitive(_, text)) = source {
+                let text = a.string(text);
+                o.set(a.mc, "source", text.into());
+            }
+            about = o.into();
+        }
         if let Some(o) = v.as_object() {
             if a.is_array(v)? {
                 // Whatever length it says it has: it may be a proxy, or the reviver have changed it.
@@ -1111,10 +1221,10 @@ impl Json {
                 let mut i = 0.0;
                 while i < len {
                     a.work(1)?;
-                    Self::revive_part(a, o, &alloc::format!("{i}"), reviver)?;
+                    Self::revive_part(a, o, &alloc::format!("{i}"), reviver, source, looks)?;
                     i += 1.0;
                 }
-                return a.call(reviver, holder, &[key.into(), v]);
+                return a.call(reviver, holder, &[key.into(), v, about][..2 + usize::from(looks)]);
             }
             let keys: Vec<SmallStr> = if o.get().is_plain() {
                 Writer::keys(o).into_iter().map(|(k, _)| k).collect()
@@ -1122,21 +1232,44 @@ impl Json {
                 Writer::other_keys(a, o)?.into_iter().map(|(k, _)| k).collect()
             };
             for k in keys {
-                Self::revive_part(a, o, &k, reviver)?;
+                Self::revive_part(a, o, &k, reviver, source, looks)?;
             }
         }
-        a.call(reviver, holder, &[key.into(), v])
+        a.call(reviver, holder, &[key.into(), v, about][..2 + usize::from(looks)])
     }
 
-    fn revive_part<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, k: &str, reviver: Value<'scope>) -> Result<(), Error> {
+    fn revive_part<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, k: &str, reviver: Value<'scope>, source: Option<&Source<'_, 'scope>>, looks: bool) -> Result<(), Error> {
+        let part = source.and_then(|s| s.part(k));
         let k = a.string(k);
-        let nv = Self::revive(a, o.into(), k, reviver)?;
+        let nv = Self::revive(a, o.into(), k, reviver, part, looks)?;
         if nv == Value::Undefined {
             a.delete_property(o, j8framework::Key::Str(&k))?;
         } else {
             a.create_data_property(o, j8framework::Key::Str(&k), nv)?;
         }
         Ok(())
+    }
+
+    fn raw_json<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let text = a.to_string(args.at(0))?;
+        let space = |b: Option<&u8>| matches!(b, None | Some(b' ' | b'\t' | b'\n' | b'\r'));
+        let bytes = text.as_bytes();
+        if space(bytes.first()) || space(bytes.last()) || matches!(bytes.first(), Some(b'{' | b'[')) {
+            return Err(a.throw(ErrorKind::Syntax, "the text for JSON.rawJSON must be that of a primitive value, without space around it"));
+        }
+        let mut p = Parser { a, text: &text, pos: 0, shapes: Vec::new(), spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new(), words: Vec::new(), lone: false };
+        p.value()?;
+        if p.pos != text.len() {
+            return Err(p.error("unexpected trailing input"));
+        }
+        let o = ObjectData { kind: ObjectKind::RawJson, proto: None, ..ObjectData::default() }.alloc(a.mc);
+        o.set(a.mc, "rawJSON", text.into());
+        a.set_integrity_level(o, j8framework::Integrity::Frozen)?;
+        Ok(o.into())
+    }
+
+    fn is_raw_json<'scope>(_: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Ok(args.at(0).as_object().is_some_and(|o| matches!(o.borrow().kind, ObjectKind::RawJson)).into())
     }
 
     fn stringify<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -1203,7 +1336,10 @@ impl Installer<'_, '_> {
     pub(crate) fn json(&mut self) {
         let j = self.plain();
         self.method(j, "parse", Json::parse, 2);
+        self.context.json_parse.set(self.mc, j.own(self.mc, "parse").and_then(|f| f.as_object()));
         self.method(j, "stringify", Json::stringify, 3);
+        self.method(j, "rawJSON", Json::raw_json, 1);
+        self.method(j, "isRawJSON", Json::is_raw_json, 1);
         self.set(self.context.global, "JSON", j.into());
     }
 }

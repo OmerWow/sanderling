@@ -126,6 +126,7 @@ impl Facts {
         match op {
             Op::Mov => self.of(usize::from(w.a())),
             Op::ToNumeric | Op::ToString => x,
+            Op::ToName if w.b() != 0 => x,
             Op::LoadTrue | Op::LoadFalse => Bool,
             Op::Slt | Op::Sle | Op::Sgt | Op::Sge | Op::Seq | Op::Sne | Op::LooseEq | Op::ToBoolean | Op::LogicalNot => Bool,
             Op::TestNull | Op::TestUndefined | Op::TestUndetectable | Op::TestTypeOf => Bool,

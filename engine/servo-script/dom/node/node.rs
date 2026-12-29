@@ -98,12 +98,11 @@ use crate::dom::event::{Event, EventBubbles, EventCancelable, EventFlags};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlbuttonelement::{ButtonType, CommandState, HTMLButtonElement};
-use crate::dom::html::htmlcollection::HTMLCollection;
+use crate::dom::html::htmlcollection::{HTMLCollection, note_moved_child};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::FormControl;
 use crate::dom::html::htmllinkelement::HTMLLinkElement;
 use crate::dom::html::htmlslotelement::{HTMLSlotElement, Slottable};
-use crate::dom::html::htmlstyleelement::HTMLStyleElement;
 use crate::dom::htmlelement::PopoverState;
 use crate::dom::iterators::{
     ShadowIncluding, UnrootedAncestorIterator, UnrootedFollowingFlatTreeNodesTraversal,
@@ -357,6 +356,7 @@ impl Node {
         }
 
         new_child.parent_node.set(Some(self));
+        note_moved_child(new_child);
         self.children_count.set(self.children_count.get() + 1);
         if let Some(parent) = self.downcast::<Element>() &&
             let Some(child) = new_child.downcast::<Element>()
@@ -599,6 +599,7 @@ impl Node {
         child.prev_sibling.set(None);
         child.next_sibling.set(None);
         child.parent_node.set(None);
+        note_moved_child(child);
         self.children_count.set(self.children_count.get() - 1);
 
         Self::complete_remove_subtree(cx, child, &context);
@@ -626,6 +627,7 @@ impl Node {
         child.prev_sibling.set(None);
         child.next_sibling.set(None);
         child.parent_node.set(None);
+        note_moved_child(child);
         self.children_count.set(self.children_count.get() - 1);
         Self::complete_move_subtree(cx, child)
     }
@@ -2133,8 +2135,10 @@ impl Node {
         &self,
         cx: &mut JSContext,
     ) -> Option<DomRoot<CSSStyleSheet>> {
-        if let Some(node) = self.downcast::<HTMLStyleElement>() {
-            node.get_cssom_stylesheet(cx)
+        if let Some(element) = self.downcast::<Element>() &&
+            let Some(style_block) = element.style_block()
+        {
+            style_block.get_cssom_stylesheet(cx, element)
         } else if let Some(node) = self.downcast::<HTMLLinkElement>() {
             node.get_cssom_stylesheet(cx)
         } else {
@@ -2975,7 +2979,14 @@ impl Node {
             // Keep the children alive across their removal from the fragment.
             rooted_vec!(let nodes <- node.children_unrooted(cx.no_gc())
                 .map(|node| Dom::from_ref(&**node)));
-            Self::insert_nodes(cx, node, nodes.as_ref_slice(), parent, child, suppress_observers);
+            Self::insert_nodes(
+                cx,
+                node,
+                nodes.as_ref_slice(),
+                parent,
+                child,
+                suppress_observers,
+            );
         } else {
             Self::insert_nodes(cx, node, from_ref(&node), parent, child, suppress_observers);
         }
