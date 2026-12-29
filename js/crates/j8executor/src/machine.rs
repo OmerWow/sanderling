@@ -1647,6 +1647,8 @@ pub(crate) struct Heat {
     pub(crate) count: Cell<u32>,
     /// How often it was hot and not compiled out of patience.
     waits: Cell<u8>,
+    /// A caller requested this body in its first compilation.
+    inline_requested: Cell<bool>,
     /// How often it was looked for the machine code that it was asked for.
     looks: Cell<u8>,
     entries: Cell<*const [u16]>,
@@ -1687,7 +1689,7 @@ pub(crate) struct Heat {
 impl Default for Heat {
     fn default() -> Self {
         // The first call is the first look.
-        Self { batched: Cell::new(0), count: Cell::new(u32::MAX - 1), waits: Cell::new(0), looks: Cell::new(0), stage: core::cell::RefCell::default(), enter: Cell::new(None), registers: Cell::new(0), entries: Cell::new(&[]), sites: Cell::new(core::ptr::null()), strays: Cell::new(0), unrun: Cell::new(0), used: Cell::new(false), seen: Cell::new(0), all: core::cell::RefCell::default(), all_sites: core::cell::RefCell::default(), kept: core::cell::RefCell::default(), reaches: core::cell::RefCell::default(), calls: core::cell::RefCell::default(), missed: core::cell::RefCell::default(), misses: Cell::new(0), apart: Cell::new(false), guesses: Cell::new(false), merged: core::cell::RefCell::default(), held: Cell::new(false), rests: Cell::new(0), simple: Cell::new(false), samples: Cell::new(0) }
+        Self { batched: Cell::new(0), count: Cell::new(u32::MAX - 1), waits: Cell::new(0), inline_requested: Cell::new(false), looks: Cell::new(0), stage: core::cell::RefCell::default(), enter: Cell::new(None), registers: Cell::new(0), entries: Cell::new(&[]), sites: Cell::new(core::ptr::null()), strays: Cell::new(0), unrun: Cell::new(0), used: Cell::new(false), seen: Cell::new(0), all: core::cell::RefCell::default(), all_sites: core::cell::RefCell::default(), kept: core::cell::RefCell::default(), reaches: core::cell::RefCell::default(), calls: core::cell::RefCell::default(), missed: core::cell::RefCell::default(), misses: Cell::new(0), apart: Cell::new(false), guesses: Cell::new(false), merged: core::cell::RefCell::default(), held: Cell::new(false), rests: Cell::new(0), simple: Cell::new(false), samples: Cell::new(0) }
     }
 }
 
@@ -2073,7 +2075,11 @@ impl Executor<'_> {
             let waits = heat.waits.get();
             // Check only at the existing threshold. Keep the normal call feedback window,
             // and let a pending job poll at its usual cadence once promoted.
-            if self.debug.is_some() || !self.jit_policy.promote(self.machine_threshold.0, waits, size, &prepared.loops) {
+            let has_calls = || prepared.calls.get().map_or_else(
+                || loaded.bytecode().insns.iter().any(ExecutionData::is_call),
+                |calls| !calls.is_empty(),
+            );
+            if self.debug.is_some() || !self.jit_policy.promote(self.machine_threshold.0, waits, size, &prepared.loops, has_calls) {
                 self.jit_policy.event("defer", size, waits);
                 heat.count.set(0);
                 heat.waits.set(waits + 1);
@@ -2088,6 +2094,15 @@ impl Executor<'_> {
             if prepared.calls.get().is_none() && self.machine_threshold.0 > 1 {
                 prepared.record_calls(loaded.bytecode());
                 return heat.count.set(self.machine_threshold.0 - self.last_look());
+            }
+            // Keep recording targets while waiting for a caller's machine code.
+            let requested = heat.inline_requested.get();
+            if self.debug.is_none() && (requested || prepared.calls.get().is_some_and(|calls| !calls.is_empty()))
+                && self.jit_policy.delay_helper(self.machine_threshold.0, heat.waits.get(), prepared.handlers.len(), &prepared.loops, requested)
+                && !self.lasts(loaded)
+            {
+                self.jit_policy.event("defer", prepared.handlers.len(), heat.waits.get());
+                return heat.waits.set(heat.waits.get() + 1);
             }
             self.ask(loaded, prepared);
         }
@@ -2113,16 +2128,19 @@ impl Executor<'_> {
         // Each level is a frame that may have to be opened.
         let more = if trusts { MachineCtx::SPARE - 2 } else { 0 };
         let first = heat.all.borrow().is_empty();
-        // Small wrappers may spend most of their time entering their callees.
-        // Reuse the existing inliner with one level and at most two call sites.
+        // A cold arm of a small wrapper has no target yet. Inline only
+        // observed direct functions, leaving the normal path for other calls.
         let simple = first && self.begins_simple(loaded);
         let combine = simple && self.debug.is_none()
             && self.jit_policy.combine(self.machine_threshold.0, prepared.handlers.len(), &prepared.loops)
             && prepared.calls.get().is_some_and(|calls| {
-                (1..=2).contains(&calls.len()) && calls.iter().all(|(_, ic)| matches!(ic.seen(), ic::CallSeen::Function(_)))
+                (1..=2).contains(&calls.len())
+                    && calls.iter().any(|(_, ic)| matches!(ic.seen(), ic::CallSeen::Function(_)))
+                    && calls.iter().all(|(_, ic)| matches!(ic.seen(), ic::CallSeen::Function(_) | ic::CallSeen::None))
             });
         let alone = simple && !combine;
-        let more = if combine { 0 } else { more };
+        // A small loop can include the wrapper and its immediate callees.
+        let more = if combine { more.min(usize::from(!prepared.loops.is_empty())) } else { more };
         heat.simple.set(alone || first && shelf.is_some_and(|shelf| !shelf.lasts()));
         heat.samples.set(0);
         if !alone {
@@ -2133,7 +2151,7 @@ impl Executor<'_> {
         if let Some(kept) = kept {
             let mut records = Vec::new();
             heat.merged.replace(all.iter().map(|(loaded, _)| loaded.id).collect());
-            for (which, (loaded, prepared)) in (0..).zip([(loaded, prepared)].into_iter().chain(all)) {
+            for (which, (loaded, prepared)) in (0..).zip([(loaded, prepared)].into_iter().chain(all.iter().copied())) {
                 let insns = &loaded.bytecode().insns;
                 for (pc, seen) in prepared.calls.get().into_iter().flatten() {
                     let w = insns[*pc as usize];
@@ -2174,6 +2192,11 @@ impl Executor<'_> {
         let job = MachineJob { shelf: shelf.cloned(), source, callees, sites, reaches, places, changes, calls, again: heat.is_made(), made: Arc::clone(&made) };
         heat.stage.replace(match self.wasm_tier.as_ref().filter(|_| self.debug.is_none()) {
             Some(t) if t.script(job) => {
+                if combine {
+                    for (_, callee) in &all {
+                        callee.heat.inline_requested.set(true);
+                    }
+                }
                 self.jit_policy.event(if first { "request" } else { "recompile" }, loaded.bytecode().insns.len(), heat.waits.get());
                 Stage::Asked(made)
             },

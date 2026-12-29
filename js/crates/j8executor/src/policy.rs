@@ -18,17 +18,24 @@ impl Policy {
     /// For small functions the first tier can include direct callees. Keep
     /// the initial job bounded and avoid an extra round of profiling.
     pub(crate) fn combine(&self, threshold: u32, size: usize, loops: &[Cell<u32>]) -> bool {
-        self.adaptive && threshold >= 100 && size <= Self::SMALL && loops.is_empty()
+        self.adaptive && threshold >= 100 && size <= Self::SMALL && loops.len() <= 1
     }
 
-    /// A small loop-free function gets hot only by repeated calls. Wait for
-    /// a second hot interval before promoting it. For loops, keep using the
-    /// back-edge counts so a collection of short loops cannot trigger this.
-    pub(crate) fn promote(&self, threshold: u32, waits: u8, size: usize, loops: &[Cell<u32>]) -> bool {
-        if loops.is_empty() {
-            return waits >= 1 && self.combine(threshold, size, loops);
+    /// Collect targets from a small caller at the first hot interval so
+    /// the loop and its callees can compile together. Scan only when the
+    /// function is small enough and has no call feedback yet.
+    pub(crate) fn promote(&self, threshold: u32, waits: u8, size: usize, loops: &[Cell<u32>], has_calls: impl FnOnce() -> bool) -> bool {
+        if self.combine(threshold, size, loops) && ((loops.is_empty() && waits >= 1) || has_calls()) {
+            return true;
         }
         self.adaptive && threshold >= 100 && waits >= 2 && size <= 256 && loops.iter().take(8).any(|n| n.get() >= threshold.saturating_mul(2))
+    }
+
+    /// Let the caller's job reach the compiler first. Each function has
+    /// one counter, so more callers cannot reset this deadline.
+    pub(crate) fn delay_helper(&self, threshold: u32, waits: u8, size: usize, loops: &[Cell<u32>], requested: bool) -> bool {
+        let limit = if requested { 16 } else { 4 };
+        waits < limit && loops.is_empty() && self.combine(threshold, size, loops)
     }
 
     /// Leave compiler capacity for other functions if a single loop has
@@ -65,21 +72,50 @@ mod tests {
     }
 
     #[test]
+    fn early_feedback_requires_a_small_caller() {
+        let policy = Policy { adaptive: true, trace: false };
+        let turns = [Cell::new(300)];
+        assert!(policy.promote(400, 0, 32, &turns, || true));
+        assert!(policy.promote(400, 0, 32, &[], || true));
+        assert!(!policy.promote(400, 0, 32, &turns, || false));
+        assert!(!policy.promote(400, 1, 32, &turns, || false));
+        assert!(!policy.promote(400, 0, 33, &turns, || unreachable!()));
+        assert!(!policy.promote(400, 1, 32, &[Cell::new(800), Cell::new(0)], || unreachable!()));
+        assert!(!policy.promote(99, 1, 32, &turns, || unreachable!()));
+        assert!(!Policy::default().promote(400, 1, 32, &turns, || unreachable!()));
+    }
+
+    #[test]
+    fn callers_cannot_postpone_a_helper_indefinitely() {
+        let policy = Policy { adaptive: true, trace: false };
+        assert!(policy.delay_helper(400, 15, 32, &[], true));
+        assert!(!policy.delay_helper(400, 16, 32, &[], true));
+        assert!(!policy.delay_helper(400, 4, 32, &[], false));
+        assert!(policy.delay_helper(400, 3, 32, &[], false));
+        assert!(policy.combine(400, 32, &[Cell::new(900)]));
+        assert!(!policy.combine(400, 32, &[Cell::new(900), Cell::new(0)]));
+        assert!(!policy.delay_helper(400, 1, 33, &[], true));
+        assert!(!policy.delay_helper(400, 1, 32, &[Cell::new(1000)], true));
+        assert!(!policy.delay_helper(99, 1, 32, &[], true));
+        assert!(!Policy::default().delay_helper(400, 1, 32, &[], true));
+    }
+
+    #[test]
     fn one_loop_must_earn_early_compilation() {
         let policy = Policy { adaptive: true, trace: false };
         let counts = [Cell::new(799), Cell::new(799)];
-        assert!(!policy.promote(400, 2, 256, &counts));
+        assert!(!policy.promote(400, 2, 256, &counts, || false));
         counts[1].set(800);
-        assert!(policy.promote(400, 2, 256, &counts));
-        assert!(!policy.promote(400, 1, 256, &counts));
-        assert!(!policy.promote(400, 2, 257, &counts));
-        assert!(!policy.promote(400, 0, 32, &[]));
-        assert!(!policy.promote(400, 1, 32, &[Cell::new(0)]));
-        assert!(!policy.promote(99, 1, 32, &[]));
-        assert!(!policy.promote(400, 2, 33, &[]));
-        assert!(policy.promote(400, 1, 32, &[]));
-        assert!(!Policy::default().promote(400, 2, 32, &[]));
-        assert!(!policy.promote(1, 2, 32, &counts));
-        assert!(!Policy::default().promote(400, 2, 32, &counts));
+        assert!(policy.promote(400, 2, 256, &counts, || false));
+        assert!(!policy.promote(400, 1, 256, &counts, || false));
+        assert!(!policy.promote(400, 2, 257, &counts, || false));
+        assert!(!policy.promote(400, 0, 32, &[], || false));
+        assert!(!policy.promote(400, 1, 32, &[Cell::new(0)], || false));
+        assert!(!policy.promote(99, 1, 32, &[], || false));
+        assert!(!policy.promote(400, 2, 33, &[], || false));
+        assert!(policy.promote(400, 1, 32, &[], || false));
+        assert!(!Policy::default().promote(400, 2, 32, &[], || false));
+        assert!(!policy.promote(1, 2, 32, &counts, || false));
+        assert!(!Policy::default().promote(400, 2, 32, &counts, || false));
     }
 }
