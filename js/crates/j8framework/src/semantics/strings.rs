@@ -17,8 +17,10 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
+    /// Host APIs often return the same short text repeatedly. Reuse the realm's
+    /// existing ASCII entries, which are invalidated on a collection.
     pub fn string(&self, s: &str) -> JsString<'scope> {
-        crate::JsStr::alloc(self.mc, s)
+        self.string_from(s, s.is_ascii())
     }
 
     /// A string from text a program built (it may be arbitrarily long): a RangeError past [`crate::MAX_STRING_LENGTH`] code units or when the heap
@@ -65,7 +67,11 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn string_from(&self, text: &str, ascii: bool) -> JsString<'scope> {
-        crate::JsStr::alloc_known(self.mc, text, ascii)
+        if ascii {
+            self.known_text(text)
+        } else {
+            crate::JsStr::alloc_known(self.mc, text, false)
+        }
     }
 
     pub fn piece(&self, of: JsString<'scope>, piece: &str) -> JsString<'scope> {
@@ -166,7 +172,7 @@ impl<'scope> Scope<'scope, '_> {
 
     /// The string with this text, for a name: if it is short, the same one as the last time.
     pub fn name_text(&self, text: &str) -> JsString<'scope> {
-        if text.len() <= crate::JsStr::SHORT && text.is_ascii() { self.known_text(text) } else { self.string(text) }
+        self.string(text)
     }
 
     /// As [`Self::name_text`] for a string constant of a program, which its function keeps in `kept` from the first use on.
