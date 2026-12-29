@@ -828,6 +828,13 @@ impl Paint {
         }
     }
 
+    /// Added for Sanderling: see [`Painter::release_render_targets`].
+    pub fn release_render_targets(&self) {
+        for painter in &self.painters {
+            painter.borrow_mut().release_render_targets();
+        }
+    }
+
     pub fn toggle_webrender_debug(&self, option: WebRenderDebugOption) {
         for painter in &self.painters {
             painter.borrow_mut().toggle_webrender_debug(option);

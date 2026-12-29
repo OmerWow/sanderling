@@ -5,11 +5,13 @@ use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::rc::Rc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use servo::{
-    LoadStatus, Preferences, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
+    DevicePoint, InputEvent, LoadStatus, MouseButton, MouseButtonAction, MouseButtonEvent,
+    Preferences, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
     WebViewBuilder, WebViewDelegate,
 };
 use url::Url;
@@ -65,35 +67,72 @@ onmessage = event => {
 };
 </script>"#;
 
+/// How long the server waits before it says that a connection is still open.
+const CLOSING: Duration = Duration::from_secs(5);
+
 #[derive(Default)]
 struct Page {
     titles: RefCell<Vec<String>>,
 }
 
 impl WebViewDelegate for Page {
+    fn notify_new_frame_ready(&self, webview: WebView) {
+        webview.paint();
+    }
+
     fn notify_page_title_changed(&self, _: WebView, title: Option<String>) {
         self.titles.borrow_mut().extend(title);
     }
 }
 
-fn serve() -> Url {
+/// The path of a page whose server waits, and whether the browser is still there.
+type Held = (String, bool);
+
+fn wait_for_held(servo: &Servo, held: &Receiver<Held>, path: &str, is_open: bool) {
+    let deadline = Instant::now() + CLOSING;
+    loop {
+        if let Ok(news) = held.try_recv() {
+            return assert_eq!(news, (path.to_owned(), is_open));
+        }
+        assert!(Instant::now() < deadline, "{path}: not {is_open}");
+        wait_milliseconds(servo, 5);
+    }
+}
+
+fn serve(held: Sender<Held>) -> Url {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     thread::spawn(move || {
         for stream in listener.incoming() {
-            thread::spawn(move || answer(stream.unwrap()));
+            let held = held.clone();
+            thread::spawn(move || answer(stream.unwrap(), &held));
         }
     });
     Url::parse(&url).unwrap()
 }
 
 /// Fails when the browser has closed the connection, which is part of the test.
-fn answer(mut stream: TcpStream) -> std::io::Result<()> {
+fn answer(mut stream: TcpStream, held: &Sender<Held>) -> std::io::Result<()> {
     let mut lines = BufReader::new(stream.try_clone()?).lines();
     let first = lines.next().unwrap_or(Ok(String::new()))?;
     let path = first.split(' ').nth(1).unwrap_or_default().to_owned();
     if path == "/slow" {
         thread::sleep(3 * TIMEOUT);
+    }
+    if let Some(kind) = path.strip_prefix("/held") {
+        // Sends nothing at all, or a part of the page. Then waits for the browser to hang up.
+        if !kind.starts_with("-unanswered") {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 99999\r\n\r\n\
+                 <!DOCTYPE html><title>{path}</title><p>Text</p>{:2000}",
+                ""
+            )?;
+        }
+        held.send((path.clone(), true)).unwrap();
+        while lines.next().is_some_and(|line| line.is_ok()) {}
+        let _ = held.send((path, false));
+        return Ok(());
     }
     let content = match path.as_str() {
         "/counting" => COUNTING,
@@ -143,11 +182,13 @@ fn wait_milliseconds(servo: &Servo, milliseconds: u64) {
 
 #[test]
 fn the_latest_navigation_wins() {
-    let site = serve();
+    let (sender, held) = channel();
+    let site = serve(sender);
     let at = |path: &str| site.join(path).unwrap();
     let rendering_context =
         Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(500, 500)).unwrap());
     rendering_context.make_current().unwrap();
+    let other_context = rendering_context.clone();
     let servo = ServoBuilder::default()
         .preferences(Preferences {
             network_http_proxy_uri: String::new(),
@@ -215,6 +256,57 @@ fn the_latest_navigation_wins() {
     wait_for(&servo, &page, "Text");
     webview.reload();
     wait_for(&servo, &page, "/half");
+
+    // Stopping also closes the connection, whether there was an answer or not.
+    for path in ["/held-unanswered", "/held-half"] {
+        webview.load(at(path));
+        wait_for_held(&servo, &held, path, true);
+        if path == "/held-half" {
+            wait_for(&servo, &page, path);
+        }
+        webview.stop_loading();
+        wait_for_held(&servo, &held, path, false);
+    }
+    // The button of the mouse goes down on a link, and the page is asked for then.
+    for path in ["/held-unanswered?link", "/held-half?link"] {
+        page.titles.borrow_mut().clear();
+        webview.load(at("links"));
+        wait_for(&servo, &page, "/links");
+        let script = format!(
+            "document.body.innerHTML = '<a href=\"{path}\" \
+             style=\"position:fixed;inset:0;background:navy\">a</a>'"
+        );
+        webview.evaluate_javascript(script, |_| {});
+        wait_a_little(&servo);
+        let point = DevicePoint::new(50.0, 50.0).into();
+        for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
+            let event = MouseButtonEvent::new(action, MouseButton::Primary, point);
+            webview.notify_input_event(InputEvent::MouseButton(event));
+            wait_milliseconds(&servo, 100);
+        }
+        wait_for_held(&servo, &held, path, true);
+        wait_a_little(&servo);
+        webview.stop_loading();
+        wait_for_held(&servo, &held, path, false);
+    }
+    // So does going elsewhere while there is no answer.
+    webview.load(at("/held-unanswered?left"));
+    wait_for_held(&servo, &held, "/held-unanswered?left", true);
+    webview.load(at("elsewhere"));
+    wait_for_held(&servo, &held, "/held-unanswered?left", false);
+    wait_for(&servo, &page, "/elsewhere");
+    // And closing the tab.
+    let other = WebViewBuilder::new(&servo, other_context)
+        .delegate(Rc::new(Page::default()))
+        .url(at("held-half?tab"))
+        .build();
+    wait_for_held(&servo, &held, "/held-half?tab", true);
+    wait_a_little(&servo);
+    drop(other);
+    wait_for_held(&servo, &held, "/held-half?tab", false);
+    // Every page was asked for only once.
+    wait_a_little(&servo);
+    assert!(held.try_recv().is_err());
 
     // Several at once: the last one counts.
     for path in ["one", "two", "three"] {

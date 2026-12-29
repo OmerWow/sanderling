@@ -1287,6 +1287,13 @@ impl Servo {
         self.paint().release_memory();
     }
 
+    /// Added for Sanderling: gives back the memory that is only needed while a page draws something
+    /// new. For when the visible page has come to rest. What it shows stays, and is painted once
+    /// more.
+    pub fn release_render_targets(&self) {
+        self.paint().release_render_targets();
+    }
+
     /// Added for Sanderling: how long pages that were left stay in memory for going back. After
     /// that they are loaded again, except those where the user has typed something. If this is
     /// never called, only `session_history_max_length` decides.

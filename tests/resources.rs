@@ -44,6 +44,13 @@ p { font-family: Used, sans-serif }
 .unused { font-family: Unused }
 "#;
 
+/// The second script is found early, while the page waits for the first, and asked for again when it is its turn.
+const MOVED: &str = r#"<!DOCTYPE html><title>moved</title>
+<script src="/first.js"></script>
+<script src="/old.js"></script>
+<script>fetch(window.isMoved ? "/moved script ran" : "/moved script failed")</script>
+"#;
+
 /// One transparent pixel.
 const IMAGE: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
 
@@ -78,7 +85,21 @@ fn answer(mut stream: TcpStream, log: &Log) -> std::io::Result<()> {
         return Ok(());
     };
     log.lock().unwrap().push(path.to_owned());
+    if path == "/old.js" {
+        write!(
+            stream,
+            "HTTP/1.1 301 Moved Permanently\r\nConnection: close\r\nCache-Control: max-age=300\r\nLocation: /new.js\r\nContent-Length: 5\r\n\r\n",
+        )?;
+        thread::sleep(Duration::from_millis(500));
+        return stream.write_all(b"moved");
+    }
     let (kind, body) = match path {
+        "/moved" => ("text/html", MOVED.as_bytes()),
+        "/first.js" => {
+            thread::sleep(Duration::from_millis(200));
+            ("text/javascript", &b"window.isFirst = true"[..])
+        }
+        "/new.js" => ("text/javascript", &b"window.isMoved = true"[..]),
         "/" => ("text/html", PAGE.as_bytes()),
         "/style.css" => {
             thread::sleep(Duration::from_millis(400));
@@ -135,7 +156,7 @@ fn pages_fetch_what_they_need_once() {
         .build();
     let webview = WebViewBuilder::new(&servo, context)
         .delegate(Rc::new(Page))
-        .url(site)
+        .url(site.clone())
         .build();
     wait_for(&servo, &log, "/used.woff2");
     wait_for(&servo, &log, "/small.png");
@@ -176,4 +197,8 @@ fn pages_fetch_what_they_need_once() {
     wait_for(&servo, &log, "/bold.woff2");
     webview.evaluate_javascript("document.querySelector('p').className = 'unused'", |_| {});
     wait_for(&servo, &log, "/unused.woff2");
+
+    // Fox News: the answer that a script has moved is in the cache before all of it has arrived.
+    webview.load(site.join("moved").unwrap());
+    wait_for(&servo, &log, "/moved%20script%20ran");
 }

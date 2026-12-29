@@ -143,7 +143,9 @@ impl Executor<'_> {
             meta: None,
         };
         let index = a.push_module(record);
-        self.module_of.borrow_mut().insert(main.0 - j8bytecode::Unit::MAIN, index);
+        let base = main.0 - j8bytecode::Unit::MAIN;
+        self.module_of.borrow_mut().insert(base, index);
+        self.script_files.borrow_mut().insert(base, path.into());
         (index, main)
     }
 
@@ -236,9 +238,11 @@ impl Executor<'_> {
     fn rollback_modules(&self, a: &mut Scope<'_, '_>, mark: usize) {
         let mods = a.modules();
         if mods.len() > mark {
-            let mut map = self.module_of.borrow_mut();
+            let (mut map, mut files) = (self.module_of.borrow_mut(), self.script_files.borrow_mut());
             for r in &mods[mark..] {
-                map.remove(&(r.main.0 - j8bytecode::Unit::MAIN));
+                let base = r.main.0 - j8bytecode::Unit::MAIN;
+                map.remove(&base);
+                files.remove(&base);
             }
             for (_, code) in self.code.iter().filter(|(weak, _)| !weak.is_cleared()) {
                 // SAFETY: it is there.
@@ -300,11 +304,10 @@ impl Executor<'_> {
         (!url.is_empty()).then_some(url)
     }
 
-    pub fn referrer(&self, a: &Scope<'_, '_>, base: u32) -> String {
-        match self.module_index(base) {
-            Some(m) => String::from(&**a.modules()[m as usize].path),
-            None => self.script_files.borrow().get(&base).cloned().unwrap_or_default(),
-        }
+    /// The file of a script or module. Not from the list of modules: that is the one of the running realm, and a
+    /// stack goes through functions of others.
+    pub fn referrer(&self, base: u32) -> String {
+        self.script_files.borrow().get(&base).cloned().unwrap_or_default()
     }
 
     pub fn module_index(&self, base: u32) -> Option<u32> {

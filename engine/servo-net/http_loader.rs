@@ -75,6 +75,7 @@ use tokio::sync::mpsc::{
     Receiver as TokioReceiver, Sender as TokioSender, UnboundedReceiver, UnboundedSender, channel,
     unbounded_channel,
 };
+use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
 #[cfg(feature = "tracing")]
 use tracing::Instrument;
@@ -2019,7 +2020,15 @@ async fn http_network_or_cache_fetch_once(
     }; // Exit Critical Section on cache entry
     drop(first_request);
 
-    if should_wait {
+    // Added for Sanderling: nobody reads what comes with an answer that only names another address.
+    let goes_on = http_fetch_params.request.redirect_mode == RedirectMode::Follow &&
+        response.as_ref().is_some_and(|response| {
+            response.status.try_code().is_some_and(is_redirect_status) &&
+                response.headers.contains_key(header::LOCATION)
+        });
+    if goes_on && should_wait {
+        *done_chan = None;
+    } else if should_wait {
         // If the cache constructed a response, and that is still receiving from the network,
         // we must wait for it to finish in case it is still receiving from the network.
         // Note: this means only the fetch from which the original network response originated
@@ -2271,6 +2280,9 @@ fn spawn_stale_while_revalidate(
     });
 }
 
+/// Added for Sanderling: see [`wait_for_inflight_requests`].
+const BODY_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Wait for a cached response from channel.
 /// Happens when a fetch gets a cache hit, and the resource is pending completion from the network.
 async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut Option<Response>) {
@@ -2280,8 +2292,16 @@ async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut 
         // with a body of either Done or Cancelled.
         assert!(response.is_some());
 
+        // Changed for Sanderling: also look at the body itself. Nobody says that it is complete if the fetch that it
+        // comes from has gone on to another address, or has ended with an error for its own page only.
+        let body = response.as_ref().unwrap().actual_response().body.clone();
         loop {
-            match ch.1.recv().await {
+            let news = match timeout(BODY_CHECK_INTERVAL, ch.1.recv()).await {
+                Ok(news) => news,
+                Err(_) if matches!(*body.lock(), ResponseBody::Receiving(_)) => continue,
+                Err(_) => break,
+            };
+            match news {
                 Some(Data::ContentLength(_)) | Some(Data::Payload(_)) | Some(Data::Error(_)) => {},
                 Some(Data::Done) => break, // Return the full response as if it was initially cached as such.
                 Some(Data::Cancelled) => {
@@ -2584,7 +2604,16 @@ async fn http_network_fetch(
             );
 
             // This will only get the headers, the body is read later
-            let (response_stream, msg) = match response_future.await {
+            // Sanderling: nobody waits for a server any more once the request is cancelled. That closes
+            // the connection.
+            let answer = tokio::select! {
+                biased;
+                () = context.cancellation_listener.wait() => {
+                    return Response::network_error(NetworkError::LoadCancelled);
+                },
+                answer = response_future => answer,
+            };
+            let (response_stream, msg) = match answer {
                 Ok((stream, _))
                     if stream.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED &&
                         let Some(server) = stream.extensions().get::<Server>().cloned() =>
@@ -2781,9 +2810,11 @@ async fn http_network_fetch(
     let _ = done_sender.send(Data::ContentLength(prealloc_size));
     *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
     let response_body2 = response_body.clone();
+    let cancellation_listener3 = cancellation_listener.clone();
+    let response_body3 = response_body.clone();
+    let done_sender4 = done_sender.clone();
 
-    spawn_task(
-        response_stream
+    let reading = response_stream
             .into_body()
             .try_fold(response_body, move |response_body_accumulator, chunk| {
                 if cancellation_listener.cancelled() {
@@ -2863,8 +2894,18 @@ async fn http_network_fetch(
                 *body = ResponseBody::Done(completed_body);
                 timing_ptr3.set_attribute(ResourceAttribute::ResponseEnd);
                 let _ = done_sender3.send(Data::Done);
-            }),
-    );
+            });
+    // Sanderling: a server that sends nothing for a while must not keep the connection either.
+    spawn_task(async move {
+        tokio::select! {
+            biased;
+            _ = reading => {},
+            () = cancellation_listener3.wait() => {
+                *response_body3.lock() = ResponseBody::Done(vec![]);
+                let _ = done_sender4.send(Data::Cancelled);
+            },
+        }
+    });
 
     // TODO these substeps aren't possible yet
     // Substep 1

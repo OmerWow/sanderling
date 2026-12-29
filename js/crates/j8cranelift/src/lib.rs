@@ -148,7 +148,20 @@ impl Tier for Cranelift {
             batch.publish();
             return true;
         }
-        Workers::take(Waiting::new(key, work, job))
+        let accepted = Workers::take(Waiting::new(key, work, job));
+        if accepted {
+            // The stubs that all machine code is entered with are made beside the first function.
+            // Where no thread is free for it, they are made when they are needed.
+            static PREPARE: std::sync::Once = std::sync::Once::new();
+            PREPARE.call_once(|| {
+                if Workers::limit() > 1 && LAUNCHER.get().is_none() {
+                    Workers::take(Waiting::new(0, usize::MAX, Box::new(|_, _| {
+                        let _ = launcher();
+                    })));
+                }
+            });
+        }
+        accepted
     }
 
     fn hurry(&self, key: usize) {
@@ -258,6 +271,13 @@ impl Workers {
         WORKERS.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The most threads there may be.
+    fn limit() -> usize {
+        // Asking takes about 10 microseconds on Linux, which reads files for it, and scripts wait
+        static THREADS: OnceLock<usize> = OnceLock::new();
+        *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, Self::MOST)))
+    }
+
     /// Takes a job on, unless there are no threads.
     fn take(job: Waiting) -> bool {
         let mut workers = Self::get();
@@ -266,10 +286,7 @@ impl Workers {
             MORE.notify_one();
             return true;
         }
-        // Asking takes about 10 microseconds on Linux, which reads files for it, and scripts wait
-        static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let most = *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, Self::MOST)));
-        if workers.threads < most && std::thread::Builder::new().name(String::from("Machine code")).spawn(Self::serve).is_ok() {
+        if workers.threads < Self::limit() && std::thread::Builder::new().name(String::from("Machine code")).spawn(Self::serve).is_ok() {
             workers.threads += 1;
         }
         if workers.threads == 0 {
@@ -349,6 +366,8 @@ fn isa(script: bool) -> Option<&'static OwnedTargetIsa> {
     .as_ref()
 }
 
+static LAUNCHER: OnceLock<Option<(Launcher, Executable)>> = OnceLock::new();
+
 /// The functions that the machine code of scripts is entered with and calls others through.
 fn launcher() -> Option<&'static Launcher> {
     launcher_code().map(|(launcher, _)| launcher)
@@ -356,7 +375,6 @@ fn launcher() -> Option<&'static Launcher> {
 
 /// It with its machine code.
 fn launcher_code() -> Option<&'static (Launcher, Executable)> {
-    static LAUNCHER: OnceLock<Option<(Launcher, Executable)>> = OnceLock::new();
     let made = LAUNCHER.get_or_init(|| {
         let isa = isa(true)?;
         let make = |build: fn(&mut Function, &mut FunctionBuilderContext, CallConv, TargetFrontendConfig)| {

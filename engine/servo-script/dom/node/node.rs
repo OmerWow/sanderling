@@ -343,11 +343,10 @@ impl Node {
                 new_child.next_sibling.set(Some(before));
             },
             None => {
-                let last_child = self.GetLastChild();
-                match last_child {
+                match self.last_child.get_unrooted(cx.no_gc()) {
                     None => self.first_child.set(Some(new_child)),
                     Some(ref last_child) => {
-                        assert!(last_child.next_sibling.get().is_none());
+                        assert!(last_child.next_sibling.get_unrooted(cx.no_gc()).is_none());
                         last_child.next_sibling.set(Some(new_child));
                         new_child.prev_sibling.set(Some(last_child));
                     },
@@ -2972,17 +2971,24 @@ impl Node {
         debug_assert!(child.is_none_or(|child| Some(parent) == child.GetParentNode().as_deref()));
 
         // Step 1. Let nodes be node’s children, if node is a DocumentFragment node; otherwise « node ».
-        rooted_vec!(let mut new_nodes);
-        let new_nodes = if let NodeTypeId::DocumentFragment(_) = node.type_id() {
-            new_nodes.extend(
-                node.children_unrooted(cx.no_gc())
-                    .map(|node| Dom::from_ref(&**node)),
-            );
-            new_nodes.as_ref_slice()
+        if let NodeTypeId::DocumentFragment(_) = node.type_id() {
+            // Keep the children alive across their removal from the fragment.
+            rooted_vec!(let nodes <- node.children_unrooted(cx.no_gc())
+                .map(|node| Dom::from_ref(&**node)));
+            Self::insert_nodes(cx, node, nodes.as_ref_slice(), parent, child, suppress_observers);
         } else {
-            from_ref(&node)
-        };
+            Self::insert_nodes(cx, node, from_ref(&node), parent, child, suppress_observers);
+        }
+    }
 
+    fn insert_nodes(
+        cx: &mut JSContext,
+        node: &Node,
+        new_nodes: &[&Node],
+        parent: &Node,
+        child: Option<&Node>,
+        suppress_observers: SuppressObserver,
+    ) {
         // Step 2. Let count be nodes’s size.
         let count = new_nodes.len();
 
@@ -3049,7 +3055,13 @@ impl Node {
         // Step 7. For each node in nodes, in tree order:
         for kid in new_nodes {
             // Step 7.1. Adopt node into parent’s node document.
-            Node::adopt(cx, kid, &parent_document);
+            // A fresh node already belongs to this document and has no
+            // parent to remove. In that case adoption has no steps to run.
+            if kid.get_parent_node_unrooted(cx.no_gc()).is_some() ||
+                &**kid.owner_doc_unrooted(cx.no_gc()) != &*parent_document
+            {
+                Node::adopt(cx, kid, &parent_document);
+            }
 
             // Step 7.2. If child is null, then append node to parent’s children.
             // Step 7.3. Otherwise, insert node into parent’s children before child’s index.
@@ -3075,11 +3087,35 @@ impl Node {
             }
 
             // Step 7.6 Run assign slottables for a tree with node’s root.
-            kid.GetRootNode(&GetRootNodeOptions::empty())
-                .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+            // A document root never has slot assignment work. For a detached
+            // tree the root can itself be a slot. Walk without registering a
+            // GC root for every ancestor, as assignment cannot collect.
+            if let Some(root) = kid.containing_shadow_root_unrooted(cx.no_gc()) {
+                root.upcast::<Node>()
+                    .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+            } else if !kid.is_connected() &&
+                let Some(root) = kid
+                    .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::Yes)
+                    .last()
+            {
+                root.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+            }
 
             // Step 7.7. For each shadow-including inclusive descendant inclusiveDescendant of node,
             // in shadow-including tree order:
+            if !kid.is_connected() {
+                // Descendants of a detached subtree need only the upgrade
+                // check. Enqueueing upgrades cannot collect, so this walk
+                // does not need a temporary GC root for each descendant.
+                for descendant in kid.traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::Yes) {
+                    if let Some(element) = descendant.downcast::<Element>() &&
+                        !element.is_custom()
+                    {
+                        try_upgrade_element(cx, element);
+                    }
+                }
+                continue;
+            }
             for descendant in kid.traverse_preorder(ShadowIncluding::Yes) {
                 // Step 7.7.1. Run the insertion steps with inclusiveDescendant.
                 // This is done in `parent.add_child()`.
@@ -3136,8 +3172,7 @@ impl Node {
                 // is scoped is true, then append inclusiveDescendant’s node
                 // document to inclusiveDescendant’s custom element registry’s
                 // scoped document set.
-                else if let Some(shadow_root) =
-                    DomRoot::downcast::<ShadowRoot>(descendant.clone()) &&
+                else if let Some(shadow_root) = descendant.downcast::<ShadowRoot>() &&
                     let Some(custom_element_registry) = shadow_root.custom_element_registry() &&
                     custom_element_registry.is_scoped()
                 {

@@ -976,6 +976,16 @@ impl Executor<'_> {
                 | Op::LoadHole
                 | Op::Add
                 | Op::Mul
+                | Op::Div
+                | Op::Mod
+                | Op::Shl
+                | Op::Sar
+                | Op::Shr
+                | Op::ShlImm
+                | Op::SarImm
+                | Op::ShrImm
+                | Op::XorImm
+                | Op::Neg
                 | Op::And
                 | Op::Or
                 | Op::Xor
@@ -985,6 +995,7 @@ impl Executor<'_> {
                 | Op::CallNamed
                 | Op::Return
                 | Op::JumpLoop
+                | Op::LoopInc
                 | Op::TypeOf
                 | Op::TestNull
                 | Op::TestUndefined
@@ -1032,6 +1043,18 @@ impl Executor<'_> {
             Op::Add => numbers(regs).map(|(x, y)| Value::Number(x + y)),
             Op::Sub => numbers(regs).map(|(x, y)| Value::Number(x - y)),
             Op::Mul => numbers(regs).map(|(x, y)| Value::Number(x * y)),
+            Op::Div => numbers(regs).map(|(x, y)| Value::Number(x / y)),
+            Op::Mod => numbers(regs).map(|(x, y)| Value::Number(BinaryOp::Rem.numbers(x, y))),
+            Op::Neg => regs.get(x).as_number().map(|x| Value::Number(-x)),
+            // A wrapping shift uses the low five bits of the count. Non-integers
+            // and operands outside the exact conversion fall back to step_op.
+            Op::Shl => bits(regs).map(|(x, y)| Value::Number(x.wrapping_shl(y.cast_unsigned()).into())),
+            Op::Sar => bits(regs).map(|(x, y)| Value::Number(x.wrapping_shr(y.cast_unsigned()).into())),
+            Op::Shr => bits(regs).map(|(x, y)| Value::Number(x.cast_unsigned().wrapping_shr(y.cast_unsigned()).into())),
+            Op::ShlImm => bits_imm(regs).map(|(x, y)| Value::Number(x.wrapping_shl(y.cast_unsigned()).into())),
+            Op::SarImm => bits_imm(regs).map(|(x, y)| Value::Number(x.wrapping_shr(y.cast_unsigned()).into())),
+            Op::ShrImm => bits_imm(regs).map(|(x, y)| Value::Number(x.cast_unsigned().wrapping_shr(y.cast_unsigned()).into())),
+            Op::XorImm => bits_imm(regs).map(|(x, y)| Value::Number((x ^ y).into())),
             Op::And => bits(regs).map(|(x, y)| Value::Number((x & y).into())),
             Op::Or => bits(regs).map(|(x, y)| Value::Number((x | y).into())),
             Op::Xor => bits(regs).map(|(x, y)| Value::Number((x ^ y).into())),
@@ -1738,8 +1761,8 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
                 }
             } else {
                 let done = match const { Executor::op_of(OP) } {
-                    Op::Call => callee.is_some_and(|callee| core.exe.call_short::<false>(core.a, st, prepared, w, frame, &window, callee)),
-                    Op::CallNamed => callee.is_some_and(|callee| core.exe.call_short::<true>(core.a, st, prepared, w, frame, &window, callee)),
+                    Op::Call => callee.is_some_and(|callee| core.exe.call_short::<false>(core.a, st, prepared, w, frame, &window, callee, core.budget)),
+                    Op::CallNamed => callee.is_some_and(|callee| core.exe.call_short::<true>(core.a, st, prepared, w, frame, &window, callee, core.budget)),
                     _ => st.return_short(window.get(w.a())),
                 };
                 if done {
@@ -1761,6 +1784,28 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
         if core.exe.runs_on(core.budget) && core.exe.loop_short(prepared, unsafe { f.as_mut() }, w) {
             next_in!(core, st, prepared, f, window, insns);
             return Ok(Flow::Next);
+        }
+    } else if const { OP == Op::LoopInc.code() } {
+        if core.exe.runs_on(core.budget)
+            && let Some(i) = window.get(w.a()).as_number()
+            && let Some(limit) = window.get(w.b()).as_number()
+        {
+            let next = i + 1.0;
+            // The comparison reads the limit after the update, so aliased
+            // operands always exit. Commit only once the back edge is accepted.
+            let taken = w.a() != w.b() && next < limit;
+            // SAFETY: as for JumpLoop, this is still the running frame.
+            if !taken || core.exe.loop_short(prepared, unsafe { f.as_mut() }, w) {
+                window.set(w.a(), Value::Number(next));
+                // Sample occasionally so other loops pay little for the check.
+                if taken && prepared.heat.count.get() % 64 == 1 && !core.a.profiler.is_enabled() {
+                    // SAFETY: loop_short only updated this frame's PC and the counters.
+                    let at = unsafe { f.as_ref() }.insn;
+                    core.exe.batch_counted(prepared, at, &window, core.budget);
+                }
+                next_in!(core, st, prepared, f, window, insns);
+                return Ok(Flow::Next);
+            }
         }
     // SAFETY: as above.
     } else if Executor::step_short::<OP>(core.a, unsafe { f.as_mut() }, &window, prepared, w) {
@@ -1948,6 +1993,9 @@ pub(crate) const fn steps() -> [machine::Step; CODES] {
 pub(crate) struct HandlerIndex(u16);
 
 impl HandlerIndex {
+    /// The unrecorded closure environment load at function entry.
+    pub const CONTEXT_OF: Self = Self(Op::ContextOf.code());
+
     /// Of [`into_machine`].
     pub const MACHINE: Self = Self(2 * CODES as u16);
 

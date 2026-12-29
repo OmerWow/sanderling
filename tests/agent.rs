@@ -248,6 +248,36 @@ fn devtools_layout_reports() {
 }
 
 #[test]
+fn javascript_property_and_call_feedback() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let script = include_str!("j8-fast-paths.js");
+    let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+    has(&answer, &["[98800,4701,2000,12000]"]);
+}
+
+#[test]
+fn cold_calls_and_numeric_conversions() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let script = include_str!("j8-cold.js");
+    let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+    has(&answer, &["112687500"]);
+}
+
+#[test]
+fn element_upgrades_and_slot_assignment() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let script = include_str!("dom-insertion.js");
+    let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+    has(&answer, &["insertion ok"]);
+}
+
+#[test]
 fn deep_answers_do_not_end_the_browser() {
     let site = serve(None);
     let mut agent = Agent::start();

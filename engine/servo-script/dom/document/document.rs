@@ -3419,6 +3419,9 @@ impl Document {
         self.asap_in_order_scripts_list.clear();
         self.deferred_scripts.clear();
 
+        // Sanderling: also what is missing of the page itself.
+        ScriptThread::abort_page_fetch(self.window.pipeline_id());
+
         let global = self.window.as_global_scope();
         let loads_cancelled = global.fetch_group_mut().terminate(global);
         let event_sources_canceled = global.close_event_sources();

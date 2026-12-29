@@ -228,7 +228,7 @@ impl Executor<'_> {
         let id = BreakpointId(d.next.get());
         d.next.set(id.0 + 1);
         let mut r = Request { id, script: script.into(), line, column, site: None };
-        let location = self.place(a, &mut r, 0);
+        let location = self.place(&mut r, 0);
         d.requests.borrow_mut().push(r);
         Some(Breakpoint { id, location })
     }
@@ -245,13 +245,13 @@ impl Executor<'_> {
         }
     }
 
-    fn place(&self, a: &Scope<'_, '_>, r: &mut Request, from: u32) -> Option<CallSite> {
+    fn place(&self, r: &mut Request, from: u32) -> Option<CallSite> {
         let to = u32::try_from(self.code.len()).unwrap_or(u32::MAX);
         let mut script: Option<(u32, Option<u32>)> = None;
         let mut target = |l: &Loaded| match script {
             Some((base, at)) if base == l.base => at,
             _ => {
-                let at = (*self.referrer(a, l.base) == *r.script).then(|| l.script().map(|s| s.offset(r.line, r.column))).flatten();
+                let at = (*self.referrer(l.base) == *r.script).then(|| l.script().map(|s| s.offset(r.line, r.column))).flatten();
                 script = Some((l.base, at));
                 at
             }
@@ -275,7 +275,7 @@ impl Executor<'_> {
         }
         d.seen.set(to);
         for r in d.requests.borrow_mut().iter_mut().filter(|r| r.site.is_none()) {
-            self.place(a, r, from);
+            self.place(r, from);
         }
         if d.stepping.get().is_some_and(|s| s.action == Action::StepInto) {
             self.arm_entries(d, from..to);

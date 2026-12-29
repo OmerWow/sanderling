@@ -19,6 +19,53 @@ const MAX_LENGTH: f64 = 9_007_199_254_740_991.0;
 
 const MAX_ARRAY_LENGTH: f64 = 4_294_967_295.0;
 
+/// Which elements a long array has that has few of them: those before `near`, and `far`. What goes over all of its length can leave out the rest, where
+/// there is nothing to find and nothing that runs code. It says so until something is written or a script runs.
+struct Filled {
+    near: f64,
+    far: Vec<u32>,
+}
+
+impl Filled {
+    /// With fewer places to go over it is not worth asking.
+    const PLACES: usize = 1024;
+
+    /// None if `o` is not such an array, or if going over its places `from` to `to` takes no longer than asking.
+    fn of<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, from: f64, to: f64) -> Result<Option<Self>, Error> {
+        #[expect(clippy::cast_precision_loss, reason = "array length is at most 2^32")]
+        let (near, far) = (o.elements().len() as f64, o.far_count() as f64);
+        #[expect(clippy::cast_precision_loss, reason = "a small number")]
+        if !o.is_array() || to - from.max(near) <= far.max(Self::PLACES as f64) {
+            return Ok(None);
+        }
+        a.work(o.far_count())?;
+        Ok(o.far_indices().map(|far| Self { near, far }))
+    }
+
+    /// As [`Self::of`] for a search that may end early: asks only after as many places outside `near` as asking is worth, which `passed` counts.
+    fn late<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, passed: &mut usize) -> Result<Option<Self>, Error> {
+        *passed += 1;
+        if *passed <= o.far_count().max(Self::PLACES) {
+            return Ok(None);
+        }
+        *passed = 0;
+        Self::of(a, o, 0.0, f64::INFINITY)
+    }
+
+    /// The first element from `k` on; infinity if there is none.
+    fn next(&self, k: f64) -> f64 {
+        if k < self.near {
+            return k;
+        }
+        self.far.get(self.far.partition_point(|&i| f64::from(i) < k)).map_or(f64::INFINITY, |&i| f64::from(i))
+    }
+
+    /// From here on there are none.
+    fn end(&self) -> f64 {
+        self.far.last().map_or(self.near, |&i| f64::from(i) + 1.0)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Visit {
     ForEach,
@@ -398,6 +445,8 @@ impl Arrays {
         if a.move_elements(o, from, to, count)? {
             return Ok(());
         }
+        // Past the last element nothing is moved.
+        let count = Filled::of(a, o, from.max(to), from.max(to) + count)?.map_or(count, |filled| count.min((filled.end() - from.min(to)).max(0.0)));
         let step = |a: &mut Scope<'scope, '_>, f: f64, t: f64| -> Result<(), Error> { if let Some(v) = a.present_index(o, f)? { a.set_index(o.into(), t, v) } else { a.delete_index(o, t) } };
         if forward {
             let mut k = 0.0;
@@ -445,9 +494,18 @@ impl Arrays {
             let items = o.elements().copied(from, count);
             return Ok(a.array(items).into());
         }
-        let (arr, _) = Self::species_create(a, o, count)?;
+        let (arr, own) = Self::species_create(a, o, count)?;
+        let filled = if own { Filled::of(a, o, k, end)? } else { None };
         let mut n = 0.0;
         while k < end {
+            if let Some(filled) = &filled {
+                let next = filled.next(k).min(end);
+                n += next - k;
+                k = next;
+                if k >= end {
+                    break;
+                }
+            }
             if let Some(v) = a.present_index(o, k)? {
                 a.create_index(arr, n, v)?;
             }
@@ -475,9 +533,16 @@ impl Arrays {
         if let Some(removed) = Self::splice_plainly(a, o, [len, start, delete_count], items)? {
             return Ok(removed.into());
         }
-        let (removed, _) = Self::species_create(a, o, delete_count)?;
+        let (removed, own) = Self::species_create(a, o, delete_count)?;
+        let filled = if own { Filled::of(a, o, start, start + delete_count)? } else { None };
         let mut k = 0.0;
         while k < delete_count {
+            if let Some(filled) = &filled {
+                k = filled.next(start + k) - start;
+                if k >= delete_count {
+                    break;
+                }
+            }
             if a.has_index(o, start + k)? {
                 let v = a.get_index(o.into(), start + k)?;
                 a.create_index(removed, k, v)?;
@@ -558,7 +623,7 @@ impl Arrays {
     fn shift_tail<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, len: f64, start: f64, delete_count: f64, item_count: f64) -> Result<(), Error> {
         if item_count < delete_count {
             Self::move_range(a, o, start + delete_count, start + item_count, len - start - delete_count, true)?;
-            let mut k = len;
+            let mut k = Filled::of(a, o, len - delete_count + item_count, len)?.map_or(len, |filled| len.min(filled.end()));
             while k > len - delete_count + item_count {
                 a.delete_index(o, k - 1.0)?;
                 k -= 1.0;
@@ -600,8 +665,17 @@ impl Arrays {
                     n += len;
                     continue;
                 }
+                let filled = if own { Filled::of(a, eo, 0.0, len)? } else { None };
                 let mut k = 0.0;
                 while k < len {
+                    if let Some(filled) = &filled {
+                        let next = filled.next(k).min(len);
+                        n += next - k;
+                        k = next;
+                        if k >= len {
+                            break;
+                        }
+                    }
                     if a.has_index(eo, k)? {
                         let v = a.get_index(e, k)?;
                         a.create_index(arr, n, v)?;
@@ -636,7 +710,30 @@ impl Arrays {
         Self::unless_joining(a, o, |a| {
             let mut out = TextBuilder::new();
             let mut k = 0.0;
+            let (mut filled, mut passed) = (None::<Filled>, 0);
+            #[expect(clippy::cast_precision_loss, reason = "a string is far shorter than 2^53")]
+            let most = j8framework::MAX_STRING_LENGTH as f64 / sep.utf16_len() as f64;
             while k < len {
+                if let Some(filled) = &filled {
+                    let next = filled.next(k).min(len);
+                    if next - k > most + 1.0 {
+                        return Err(a.string_too_long());
+                    }
+                    if sep.utf16_len() > 0 {
+                        // One comes before each place but the first.
+                        while k < next {
+                            if k > 0.0 {
+                                a.work_on(sep.byte_len())?;
+                                out.push_js(&sep).map_err(|_| a.string_too_long())?;
+                            }
+                            k += 1.0;
+                        }
+                    }
+                    k = next;
+                    if k >= len {
+                        break;
+                    }
+                }
                 if k > 0.0 {
                     out.push_js(&sep).map_err(|_| a.string_too_long())?;
                 }
@@ -644,6 +741,12 @@ impl Arrays {
                 if !v.is_nullish() {
                     let s = a.to_string(v)?;
                     out.push_js(&s).map_err(|_| a.string_too_long())?;
+                    // That may have run a script, which can have changed the array.
+                    if v.as_object().is_some() {
+                        (filled, passed) = (None, 0);
+                    }
+                } else if filled.is_none() {
+                    filled = Filled::late(a, o, &mut passed)?;
                 }
                 k += 1.0;
             }
@@ -783,10 +886,23 @@ impl Arrays {
         let mut k = if n >= 0.0 { n } else { (len + n).max(0.0) };
         let want = args.at(0);
         let mut run = None;
+        let (mut filled, mut passed) = (None::<Filled>, 0);
         while k < len {
+            if let Some(filled) = &filled {
+                k = filled.next(k);
+                if k >= len {
+                    break;
+                }
+            }
             let is = match Self::span(k).and_then(|k| Self::dense(o, k as usize, &mut run)) {
                 Some(v) => v == want,
-                None => a.has_index(o, k)? && a.get_index(o.into(), k)? == want,
+                None => {
+                    let is = a.has_index(o, k)? && a.get_index(o.into(), k)? == want;
+                    if filled.is_none() {
+                        filled = Filled::late(a, o, &mut passed)?;
+                    }
+                    is
+                }
             };
             if is {
                 return Ok(k.into());
@@ -808,9 +924,14 @@ impl Arrays {
         Self::pay(a, o)?;
         let mut k = if n >= 0.0 { n.min(len - 1.0) } else { len + n };
         let want = args.at(0);
+        let mut passed = 0;
         while k >= 0.0 {
-            if a.has_index(o, k)? && a.get_index(o.into(), k)? == want {
-                return Ok(k.into());
+            if a.has_index(o, k)? {
+                if a.get_index(o.into(), k)? == want {
+                    return Ok(k.into());
+                }
+            } else if let Some(filled) = Filled::late(a, o, &mut passed)? {
+                k = k.min(filled.end());
             }
             k -= 1.0;
         }
@@ -841,10 +962,27 @@ impl Arrays {
         let mut k = if n >= 0.0 { n } else { (len + n).max(0.0) };
         let want = args.at(0);
         let mut run = None;
+        let (mut filled, mut passed) = (None::<Filled>, 0);
         while k < len {
+            if let Some(filled) = &filled {
+                let next = filled.next(k);
+                if next > k && want == Value::Undefined {
+                    return Ok(true.into());
+                }
+                k = next;
+                if k >= len {
+                    break;
+                }
+            }
             let v = match Self::span(k).and_then(|k| Self::dense(o, k as usize, &mut run)) {
                 Some(v) => v,
-                None => a.get_index(o.into(), k)?,
+                None => {
+                    let v = a.get_index(o.into(), k)?;
+                    if filled.is_none() {
+                        filled = Filled::late(a, o, &mut passed)?;
+                    }
+                    v
+                }
             };
             if Self::same_value_zero(v, want) {
                 return Ok(true.into());

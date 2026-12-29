@@ -356,6 +356,7 @@ impl SelectorMap<Rule> {
     ) where
         E: TElement,
     {
+        let mut last_scope_roots = None;
         for rule in rules {
             let scope_proximity = if rule.scope_condition_id == ScopeConditionId::none() {
                 if !rule.matches_selector(element, matching_context) {
@@ -363,8 +364,12 @@ impl SelectorMap<Rule> {
                 }
                 ScopeProximity::infinity()
             } else {
-                let result =
-                    cascade_data.find_scope_proximity_if_matching(rule, element, matching_context);
+                let result = cascade_data.find_scope_proximity_if_matching(
+                    rule,
+                    element,
+                    matching_context,
+                    &mut last_scope_roots,
+                );
                 if result == ScopeProximity::infinity() {
                     continue;
                 }
