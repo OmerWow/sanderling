@@ -46,16 +46,6 @@ impl<'a> Compiler<'a, '_> {
         Ok((n, spread_at.is_some()))
     }
 
-    /// Extend a call window as each ordinary argument is evaluated. Nested calls
-    /// may use all of the space above the earlier arguments for their own frames.
-    fn grow_arguments(&mut self, args: &'a [Argument<'a>]) -> Result<Spread, Error> {
-        for arg in args {
-            let slot = self.temp();
-            self.fresh_expr(arg.as_expression().expect("no spread"), slot)?;
-        }
-        Ok(Spread::None)
-    }
-
     /// Evaluates the arguments into the window from `w + 2`.
     fn arguments(&mut self, args: &'a [Argument<'a>], w: Reg) -> Result<Spread, Error> {
         let spread_at = args.iter().position(|a| matches!(a, Argument::SpreadElement(_)));
@@ -80,7 +70,7 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// `d = c`.
-    pub(super) fn call(&mut self, c: &'a CallExpression<'a>, d: Reg, fresh: bool) -> Result<(), Error> {
+    pub(super) fn call(&mut self, c: &'a CallExpression<'a>, d: Reg) -> Result<(), Error> {
         if let Expression::Super(_) = &c.callee {
             return self.super_call(c, d);
         }
@@ -94,23 +84,14 @@ impl<'a> Compiler<'a, '_> {
             n = 1;
         }
         let amid = Self::amid(c.arguments.iter().map(Element::from)).filter(|_| spread && !evals && !matches!(c.arguments.last(), Some(Argument::SpreadElement(_))));
-        let mark = self.mark();
-        // The callee dies at the call. Its slot can receive the result when the
-        // expression owns an unused temporary at the top of the register stack.
-        let w = if fresh && !spread && !c.optional && !c.callee.without_parentheses().is_specific_id("eval") && mark == u32::from(d.0) + 1 {
-            self.temp(); // receiver
-            d
-        } else {
-            self.temps(if spread { amid.unwrap_or(n) + 2 } else { 2 })
-        };
-        let after_receiver = self.mark();
+        let w = self.temps(amid.unwrap_or(n) + 2);
         let receiver = w.offset(1);
         let mut fused = Fused::None;
         let callee = c.callee.without_parentheses();
         let fusible = !c.optional && !spread && self.inert_arguments(&c.arguments);
         match callee {
             Expression::StaticMemberExpression(m) if fusible && !matches!(m.object, Expression::Super(_)) => {
-                self.fresh_expr(&m.object, receiver)?;
+                self.expr(&m.object, receiver)?;
                 self.optional(m.optional, m.span, receiver)?;
                 fused = Fused::Named(m.property.name.as_str());
             }
@@ -137,10 +118,6 @@ impl<'a> Compiler<'a, '_> {
             None if evals => {
                 self.spread_array(c.arguments.iter().map(Element::from), w.offset(2))?;
                 Spread::Array
-            }
-            None if !spread => {
-                self.release_to(after_receiver);
-                self.grow_arguments(&c.arguments)?
             }
             None => self.arguments(&c.arguments, w)?,
         };
@@ -185,7 +162,7 @@ impl<'a> Compiler<'a, '_> {
             (Fused::None, Spread::Last) => _ = self.e().op3(Op::CallSpread, d.0, n, w.0),
             (Fused::None, Spread::None) => self.call_window(d, w, n),
         }
-        self.release_to(mark);
+        self.release(w);
         Ok(())
     }
 
@@ -353,11 +330,11 @@ impl<'a> Compiler<'a, '_> {
 
     /// `d = new callee(args…)`.
     pub(super) fn new_expression(&mut self, e: &'a NewExpression<'a>, d: Reg) -> Result<(), Error> {
-        let (n, spread) = self.argument_count(&e.arguments, e.span)?;
-        let w = self.temps(if spread { n + 2 } else { 2 });
+        let (n, _) = self.argument_count(&e.arguments, e.span)?;
+        let w = self.temps(n + 2);
         self.expr(&e.callee, w)?;
         self.mov(w.offset(1), w);
-        let laid = if spread { self.arguments(&e.arguments, w)? } else { self.grow_arguments(&e.arguments)? };
+        let laid = self.arguments(&e.arguments, w)?;
         self.at_name(e.span.start);
         match laid {
             Spread::Array | Spread::Amid(_) => self.reflect(NativeContextIndex::ReflectConstruct, &[w, w.offset(2)], d),
