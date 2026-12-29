@@ -2003,6 +2003,11 @@ fn pair['c, 'p, 'scope, 'x, 'b, const FIRST: u16, const SECOND: u16](
         tail!(h(core, st, prepared, next, f, window, insns));
     }
     debug_assert_eq!(next.op(), Some(Executor::op_of(SECOND)));
+    // Calls, returns and property reads already have specialized handlers.
+    // A direct tail call keeps their native, JIT and accessor paths intact.
+    if const { turns(SECOND) || Executor::is_light(Executor::op_of(SECOND)) } {
+        tail!(short::<SECOND>(core, st, prepared, next, f, window, insns));
+    }
     if Executor::step_short::<SECOND>(core.a, frame, &window, prepared, next) {
         next_in!(core, st, prepared, f, window, insns);
         return Ok(Flow::Next);
@@ -2040,6 +2045,11 @@ pairs! {
     Checked: LoadContext => CheckHole,
     Outer: ContextUp => LoadContext,
     Local: LoadHole => Mov,
+    ArgumentCall: Mov => Call,
+    ArgumentMethod: Mov => CallNamed,
+    Read: Mov => GetNamed,
+    CapturedRead: LoadContext => GetNamed,
+    EmptyReturn: LoadUndefined => Return,
 }
 
 #[cfg(not(tail_calls))]
