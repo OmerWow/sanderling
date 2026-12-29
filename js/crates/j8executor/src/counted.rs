@@ -4,7 +4,7 @@
 use core::num::Wrapping;
 use j8bytecode::{Insn, Op};
 use j8framework::Value;
-use crate::{Budget, ExecutionData, Executor, interp::{HandlerIndex, Window}};
+use crate::{Budget, ExecutionData, Executor, interp::Window};
 
 const MAX_OPS: usize = 12;
 
@@ -102,7 +102,7 @@ impl Executor<'_> {
         }
         let body = &prepared.code.insns[start..at];
         // No debugger, first-run tracking, machine entries or feedback handlers.
-        if body.iter().enumerate().any(|(k, &w)| prepared.handlers[start + k].get() != HandlerIndex::of(w, false)) {
+        if prepared.handlers[start..at].iter().any(|h| !h.get().plain()) {
             return None;
         }
         let (acc, Linear([a, b, c])) = analyze(body, branch)?;

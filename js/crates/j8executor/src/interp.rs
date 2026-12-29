@@ -1927,7 +1927,7 @@ pub(crate) fn into_machine['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scop
 threaded! {
 /// An instruction that has not run since the function began to be watched: from now on it has.
 pub(crate) fn first_run['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 'x, 'b>, st: &mut State<'scope>, prepared: &ExecutionData, w: Insn, f: core::ptr::NonNull<Frame>, window: Window<'scope>, insns: &[Insn]) -> Result<Flow<'scope>, Error> {
-    let own = HandlerIndex::of(w, prepared.records.get());
+    let own = if prepared.records.get() { HandlerIndex::of(w, true) } else { HandlerIndex::initial(&prepared.code.insns, st.f().insn) };
     prepared.handlers[st.f().insn].set(own);
     let handler = own.handler();
     #[cfg(tail_calls)]
@@ -1972,15 +1972,93 @@ macro_rules! operations {
     };
 }
 
+#[cfg(tail_calls)]
+threaded! {
+/// These pairs share a dispatch, never a bytecode offset. A branch may
+/// still enter the second instruction. Debugging passes an empty slice,
+/// and a newly installed machine entry or feedback handler takes priority.
+fn pair['c, 'p, 'scope, 'x, 'b, const FIRST: u16, const SECOND: u16](
+    core: &mut Core<'c, 'p, 'scope, 'x, 'b>,
+    st: &mut State<'scope>,
+    prepared: &ExecutionData,
+    w: Insn,
+    mut f: core::ptr::NonNull<Frame>,
+    window: Window<'scope>,
+    insns: &[Insn],
+) -> Result<Flow<'scope>, Error> {
+    // SAFETY: the running frame, as in short. These first operations
+    // cannot branch, allocate, or transfer control on their fast path.
+    let frame = unsafe { f.as_mut() };
+    if !Executor::step_short::<FIRST>(core.a, frame, &window, prepared, w) {
+        tail!(handler::<FIRST, false>(core, st, prepared, w, f, window, insns));
+    }
+    let at = frame.pc;
+    let Some(&next) = insns.get(at) else { return Ok(Flow::Next) };
+    let index = prepared.handlers[at].get();
+    frame.insn = at;
+    frame.pc = at + 1;
+    core.budget.tick -= 1;
+    if !index.plain() {
+        let h = index.handler();
+        tail!(h(core, st, prepared, next, f, window, insns));
+    }
+    debug_assert_eq!(next.op(), Some(Executor::op_of(SECOND)));
+    if Executor::step_short::<SECOND>(core.a, frame, &window, prepared, next) {
+        next_in!(core, st, prepared, f, window, insns);
+        return Ok(Flow::Next);
+    }
+    tail!(handler::<SECOND, false>(core, st, prepared, next, f, window, insns))
+}
+}
+
+const PAIR_BASE: usize = 2 * CODES + 2;
+
+// Keep the selection and handler table in the same order. No additional
+// storage per instruction, even for functions that never run a second time.
+#[cfg(tail_calls)]
+macro_rules! pairs {
+    ($($name:ident: $a:ident => $b:ident),+ $(,)?) => {
+        enum Pair { $($name,)+ }
+        const PAIRS: &[Handler] = &[$(pair::<{ Op::$a.code() }, { Op::$b.code() }>,)+];
+        impl HandlerIndex {
+            fn pair(first: Insn, second: Insn) -> Option<Self> {
+                let id = match (first.op()?, second.op()?) {
+                    $((Op::$a, Op::$b) => Pair::$name,)+
+                    _ => return None,
+                };
+                Some(Self(PAIR_BASE as u16 + id as u16))
+            }
+        }
+    };
+}
+
+#[cfg(tail_calls)]
+pairs! {
+    Copies: Mov => Mov,
+    Argument: LoadUndefined => Mov,
+    Binding: LoadContext => LoadUndefined,
+    Checked: LoadContext => CheckHole,
+    Outer: ContextUp => LoadContext,
+    Local: LoadHole => Mov,
+}
+
+#[cfg(not(tail_calls))]
+const PAIRS: &[Handler] = &[];
+
 macro_rules! handling {
     ($($op:ident)*) => {{
-        let mut all = [unsupported as Handler; 2 * CODES + 2];
+        let mut all = [unsupported as Handler; PAIR_BASE + PAIRS.len()];
         $(
             all[Op::$op.code() as usize] = unrecorded::<{ Op::$op.code() }>();
             all[CODES + Op::$op.code() as usize] = handler::<{ Op::$op.code() }, true>;
         )*
         all[2 * CODES] = into_machine;
         all[2 * CODES + 1] = first_run;
+        let mut i = 0;
+        while i < PAIRS.len() {
+            all[PAIR_BASE + i] = PAIRS[i];
+            i += 1;
+        }
         all
     }};
 }
@@ -1994,7 +2072,7 @@ macro_rules! stepping {
 }
 
 /// All handlers: of raw instructions, by operation code, of those that record their type history, [`into_machine`] and [`first_run`].
-static HANDLERS: [Handler; 2 * CODES + 2] = operations!(handling);
+static HANDLERS: [Handler; PAIR_BASE + PAIRS.len()] = operations!(handling);
 
 /// What machine code calls, by operation code.
 pub(crate) const fn steps() -> [machine::Step; CODES] {
@@ -2015,6 +2093,25 @@ impl HandlerIndex {
     /// Of [`first_run`].
     pub const UNRUN: Self = Self(2 * CODES as u16 + 1);
 
+    /// Called only when installing ordinary, unrecorded handlers.
+    pub fn initial(insns: &[Insn], at: usize) -> Self {
+        let w = insns[at];
+        #[cfg(tail_calls)]
+        if let Some(&next) = insns.get(at + 1)
+            && let Some(index) = Self::pair(w, next)
+        {
+            return index;
+        }
+        Self::of(w, false)
+    }
+
+    /// The handlers that only perform the original bytecode operations.
+    #[cfg(tail_calls)]
+    #[inline]
+    pub(crate) fn plain(self) -> bool {
+        usize::from(self.0) < CODES || usize::from(self.0) >= PAIR_BASE
+    }
+
     /// Of instruction `w`; `record`: a tier reads the type histories.
     pub fn of(w: Insn, record: bool) -> Self {
         let code = ((w.bits() >> 4) & 0xFFF) as u16;
@@ -2025,5 +2122,24 @@ impl HandlerIndex {
     pub fn handler(self) -> Handler {
         // SAFETY: all there are, are below the number of handlers.
         unsafe { *HANDLERS.get_unchecked(usize::from(self.0)) }
+    }
+}
+
+#[cfg(all(test, tail_calls))]
+mod paired_tests {
+    use super::*;
+
+    #[test]
+    fn either_instruction_can_be_entered_separately() {
+        let mov = Insn::dab(Op::Mov, 3, 2, 0);
+        let code = [mov, mov, mov];
+        assert_eq!(core::mem::size_of::<HandlerIndex>(), 2);
+        assert!(HandlerIndex::initial(&code, 0) != HandlerIndex::of(mov, false));
+        assert!(HandlerIndex::initial(&code, 1).plain());
+        assert!(HandlerIndex::initial(&code, 2) == HandlerIndex::of(mov, false));
+        assert!(HandlerIndex::of(mov, false).plain());
+        assert!(!HandlerIndex::of(mov, true).plain());
+        assert!(!HandlerIndex::UNRUN.plain());
+        assert!(!HandlerIndex::MACHINE.plain());
     }
 }

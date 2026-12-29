@@ -236,7 +236,7 @@ impl ExecutionData {
             generator,
             given: OnceCell::new(),
             armed: OnceCell::new(),
-            handlers: code.insns.iter().map(|&w| Cell::new(interp::HandlerIndex::of(w, false))).collect(),
+            handlers: (0..code.insns.len()).map(|at| Cell::new(interp::HandlerIndex::initial(&code.insns, at))).collect(),
             records: Cell::new(false),
             heat: machine::Heat::default(),
         }
