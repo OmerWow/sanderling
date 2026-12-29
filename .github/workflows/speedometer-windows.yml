@@ -1,4 +1,4 @@
-name: Speedometer 3.1 private fragment comparison
+name: Speedometer 3.1 call window comparison
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -9,7 +9,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: speedometer-windows-fragments
+  group: speedometer-windows-registers
   cancel-in-progress: false
 
 jobs:
@@ -18,10 +18,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: fragment
-            revision: da008bd333b4aceaef08fc895fc7ef03e5449a32
-          - label: forest
-            revision: e58280175666cf25e73662dc08f4c3d46b05c508
+          - label: grow
+            revision: d97bcd052b6388ecd6efe703086868b4ba495142
+          - label: overlap
+            revision: 568a864d2db19105a751ba4fd38f9bbf3c16a7e7
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 210
@@ -64,6 +64,50 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 2
+
+  compiler:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 7
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          path: corpus
+          persist-credentials: false
+      - name: Check each compiler and measure its emitted bytecode
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a hosted VM' }
+          $sources = [ordered]@{
+            main = '0bceb41eaff8e4410f3e01ec3cef3db54a6db7ff'
+            grow = 'd97bcd052b6388ecd6efe703086868b4ba495142'
+            overlap = '568a864d2db19105a751ba4fd38f9bbf3c16a7e7'
+          }
+          $env:COUNT_ROOT = (Resolve-Path corpus/resources).Path
+          New-Item -ItemType Directory counts | Out-Null
+          foreach ($label in $sources.Keys) {
+            $rev = $sources[$label]
+            git restore --source=$rev --worktree -- js/crates/j8compiler/src/js
+            if ($LASTEXITCODE) { throw "Could not load compiler $label" }
+            $env:COUNT_OUT = Join-Path (Get-Location) "counts/$label.tsv"
+            Add-Content -Path js/crates/j8compiler/src/js/mod.rs -Value (Get-Content -Raw tools/bench_registers.rs)
+            cargo test --manifest-path js/crates/j8framework/Cargo.toml --release -p j8framework -p j8compiler -p j8executor --features j8framework/whole,hashbrown/default-hasher --lib
+            if ($LASTEXITCODE) { throw "Compiler checks failed for $label" }
+            if (!(Test-Path $env:COUNT_OUT)) { throw "Missing $label bytecode inventory" }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compiler-windows-counts
+          path: counts/
+          if-no-files-found: warn
+          retention-days: 7
 
   compare:
     needs: build
@@ -144,7 +188,7 @@ jobs:
           name: engine-main
           path: engines/engine-main
 
-      - name: Get the parser builds
+      - name: Get the call window builds
         uses: actions/download-artifact@v4
         with:
           pattern: engine-*
@@ -154,10 +198,10 @@ jobs:
         run: |
           $refs = @{
             main = '03696adb2455a0e33c06fe672d6c66886ad73245'
-            fragment = 'da008bd333b4aceaef08fc895fc7ef03e5449a32'
-            forest = 'e58280175666cf25e73662dc08f4c3d46b05c508'
+            grow = 'd97bcd052b6388ecd6efe703086868b4ba495142'
+            overlap = '568a864d2db19105a751ba4fd38f9bbf3c16a7e7'
           }
-          $metadata = foreach ($key in 'main','fragment','forest') {
+          $metadata = foreach ($key in 'main','grow','overlap') {
             $base = Resolve-Path "engines/engine-$key"
             $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
             if ($info.revision -ne $refs[$key]) { throw "Wrong revision for $key" }
@@ -195,7 +239,7 @@ jobs:
             Copy-Item -LiteralPath "$mesa\opengl32.dll","$mesa\libgallium_wgl.dll",$loader.FullName -Destination (Split-Path $exe)
           }
 
-      - name: Check parser DOM state, layout, screenshots and JS behavior
+      - name: Verify nested calls, JS semantics, DOM and rendered output
         timeout-minutes: 8
         run: python -u harness/tools/bench_shapes.py
 
@@ -207,7 +251,7 @@ jobs:
         timeout-minutes: 20
         run: |
           $builds = @()
-          foreach ($entry in @('preview11','preview14','main','fragment','forest')) {
+          foreach ($entry in @('preview11','preview14','main','grow','overlap')) {
             $source = if ($entry -like 'preview*') {
               [Environment]::GetEnvironmentVariable($entry.ToUpperInvariant())
             } else { "engines/engine-$entry/sanderling.exe" }
@@ -224,7 +268,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: speedometer-windows-fragments
+          name: speedometer-windows-registers
           overwrite: true
           path: results/
           if-no-files-found: warn
