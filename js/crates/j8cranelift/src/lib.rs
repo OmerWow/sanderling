@@ -128,7 +128,7 @@ impl Tier for Cranelift {
         let key = job.key();
         let insns = job.source.code.insns.len() + job.callees.iter().map(|c| c.source.code.insns.len()).sum::<usize>();
         let work = insns * if self.behind { LATER } else { 1 } * if job.again { LATER } else { 1 };
-        let job: Job = Box::new(move |c: &mut Compiler, batch: &mut Batch| match job.is_wanted().then(|| c.script(isa, &job)).flatten() {
+        let job: Job = Box::new(move |c: &mut Compiler, batch: &mut Batch| match job.is_wanted().then(|| c.tiered_script(isa, &job)).flatten() {
             Some((code, entries)) => {
                 let size = code.len();
                 batch.add([code, Vec::new()], move |at, memory| {
@@ -342,10 +342,16 @@ impl Workers {
 
 /// Code for this machine, or none if Cranelift has none for it: of WebAssembly, or of JavaScript (`script`).
 fn isa(script: bool) -> Option<&'static OwnedTargetIsa> {
-    static ISAS: [OnceLock<Option<OwnedTargetIsa>>; 2] = [const { OnceLock::new() }; 2];
-    // The code of scripts is as fast without the optimizer, which takes a third of the time: `Script` knows better what need not be done twice.
-    let level = if script { "none" } else { "speed" };
-    ISAS[usize::from(script)].get_or_init(|| {
+    backend(script, !script)
+}
+
+/// Keep the initial JS compiler and entry stubs cheap. A promoted function
+/// can use the optimizer with precisely the same ABI and pinned register.
+fn backend(script: bool, optimize: bool) -> Option<&'static OwnedTargetIsa> {
+    static ISAS: [OnceLock<Option<OwnedTargetIsa>>; 3] = [const { OnceLock::new() }; 3];
+    let slot = if !script { 0 } else if optimize { 2 } else { 1 };
+    let level = if optimize { "speed" } else { "none" };
+    ISAS[slot].get_or_init(|| {
         let mut flags = settings::builder();
         for (name, value) in [
             ("opt_level", level),
@@ -428,6 +434,27 @@ impl Compiler {
     }
 
     /// The machine code of a function of JavaScript, and the instructions it can be entered at.
+    fn tiered_script(&mut self, quick: &OwnedTargetIsa, job: &MachineJob) -> Option<(Vec<u8>, Box<[u32]>)> {
+        // A page-local recompilation has a working version while the worker
+        // prepares its replacement. Leave persisted extension code alone.
+        if job.again && job.shelf.is_none()
+            && let Some(optimized) = backend(true, true)
+            && let Some(code) = self.script(optimized, job)
+        {
+            // Emit a single marker when opted in by the correctness harness.
+            static PROMOTED: std::sync::Once = std::sync::Once::new();
+            PROMOTED.call_once(|| {
+                if std::env::var_os("J8_TRACE_BACKENDS").is_some() {
+                    eprintln!("J8 compiled optimized page code");
+                }
+            });
+            return Some(code);
+        }
+        // Some generated instructions require relocations in the optimized
+        // backend. In that case compile using the ordinary script pipeline.
+        self.script(quick, job)
+    }
+
     fn script(&mut self, isa: &OwnedTargetIsa, job: &MachineJob) -> Option<(Vec<u8>, Box<[u32]>)> {
         let mut context = Context::new();
         let entries = script::Script::new(&mut context.func, &mut self.frontend, job, convention(isa), isa.frontend_config()).and_then(script::Script::run);
