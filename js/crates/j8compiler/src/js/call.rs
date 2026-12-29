@@ -46,6 +46,16 @@ impl<'a> Compiler<'a, '_> {
         Ok((n, spread_at.is_some()))
     }
 
+    /// Extend a call window as each ordinary argument is evaluated. Nested calls
+    /// may use all of the space above the earlier arguments for their own frames.
+    fn grow_arguments(&mut self, args: &'a [Argument<'a>]) -> Result<Spread, Error> {
+        for arg in args {
+            let slot = self.temp();
+            self.expr(arg.as_expression().expect("no spread"), slot)?;
+        }
+        Ok(Spread::None)
+    }
+
     /// Evaluates the arguments into the window from `w + 2`.
     fn arguments(&mut self, args: &'a [Argument<'a>], w: Reg) -> Result<Spread, Error> {
         let spread_at = args.iter().position(|a| matches!(a, Argument::SpreadElement(_)));
@@ -84,7 +94,8 @@ impl<'a> Compiler<'a, '_> {
             n = 1;
         }
         let amid = Self::amid(c.arguments.iter().map(Element::from)).filter(|_| spread && !evals && !matches!(c.arguments.last(), Some(Argument::SpreadElement(_))));
-        let w = self.temps(amid.unwrap_or(n) + 2);
+        let w = self.temps(if spread { amid.unwrap_or(n) + 2 } else { 2 });
+        let after_receiver = self.mark();
         let receiver = w.offset(1);
         let mut fused = Fused::None;
         let callee = c.callee.without_parentheses();
@@ -118,6 +129,10 @@ impl<'a> Compiler<'a, '_> {
             None if evals => {
                 self.spread_array(c.arguments.iter().map(Element::from), w.offset(2))?;
                 Spread::Array
+            }
+            None if !spread => {
+                self.release_to(after_receiver);
+                self.grow_arguments(&c.arguments)?
             }
             None => self.arguments(&c.arguments, w)?,
         };
@@ -330,11 +345,11 @@ impl<'a> Compiler<'a, '_> {
 
     /// `d = new callee(args…)`.
     pub(super) fn new_expression(&mut self, e: &'a NewExpression<'a>, d: Reg) -> Result<(), Error> {
-        let (n, _) = self.argument_count(&e.arguments, e.span)?;
-        let w = self.temps(n + 2);
+        let (n, spread) = self.argument_count(&e.arguments, e.span)?;
+        let w = self.temps(if spread { n + 2 } else { 2 });
         self.expr(&e.callee, w)?;
         self.mov(w.offset(1), w);
-        let laid = self.arguments(&e.arguments, w)?;
+        let laid = if spread { self.arguments(&e.arguments, w)? } else { self.grow_arguments(&e.arguments)? };
         self.at_name(e.span.start);
         match laid {
             Spread::Array | Spread::Amid(_) => self.reflect(NativeContextIndex::ReflectConstruct, &[w, w.offset(2)], d),

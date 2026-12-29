@@ -1158,6 +1158,15 @@ mod tests {
     }
 
     #[test]
+    fn nested_calls_use_later_argument_slots() {
+        let nested = compile("function f(g,h) { return g(h(1,2,3),4,5,6,7,8,9); }");
+        let flat = compile("function f(g,h) { return g(3,4,5,6,7,8,9); }");
+        let code = &nested.functions[1].code;
+        assert_eq!(code.registers, flat.functions[1].code.registers);
+        assert_eq!(code.insns.iter().filter(|w| w.op() == Some(j8bytecode::Op::Call)).count(), 2);
+    }
+
+    #[test]
     fn three_address_arithmetic() {
         let unit = compile("function f(a, b) { return a + b * 2; }");
         let text = listing(&unit, 1);
