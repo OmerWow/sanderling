@@ -3000,6 +3000,7 @@ impl Node {
         child: Option<&Node>,
         suppress_observers: SuppressObserver,
     ) {
+        let _layer = js::sample_layers::layer(17);
         // Step 2. Let count be nodes’s size.
         let count = new_nodes.len();
 
@@ -3273,6 +3274,7 @@ impl Node {
 
     /// <https://dom.spec.whatwg.org/#concept-node-replace-all>
     pub(crate) fn replace_all(cx: &mut JSContext, node: Option<&Node>, parent: &Node) {
+        let _layer = js::sample_layers::layer(19);
         let document = parent.owner_document();
         document.add_script_and_layout_blocker();
 
@@ -3365,6 +3367,7 @@ impl Node {
         parent: &Node,
         suppress_observers: SuppressObserver,
     ) {
+        let _layer = js::sample_layers::layer(18);
         let document = parent.owner_document();
         document.add_script_and_layout_blocker();
 

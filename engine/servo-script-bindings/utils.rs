@@ -613,6 +613,7 @@ pub(crate) unsafe extern "C" fn generic_method<
     argc: libc::c_uint,
     vp: *mut JSVal,
 ) -> bool {
+    let _layer = js::sample_layers::layer(11);
     unsafe {
         // SAFETY: it is safe to construct a JSContext from engine hook.
         let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());
@@ -636,6 +637,7 @@ pub(crate) unsafe extern "C" fn generic_getter<
     argc: libc::c_uint,
     vp: *mut JSVal,
 ) -> bool {
+    let _layer = js::sample_layers::layer(12);
     unsafe {
         // SAFETY: it is safe to construct a JSContext from engine hook.
         let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());
@@ -672,6 +674,7 @@ pub(crate) unsafe extern "C" fn generic_setter<D: DomTypes, Policy: CallPolicy>(
     argc: libc::c_uint,
     vp: *mut JSVal,
 ) -> bool {
+    let _layer = js::sample_layers::layer(13);
     unsafe {
         // SAFETY: it is safe to construct a JSContext from engine hook.
         let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());

@@ -2371,6 +2371,7 @@ impl Document {
                 .unwrap()
                 .1);
             if let Some(ref callback) = *maybe_callback {
+                let _phase = js::sample_layers::phase(1);
                 let _step = Step::new("animation frame callback");
                 callback.call(cx, self, *timing);
             }

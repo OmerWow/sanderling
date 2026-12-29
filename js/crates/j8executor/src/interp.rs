@@ -29,6 +29,7 @@ impl Executor<'_> {
         w: Insn,
         budget: &mut Budget<'_>,
     ) -> Result<Flow<'scope>, Error> {
+        let _layer = crate::sample_layers::generic(OP);
         let op = const { Self::op_of(OP) };
         let f = *st.f();
         let base = f.base;

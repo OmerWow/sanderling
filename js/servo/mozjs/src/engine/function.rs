@@ -31,6 +31,7 @@ fn call_native<'scope>(
     this: f::Value<'scope>,
     args: &[f::Value<'scope>],
 ) -> Result<f::Value<'scope>, f::Error> {
+    let _layer = crate::sample_layers::layer(6);
     // The scope of a runtime stays open for as long as the runtime lives, and natives are called
     // in no other.
     let (a, callee, this, args) = unsafe {

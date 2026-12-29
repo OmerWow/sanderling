@@ -5820,6 +5820,7 @@ impl ScriptThread {
                 .map(|(_id, document)| DomRoot::from_ref(document.window().upcast()))
                 .collect();
 
+            let _phase = js::sample_layers::phase(2);
             let _step = Step::new("microtasks");
             job_queue_microtask_checkpoint(cx, globals)
         }
