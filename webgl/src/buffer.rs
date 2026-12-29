@@ -13,6 +13,20 @@ use crate::vertices::{Conversion, Converted};
 /// take turns between two.
 const SPARES: usize = 2;
 
+/// The largest buffer of a page.
+pub const MAX_SIZE: u64 = 1 << 30;
+
+/// Larger buffers are not read back as a whole when a page asks for a part.
+const LARGE: u64 = 16 << 20;
+
+/// What glBufferData puts into a buffer.
+#[derive(Clone, Copy)]
+pub enum Contents<'a> {
+    Data(&'a [u8]),
+    /// So many bytes. They take no main memory.
+    Zeros(u64),
+}
+
 pub type SharedBuffer = Rc<RefCell<Buffer>>;
 
 #[derive(Default)]
@@ -43,29 +57,38 @@ impl Buffer {
         self.version += 1;
     }
 
-    /// glBufferData. `data` of `None` gives zeros.
+    /// glBufferData.
     pub fn set(
         &mut self,
         recorder: &mut Recorder,
-        data: &[u8],
+        contents: Contents,
         usage: u32,
         next_id: &mut u64,
     ) -> Result<(), u32> {
         let gpu = recorder.gpu().clone();
-        let size = data.len() as u64;
-        if size > gpu.limits.max_buffer_size {
+        let size = match contents {
+            Contents::Data(data) => data.len() as u64,
+            Contents::Zeros(size) => size,
+        };
+        if size > gpu.limits.max_buffer_size.min(MAX_SIZE) {
             return Err(OUT_OF_MEMORY);
         }
         self.touch();
         self.usage = usage;
         self.size = size;
-        self.copy = (self.wants_copy).then(|| data.to_vec());
+        self.copy = match contents {
+            _ if !self.wants_copy => None,
+            Contents::Data(data) => Some(data.to_vec()),
+            Contents::Zeros(size) => (size <= LARGE).then(|| vec![0; size as usize]),
+        };
+        let mut is_new = false;
         // Shaders may read whole words, and uniform blocks end at 16 bytes.
         let space = size.next_multiple_of(16);
         let fits = self.gpu.as_ref().is_some_and(|gpu| gpu.size() == space);
         if !fits || recorder.used_in_main(&self.in_use) {
             // What is used now stays as it is, and the page's new data goes elsewhere.
             if let Some(old) = self.gpu.take() {
+                recorder.replaces(old.size());
                 self.spares.push((old, self.id, recorder.batch()));
             }
             self.in_use = Use::default();
@@ -87,12 +110,25 @@ impl Buffer {
                 if self.spares.len() > SPARES {
                     self.spares.remove(0);
                 }
-                self.gpu = Some(create(&gpu, space));
+                self.gpu = create(&gpu, space);
+                if self.gpu.is_none() {
+                    self.size = 0;
+                    self.copy = None;
+                    return Err(OUT_OF_MEMORY);
+                }
+                is_new = true;
                 *next_id += 1;
                 self.id = *next_id;
             }
         }
-        self.write(recorder, 0, data);
+        match (contents, &self.gpu) {
+            (Contents::Data(data), _) => self.write(recorder, 0, data),
+            // wgpu gives new buffers zeros.
+            (Contents::Zeros(_), Some(gpu)) if !is_new => {
+                recorder.for_upload(&self.in_use).clear_buffer(gpu, 0, None);
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -158,6 +194,29 @@ impl Buffer {
         self.copy.as_deref().unwrap_or_default()
     }
 
+    /// Copies a part of the contents, which starts at `offset`. False if it is not there.
+    pub fn read(&mut self, recorder: &mut Recorder, offset: u64, to: &mut [u8]) -> bool {
+        let end = offset.saturating_add(to.len() as u64);
+        if end > self.size {
+            return false;
+        }
+        if self.copy.is_none() && self.size > LARGE {
+            let part = self
+                .gpu
+                .as_ref()
+                .and_then(|gpu| copies::read_buffer(recorder, gpu, offset, to.len() as u64));
+            return part.is_some_and(|part| {
+                to.copy_from_slice(&part);
+                true
+            });
+        }
+        let part = self.bytes(recorder).get(offset as usize..end as usize);
+        part.is_some_and(|part| {
+            to.copy_from_slice(part);
+            true
+        })
+    }
+
     /// Lets go of what was not needed since this batch.
     pub fn tidy(&mut self, before: u64) {
         self.spares.retain(|(_, _, used)| *used >= before);
@@ -168,7 +227,8 @@ impl Buffer {
     }
 }
 
-pub fn create(gpu: &Gpu, size: u64) -> wgpu::Buffer {
+/// None if there is no memory for it.
+fn create(gpu: &Gpu, size: u64) -> Option<wgpu::Buffer> {
     let mut usage = wgpu::BufferUsages::COPY_SRC
         | wgpu::BufferUsages::COPY_DST
         | wgpu::BufferUsages::VERTEX
@@ -180,10 +240,18 @@ pub fn create(gpu: &Gpu, size: u64) -> wgpu::Buffer {
     {
         usage |= wgpu::BufferUsages::STORAGE;
     }
-    gpu.device.create_buffer(&wgpu::BufferDescriptor {
+    let memory = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size,
         usage,
         mapped_at_creation: false,
-    })
+    });
+    match pollster::block_on(memory.pop()) {
+        None => Some(buffer),
+        Some(error) => {
+            log::warn!("No memory for a buffer: {error}");
+            None
+        }
+    }
 }

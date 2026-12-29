@@ -585,6 +585,9 @@ impl WebGLImpl {
             WebGLCommand::BufferData(buffer_type, ref data, usage) => {
                 gl.buffer_data_u8_slice(buffer_type, data, usage)
             },
+            WebGLCommand::BufferZeros(buffer_type, size, usage) => {
+                gl.buffer_data_size(buffer_type, size, usage)
+            },
             WebGLCommand::BufferSubData(buffer_type, offset, ref data) => {
                 gl.buffer_sub_data_u8_slice(buffer_type, offset as i32, data)
             },
@@ -598,7 +601,10 @@ impl WebGLImpl {
                 );
             },
             WebGLCommand::GetBufferSubData(buffer_type, offset, length, ref sender) => {
-                let mut data = vec![0; length];
+                // Without an answer the page goes on.
+                let Some(mut data) = zeros(length) else {
+                    return;
+                };
                 gl.get_buffer_sub_data(buffer_type, offset as i32, &mut data);
                 sender.send(GenericSharedMemory::from_vec(data)).unwrap_or_default();
             },
@@ -682,7 +688,9 @@ impl WebGLImpl {
             WebGLCommand::ReadPixels(rect, format, pixel_type, ref sender) => {
                 let len =
                     read_pixels_bytes_per_pixel(format, pixel_type) * rect.size.area() as usize;
-                let mut pixels = vec![0; len];
+                let Some(mut pixels) = zeros(len) else {
+                    return;
+                };
                 // Only the pixels, whatever an earlier `ReadPixelsPP` has set.
                 gl.pixel_store_i32(gl::PACK_ALIGNMENT, 1);
                 for skip in [
@@ -2548,6 +2556,17 @@ fn read_pixels_bytes_per_pixel(format: u32, pixel_type: u32) -> usize {
         gl::UNSIGNED_INT_5_9_9_9_REV => 4,
         _ => components * bytes_per_type(pixel_type),
     }
+}
+
+/// Memory of a size that a page has chosen. None if there is not so much.
+fn zeros(length: usize) -> Option<Vec<u8>> {
+    let mut zeros = Vec::new();
+    if zeros.try_reserve_exact(length).is_err() {
+        warn!("No memory for {length} bytes of WebGL");
+        return None;
+    }
+    zeros.resize(length, 0);
+    Some(zeros)
 }
 
 /// Makes an object with the name that the page has chosen for it.

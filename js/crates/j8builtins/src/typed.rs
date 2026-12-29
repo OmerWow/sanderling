@@ -977,8 +977,8 @@ impl<'scope> Installer<'_, 'scope> {
         let species = r.named_native(self.mc, Typed::species, "get [Symbol.species]", 0);
         base.borrow_mut(self.mc).define_symbol(r.symbols.species, Property { slot: Slot::Accessor { get: Some(species), set: None }, enumerable: false, writable: false, configurable: true });
         self.getter(proto, "buffer", Typed::buffer);
-        self.getter(proto, "byteLength", Typed::byte_length);
-        self.getter(proto, "byteOffset", Typed::byte_offset);
+        self.reading_getter(proto, "byteLength", Typed::byte_length, j8framework::Reads::TypedArrayBytes);
+        self.reading_getter(proto, "byteOffset", Typed::byte_offset, j8framework::Reads::TypedArrayOffset);
         self.reading_getter(proto, "length", Typed::length, j8framework::Reads::TypedArrayLength);
         let tag = r.named_native(self.mc, Typed::to_string_tag, "get [Symbol.toStringTag]", 0);
         proto.borrow_mut(self.mc).define_symbol(r.symbols.to_string_tag, Property { slot: Slot::Accessor { get: Some(tag), set: None }, enumerable: false, writable: false, configurable: true });

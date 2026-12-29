@@ -36,6 +36,8 @@ mod drag;
 mod engine;
 mod event_loop;
 pub mod layout_dom;
+#[expect(unsafe_code)]
+mod machine_code;
 pub(crate) mod messaging;
 pub(crate) mod mime;
 mod navigation;

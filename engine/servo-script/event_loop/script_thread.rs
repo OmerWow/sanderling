@@ -60,10 +60,10 @@ use js::context::{JSContext, NoGC};
 use js::glue::GetWindowProxyClass;
 use js::jsapi::{GCReason, JSContext as UnsafeJSContext, JSGCParamKey};
 use js::jsval::UndefinedValue;
-use js::rust::ParentRuntime;
 use js::rust::wrappers2::{
     JS_AddInterruptCallback, JS_GC, JS_GetGCParameter, JS_SetGCParameter, SetWindowProxyClass,
 };
+use js::rust::{ParentRuntime, collect_early, is_collection_nearly_due};
 use layout_api::{LayoutConfig, LayoutFactory, RestyleReason, ScriptThreadFactory};
 use media::WindowGLContext;
 use metrics::MAX_TASK_NS;
@@ -175,6 +175,7 @@ use crate::event_loop::slow_steps::Step;
 use crate::event_loop::svg_font::SvgFontResolver;
 use crate::event_loop::webdriver_handlers::{self, jsval_to_webdriver};
 use crate::fetch::network_listener::submit_timing;
+use crate::machine_code;
 use crate::messaging::{
     CommonScriptMsg, MainThreadScriptMsg, MixedMessage, ScriptEventLoopSender,
     ScriptThreadReceivers, ScriptThreadSenders,
@@ -533,6 +534,15 @@ pub struct ScriptThread {
     /// Added for Sanderling: [`Self::keep_memory_low`] and [`Self::tidy_up_after_load`] collect no
     /// garbage before this.
     next_collection: Cell<Option<Instant>>,
+
+    /// Added for Sanderling: when [`Self::collect_while_idle`] may collect again, and how long that
+    /// is likely to take.
+    next_idle_collection: Cell<(Option<Instant>, Duration)>,
+    /// Added for Sanderling: whether a page or frame has gone away in this round of the event loop.
+    has_closed_page: Cell<bool>,
+    /// Added for Sanderling: since when a garbage collection waits for a script. See
+    /// [`Self::puts_off_collection`].
+    collection_waits_since: Cell<Option<Instant>>,
 
     /// Added for Sanderling: how long the last garbage collection by [`Self::collect_garbage`] took.
     last_collection_took: Cell<Duration>,
@@ -1199,6 +1209,9 @@ impl ScriptThread {
                     closed_pages: Default::default(),
                     has_to_look_again: Default::default(),
                     next_collection: Default::default(),
+                    next_idle_collection: Default::default(),
+                    has_closed_page: Default::default(),
+                    collection_waits_since: Default::default(),
                     last_collection_took: Default::default(),
                     has_collected: Default::default(),
                     last_animation: Default::default(),
@@ -1355,6 +1368,26 @@ impl ScriptThread {
         last.elapsed() < STILL_RUNNING && last.duration_since(since) >= LONG
     }
 
+    /// Whether [`Self::collect_garbage`] should wait a little, as a script runs in a moment. That can be
+    /// the rest of what a click has started.
+    fn puts_off_collection(&self) -> bool {
+        const MOMENT: Duration = Duration::from_millis(5);
+        const LONGEST: Duration = Duration::from_secs(1);
+        let now = Instant::now();
+        let next = self.timer_scheduler.borrow().next_deadline();
+        if next.is_none_or(|next| next > now + MOMENT) {
+            return false;
+        }
+        // An older one waited in vain, as there was nothing to collect any more.
+        let since = self
+            .collection_waits_since
+            .get()
+            .filter(|since| now - *since < 2 * LONGEST)
+            .unwrap_or(now);
+        self.collection_waits_since.set(Some(since));
+        now - since < LONGEST
+    }
+
     /// Notes that a page has callbacks for the next frame.
     fn note_animation(&self) {
         const BREAK: Duration = Duration::from_millis(500);
@@ -1376,6 +1409,9 @@ impl ScriptThread {
 
         // SAFETY: This only reads a number.
         let heap = unsafe { JS_GetGCParameter(cx, JSGCParamKey::JSGC_BYTES) };
+        if self.needs_tidy_up.load(Ordering::Relaxed) && self.puts_off_collection() {
+            return;
+        }
         if !self.needs_tidy_up.swap(false, Ordering::Relaxed) {
             if heap > self.tidied_heap.get().saturating_add(MUCH) &&
                 !self.would_collecting_stop_a_game()
@@ -1499,10 +1535,71 @@ impl ScriptThread {
             (lowest / 10).clamp(MIN_GROWTH, MAX_GROWTH)
         };
         let has_garbage = memory - lowest >= allowed || self.closed_pages.get() >= MAX_CLOSED_PAGES;
-        if !has_garbage || self.next_collection.get().is_some_and(|next| now < next) {
+        if !has_garbage ||
+            self.next_collection.get().is_some_and(|next| now < next) ||
+            self.puts_off_collection()
+        {
             return;
         }
         self.collect_garbage(cx);
+    }
+
+    /// Added for Sanderling: the JavaScript engine collects garbage once scripts have made enough,
+    /// and so always while one runs, often one that answers a click. When there is nothing to do,
+    /// this does it before. Returns a message instead if one has come.
+    ///
+    /// A frame that has just gone away was often most of what is in memory, and the next one starts to
+    /// load. There is no better moment, so then this waits for nothing.
+    fn collect_while_idle(
+        &self,
+        cx: &mut JSContext,
+        fully_active: &FxHashSet<PipelineId>,
+    ) -> Option<MixedMessage> {
+        /// A page that draws all the time gets its next frame at any moment.
+        const LONGEST_WHILE_ANIMATING: Duration = Duration::from_millis(4);
+        const LONGEST: Duration = Duration::from_millis(100);
+        /// This is to take a tenth of the time at most.
+        const SHARE: u32 = 10;
+
+        let has_closed_page = self.has_closed_page.take();
+        // SAFETY: This only compares numbers.
+        if !unsafe { is_collection_nearly_due(cx) } {
+            return None;
+        }
+        let (next, estimate) = self.next_idle_collection.get();
+        let now = Instant::now();
+        let is_animating = self.is_animating();
+        let is_best_moment = has_closed_page && !is_animating;
+        if !is_best_moment && next.is_some_and(|next| now < next) || self.is_loading_a_page() {
+            return None;
+        }
+        // One that took long may have cleaned up after a large frame. So look again after a while.
+        let overdue = next.map_or(0, |next| (now - next).as_secs() / 2);
+        let estimate = estimate / (1 << overdue.min(10));
+        let mut time = LONGEST;
+        if is_animating {
+            time = LONGEST_WHILE_ANIMATING;
+        }
+        if let Some(deadline) = self.timer_scheduler.borrow().next_deadline() {
+            time = time.min(deadline.saturating_duration_since(now));
+        }
+        if !is_best_moment {
+            if time.is_zero() || estimate > time {
+                return None;
+            }
+            if let Some(message) = self.receivers.try_recv(&self.task_queue, fully_active) {
+                return Some(message);
+            }
+        }
+
+        let _step = Step::new("garbage collection while idle");
+        // SAFETY: This runs between tasks, where all that is in use is rooted.
+        if unsafe { collect_early(cx) } {
+            let took = now.elapsed();
+            self.next_idle_collection
+                .set((Some(now + took * SHARE), took));
+        }
+        None
     }
 
     /// Added for Sanderling: to be called whenever the JavaScript engine looks for garbage.
@@ -1549,8 +1646,13 @@ impl ScriptThread {
         const LONGEST_WAIT: Duration = Duration::from_secs(15);
         const LONGEST_WAIT_WHILE_ANIMATING: Duration = Duration::from_secs(45);
 
+        if let Some((page, document)) = self.documents.borrow().iter().next() {
+            let browser = &self.senders.pipeline_to_constellation_sender;
+            machine_code::store(browser, document.webview_id(), page);
+        }
         let is_animating = self.is_animating();
         let started = Instant::now();
+        self.collection_waits_since.set(None);
         self.is_settling.set(false);
         // SAFETY: This runs between tasks, as `ScriptThreadMessage::TriggerGarbageCollection` does.
         unsafe { JS_GC(cx, GCReason::API) };
@@ -2023,7 +2125,8 @@ impl ScriptThread {
         // Receive at least one message so we don't spinloop.
         debug!("Waiting for event.");
         let fully_active = self.get_fully_active_document_ids();
-        let mut event = {
+        let early_event = self.collect_while_idle(cx, &fully_active);
+        let mut event = early_event.unwrap_or_else(|| {
             // A page that draws all the time should never wait long. Others do nothing else.
             let _step = self
                 .is_animating()
@@ -2033,7 +2136,7 @@ impl ScriptThread {
                 &self.timer_scheduler.borrow(),
                 &fully_active,
             )
-        };
+        });
         let _step = Step::long("round of the event loop");
 
         loop {
@@ -3588,6 +3691,13 @@ impl ScriptThread {
                 self.devtools_state
                     .notify_pipeline_created(new_pipeline_info.new_pipeline_id);
 
+                machine_code::ask(
+                    &self.senders.pipeline_to_constellation_sender,
+                    new_pipeline_info.webview_state.id,
+                    new_pipeline_info.new_pipeline_id,
+                    &new_pipeline_info.load_data.url,
+                );
+
                 // Kick off the fetch for the new resource.
                 let webview_state = self.shared_webview_state(&new_pipeline_info.webview_state);
                 self.pre_page_load(cx, InProgressLoad::new(new_pipeline_info, webview_state));
@@ -4106,7 +4216,11 @@ impl ScriptThread {
         discard_browsing_context: DiscardBrowsingContext,
     ) {
         debug!("{pipeline_id}: Starting pipeline exit.");
+        // Added for Sanderling: the code of a script that was loaded once goes with its page.
+        let browser = &self.senders.pipeline_to_constellation_sender;
+        machine_code::store(browser, webview_id, pipeline_id);
         self.closed_pages.set(self.closed_pages.get() + 1);
+        self.has_closed_page.set(true);
 
         // Abort the parser, if any,
         // to prevent any further incoming networking messages from being handled.

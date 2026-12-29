@@ -303,15 +303,31 @@ impl CanvasPaintThread {
                 shadow_options,
                 composition_options,
                 transform,
-            ) => self.canvas(canvas_id).draw_image(
-                Snapshot::cleared(image_size),
-                dest_rect,
-                source_rect,
-                false,
-                shadow_options,
-                composition_options,
-                transform,
-            ),
+            ) => {
+                // Sanderling: a canvas with no rendering context has no bitmap of its own. Its
+                // width and height are whatever the page set, so width * height can overflow a
+                // u32 and leave `Snapshot::cleared` with an empty buffer behind a non-empty size;
+                // drawing it then reaches past the buffer and panics the Canvas thread. Such a
+                // canvas is blank, so draw nothing when the size cannot be represented. (Found by
+                // a page that passed a 65536 x 65536 context-less canvas to drawImage.)
+                if !image_size.is_empty() &&
+                    pixels::compute_rgba8_byte_length_if_within_limit(
+                        image_size.width as usize,
+                        image_size.height as usize,
+                    )
+                    .is_some()
+                {
+                    self.canvas(canvas_id).draw_image(
+                        Snapshot::cleared(image_size),
+                        dest_rect,
+                        source_rect,
+                        false,
+                        shadow_options,
+                        composition_options,
+                        transform,
+                    );
+                }
+            },
             CanvasCommand::DrawImageInOther(
                 other_canvas_id,
                 dest_rect,

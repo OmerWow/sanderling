@@ -76,6 +76,9 @@ impl EventLoop {
         let eventloop_waker = constellation.embedder_proxy.event_loop_waker.clone();
         // Sanderling: a process gets channels of its own, on which its messages are checked.
         let checked_rights = opts::get().multiprocess.then(|| Rights::for_url(url));
+        if is_private && let Some(rights) = &checked_rights {
+            rights.store_no_code();
+        }
         let rights = checked_rights.as_ref();
         let script_to_embedder_sender = match rights {
             Some(rights) => gateway::embedder(embedder_chan, eventloop_waker, rights),
@@ -262,6 +265,13 @@ impl EventLoop {
     pub(crate) fn add_page(&self, page: PipelineId, load: &LoadData) {
         if let Some(rights) = &self.rights {
             rights.add_page(page, load);
+        }
+    }
+
+    /// Sanderling: call this when the process has crashed.
+    pub(crate) fn note_crash(&self) {
+        if let Some(rights) = &self.rights {
+            rights.note_crash();
         }
     }
 

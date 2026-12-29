@@ -9,7 +9,6 @@ use crate::Error;
 
 use objc2::rc::Retained;
 use objc2_app_kit::NSView;
-use objc2_core_foundation::{CFBoolean, CFBundle, CFMutableDictionary, CFRetained, CFString};
 
 use euclid::default::Size2D;
 
@@ -31,26 +30,11 @@ impl Connection {
     /// Connects to the default display.
     #[inline]
     pub fn new() -> Result<Connection, Error> {
-        unsafe {
-            // Adjust the `NSSupportsAutomaticGraphicsSwitching` key in our `Info.plist` so that we
-            // can opt into the integrated GPU if available.
-            let main_bundle = CFBundle::main_bundle().unwrap();
-            let bundle_info_dictionary = main_bundle.info_dictionary().unwrap();
-
-            // This is a total hack, as there's no guarantee `Info.plist` dictionaries are mutable.
-            let bundle_info_dictionary =
-                CFRetained::cast_unchecked::<CFMutableDictionary>(bundle_info_dictionary);
-
-            let supports_automatic_graphics_switching_key =
-                CFString::from_str("NSSupportsAutomaticGraphicsSwitching");
-            let supports_automatic_graphics_switching_value = CFBoolean::new(true);
-            CFMutableDictionary::set_value(
-                Some(&bundle_info_dictionary),
-                &*supports_automatic_graphics_switching_key as *const _ as *const c_void,
-                supports_automatic_graphics_switching_value as *const _ as *const c_void,
-            );
-        }
-
+        // Changed for Sanderling: this wrote `NSSupportsAutomaticGraphicsSwitching` into the
+        // dictionary in which macOS keeps our `Info.plist`, to allow the integrated GPU. Nothing
+        // guards that dictionary, and the thread that lists the fonts reads it at the same time, so
+        // about one of 5,000 starts of a program without an `Info.plist` crashed. The key is in the
+        // `Info.plist` of the app (packaging/macos) instead.
         Ok(Connection)
     }
 

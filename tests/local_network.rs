@@ -98,7 +98,7 @@ fn only_local_pages_reach_this_computer() {
     rendering_context.make_current().unwrap();
     let folder = std::env::temp_dir().join(format!("sanderling-local-{}", std::process::id()));
     let extensions = Extensions::new(folder, "en-US".to_owned());
-    extensions.set_local_network(&[], &[]);
+    extensions.set_local_network(&[]);
     let servo = ServoBuilder::default()
         .preferences(Preferences {
             network_http_proxy_uri: String::new(),

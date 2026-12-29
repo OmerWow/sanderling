@@ -2,7 +2,7 @@
 
 use super::buffer::{ArgumentsMap, BufferData, ElementKind, ViewData};
 use super::collection::{Collection, Shift};
-use super::coroutine::{Coroutine, Reaction, Settled};
+use super::coroutine::{Coroutine, Settled, Waiters};
 use super::function::{Bound, Closure, ClosureFn, Native, NativeClosure};
 use super::host::{Host, HostData};
 use super::iterator::{IterKind, IteratorHelper, IteratorState};
@@ -48,7 +48,9 @@ pub enum ObjectKind<'scope> {
     Coroutine(Box<Coroutine<'scope>>),
     Promise {
         state: Settled<'scope>,
-        reactions: Vec<Reaction<'scope>>,
+        waiters: Waiters<'scope>,
+        /// Where an async function is, on its own promise: from when it waits for the first time until it is over.
+        body: Option<Box<Coroutine<'scope>>>,
         handled: bool,
     },
     Resolver {
@@ -293,7 +295,7 @@ impl<'scope> ObjectState<'scope> {
             ObjectKind::Primitive(v) => is_plain(v),
             ObjectKind::Iterator(i) => is_plain(i),
             ObjectKind::TypedArray(_, v) | ObjectKind::DataView(v) => is_plain(v),
-            ObjectKind::Promise { state, reactions, .. } => is_plain(state) && reactions.capacity() == 0,
+            ObjectKind::Promise { state, waiters, body, .. } => is_plain(state) && !waiters.has_memory() && body.is_none(),
             _ => false,
         };
         !is_plain || self.symbols.0.is_some() || self.privates.0.is_some()
@@ -973,7 +975,7 @@ impl<'scope> Object<'scope> {
             return None;
         }
         match &self.data.borrow().kind {
-            ObjectKind::Coroutine(c) => Some(read(c)),
+            ObjectKind::Coroutine(c) | ObjectKind::Promise { body: Some(c), .. } => Some(read(c)),
             _ => None,
         }
     }
@@ -985,7 +987,7 @@ impl<'scope> Object<'scope> {
             return None;
         }
         match &mut self.data.try_borrow_mut_or(mc, || self.unit_state()).expect("object state already borrowed").kind {
-            ObjectKind::Coroutine(c) => Some(write(c)),
+            ObjectKind::Coroutine(c) | ObjectKind::Promise { body: Some(c), .. } => Some(write(c)),
             _ => None,
         }
     }

@@ -102,6 +102,52 @@ pub enum Settled<'scope> {
     Rejected(Value<'scope>),
 }
 
+/// What waits for a promise. Most have one that does, and an async function that waits needs no memory for it.
+#[derive(Debug, Default, Collect)]
+#[collect(no_drop)]
+pub enum Waiters<'scope> {
+    #[default]
+    Nobody,
+    /// Nobody yet: the promise is that of this async function, which has not waited so far, and nobody else has seen it.
+    Starts(Value<'scope>),
+    /// [`Reaction::Await`]
+    Await(JsObject<'scope>),
+    One(Box<Reaction<'scope>>),
+    #[expect(clippy::box_collection, reason = "boxed to be a single pointer (a Vec itself is three words)")]
+    Many(Box<Vec<Reaction<'scope>>>),
+}
+
+impl<'scope> Waiters<'scope> {
+    pub(crate) fn push(&mut self, next: Reaction<'scope>) {
+        *self = match core::mem::take(self) {
+            Self::Nobody | Self::Starts(_) => match next {
+                Reaction::Await { coroutine } => Self::Await(coroutine),
+                next => Self::One(Box::new(next)),
+            },
+            Self::Await(coroutine) => Self::Many(Box::new(alloc::vec![Reaction::Await { coroutine }, next])),
+            Self::One(first) => Self::Many(Box::new(alloc::vec![*first, next])),
+            Self::Many(mut all) => {
+                all.push(next);
+                Self::Many(all)
+            }
+        }
+    }
+
+    pub(crate) fn each(self, mut f: impl FnMut(Reaction<'scope>)) {
+        match self {
+            Self::Nobody | Self::Starts(_) => {}
+            Self::Await(coroutine) => f(Reaction::Await { coroutine }),
+            Self::One(one) => f(*one),
+            Self::Many(all) => all.into_iter().for_each(f),
+        }
+    }
+
+    /// Whether there is anything to give back when it goes.
+    pub(crate) fn has_memory(&self) -> bool {
+        matches!(self, Self::One(_) | Self::Many(_))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Collect)]
 #[collect(no_drop)]
 pub enum Reaction<'scope> {

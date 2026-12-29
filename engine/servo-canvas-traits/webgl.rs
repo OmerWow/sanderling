@@ -528,6 +528,7 @@ impl WebGLCommand {
             BindSampler(..) |
             BindTexture(..) |
             BindVertexArray(..) |
+            BufferZeros(..) |
             BlendColor(..) |
             BlendEquation(..) |
             BlendEquationSeparate(..) |
@@ -633,6 +634,8 @@ pub enum WebGLCommand {
     DetachShader(WebGLProgramId, WebGLShaderId),
     BindAttribLocation(WebGLProgramId, u32, String),
     BufferData(u32, TruncatedDebug<GenericSharedMemory>, u32),
+    /// Sanderling: `BufferData` with so many zeros, which take no memory on the way.
+    BufferZeros(u32, u64, u32),
     BufferSubData(u32, isize, TruncatedDebug<GenericSharedMemory>),
     GetBufferSubData(u32, usize, usize, GenericSender<GenericSharedMemory>),
     CopyBufferSubData(u32, u32, i64, i64, i64),

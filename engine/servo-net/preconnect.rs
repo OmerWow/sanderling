@@ -25,8 +25,9 @@ use tokio::time::sleep;
 use tower::Service;
 use url::{Position, Url};
 
-use crate::async_runtime::spawn_task_with_handle;
-use crate::connector::{InstrumentedConnector, InstrumentedStream, ProxyConnector};
+use crate::async_runtime::{spawn_task, spawn_task_with_handle};
+use crate::connector::{Clients, InstrumentedConnector, InstrumentedStream, ProxyConnector};
+use crate::proxy::{self, Choice, Routes};
 
 type HttpsConnector = InstrumentedConnector<ProxyConnector>;
 type HttpsStream = InstrumentedStream<<ProxyConnector as Service<Uri>>::Response>;
@@ -49,13 +50,18 @@ const IDLE: Duration = Duration::from_secs(90);
 /// first layout, and would wait for that connection before their text can show.
 const COMPANIONS: [(&str, &str); 1] = [("fonts.googleapis.com", "https://fonts.gstatic.com")];
 
-/// The connector for everything but private pages.
-static PUBLIC: OnceLock<EarlyConnector> = OnceLock::new();
+/// The connections for everything but private pages.
+static PUBLIC: OnceLock<Arc<Clients>> = OnceLock::new();
+
+pub(crate) fn make_public(clients: &Arc<Clients>) {
+    let _ = PUBLIC.set(clients.clone());
+}
 
 /// Connects with [`HttpsConnector`], or hands out a connection that was started early.
 #[derive(Clone)]
 pub struct EarlyConnector {
     inner: HttpsConnector,
+    routes: Routes,
     early: Arc<Mutex<HashMap<Site, (Instant, Connecting)>>>,
     servers: Arc<Mutex<HashMap<Site, Server>>>,
 }
@@ -124,9 +130,10 @@ impl std::fmt::Display for NotNeeded {
 impl std::error::Error for NotNeeded {}
 
 impl EarlyConnector {
-    pub(crate) fn new(inner: HttpsConnector) -> Self {
+    pub(crate) fn new(inner: HttpsConnector, routes: Routes) -> Self {
         Self {
             inner,
+            routes,
             early: Arc::default(),
             servers: Arc::default(),
         }
@@ -177,10 +184,6 @@ impl EarlyConnector {
         }
     }
 
-    pub(crate) fn make_public(&self) {
-        let _ = PUBLIC.set(self.clone());
-    }
-
     /// Whether there likely is a connection, or will be soon.
     fn is_connected(&self, site: &Site) -> bool {
         self.servers.lock().get(site).is_some_and(|server| {
@@ -194,8 +197,11 @@ impl EarlyConnector {
         let companion = COMPANIONS
             .iter()
             .find(|(host, _)| uri.host() == Some(host))
-            .map(|(_, companion)| Uri::from_static(companion));
-        if let Some(companion) = companion &&
+            .and_then(|(_, companion)| Url::parse(companion).ok());
+        if let Some(url) = companion &&
+            // It may have another proxy.
+            matches!(proxy::choose(&url), Choice::Now(routes) if routes == self.routes) &&
+            let Ok(companion) = url[..Position::BeforePath].parse::<Uri>() &&
             let Some(site) = site(&companion) &&
             !self.is_connected(&site)
         {
@@ -265,7 +271,7 @@ fn site(uri: &Uri) -> Option<Site> {
 /// Starts connecting to the site of an address that is likely to be opened next, unless there is a
 /// connection already. Does nothing before Servo has started.
 pub fn preconnect(url: &Url) {
-    let Some(connector) = PUBLIC.get() else {
+    let Some(clients) = PUBLIC.get() else {
         return;
     };
     if !matches!(url.scheme(), "http" | "https") {
@@ -274,5 +280,13 @@ pub fn preconnect(url: &Url) {
     let Ok(uri) = url[..Position::BeforePath].parse::<Uri>() else {
         return;
     };
-    connector.prepare(uri);
+    match proxy::choose(url) {
+        Choice::Now(routes) => clients.connector(&routes).prepare(uri),
+        // It may take a script to say which proxy.
+        Choice::Later(routes) => spawn_task(async move {
+            if let Ok(routes) = routes.await {
+                clients.connector(&routes).prepare(uri);
+            }
+        }),
+    }
 }

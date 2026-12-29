@@ -63,20 +63,15 @@ pub enum Outcome {
 }
 
 impl Requests {
-    /// The proxies are where all requests go, if there are any. They are often in the local network.
-    pub fn new(blocker: Arc<AdBlocker>, proxies: &[&str]) -> Self {
-        let requests = Self {
+    pub fn new(blocker: Arc<AdBlocker>) -> Self {
+        Self {
             blocker,
             running: Mutex::default(),
             early: Mutex::default(),
             pages: Mutex::default(),
             changes: AtomicU64::default(),
             names: Mutex::default(),
-        };
-        for proxy in proxies.iter().filter_map(|proxy| Url::parse(proxy).ok()) {
-            requests.choose(&proxy);
         }
-        requests
     }
 
     /// Whether a page still waits for something that may change what is on it.
@@ -97,9 +92,13 @@ impl Requests {
     /// Notes that the agent itself opens this address, which may then be in the local network.
     pub fn choose(&self, url: &Url) {
         if let Some(host) = url.host_str() {
-            let mut names = lock(&self.names);
-            names.entry(name_of(host)).or_insert(Standing::Open);
+            self.choose_host(host);
         }
+    }
+
+    pub fn choose_host(&self, host: &str) {
+        let mut names = lock(&self.names);
+        names.entry(name_of(host)).or_insert(Standing::Open);
     }
 
     /// Whether this is on this computer or in the local network, as far as is known.
@@ -306,7 +305,7 @@ mod tests {
 
     #[test]
     fn names_cannot_move_into_the_local_network() {
-        let requests = Requests::new(Arc::default(), &[]);
+        let requests = Requests::new(Arc::default());
         let look_up = |host: &str, addresses: &[&str]| {
             let mut addresses: Vec<SocketAddr> = addresses
                 .iter()

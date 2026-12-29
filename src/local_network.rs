@@ -40,15 +40,6 @@ enum Standing {
 }
 
 impl LocalNetwork {
-    /// `sites` may reach the local network. The proxies are where all requests go, if there are
-    /// any. They are often in the local network.
-    pub fn set_up(&self, sites: &[String], proxies: &[&str]) {
-        self.allow_sites(sites);
-        for proxy in proxies.iter().filter_map(|proxy| Url::parse(proxy).ok()) {
-            self.allow(proxy.host_str().unwrap_or_default());
-        }
-    }
-
     /// Only these sites may reach the local network from now on.
     pub fn allow_sites(&self, sites: &[String]) {
         let sites = sites.iter().map(|site| name_of(site)).collect();

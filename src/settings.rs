@@ -53,6 +53,9 @@ pub struct Settings {
     /// The sites that may reach this computer and the network around it, such as `example.com`.
     /// Other sites on the internet cannot.
     pub local_network_allowed_on: Vec<String>,
+    /// Whether the proxy counts that is set for the whole computer. None is yes. One that an
+    /// extension has set counts in any case.
+    pub system_proxy: Option<bool>,
     /// Whether pages can use WebGL. None is yes. For drivers that it does not work with.
     pub webgl: Option<bool>,
     /// Whether code can be pasted into the console (F12). The user has to allow it once.
@@ -63,6 +66,9 @@ pub struct Settings {
     /// Whether the page behind a link may be fetched before it is clicked, when the mouse is over it
     /// for a while. None is yes.
     pub guess_links: Option<bool>,
+    /// Whether a site gets the machine code of its scripts that an earlier visit made, while the
+    /// browser runs. None is yes. For the day when that code turns out to be wrong.
+    pub machine_code: Option<bool>,
     /// Whether the pages that the user goes to are kept. None is yes.
     pub keep_history: Option<bool>,
     /// Whether new versions are looked for and installed. None is yes.

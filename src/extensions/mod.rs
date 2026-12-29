@@ -21,12 +21,15 @@ mod offscreen;
 mod package;
 mod permissions;
 mod protocol;
+mod proxy;
 mod requests;
 pub(crate) mod rules;
 mod rulesets;
 mod scripting;
 mod session;
 mod storage;
+
+pub(crate) use self::storage::write_whole;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -68,6 +71,7 @@ pub use self::notifications::{Icon, Notification};
 use self::offscreen::Offscreen;
 use self::permissions::Question;
 pub use self::protocol::SCHEME;
+pub use self::proxy::FILE as PROXY_FILE;
 use self::protocol::Served;
 use self::rules::Rules;
 use self::rulesets::RuleSets;
@@ -151,6 +155,7 @@ pub struct Extensions {
     last_input: Cell<Instant>,
     /// The oldest first.
     questions: RefCell<Vec<Question>>,
+    proxy_choices: RefCell<proxy::Choices>,
     last_question: Cell<u64>,
 }
 
@@ -402,6 +407,7 @@ impl Extensions {
             last_input: Cell::new(Instant::now()),
             questions: RefCell::default(),
             last_question: Cell::default(),
+            proxy_choices: RefCell::default(),
         }
     }
 
@@ -486,9 +492,15 @@ impl Extensions {
         }
     }
 
+    /// Lets a host be in the local network, see [`crate::local_network`]. For other threads.
+    pub fn local_host_allower(&self) -> impl Fn(&str) + Send + Sync + 'static {
+        let rules = self.rules.clone();
+        move |host| rules.local_network.allow(host)
+    }
+
     /// Sites on the internet cannot reach the local network, except for `sites`.
-    pub fn set_local_network(&self, sites: &[String], proxies: &[&str]) {
-        self.rules.local_network.set_up(sites, proxies);
+    pub fn set_local_network(&self, sites: &[String]) {
+        self.rules.local_network.allow_sites(sites);
         set_request_filter(Some(self.rules.clone()));
     }
 
@@ -522,6 +534,7 @@ impl Extensions {
         self.changes.set(self.changes.get() + 1);
         self.buttons_changed.set(true);
         self.notifications_changed.set(true);
+        self.proxy_choices.borrow_mut().is_stale = true;
     }
 
     /// Serves the extensions' files. For [`servo::ServoBuilder::protocol_registry`].
@@ -592,6 +605,7 @@ impl Extensions {
         self.pass_on_requests();
         self.pass_on_cookies();
         self.pass_on_downloads();
+        self.pass_on_proxies();
         let now = Instant::now();
         let startup_at = self.startup_at.get().filter(|startup_at| {
             let is_due = *startup_at <= now;

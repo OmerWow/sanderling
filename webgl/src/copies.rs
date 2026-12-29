@@ -1106,7 +1106,11 @@ pub fn read_buffer(
         .copy_buffer_to_buffer(buffer, start, &copy, 0, length);
     let mapped = map(recorder, &copy)?;
     let skip = (offset - start) as usize;
-    mapped.get(skip..skip + size as usize).map(<[u8]>::to_vec)
+    let part = mapped.get(skip..skip + size as usize)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(part.len()).ok()?;
+    bytes.extend_from_slice(part);
+    Some(bytes)
 }
 
 /// glReadPixels into a buffer that has COPY_SRC and COPY_DST and a size that is a multiple of 4.

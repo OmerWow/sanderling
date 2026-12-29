@@ -33,12 +33,51 @@ setInterval(() => {
 </script>
 END
 
-look() { # name, seconds, address
+# The innermost calls of each thread that say what it waits for.
+stacks() { # process, file
+    sample "$1" 1 -file "$2" > /dev/null 2>&1
+    awk '/^Call graph/ { on = 1; next } /^Total number/ { on = 0 } on' "$2" \
+        | sed -E 's/^[ +!:|]*//; s/  \(in ([^)]*)\).*/ (\1)/' \
+        | awk '/^[0-9]+ Thread_/ { show(); name = $0; n = 0; next } { line[n++] = $0 }
+            function show(i) { if (name == "") return; print name; for (i = n > 14 ? n - 14 : 0; i < n; i++) print "    " substr(line[i], 1, 170) }
+            END { show() }' | head -60
+}
+
+# Takes pictures until the page shows, at least for the given time and at most for 40 seconds.
+# Slow machines take a while, but a page that stays blank is a fault.
+watch() { # process, name, seconds, how much of the middle must not be in the main colour
+    local start=$SECONDS line="" part=0 colours=0 shown="" now
+    while :; do
+        sleep 2
+        kill -0 "$1" 2>/dev/null || return
+        screencapture -x "$out/$2.png"
+        now=$((SECONDS - start))
+        line=$(python3 "$root/packaging/macos/colours.py" "$out/$2.png")
+        part=$(sed -n 's/.*, \([0-9]*\) % not.*/\1/p' <<< "$line")
+        colours=$(sed -n 's/.* \([0-9]*\) colours.*/\1/p' <<< "$line")
+        if [ "${colours:-0}" -gt 1 ] && [ "${part:-0}" -ge "$4" ]; then
+            [ -n "$shown" ] || { shown=$now; echo "$2: shown after $now seconds"; }
+            [ $now -lt "$3" ] || return
+        elif [ -n "$shown" ]; then
+            echo "$2: blank again or incomplete after $now seconds: $line"
+            shown=""
+        fi
+        [ $now -lt 40 ] || break
+    done
+    echo "$2: BLANK or incomplete after $now seconds: $line"
+    failed=1
+    grep -v 'webrender::device' "$out/$2.log" | tail -15 | cut -c1-300
+    for id in "$1" $(pgrep -P "$1"); do
+        echo "$2: process $id"
+        stacks "$id" "$out/$2.blank-$id.txt"
+    done
+}
+
+look() { # name, seconds, address, how much must not be in the main colour
     rm -rf "$HOME/Library/Application Support/Sanderling"
     RUST_BACKTRACE=1 RUST_LOG=webrender::device=info "$app/Contents/MacOS/sanderling" "$3" > "$out/$1.log" 2>&1 &
     local id=$!
-    sleep "$2"
-    screencapture -x "$out/$1.png"
+    watch $id "$1" "$2" "${4:-0}"
     if kill -0 $id 2>/dev/null; then
         footprint -p $id > "$out/$1.memory.txt" 2>/dev/null
         echo "$1: $(grep -m1 -i footprint "$out/$1.memory.txt")"
@@ -55,13 +94,7 @@ look() { # name, seconds, address
         for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 $id 2>/dev/null || break; sleep 0.5; done
         if kill -0 $id 2>/dev/null; then
             echo "$1: did not quit within 5 seconds" | tee -a "$out/$1.log"
-            sample $id 1 -file "$out/$1.sample.txt" > /dev/null 2>&1
-            # The innermost calls of each thread that say what it waits for.
-            awk '/^Call graph/ { on = 1; next } /^Total number/ { on = 0 } on' "$out/$1.sample.txt" \
-                | sed -E 's/^[ +!:|]*//; s/  \(in ([^)]*)\).*/ (\1)/' \
-                | awk '/^[0-9]+ Thread_/ { show(); name = $0; n = 0; next } { line[n++] = $0 }
-                    function show(i) { if (name == "") return; print name; for (i = n > 14 ? n - 14 : 0; i < n; i++) print "    " substr(line[i], 1, 170) }
-                    END { show() }' | head -60
+            stacks $id "$out/$1.sample.txt"
             for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do kill -0 $id 2>/dev/null || break; sleep 1; done
             kill -0 $id 2>/dev/null && echo "$1: not after 25 seconds either" && kill -9 $id
         fi
@@ -76,7 +109,8 @@ screencapture -x "$out/desktop.png"
 look article 8 "file://$root/pages/article.html"
 # Machines without a graphics card for OpenGL draw on the processor: slower, and with more memory.
 grep -hoE 'Renderer: .*|renderer.*GL.*' "$out/article.log" | head -3
-look video 10 "file://$out/video.html"
+# The video and the drawing next to it take more than a fifth of the middle.
+look video 10 "file://$out/video.html" 20
 look wikipedia 12 https://en.wikipedia.org/wiki/Sanderling
 look cnn 15 https://www.cnn.com/
 look github 12 https://github.com/servo/servo
@@ -97,7 +131,8 @@ is() { # what, wanted, found
 }
 pkill -x sanderling; sleep 1
 rm -rf "$data"
-open -a "$app" https://example.com/ && sleep 8 && screencapture -x "$out/link-first.png"
+# Without the variable, which `open` does not pass on, this start could count as a user (src/usage.rs).
+open --env CI=true -a "$app" https://example.com/ && sleep 8 && screencapture -x "$out/link-first.png"
 open -a "$app" https://example.org/ && sleep 5 && screencapture -x "$out/link-second.png"
 is "a second link stays in one process" 1 "$(processes)"
 # Started by its path, as scripts do.
@@ -126,7 +161,4 @@ pkill -x sanderling; sleep 2
 echo "left behind by the private window: $(find "$data" -type f 2>/dev/null | head -5 | tr '\n' ' ')"
 
 python3 "$root/packaging/macos/colours.py" "$out"/*.png | tee "$out/colours.txt"
-# The video and the drawing next to it take more than a fifth of the middle.
-part=$(sed -n 's/^video: .*, \([0-9]*\) % not.*/\1/p' "$out/colours.txt")
-[ "${part:-0}" -ge 20 ] || { echo "the video or the drawing is MISSING"; failed=1; }
 exit $failed

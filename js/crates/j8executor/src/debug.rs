@@ -417,11 +417,7 @@ impl Executor<'_> {
     fn awaited(st: &State<'_>, f: &Frame, loaded: &Loaded) -> bool {
         let Some(r) = loaded.prepared().generator else { return false };
         let Some(co) = st.regs.get(f.base + usize::from(r)).and_then(|v| v.as_object()) else { return false };
-        let promise = match &co.borrow().kind {
-            ObjectKind::Coroutine(c) => c.promise,
-            _ => None,
-        };
-        promise.is_some_and(|p| matches!(p.borrow().kind, ObjectKind::Promise { handled: true, .. }))
+        matches!(co.borrow().kind, ObjectKind::Promise { handled: true, .. })
     }
 
     fn enter_pause<'scope>(&self, a: &mut Scope<'scope, '_>, reason: Reason<'scope>, level: usize) {

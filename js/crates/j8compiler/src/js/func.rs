@@ -214,6 +214,8 @@ impl<'a> Compiler<'a, '_> {
                     Ok(())
                 },
             )?;
+            // The body always returns or throws. Nothing says so to who reads the code, and machine code is only made of functions that end.
+            self.op(Op::Unreachable, Reg(0), Reg(0), Reg(0));
         } else if flavor.asynchronous {
             self.generator_object(Runtime::InlineAsyncFunctionEnter);
             self.try_catch(

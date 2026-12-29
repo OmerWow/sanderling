@@ -401,6 +401,7 @@ impl Installed {
                 let downloads = downloads.ok_or("Nothing can be saved here.")?;
                 downloads::call(downloads, extension, name, first).map(Some)
             }
+            ("proxy", _) => extensions.call_proxy(extension, name, first),
             ("idle", "queryState") => {
                 let limit = idle::limit(first)?;
                 let state = idle::state(extensions.last_input.get(), Instant::now(), limit);

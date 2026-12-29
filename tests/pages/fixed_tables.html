@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>tables running</title>
+<!-- The expected sizes are Chrome's. The page shows "tables ready" there too. -->
+<style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font: 10px/12px sans-serif }
+    .room { width: 500px; overflow: hidden }
+    table { border-spacing: 0 }
+    td i { display: block; height: 10px }
+    /* The booking pages of HubSpot: a calendar, the time zone and the free times. */
+    .card { display: flex; flex-direction: column; align-items: flex-start; width: 420px }
+    .calendar { display: flex; flex-direction: column; align-items: center; max-width: 100% }
+    .calendar > div { position: relative }
+    .calendar table { table-layout: fixed; width: 100% }
+    .calendar button { display: block; width: 50px; height: 50px; margin: 0 auto }
+    .zone { display: flex; width: 100% }
+    .zone > span { display: flex; flex-grow: 1; min-width: 0; overflow: hidden }
+    .truncated { display: table; table-layout: fixed; width: 100%; min-width: 0 }
+    .truncated > span { display: table-cell; width: 100%; overflow: hidden; white-space: nowrap }
+</style>
+<body>
+<div class="card"><div class="calendar" id="calendar"><div><table>
+    <thead><tr><th>S<th>M<th>T<th>W<th>T<th>F<th>S</thead>
+    <tr><td><button></button><td><button></button><td><button></button><td><button></button><td><button></button><td><button></button><td><button></button>
+</table></div></div></div>
+<div class="card"><div class="calendar" id="times">
+    <div class="zone"><span><b class="truncated" id="zone"><span>UTC -06:00 Central Time</span></b></span></div>
+    <ul style="width: 100%"><li>9:30 am</li></ul>
+</div></div>
+<script>
+// Where the table is, with TABLE for the table. The element with the class `box` is measured.
+const places = {
+    float: `<div class="box" style="float:left">TABLE</div>`,
+    min: `<div class="box" style="width:min-content">TABLE</div>`,
+    max: `<div class="box" style="width:max-content">TABLE</div>`,
+    row: `<div style="display:flex"><div class="box">TABLE</div><div style="width:24px"></div></div>`,
+    column: `<div style="display:flex;flex-direction:column;align-items:center"><div class="box">TABLE</div></div>`,
+    padding: `<div class="box" style="float:left;padding:0 20px">TABLE</div>`,
+    grid: `<div style="display:grid;grid-template-columns:auto auto"><div class="box">TABLE</div><div style="width:24px"></div></div>`,
+    table: `<table><tr><td class="box">TABLE</td><td><i style="width:24px"></i></td></tr></table>`,
+};
+const expected = {
+    "100%": [500, 40, 1000000, 500, 500, 500, 476, 476],
+    "50%": [500, 40, 1000000, 500, 500, 500, 476, 476],
+    "calc(100% - 10px)": [500, 40, 1000000, 500, 500, 500, 476, 476],
+    "0%": [500, 40, 1000000, 500, 500, 500, 476, 476],
+    "200px": [200, 200, 200, 200, 200, 240, 338, 200],
+    "auto": [100, 90, 100, 100, 100, 140, 288, 100],
+    "min-content": [40, 40, 40, 40, 40, 80, 258, 40],
+    "max-content": [100, 100, 100, 100, 100, 140, 288, 100],
+    "100%;max-width:120px": [120, 40, 120, 120, 120, 160, 298, 120],
+    "100%;table-layout:auto": [100, 90, 100, 100, 100, 140, 288, 100],
+};
+const measured = {};
+for (const width of ["100%", "50%", "calc(100% - 10px)", "0%", "200px", "auto", "min-content", "max-content", "100%;max-width:120px", "100%;table-layout:auto"]) {
+    measured[width] = Object.values(places).map(place => {
+        const room = document.createElement("div");
+        room.className = "room";
+        room.innerHTML = place.replace("TABLE", `<table style="table-layout:fixed;width:${width}"><tr><td style="width:40px"><i style="width:30px"></i></td><td><i style="width:60px"></i></td></tr></table>`);
+        document.body.append(room);
+        const result = Math.round(room.querySelector(".box").getBoundingClientRect().width);
+        room.remove();
+        return result;
+    });
+}
+const errors = [];
+for (const width in measured) {
+    if (`${measured[width]}` != `${expected[width]}`) errors.push(`${width}: ${measured[width]} instead of ${expected[width]}`);
+}
+const days = [...document.querySelectorAll("#calendar td")].map(day => Math.round(day.getBoundingClientRect().left - calendar.getBoundingClientRect().left));
+if (`${days}` != "0,60,120,180,240,300,360") errors.push(`the days are at ${days}`);
+if (times.getBoundingClientRect().width != 420) errors.push(`the times are ${times.getBoundingClientRect().width} wide`);
+if (zone.getBoundingClientRect().width != 420) errors.push(`the time zone is ${zone.getBoundingClientRect().width} wide`);
+document.title = errors.length ? errors.join("; ") : "tables ready";
+</script>

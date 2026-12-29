@@ -526,6 +526,9 @@ pub struct Helpers {
     /// With 0 how the generator in the register at the address that is given was resumed, and with 1 what it gives for the value in that register: the
     /// generator is in the next one then. As the calls of [`j8bytecode::v8::Runtime`] for these.
     yields: Find,
+    /// Starts an async function ([`Self::STARTS`]), has it wait ([`Self::WAITS`]) or ends it with a value ([`Self::ENDS`]), given the address of the
+    /// registers for the call of [`j8bytecode::v8::Runtime`] for that, as it does; [`ValueBits::UNINIT`] if the interpreter is to, as it may run a script.
+    waits: Find,
     /// The element or property of an object for a key, both given as values, for [`Op::GetKeyed`]; [`ValueBits::UNINIT`] if it takes more to find.
     keyed: Answer,
     /// What [`Op::ArgumentsAt`] gives for its number and a key; [`ValueBits::UNINIT`] if it takes more to find.
@@ -563,6 +566,15 @@ pub struct Helpers {
 }
 
 impl Helpers {
+    /// How far the helpers are from their table, in order. As good as any other build has them elsewhere: they are functions of several crates' worth of code,
+    /// and the table is behind all code or before it.
+    pub fn distances() -> impl Iterator<Item = usize> {
+        const { assert!(size_of::<Helpers>().is_multiple_of(size_of::<usize>()) && align_of::<Helpers>() == align_of::<usize>()) };
+        let table = &raw const HELPERS;
+        // SAFETY: it has nothing but functions, each of the size of an address.
+        (0..size_of::<Self>() / size_of::<usize>()).map(move |at| unsafe { table.cast::<*const ()>().add(at).read() }.addr().wrapping_sub(table.addr()))
+    }
+
     /// With this, the register of the object that a getter is called for says that the getter and the object are in their places in the getter's window.
     pub const IN_PLACE: u32 = 1 << 31;
     pub const SAME_TEXT: usize = core::mem::offset_of!(Self, same_text);
@@ -592,6 +604,10 @@ impl Helpers {
     pub const UNORDERED: i64 = 8;
     pub const ENTRY: usize = core::mem::offset_of!(Self, entry);
     pub const YIELDS: usize = core::mem::offset_of!(Self, yields);
+    pub const WAITING: usize = core::mem::offset_of!(Self, waits);
+    pub const STARTS: u32 = 0;
+    pub const WAITS: u32 = 1;
+    pub const ENDS: u32 = 2;
     pub const KEYED: usize = core::mem::offset_of!(Self, keyed);
     pub const KEYED_OTHER: usize = core::mem::offset_of!(Self, keyed_other);
     pub const SET_KEYED: usize = core::mem::offset_of!(Self, set_keyed);
@@ -632,7 +648,7 @@ impl Helpers {
     }
 }
 
-static HELPERS: Helpers = Helpers { same_text, call: Executor::machine_call, construct: Executor::machine_construct, getter: Executor::machine_getter, find: Executor::machine_find, find_in: Executor::machine_find_in, import, leave: Executor::machine_return, global, global_of, site: Executor::machine_site, apart: Executor::machine_apart, stray: Executor::machine_stray, missed: Executor::machine_missed, misses: Executor::machine_misses, length: Executor::machine_length, spread: Executor::machine_spread, quick: Executor::machine_quick, next: Executor::machine_next, join, add, order, entry, yields: Executor::machine_yields, keyed: Executor::machine_keyed::<true>, keyed_other: Executor::machine_keyed::<false>, argument: Executor::machine_argument, names, owns, set_keyed: Executor::machine_set_keyed, room: Executor::machine_room, has, instance, loosely, answers: [answer::<0>, answer::<1>, answer::<2>, answer::<3>, answer::<4>, answer::<5>, answer::<6>, answer::<7>, answer::<8>, answer::<9>, answer::<10>, answer::<11>, answer::<12>, answer::<13>], reach, direct, ahead, ahead_of, view, works: [work::<0>, work::<1>, work::<2>, work::<3>, work::<4>, work::<5>, work::<6>, work::<7>, work::<8>, work::<9>, work::<10>, work::<11>, work::<12>, work::<13>, work::<14>, work::<15>] };
+static HELPERS: Helpers = Helpers { same_text, call: Executor::machine_call, construct: Executor::machine_construct, getter: Executor::machine_getter, find: Executor::machine_find, find_in: Executor::machine_find_in, import, leave: Executor::machine_return, global, global_of, site: Executor::machine_site, apart: Executor::machine_apart, stray: Executor::machine_stray, missed: Executor::machine_missed, misses: Executor::machine_misses, length: Executor::machine_length, spread: Executor::machine_spread, quick: Executor::machine_quick, next: Executor::machine_next, join, add, order, entry, yields: Executor::machine_yields, waits: Executor::machine_waits, keyed: Executor::machine_keyed::<true>, keyed_other: Executor::machine_keyed::<false>, argument: Executor::machine_argument, names, owns, set_keyed: Executor::machine_set_keyed, room: Executor::machine_room, has, instance, loosely, answers: [answer::<0>, answer::<1>, answer::<2>, answer::<3>, answer::<4>, answer::<5>, answer::<6>, answer::<7>, answer::<8>, answer::<9>, answer::<10>, answer::<11>, answer::<12>, answer::<13>], reach, direct, ahead, ahead_of, view, works: [work::<0>, work::<1>, work::<2>, work::<3>, work::<4>, work::<5>, work::<6>, work::<7>, work::<8>, work::<9>, work::<10>, work::<11>, work::<12>, work::<13>, work::<14>, work::<15>] };
 
 native! {
     /// See [`Helpers::answers`]: the one with number `WHICH`. It runs no script, collects nothing and changes nothing that a script can see.
@@ -3021,6 +3037,23 @@ impl Executor<'_> {
                 }
                 Self::yield_result(&*(*ctx).a.cast::<Scope<'_, '_>>(), *parts, *parts.add(1)).bits()
             }
+        }
+    }
+
+    native! {
+        /// See [`Helpers::waits`].
+        fn machine_waits[](ctx: *mut MachineCtx, does: u32, parts: u64) -> u64 {
+            // SAFETY: the machine code's, whose registers have so many there. Nothing here runs a script or collects.
+            let (a, first, second) = unsafe {
+                let parts = core::ptr::with_exposed_provenance::<j8framework::Value<'_>>(usize::try_from(parts).unwrap_or(0));
+                (&mut *(*ctx).a.cast::<Scope<'_, '_>>(), *parts, if does == Helpers::STARTS { j8framework::Value::Undefined } else { *parts.add(1) })
+            };
+            if does == Helpers::STARTS {
+                return j8framework::Value::from(a.new_async_promise(first)).bits();
+            }
+            let Some(promise) = first.as_object() else { unreachable!("an async function's promise") };
+            let done = if does == Helpers::WAITS { a.await_quietly(second, promise) } else { a.resolve_quietly(promise, second) };
+            if done { first.bits() } else { ValueBits::UNINIT }
         }
     }
 

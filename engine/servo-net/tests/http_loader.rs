@@ -1712,8 +1712,10 @@ fn test_origin_serialization_compatibility() {
     ensure_serialiations_match("data:,dataurltexta");
 }
 
+// Changed for Sanderling: there is no proxy here, so the site gets neither a prompt for the proxy's
+// password nor the password. With a proxy, see tests/proxies.rs of the browser.
 #[test]
-fn test_user_credentials_prompt_when_proxy_authentication_is_required() {
+fn test_no_prompt_when_a_site_says_that_a_proxy_wants_authentication() {
     let handler =
         move |request: HyperRequest<Incoming>,
               response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
@@ -1759,13 +1761,9 @@ fn test_user_credentials_prompt_when_proxy_authentication_is_required() {
 
     let _ = server.close();
 
-    assert!(
-        response
-            .internal_response
-            .unwrap()
-            .status
-            .code()
-            .is_success()
+    assert_eq!(
+        response.internal_response.unwrap().status.code(),
+        StatusCode::PROXY_AUTHENTICATION_REQUIRED
     );
 }
 

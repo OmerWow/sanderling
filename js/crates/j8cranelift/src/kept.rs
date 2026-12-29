@@ -7,15 +7,16 @@
 //! marked.
 
 use core::hash::Hasher as _;
+use core::ops::Range;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::string::{String, ToString};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::vec::Vec;
 
 use j8bytecode::{Code, Constant};
-use j8executor::{Machine, Nature, Shelf, Site, Source};
+use j8executor::{Helpers, Machine, Nature, Shelf, Site, Source};
 use j8framework::ScriptText;
 use rustc_hash::FxHasher;
 use sha2::{Digest as _, Sha256};
@@ -24,6 +25,10 @@ use crate::Executable;
 use crate::script::Merged;
 
 type Digest = [u8; 32];
+
+/// What tells the script of a page: a hash of its text, and its length. Some addresses are another one each time. Two scripts under the same would only
+/// share a shelf, on which each function is found by its bytecode.
+type Key = (u64, usize);
 
 /// Where the files are, and the scripts they are for.
 struct Library {
@@ -42,20 +47,58 @@ pub fn keep(folder: PathBuf, scheme: &str) {
     LIBRARY.get_or_init(|| Library { folder, scheme: scheme.to_string(), shelves: Mutex::default() });
 }
 
-/// The machine code of scripts that pages load again and again while the program runs: those of a site have most of their scripts in common. The
-/// second time it is kept, so that nothing is for a script that is loaded once.
+/// The machine code of scripts that pages load again and again while the program runs: those of a site have most of their scripts in common. Of a
+/// script that was loaded once nothing is kept, see [`shelf`]. What is made from the second time on is.
 #[derive(Default)]
 struct Again {
-    /// By a hash of the text and its length: some addresses are another one each time. Two scripts under the same would only share a
-    /// shelf, on which each function is found by its bytecode.
-    scripts: HashMap<(u64, usize), Loads>,
+    scripts: HashMap<Key, Loads>,
+    /// Has the machine code that another process made, once a page loads a script: see [`take_later`].
+    ask: Option<Ask>,
+    /// What that was, for scripts that were not loaded since.
+    given: Option<Given>,
     /// How many scripts were loaded.
     clock: u64,
 }
 
+/// What [`give`] gave in another process.
+pub type Bytes = Box<dyn AsRef<[u8]> + Send + Sync>;
+
+/// Gives [`Bytes`], or nothing.
+pub type Ask = Box<dyn FnOnce() -> Option<Bytes> + Send>;
+
+/// Machine code that another process made.
+struct Given {
+    bytes: Bytes,
+    /// Where in `bytes` the functions of each script are.
+    scripts: Vec<(Key, Range<usize>)>,
+}
+
+impl Given {
+    fn new(bytes: Bytes) -> Self {
+        let all = (*bytes).as_ref();
+        let mut scripts = Vec::new();
+        let build = build().filter(|build| all.starts_with(*build));
+        if build.is_none() {
+            std::eprintln!("The machine code of an earlier process is not from this build");
+        }
+        let mut at = build.map_or(all.len(), |build| build.len());
+        while let Some((head, _)) = all.get(at..).and_then(<[u8]>::split_first_chunk::<{ Again::HEAD }>) {
+            let (hash, rest) = head.split_first_chunk().expect("8 of 20 bytes");
+            let (length, size) = rest.split_first_chunk().expect("8 of 12 bytes");
+            let place = at + Again::HEAD..at + Again::HEAD + number(size).expect("4 bytes").0;
+            at = place.end;
+            if at <= all.len() {
+                scripts.push(((u64::from_le_bytes(*hash), u64::from_le_bytes(*length) as usize), place));
+            }
+        }
+        Self { bytes, scripts }
+    }
+}
+
 struct Loads {
-    /// None until the second one.
-    kept: Option<Arc<Kept>>,
+    kept: Arc<Kept>,
+    /// Whether there was a second one.
+    again: bool,
     last: u64,
 }
 
@@ -69,27 +112,88 @@ impl Again {
     /// Shorter ones hardly have functions that are worth it.
     const SHORT: usize = 1000;
 
-    fn load(&mut self, key: (u64, usize)) -> Option<Arc<Kept>> {
+    /// Before the functions of a script that another process gets: its key, and how many bytes there are.
+    const HEAD: usize = 20;
+
+    fn get() -> MutexGuard<'static, Self> {
+        static AGAIN: OnceLock<Mutex<Again>> = OnceLock::new();
+        AGAIN.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn load(&mut self, key: Key) -> Arc<Kept> {
         self.clock += 1;
         let last = self.clock;
+        if let Some(ask) = self.ask.take() {
+            self.given = ask().map(Given::new);
+        }
+        if let Some(functions) = self.take_given(key) {
+            self.scripts.insert(key, Loads { kept: Arc::new(Kept { file: None, functions: Mutex::new(functions) }), again: true, last });
+        }
         if let Some(loads) = self.scripts.get_mut(&key) {
             loads.last = last;
-            let kept = Arc::clone(loads.kept.get_or_insert_with(|| Arc::new(Kept::for_now())));
-            self.make_room(Self::KEPT, |loads| loads.kept.is_some());
-            while self.size() > Self::SIZE {
-                self.make_room(0, |loads| loads.kept.as_ref().is_some_and(|kept| kept.functions().size > 0));
+            if !core::mem::replace(&mut loads.again, true) {
+                loads.kept.functions().hold();
             }
-            return Some(kept);
+            let kept = Arc::clone(&loads.kept);
+            self.make_room(Self::KEPT, |loads| loads.again);
+            while self.size() > Self::SIZE {
+                self.make_room(0, |loads| loads.again && loads.kept.functions().size > 0);
+            }
+            return kept;
         }
-        self.scripts.insert(key, Loads { kept: None, last });
+        for loads in self.scripts.values().filter(|loads| !loads.again) {
+            loads.kept.functions().forget_gone();
+        }
+        let kept = Arc::new(Kept::for_now());
+        self.scripts.insert(key, Loads { kept: Arc::clone(&kept), again: false, last });
         self.make_room(Self::MOST, |_| true);
-        None
+        kept
+    }
+
+    /// The functions of a script that is loaded for the first time here, if another process made some.
+    fn take_given(&mut self, key: Key) -> Option<Functions> {
+        let Given { bytes, scripts } = self.given.as_mut()?;
+        let (_, place) = scripts.swap_remove(scripts.iter().position(|(of, _)| *of == key)?);
+        let all = Kept::parse((**bytes).as_ref().get(place)?)?;
+        let mut functions = Functions { all: Some(all), ..Functions::default() };
+        functions.hold();
+        Some(functions)
+    }
+
+    /// See [`give`].
+    fn give(&mut self, most: usize) -> Option<Vec<u8>> {
+        if !self.scripts.values().any(|loads| loads.kept.functions().new) {
+            return None;
+        }
+        let mut order: Vec<_> = self.scripts.iter().collect();
+        order.sort_unstable_by_key(|(_, loads)| core::cmp::Reverse(loads.last));
+        let mut all = build()?.to_vec();
+        for (&key, loads) in order {
+            let mut functions = loads.kept.functions();
+            functions.new = false;
+            let functions = functions.write(most.saturating_sub(all.len() + Self::HEAD));
+            Self::add(&mut all, most, key, &functions);
+        }
+        // The next page may be one that loads these. None if there is only the mark of the build, as when all noted code is gone.
+        if let Some(Given { bytes, scripts }) = &self.given {
+            scripts.iter().for_each(|(key, place)| Self::add(&mut all, most, *key, &(**bytes).as_ref()[place.clone()]));
+        }
+        (all.len() > size_of::<Digest>()).then_some(all)
+    }
+
+    fn add(to: &mut Vec<u8>, most: usize, (hash, length): Key, functions: &[u8]) {
+        if !functions.is_empty() && to.len() + Self::HEAD + functions.len() <= most {
+            to.extend_from_slice(&hash.to_le_bytes());
+            to.extend_from_slice(&(length as u64).to_le_bytes());
+            to.extend_from_slice(&u32::try_from(functions.len()).unwrap_or(u32::MAX).to_le_bytes());
+            to.extend_from_slice(functions);
+        }
     }
 
     /// Of all memory with the code of these scripts. One function keeps what was made at the same time, for other scripts too.
     fn size(&self) -> usize {
         let mut memories = HashMap::new();
-        for kept in self.scripts.values().filter_map(|loads| loads.kept.as_ref()) {
+        for kept in self.scripts.values().filter(|loads| loads.again).map(|loads| &loads.kept) {
             memories.extend(&kept.functions().memories);
         }
         memories.values().sum()
@@ -107,14 +211,15 @@ impl Again {
 
 /// The code of the scripts that belong together with `text` from `address`, if it is to be kept.
 pub fn shelf(address: &str, text: &ScriptText) -> Option<Arc<Kept>> {
-    static AGAIN: OnceLock<Mutex<Again>> = OnceLock::new();
     if ["https://", "http://"].iter().any(|scheme| address.starts_with(scheme)) {
         if text.len() < Again::SHORT {
             return None;
         }
         let mut hash = FxHasher::default();
         hash.write(text.read().as_bytes());
-        return AGAIN.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner).load((hash.finish(), text.len()));
+        // Code that is to be kept takes nothing for granted, and so it is slower, until it was seen to run often enough for better one. A first visit is not
+        // to pay for a second one: scripts that load for the first time get what is made for their page alone.
+        return Some(Again::get().load((hash.finish(), text.len()))).filter(|kept| !kept.functions().loose);
     }
     let library = LIBRARY.get()?;
     let host = address.strip_prefix(&library.scheme)?.split('/').next()?;
@@ -137,6 +242,23 @@ pub fn save() {
     }
 }
 
+/// The machine code that this process has of the scripts of pages, in at most `most` bytes, for [`take_later`] in another process of the same program. What was used
+/// last comes first. None if there is nothing new since the last time.
+///
+/// Of a script that was loaded once there is none. Another build of the program takes none of it.
+pub fn give(most: usize) -> Option<Vec<u8>> {
+    Again::get().give(most)
+}
+
+/// Takes what [`give`] gave in another process, for the scripts that pages load from now on. `ask` is called when the first one is loaded. A script's code is only
+/// read when a page loads that script.
+///
+/// # Safety
+/// It is machine code, which this process will run: it is from the same program on the same machine, and nobody changed it or does so now.
+pub unsafe fn take_later(ask: Ask) {
+    Again::get().ask = Some(ask);
+}
+
 /// The machine code of the functions that belong together, by the digest of their bytecode.
 pub struct Kept {
     /// None if it is only kept while the program runs.
@@ -154,10 +276,81 @@ struct Functions {
     size: usize,
     /// Where it is, and how much is there, if there is no file.
     memories: HashMap<usize, usize>,
+    /// Whether the code is only noted, for a script that was loaded once.
+    loose: bool,
+}
+
+impl Functions {
+    /// Keeps what was only noted, if it is still there.
+    fn hold(&mut self) {
+        self.loose = false;
+        self.size = 0;
+        let Self { all: Some(all), size, memories, .. } = self else { return };
+        all.retain(|_, function| {
+            let Some(memory) = function.memory.get() else { return false };
+            *size += function.size;
+            memories.insert(memory.base(), memory.bytes().len());
+            function.memory = Held::Kept(memory);
+            true
+        });
+    }
+
+    /// The functions that are still there and were called not too long ago, for [`Kept::parse`], as far as `most` bytes last.
+    fn write(&self, most: usize) -> Vec<u8> {
+        let mut order: Vec<_> = self.all.iter().flatten().filter(|(_, f)| f.age < Kept::OLD).collect();
+        order.sort_unstable_by_key(|&(digest, f)| (f.age, *digest));
+        let mut bytes = Vec::new();
+        for (digest, f) in order {
+            let Some(memory) = f.memory.get() else { continue };
+            if bytes.len() + 45 + 4 * f.entries.len() + 36 * f.merged.len() + f.size > most {
+                break;
+            }
+            bytes.extend_from_slice(digest);
+            bytes.push(f.age + 1);
+            for n in [f.entries.len(), f.merged.len(), f.size] {
+                bytes.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
+            }
+            bytes.extend(f.entries.iter().flat_map(|n| n.to_le_bytes()));
+            for (pc, digest) in &f.merged {
+                bytes.extend_from_slice(&pc.to_le_bytes());
+                bytes.extend_from_slice(digest);
+            }
+            bytes.extend_from_slice(&memory.bytes()[f.at..f.at + f.size]);
+        }
+        bytes
+    }
+
+    /// Forgets what was noted and is gone with its page.
+    fn forget_gone(&mut self) {
+        let Self { all: Some(all), size, .. } = self else { return };
+        all.retain(|_, function| {
+            let is_there = function.memory.get().is_some();
+            if !is_there {
+                *size -= function.size;
+            }
+            is_there
+        });
+    }
+}
+
+/// The memory with a function's machine code.
+enum Held {
+    Kept(Arc<Executable>),
+    /// It goes with the last page that runs it.
+    Noted(Weak<Executable>),
+}
+
+impl Held {
+    fn get(&self) -> Option<Arc<Executable>> {
+        match self {
+            Self::Kept(memory) => Some(Arc::clone(memory)),
+            Self::Noted(memory) => memory.upgrade(),
+        }
+    }
 }
 
 struct Function {
-    memory: Arc<Executable>,
+    memory: Held,
     /// Where in `memory`.
     at: usize,
     size: usize,
@@ -166,12 +359,6 @@ struct Function {
     merged: Box<[(u32, Digest)]>,
     /// How often the file was written since a run called it.
     age: u8,
-}
-
-impl Function {
-    fn code(&self) -> &[u8] {
-        &self.memory.bytes()[self.at..self.at + self.size]
-    }
 }
 
 impl Kept {
@@ -189,7 +376,7 @@ impl Kept {
     }
 
     fn for_now() -> Self {
-        Self { file: None, functions: Mutex::new(Functions { all: Some(HashMap::new()), ..Functions::default() }) }
+        Self { file: None, functions: Mutex::new(Functions { all: Some(HashMap::new()), loose: true, ..Functions::default() }) }
     }
 
     fn functions(&self) -> MutexGuard<'_, Functions> {
@@ -205,44 +392,32 @@ impl Kept {
         let merged = before.chain(merged.iter().map(|Merged { called, .. }| (called.pc, digest(&called.source.code, called.source.nature())))).collect();
         let digest = digest(&source.code, source.nature());
         let mut functions = self.functions();
-        let Functions { all: Some(all), new, size: sum, memories } = &mut *functions else { return };
+        let Functions { all: Some(all), new, size: sum, memories, loose } = &mut *functions else { return };
         if self.file.is_none() {
             if *sum + size > Self::MOST_FOR_NOW {
                 return;
             }
             *sum += size;
-            memories.insert(memory.base(), memory.bytes().len());
+            if !*loose {
+                memories.insert(memory.base(), memory.bytes().len());
+            }
         }
-        all.insert(digest, Function { memory: Arc::clone(memory), at, size, entries: entries.into(), merged, age: 0 });
+        let memory = if *loose { Held::Noted(Arc::downgrade(memory)) } else { Held::Kept(Arc::clone(memory)) };
+        if let Some(before) = all.insert(digest, Function { memory, at, size, entries: entries.into(), merged, age: 0 })
+            && self.file.is_none()
+        {
+            *sum -= before.size;
+        }
         *new = true;
     }
 
     fn save(&self) -> std::io::Result<()> {
         let Some(file) = &self.file else { return Ok(()) };
         let mut functions = self.functions();
-        let Functions { all: Some(all), new, .. } = &mut *functions else { return Ok(()) };
-        if !core::mem::take(new) {
+        if functions.all.is_none() || !core::mem::take(&mut functions.new) {
             return Ok(());
         }
-        let mut order: Vec<_> = all.iter().filter(|(_, f)| f.age < Self::OLD).collect();
-        order.sort_unstable_by_key(|&(digest, f)| (f.age, *digest));
-        let mut bytes = Vec::new();
-        for (digest, f) in order {
-            if bytes.len() + f.size > Self::MOST {
-                break;
-            }
-            bytes.extend_from_slice(digest);
-            bytes.push(f.age + 1);
-            for n in [f.entries.len(), f.merged.len(), f.size] {
-                bytes.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
-            }
-            bytes.extend(f.entries.iter().flat_map(|n| n.to_le_bytes()));
-            for (pc, digest) in &f.merged {
-                bytes.extend_from_slice(&pc.to_le_bytes());
-                bytes.extend_from_slice(digest);
-            }
-            bytes.extend_from_slice(f.code());
-        }
+        let bytes = functions.write(Self::MOST);
         drop(functions);
         let Some(mark) = mark(&bytes) else { return Ok(()) };
         if let Some(folder) = file.parent() {
@@ -263,6 +438,11 @@ impl Kept {
         if mark(bytes)? != *marked {
             return None;
         }
+        Self::parse(bytes)
+    }
+
+    /// What [`Functions::write`] wrote.
+    fn parse(bytes: &[u8]) -> Option<HashMap<Digest, Function>> {
         let mut found = Vec::new();
         let mut rest = bytes;
         while !rest.is_empty() {
@@ -281,7 +461,7 @@ impl Kept {
         let memory = Arc::new(Executable::new(&found.iter().map(|f| f.4).collect::<Vec<_>>())?);
         let mut at = 0;
         let functions = found.into_iter().map(|(digest, age, entries, merged, code)| {
-            let function = Function { memory: Arc::clone(&memory), at, size: code.len(), entries, merged, age };
+            let function = Function { memory: Held::Kept(Arc::clone(&memory)), at, size: code.len(), entries, merged, age };
             at += code.len().next_multiple_of(Executable::ALIGN);
             (digest, function)
         });
@@ -292,12 +472,16 @@ impl Kept {
 impl Shelf for Kept {
     fn find(&self, code: &Code, nature: Nature) -> Option<Machine> {
         let mut functions = self.functions();
+        if functions.loose {
+            return None;
+        }
         let all = functions.all.get_or_insert_with(|| self.file.as_deref().and_then(Self::read).unwrap_or_default());
-        let function = all.get_mut(&digest(code, nature))?;
+        let function = all.get_mut(&digest(code, nature)).filter(|f| f.entries.is_sorted() && f.entries.last().is_some_and(|&last| (last as usize) < code.insns.len()))?;
         function.age = 0;
+        let memory = function.memory.get()?;
         let sites = function.merged.iter().map(|&(pc, merged)| Site::later(pc, Arc::new(move |code: &Code, nature| digest(code, nature) == merged))).collect();
         // SAFETY: a program that is the same one made it for the same bytecode, see `mark` and `digest`.
-        unsafe { Machine::new(crate::launcher()?, function.memory.base() + function.at, &function.entries, sites, Box::new(Arc::clone(&function.memory))) }
+        unsafe { Machine::new(crate::launcher()?, memory.base() + function.at, &function.entries, sites, Box::new(memory)) }
     }
 
     fn lasts(&self) -> bool {
@@ -352,6 +536,22 @@ fn digest(code: &Code, nature: Nature) -> Digest {
         }
     }
     Sha256::digest(&all).into()
+}
+
+/// What tells this build of the program from others, which can have other helpers at the same places of their table. The program's file can be replaced by a newer
+/// one while the program runs, and a process that starts then is of that one. Such a process may be unable to look at the file, so this goes by what is in memory.
+fn build() -> Option<&'static Digest> {
+    static BUILD: OnceLock<Option<Digest>> = OnceLock::new();
+    let make = || {
+        let mut all = Sha256::new();
+        // The code between compiled functions and the rest: how the compiler makes it, and which places it knows.
+        all.update(crate::launcher_code()?.1.bytes());
+        let own = [shelf as fn(&'static str, &'static ScriptText) -> _ as usize, mark as fn(_) -> _ as usize, give as fn(_) -> _ as usize];
+        let first = own[0];
+        own.into_iter().map(|function| function.wrapping_sub(first)).chain(Helpers::distances()).for_each(|n| all.update(n.to_le_bytes()));
+        Some(all.finalize().into())
+    };
+    BUILD.get_or_init(make).as_ref()
 }
 
 /// The digest that a file with these bytes begins with. It is another one for another program or another processor.

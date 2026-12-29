@@ -50,7 +50,12 @@ pub fn changes_process(from: &ServoUrl, to: &ServoUrl) -> bool {
     opts::get().multiprocess && is_other_site(from, to)
 }
 
+/// Another site, or the same one where others on the network can change the page. The gateway has to
+/// know of such a page, and does so when the process gets it as a page of its own.
 fn is_other_site(from: &ServoUrl, to: &ServoUrl) -> bool {
+    if from.scheme() == "https" && to.scheme() == "http" {
+        return true;
+    }
     let is_extension = |url: &ServoUrl| url.scheme() == EXTENSION_SCHEME;
     (matches!(to.scheme(), "http" | "https") || is_extension(to)) &&
         (is_extension(from) != is_extension(to) ||
@@ -98,6 +103,8 @@ fn other_sites() {
     assert!(!is_other("http://a.com/", "https://www.a.com/x"));
     assert!(!is_other("http://127.0.0.1:1/", "http://127.0.0.1:2/"));
     assert!(!is_other("http://a.com/", "data:text/html,a"));
+    assert!(!is_other("https://a.com/", "https://www.a.com/"));
+    assert!(is_other("https://a.com/", "http://a.com/"));
     assert!(is_other("http://a.com/", "https://b.com/"));
     assert!(is_other("http://127.0.0.1/", "http://localhost/"));
     assert!(is_other("http://abc/", "chrome-extension://abc/a.html"));

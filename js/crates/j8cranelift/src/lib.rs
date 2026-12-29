@@ -29,7 +29,7 @@ mod whole;
 mod window;
 
 use executable::Executable;
-pub use kept::{keep, save};
+pub use kept::{give, keep, save, take_later};
 use kept::Kept;
 use translate::{Kind, Translator};
 
@@ -351,6 +351,11 @@ fn isa(script: bool) -> Option<&'static OwnedTargetIsa> {
 
 /// The functions that the machine code of scripts is entered with and calls others through.
 fn launcher() -> Option<&'static Launcher> {
+    launcher_code().map(|(launcher, _)| launcher)
+}
+
+/// It with its machine code.
+fn launcher_code() -> Option<&'static (Launcher, Executable)> {
     static LAUNCHER: OnceLock<Option<(Launcher, Executable)>> = OnceLock::new();
     let made = LAUNCHER.get_or_init(|| {
         let isa = isa(true)?;
@@ -370,7 +375,7 @@ fn launcher() -> Option<&'static Launcher> {
         // SAFETY: they are what they are to be, and the memory stays with them.
         Some((unsafe { Launcher::new(places) }, memory))
     });
-    made.as_ref().map(|(launcher, _)| launcher)
+    made.as_ref()
 }
 
 /// The calling convention of the executor's callbacks and entries.

@@ -26,6 +26,7 @@ pub mod local_directory_listing;
 mod page_order;
 pub mod preconnect;
 pub mod protocols;
+pub mod proxy;
 pub mod request_filter;
 pub mod request_interceptor;
 pub mod resource_thread;

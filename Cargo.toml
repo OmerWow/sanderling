@@ -23,6 +23,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 content-security-policy = "0.9"
 # Servo's own version, for cookies from another browser.
 cookie = "0.18"
+# Servo's own version, for scripts that choose the proxy.
+data-url = "0.3"
 euclid = "0.22"
 # For PDF files.
 flate2 = "1"
@@ -105,6 +107,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
     "Win32_Media",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_System_Com",
@@ -165,6 +168,8 @@ tokio-util = { version = "0.7", features = ["io"] }
 # For tests/media.rs.
 log = "0.4"
 sanderling-media = { path = "media" }
+# For tests/known_code.rs.
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 # For tests/images.rs.
 servo-pixels = "=0.9.0"
 # For tests/crash.rs.
@@ -189,8 +194,8 @@ members = [
 
 [patch.crates-io]
 # surfman 0.14.0, changed so that it does not flash a window on the main monitor at startup,
-# so that it works with Windows drivers that cannot share textures with Direct3D, and so that
-# WebGL works on Windows.
+# so that it works with Windows drivers that cannot share textures with Direct3D, so that WebGL
+# works on Windows, and so that it does not write into what macOS keeps about the program.
 surfman = { path = "vendor/surfman" }
 # 0.3.17 without its C code: a function for messages of the Wayland library, now in Rust.
 wayland-backend = { path = "vendor/wayland-backend" }

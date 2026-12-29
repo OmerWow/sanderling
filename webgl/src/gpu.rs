@@ -297,6 +297,7 @@ pub struct Recorder {
     pub copier: Rc<Copier>,
     belt: RefCell<StagingBelt>,
     staged: u64,
+    replaced_buffers: u64,
     /// The most bytes of uploads that were on their way at once since `belt` was made, and since
     /// it was last trimmed.
     most_flying: u64,
@@ -385,6 +386,7 @@ impl Recorder {
             copier: Rc::default(),
             belt: RefCell::new(belt),
             staged: 0,
+            replaced_buffers: 0,
             most_flying: 0,
             lately_flying: 0,
             replaced: Cell::new(0),
@@ -465,6 +467,17 @@ impl Recorder {
             .copy_from_slice(data);
     }
 
+    /// Notes that a buffer was given up which this batch may still use. Counts like an upload, so
+    /// that a page cannot pile them up before anything is sent.
+    pub fn replaces(&mut self, size: u64) {
+        self.replaced_buffers += size;
+    }
+
+    /// Bytes that sending this batch gives back.
+    pub fn waiting(&self) -> u64 {
+        self.staged + self.replaced_buffers
+    }
+
     /// Memory to copy from in this batch: a buffer and the place in it. Fill it with `fill`.
     pub fn stage(
         &mut self,
@@ -512,6 +525,7 @@ impl Recorder {
     /// Sends everything to the graphics card.
     pub fn submit(&mut self) -> Option<wgpu::SubmissionIndex> {
         self.end_pass();
+        self.replaced_buffers = 0;
         let encoders: Vec<_> = [self.early.take(), self.main.take()]
             .into_iter()
             .flatten()

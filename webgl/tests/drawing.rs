@@ -870,3 +870,41 @@ fn feedback_into_what_is_read() {
         }
     }
 }
+
+#[test]
+fn buffers_of_zeros() {
+    let gl = context(|_| {});
+    let buffer = gl.create_buffer().unwrap();
+    gl.bind_buffer(ARRAY_BUFFER, Some(buffer));
+    let read = |offset| {
+        let mut found = [9; 8];
+        gl.get_buffer_sub_data(ARRAY_BUFFER, offset, &mut found);
+        found
+    };
+    // Memory that had something else before, small and large, read back before or not.
+    for size in [64, 20 << 20] {
+        let end = size as i32 - 8;
+        for _ in 0..6 {
+            gl.buffer_data_u8_slice(ARRAY_BUFFER, &vec![7; size], STREAM_DRAW);
+            assert_eq!(read(end), [7; 8]);
+            gl.buffer_data_size(ARRAY_BUFFER, size as u64, STREAM_DRAW);
+            gl.buffer_sub_data_u8_slice(ARRAY_BUFFER, 4, &[5; 4]);
+            assert_eq!(read(0), [0, 0, 0, 0, 5, 5, 5, 5]);
+            assert_eq!(read(end), [0; 8]);
+        }
+        read(end + 1);
+        assert_eq!(gl.get_error(), INVALID_VALUE);
+    }
+    gl.buffer_data_size(ARRAY_BUFFER, 1 << 40, STREAM_DRAW);
+    assert_eq!(gl.get_error(), OUT_OF_MEMORY);
+
+    // A page that draws with a large buffer and replaces it does not pile them up.
+    program(&gl, FLAT, COLORED);
+    gl.enable_vertex_attrib_array(0);
+    gl.vertex_attrib_pointer_f32(0, 2, FLOAT, false, 0, 0);
+    for _ in 0..200 {
+        gl.buffer_data_size(ARRAY_BUFFER, 256 << 20, STREAM_DRAW);
+        gl.draw_arrays(TRIANGLES, 0, 3);
+    }
+    assert_eq!(gl.get_error(), NO_ERROR);
+}

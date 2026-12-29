@@ -23,6 +23,9 @@ use crate::dom::webgl::webglobject::WebGLObject;
 use crate::dom::webgl::webglrenderingcontext::{Operation, WebGLRenderingContext};
 use crate::script_bindings::inheritance::Castable;
 
+/// Sanderling: the largest buffer that a page can have, as in `sanderling_webgl`.
+const MOST_BYTES: u64 = 1 << 30;
+
 fn target_is_copy_buffer(target: u32) -> bool {
     target == WebGL2RenderingContextConstants::COPY_READ_BUFFER ||
         target == WebGL2RenderingContextConstants::COPY_WRITE_BUFFER
@@ -165,6 +168,24 @@ impl WebGLBuffer {
     }
 
     pub(crate) fn buffer_data(&self, target: u32, data: &[u8], usage: u32) -> WebGLResult<()> {
+        self.set_capacity(data.len() as u64, usage)?;
+        self.upcast().send_command(WebGLCommand::BufferData(
+            target,
+            GenericSharedMemory::from_bytes(data).into(),
+            usage,
+        ));
+        Ok(())
+    }
+
+    /// Sanderling: `buffer_data` with zeros. Only the graphics card gets memory for them.
+    pub(crate) fn buffer_zeros(&self, target: u32, size: u64, usage: u32) -> WebGLResult<()> {
+        self.set_capacity(size, usage)?;
+        self.upcast()
+            .send_command(WebGLCommand::BufferZeros(target, size, usage));
+        Ok(())
+    }
+
+    fn set_capacity(&self, size: u64, usage: u32) -> WebGLResult<()> {
         match usage {
             WebGLRenderingContextConstants::STREAM_DRAW |
             WebGLRenderingContextConstants::STATIC_DRAW |
@@ -178,15 +199,13 @@ impl WebGLBuffer {
             _ => return Err(WebGLError::InvalidEnum),
         }
 
-        self.capacity.set(data.len());
+        if size > MOST_BYTES {
+            return Err(WebGLError::OutOfMemory);
+        }
+        self.capacity.set(size as usize);
         self.reflector()
             .update_memory_size(self, self.capacity.get());
         self.usage.set(usage);
-        self.upcast().send_command(WebGLCommand::BufferData(
-            target,
-            GenericSharedMemory::from_bytes(data).into(),
-            usage,
-        ));
         Ok(())
     }
 

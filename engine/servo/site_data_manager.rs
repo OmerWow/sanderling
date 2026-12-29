@@ -282,8 +282,15 @@ impl SiteDataManager {
     pub fn forget(&self, sites: &Sites) -> bool {
         self.public_resource_threads.forget(sites);
         self.private_resource_threads.forget(sites);
+        self.forget_machine_code();
         let is_forgotten = self.public_storage_threads.forget(sites);
         self.private_storage_threads.forget(sites) && is_forgotten
+    }
+
+    /// Sanderling: forgets the machine code of the scripts of all sites. It shows which ones were
+    /// visited, so it goes with the history too.
+    pub fn forget_machine_code(&self) {
+        servo_constellation::forget_machine_code();
     }
 
     /// Clears all cookies from both the public and private cookie jars.

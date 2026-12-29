@@ -128,7 +128,14 @@ impl VirtualMethods for HTMLBodyElement {
             return;
         }
 
+        // Changed for Sanderling: scripts make documents that nobody sees, such as to clean up HTML,
+        // and can replace the body of a page. The tab showed that as a page which never finished
+        // loading. (The readiness would not do: an error page starts as "complete".)
         let window = self.owner_window();
+        let document = self.owner_document();
+        if document != window.Document() || document.navigation_timing().dom_complete.get().is_some() {
+            return;
+        }
         window.prevent_layout_until_load_event();
         if window.is_top_level() {
             window.send_to_embedder(EmbedderMsg::NotifyLoadStatusChanged(

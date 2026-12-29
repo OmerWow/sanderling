@@ -228,6 +228,14 @@ pub enum Reads {
     TypedArrayLength,
     MapSize,
     SetSize,
+    /// `byteLength` of typed arrays, and then their `byteOffset`.
+    TypedArrayBytes,
+    TypedArrayOffset,
+    /// `byteLength` of a `DataView`, and then its `byteOffset`.
+    ViewBytes,
+    ViewOffset,
+    /// `byteLength` of an `ArrayBuffer` that is not shared.
+    BufferBytes,
     /// `String.prototype.charCodeAt`, which is no getter. Nor are the functions of `Math` after it.
     CharCodeAt,
     Abs,
@@ -302,7 +310,18 @@ impl Reads {
             Self::Min | Self::Max => (2..=Self::MOST).contains(&count),
             Self::Imul | Self::Atan2 | Self::Pow => count == 2,
             Self::Hypot => count == 2 || count == 3,
-            Self::Nothing | Self::Given | Self::Constant | Self::TypedArrayLength | Self::MapSize | Self::SetSize | Self::CharCodeAt => false,
+            Self::Nothing
+            | Self::Given
+            | Self::Constant
+            | Self::TypedArrayLength
+            | Self::MapSize
+            | Self::SetSize
+            | Self::TypedArrayBytes
+            | Self::TypedArrayOffset
+            | Self::ViewBytes
+            | Self::ViewOffset
+            | Self::BufferBytes
+            | Self::CharCodeAt => false,
             _ => self.work().is_some() && count == 1,
         }
     }
@@ -365,6 +384,11 @@ impl Reads {
         let n = match (self, &o.borrow().kind) {
             (Self::TypedArrayLength, ObjectKind::TypedArray(kind, view)) => Scope::view_length(view, kind.size()).unwrap_or(0),
             (Self::MapSize, ObjectKind::Map(c)) | (Self::SetSize, ObjectKind::Set(c)) if !c.weak => c.size,
+            (Self::TypedArrayBytes, ObjectKind::TypedArray(kind, view)) => Scope::view_length(view, kind.size()).unwrap_or(0) * kind.size(),
+            (Self::TypedArrayOffset, ObjectKind::TypedArray(kind, view)) => Scope::view_length(view, kind.size()).map_or(0, |_| view.offset),
+            (Self::ViewBytes, ObjectKind::DataView(view)) => Scope::view_length(view, 1)?,
+            (Self::ViewOffset, ObjectKind::DataView(view)) => Scope::view_length(view, 1).map(|_| view.offset)?,
+            (Self::BufferBytes, ObjectKind::ArrayBuffer(data)) if !data.shared => data.bytes().map_or(0, crate::Backing::len),
             _ => return None,
         };
         #[expect(clippy::cast_precision_loss, reason = "no length is that large")]

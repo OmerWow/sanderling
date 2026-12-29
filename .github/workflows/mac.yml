@@ -191,10 +191,16 @@ jobs:
           python3 packaging/profile/build.py --profile preview --locked -p sanderling-release
           python3 packaging/macos/package.py app "$version"
           folder=target/package/macos
+          # These machines lose their connection now and then, so an answer that does not come is asked for again.
           check() {
-            xcrun notarytool submit "$1" --key "$RUNNER_TEMP/key.p8" --key-id "$KEY_ID" --issuer "$ISSUER" --wait --timeout 30m --output-format json | tee answer.json
-            [ "$(plutil -extract status raw answer.json)" = Accepted ] && return
-            xcrun notarytool log "$(plutil -extract id raw answer.json)" --key "$RUNNER_TEMP/key.p8" --key-id "$KEY_ID" --issuer "$ISSUER"
+            for round in 1 2 3; do
+              xcrun notarytool submit "$1" --key "$RUNNER_TEMP/key.p8" --key-id "$KEY_ID" --issuer "$ISSUER" --wait --timeout 30m --output-format json | tee answer.json || true
+              state=$(plutil -extract status raw answer.json 2>/dev/null) || state=
+              [ "$state" != Accepted ] || return 0
+              [ -z "$state" ] || break
+              sleep 60
+            done
+            [ -z "$state" ] || xcrun notarytool log "$(plutil -extract id raw answer.json)" --key "$RUNNER_TEMP/key.p8" --key-id "$KEY_ID" --issuer "$ISSUER"
             return 1
           }
           # Apple's answer goes into the app, so that it also opens without a network.
@@ -239,7 +245,15 @@ jobs:
         timeout-minutes: 16
       - name: Keep what is known about failures
         if: always()
-        run: cp -R "$HOME/Library/Logs/DiagnosticReports" report/crashes 2>/dev/null || true
+        # The start of each report is in the log too, in case the upload fails.
+        run: |
+          cp -R "$HOME/Library/Logs/DiagnosticReports" report/crashes 2>/dev/null || true
+          find report/crashes -name '*.ips' 2>/dev/null | head -5 | while read -r file; do
+            echo "::group::$file"
+            head -c 12000 "$file"
+            echo
+            echo '::endgroup::'
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -301,4 +315,110 @@ jobs:
           }
           repeat 5 --lib
           repeat 3 --no-fail-fast --test play --test host
+          exit $code
+
+  # One test of the browser many times, for a crash that is rare. The line "Repeat: NAME" in the
+  # commit message says which. "Repeat: NAME for 0.7" ends it after so many seconds, for a crash at
+  # its start.
+  repeat:
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[mac repeat]')
+    runs-on: macos-15
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        # How many at once.
+        together: [3, 6, 8]
+    env:
+      CARGO_INCREMENTAL: 0
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      CARGO_PROFILE_RELEASE_STRIP: none
+      MESSAGE: ${{ github.event.head_commit.message }}
+      TOGETHER: ${{ matrix.together }}
+    steps:
+      - *code
+      - *restore
+      - run: python3 packaging/macos/unchanged.py before
+      - name: Build
+        run: |
+          name=$(printf '%s\n' "$MESSAGE" | sed -n 's/^Repeat: \([a-z0-9_]*\).*$/\1/p')
+          [ -n "$name" ]
+          cargo build --release --locked --bin sanderling
+          cargo test --release --locked --no-run --test "$name"
+          program=$(cargo test --release --locked --no-run --test "$name" 2>&1 | sed -n 's/.*Executable .*(\(.*\))$/\1/p')
+          echo "PROGRAM=$PWD/$program" >> "$GITHUB_ENV"
+      - run: sudo ifconfig lo0 alias 127.0.0.2
+      - name: Repeat
+        run: |
+          export SANDERLING_CONTENT_PROGRAM="$PWD/target/release/sanderling"
+          reports="$HOME/Library/Logs/DiagnosticReports"
+          mkdir -p "$reports"; touch start; mkdir out
+          seconds=$(printf %s "$MESSAGE" | sed -n 's/^Repeat: .* for \([0-9.]*\)$/\1/p')
+          one() {
+            local round=0 begin=$SECONDS
+            while [ $((SECONDS - begin)) -lt 2100 ]; do
+              round=$((round + 1))
+              if [ -n "$seconds" ]; then
+                "$PROGRAM" > "out/$1.txt" 2>&1 &
+                local id=$!
+                sleep "$seconds"
+                kill -9 $id 2>/dev/null
+                wait $id 2>/dev/null; code=$?
+                [ $code != 137 ] || code=0
+              else
+                "$PROGRAM" --nocapture > "out/$1.txt" 2>&1; code=$?
+              fi
+              echo "$code" >> "out/codes.$1"
+              [ $code = 0 ] || { echo "== $1, round $round ended with $code"; tail -n 12 "out/$1.txt"; cp "out/$1.txt" "out/failed.$1.$round.txt"; }
+            done
+          }
+          for number in $(seq "$TOGETHER"); do one "$number" & done
+          wait
+          echo "How the rounds ended:"; cat out/codes.* | sort | uniq -c
+          sleep 30
+          find "$reports" /Library/Logs/DiagnosticReports -name '*.ips' -newer start 2>/dev/null | head -20 > found
+          cat found
+          tr '\n' '\0' < found | xargs -0 python3 packaging/macos/crash.py || true
+          [ -s found ] && cp "$PROGRAM" out/ && cp "$reports"/*.ips out/ || true
+        shell: bash {0}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: repeat-${{ matrix.together }}
+          path: out
+          retention-days: 7
+
+  pages:
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[mac pages]')
+    runs-on: macos-15
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    steps:
+      - *code
+      - id: which
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          echo "run=$(sed -nE 's/^Run: ([0-9]+)$/\1/p' <<< "$MESSAGE")" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-macos
+          path: made
+          run-id: ${{ steps.which.outputs.run }}
+          github-token: ${{ github.token }}
+      - run: |
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/image" made/*.dmg
+          mkdir -p target/package/macos
+          ditto "$RUNNER_TEMP/image/Sanderling.app" target/package/macos/Sanderling.app
+          code=0
+          for i in 1 2 3 4; do
+            echo "ROUND $i"
+            CI=true packaging/macos/try.sh report/pages-$i || code=1
+          done
           exit $code

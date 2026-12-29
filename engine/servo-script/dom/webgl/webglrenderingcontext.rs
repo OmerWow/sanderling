@@ -755,8 +755,13 @@ impl WebGLRenderingContext {
         // Handle validation failed: LINEAR filtering not valid for this texture
         // WebGL Conformance tests expect to fallback to [0, 0, 0, 255] RGBA UNSIGNED_BYTE
         let data_type = TexDataType::UnsignedByte;
-        let expected_byte_length = size.area() * 4;
-        let mut pixels = vec![0u8; expected_byte_length as usize];
+        let expected_byte_length = size.width as usize * size.height as usize * 4;
+        let mut pixels = Vec::new();
+        if pixels.try_reserve_exact(expected_byte_length).is_err() {
+            self.webgl_error(OutOfMemory);
+            return false;
+        }
+        pixels.resize(expected_byte_length, 0u8);
         for rgba8 in pixels.chunks_mut(4) {
             rgba8[3] = 255u8;
         }
@@ -1577,10 +1582,7 @@ impl WebGLRenderingContext {
             return self.webgl_error(InvalidValue);
         }
 
-        // FIXME: Allocating a buffer based on user-requested size is
-        // not great, but we don't have a fallible allocation to try.
-        let data = vec![0u8; size as usize];
-        if let Err(error) = bound_buffer.buffer_data(target, &data, usage) {
+        if let Err(error) = bound_buffer.buffer_zeros(target, size as u64, usage) {
             self.webgl_error(error);
         }
     }

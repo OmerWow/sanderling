@@ -438,7 +438,7 @@ fn delete_others(folder: &Path, used: &BTreeSet<PathBuf>) -> io::Result<()> {
 }
 
 /// Leaves either the old file or the new one, even if the computer stops halfway.
-pub(super) fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }

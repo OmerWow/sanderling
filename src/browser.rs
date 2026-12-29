@@ -39,13 +39,17 @@ use std::time::{Duration, Instant};
 
 use arboard::Clipboard;
 use glow::HasContext;
+use net::proxy::Rules;
 use sanderling::ad_block::AdBlocker;
 use sanderling::ad_block::lists::{self, Folders};
 use sanderling::downloads::{self, Downloads, State};
-use sanderling::extensions::{Candidate, Extension, Extensions, Icon, Shortcut};
+use sanderling::extensions::{
+    Candidate, Extension, Extensions, Icon, PROXY_FILE, Shortcut,
+};
 use sanderling::measure::Measurement;
 use sanderling::memory;
 use sanderling::pop_ups::is_press;
+use sanderling::proxy::{Proxies, Runner};
 use sanderling::{NAME, crashes};
 use servo::{
     DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker, InputEvent, JSValue,
@@ -648,6 +652,8 @@ impl Browser {
         if is_first {
             let sites = servo.site_data_manager();
             extensions.forget_removed(&|id| sites.forget(&Sites::Extension(id.to_owned())));
+            let runner = Runner::new(&servo, area.clone());
+            shared.proxy_script.replace(Some(runner));
             extensions.start(&servo, area, content.clone(), shared.windows.clone());
         }
 
@@ -2594,6 +2600,11 @@ impl App {
         };
         shared.servo.spin_event_loop();
         let extensions_need = shared.extensions.tick();
+        let script_needs = match &mut *shared.proxy_script.borrow_mut() {
+            Some(runner) => runner.tick(&shared.proxies),
+            None => None,
+        };
+        let extensions_need = extensions_need.into_iter().chain(script_needs).min();
         let changes = shared.take_changes();
         for window in &mut self.windows {
             window.update(&changes);
@@ -2949,6 +2960,7 @@ impl ApplicationHandler<Wake> for App {
                 browser.refresh_bookmarks();
                 browser.shared.text_size.refresh(&browser.window);
                 browser.shared.system_theme.refresh();
+                browser.shared.proxies.refresh();
                 // Windows gives the frame the system's theme again whenever a setting changes.
                 #[cfg(windows)]
                 browser.apply_appearance();
@@ -3125,6 +3137,9 @@ fn start_engine(
     if private::is_private() || !settings.guess_links.unwrap_or(true) {
         net::link_guesses::turn_off();
     }
+    if private::is_private() || !settings.machine_code.unwrap_or(true) {
+        servo::turn_off_stored_machine_code();
+    }
     let preferences = Preferences {
         network_http_disk_cache: disk_cache.unwrap_or_default().to_owned(),
         network_http_disk_cache_size: DISK_CACHE_SIZE,
@@ -3150,13 +3165,21 @@ fn start_engine(
     }
     extensions.set_waker(Arc::new(waker.clone()));
     extensions.set_ad_blocker(ad_blocker.clone());
-    extensions.set_local_network(
-        &settings.local_network_allowed_on,
-        &[
-            &preferences.network_http_proxy_uri,
-            &preferences.network_https_proxy_uri,
-        ],
+    extensions.set_local_network(&settings.local_network_allowed_on);
+    let proxies = proxies(
+        &preferences,
+        settings.system_proxy.unwrap_or(true),
+        extensions.local_host_allower(),
     );
+    proxies.set_waker(waker.clone_box());
+    if private::is_private()
+        && let Some(files) = &files
+    {
+        // The normal windows' extensions say which.
+        proxies.choose_from(files.join("extensions").join(PROXY_FILE));
+    }
+    extensions.set_proxies(proxies.clone());
+    proxies.use_for_all();
     ad_blocker.set_waker(waker.clone_box());
     servo::page_filter::set(Some(ad_blocker.clone()));
     // A site that is opened next need not wait until a process has started.
@@ -3174,6 +3197,7 @@ fn start_engine(
         .build();
     servo.setup_logging();
     servo.keep_left_pages_for(KEEP_LEFT_PAGES_FOR);
+    proxies.set_downloader(servo.network_manager().downloader());
     // The normal windows see to it.
     let (mut updates, mut usage) = (None, None);
     if let Some(data) = &data {
@@ -3192,6 +3216,8 @@ fn start_engine(
     Ok(Rc::new(Shared {
         servo,
         extensions,
+        proxies,
+        proxy_script: RefCell::default(),
         content,
         ad_blocker,
         list_folders,
@@ -3215,6 +3241,20 @@ fn start_engine(
         questions,
         are_settings_stale: Cell::default(),
     }))
+}
+
+/// Which proxies to use. See [`Proxies::new`] for `allow`.
+pub fn proxies(
+    preferences: &Preferences,
+    follows_system: bool,
+    allow: impl Fn(&str) + Send + Sync + 'static,
+) -> Proxies {
+    let variables = Rules::from_variables(
+        &preferences.network_http_proxy_uri,
+        &preferences.network_https_proxy_uri,
+        &preferences.network_http_no_proxy,
+    );
+    Proxies::new(variables, follows_system, allow)
 }
 
 /// Whether pages run in processes of their own, away from everything else. `SANDERLING_PROCESSES`
