@@ -1,5 +1,6 @@
 """Compare the engine builds and Preview 14 on a single GitHub-hosted VM."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from bench_speedometer import REVISION
 # Each build occupies each position once. Each ordered pair of neighbors
 # occurs once across the four rounds.
 ORDERS = ("PACB", "ABPC", "BCAP", "CPBA")
-LABELS = {"P": "Preview 14", "A": "checkpoint", "B": "earlier", "C": "ready"}
+LABELS = {"P": "Preview 14", "A": "main", "B": "scan", "C": "filter"}
 
 
 def compare():
@@ -26,6 +27,9 @@ def compare():
         builds[key] = Path("engines") / ("engine-" + LABELS[key]) / "sanderling.exe"
     scores = {key: [] for key in builds}
     digests = {}
+    for key, path in builds.items():
+        with path.open("rb") as stream:
+            digests[key] = hashlib.file_digest(stream, "sha256").hexdigest()
     lines = ["## Speedometer 3.1 on one Windows VM", "",
              "Software graphics, fresh profiles, 850 × 650 CSS pixels. Higher scores are faster.",
              "", "| Round | Build | Score |", "|---|---|---:|"]
@@ -38,7 +42,7 @@ def compare():
             info = json.loads((folder / "score.json").read_bytes())
             if info["viewport"] != [850, 650, 1] or info["revision"] != REVISION:
                 raise ValueError("Unexpected viewport or benchmark version")
-            if digests.setdefault(key, info["sha256"]) != info["sha256"]:
+            if digests[key] != info["sha256"]:
                 raise ValueError("Executable changed during the run")
             score = info["score"]
             scores[key].append(score)

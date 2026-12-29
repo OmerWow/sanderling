@@ -1,4 +1,4 @@
-name: Speedometer 3.1 engine comparison
+name: Speedometer 3.1 property lookup comparison
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -14,6 +14,16 @@ concurrency:
 
 jobs:
   build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: main
+            revision: 03696adb2455a0e33c06fe672d6c66886ad73245
+          - label: scan
+            revision: 9e76046d125fbf7343a9c13559b73b019c709345
+          - label: filter
+            revision: 92078f6599664bdeb5fe30bbdea8910a0185dc84
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 210
@@ -24,6 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ matrix.revision }}
           persist-credentials: false
       - uses: actions/cache/restore@v4
         with:
@@ -50,11 +61,22 @@ jobs:
           } | ConvertTo-Json | Tee-Object -FilePath binary/build.json
       - uses: actions/upload-artifact@v4
         with:
-          name: engine-ready
+          name: engine-${{ matrix.label }}
           path: binary/
           if-no-files-found: error
           overwrite: true
-          retention-days: 1
+          retention-days: 2
+
+  shape-tests:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exercise lookup boundaries before and after indexing
+        run: cargo test --manifest-path js/Cargo.toml -p j8framework --lib storage::shape::tests
 
   compare:
     needs: build
@@ -127,36 +149,20 @@ jobs:
             "PREVIEW$v=$($exes[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           }
 
-      - name: Get the unchanged checkpoint from the first comparison
+      - name: Get all three profile builds
         uses: actions/download-artifact@v4
         with:
-          github-token: ${{ github.token }}
-          run-id: '52475598307'
-          name: engine-checkpoint
-          path: engines/engine-checkpoint
-
-      - name: Get the earlier compilation control from the first comparison
-        uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: '52475598307'
-          name: engine-earlier
-          path: engines/engine-earlier
-
-      - name: Get the candidate from this run
-        uses: actions/download-artifact@v4
-        with:
-          name: engine-ready
-          path: engines/engine-ready
+          pattern: engine-*
+          path: engines
 
       - name: Validate builds and use the same filter lists
         run: |
           $refs = @{
-            checkpoint = 'e5b858e531eacdebbbcdaa0f8498678c46701aad'
-            earlier = '1f856b4b908535bad31bce67cef0cdf493db5d72'
-            ready = $env:GITHUB_SHA
+            main = '03696adb2455a0e33c06fe672d6c66886ad73245'
+            scan = '9e76046d125fbf7343a9c13559b73b019c709345'
+            filter = '92078f6599664bdeb5fe30bbdea8910a0185dc84'
           }
-          $metadata = foreach ($key in 'checkpoint','earlier','ready') {
+          $metadata = foreach ($key in 'main','scan','filter') {
             $base = Resolve-Path "engines/engine-$key"
             $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
             if ($info.revision -ne $refs[$key]) { throw "Wrong revision for $key" }
@@ -194,15 +200,19 @@ jobs:
             Copy-Item -LiteralPath "$mesa\opengl32.dll","$mesa\libgallium_wgl.dll",$loader.FullName -Destination (Split-Path $exe)
           }
 
+      - name: Verify property lookup, calls, host strings and DOM insertion
+        timeout-minutes: 8
+        run: python -u harness/tools/bench_shapes.py
+
       - name: Measure Speedometer 3.1 in four balanced rounds
         timeout-minutes: 175
         run: python -u harness/tools/bench_windows.py
 
-      - name: Check pricing and reports in separate processes
+      - name: Check pricing, reports and mixed workloads in separate processes
         timeout-minutes: 20
         run: |
           $builds = @()
-          foreach ($entry in @('preview11','preview14','checkpoint','earlier','ready')) {
+          foreach ($entry in @('preview11','preview14','main','scan','filter')) {
             $source = if ($entry -like 'preview*') {
               [Environment]::GetEnvironmentVariable($entry.ToUpperInvariant())
             } else { "engines/engine-$entry/sanderling.exe" }
@@ -219,7 +229,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: speedometer-windows-engine
+          name: speedometer-windows-properties
           overwrite: true
           path: results/
           if-no-files-found: warn
