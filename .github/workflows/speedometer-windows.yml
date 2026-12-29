@@ -9,7 +9,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: speedometer-windows-engine
+  group: ${{ contains(github.event.head_commit.message, '[checks only]') && 'speedometer-shape-tests' || 'speedometer-windows-engine' }}
   cancel-in-progress: false
 
 jobs:
@@ -24,7 +24,7 @@ jobs:
             revision: 9e76046d125fbf7343a9c13559b73b019c709345
           - label: filter
             revision: 92078f6599664bdeb5fe30bbdea8910a0185dc84
-    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false && !contains(github.event.head_commit.message, '[checks only]')
     runs-on: windows-2022
     timeout-minutes: 210
     env:
@@ -76,7 +76,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Exercise lookup boundaries before and after indexing
-        run: cargo test --manifest-path js/Cargo.toml -p j8framework --lib storage::shape::tests
+        # Match mozjs's whole-heap layout and the browser's unified hashbrown features.
+        run: cargo test --manifest-path js/crates/j8framework/Cargo.toml --release --features whole,hashbrown/default-hasher --lib storage::shape::tests
 
   compare:
     needs: build
