@@ -179,7 +179,23 @@ class Page(SimpleHTTPRequestHandler):
         pass
 
 
-def run(exe, source, out, *, left_monitor=False, compact=False):
+def capture_timeline(browser, out):
+    # Read only after the normal run has finished, in small MCP messages.
+    origin, count = browser.evaluate(
+        '[performance.timeOrigin, performance.getEntriesByType("measure").length]'
+    )
+    entries = []
+    for i in range(0, count, 40):
+        entries += browser.evaluate(
+            f'performance.getEntriesByType("measure").slice({i},{i+40})'
+            '.map(e => [e.name, e.startTime, e.duration])'
+        )
+    require(count == len(entries), "Incomplete timing data")
+    (out / "timeline.json").write_text(json.dumps([origin, entries]), encoding="utf8")
+    print(f"Collected {count} performance measures after the last action")
+
+
+def run(exe, source, out, *, left_monitor=False, compact=False, diagnostic=False):
     out.mkdir(parents=True, exist_ok=False)
     digest = hashlib.sha256(exe.read_bytes()).hexdigest()
     with tempfile.TemporaryDirectory() as temp:
@@ -195,6 +211,8 @@ def run(exe, source, out, *, left_monitor=False, compact=False):
             env = os.environ.copy()
             for key in ("J8_ADAPTIVE_JIT", "J8_TRACE_JIT", "SANDERLING_SLOW_STEPS", "SANDERLING_PROCESSES"):
                 env.pop(key, None)
+            if diagnostic:
+                env["SANDERLING_SLOW_STEPS"] = str((out / "steps.jsonl").resolve())
             command = [str(exe.resolve()), "--mcp", "--show"]
             if left_monitor:
                 command.append("--left-monitor")
@@ -209,6 +227,8 @@ def run(exe, source, out, *, left_monitor=False, compact=False):
                             from bench_window import compact_window
                             compact_window(proc.pid)
                         rows, info = browser.measure(url, out, compact=compact)
+                        if diagnostic:
+                            capture_timeline(browser, out)
                     finally:
                         proc.stdin.close()
                         try:
@@ -224,6 +244,9 @@ def run(exe, source, out, *, left_monitor=False, compact=False):
     require(b"network error:" not in messages, "Browser reported a network error")
     score = verify(rows, expected)
     require(abs(float(info["display"]) - score) < 0.055, "Browser and raw scores disagree")
+    if diagnostic:
+        print("Verified 580 actions in diagnostic mode. No score recorded.")
+        return
     info.update(revision=REVISION, executable=exe.name, sha256=digest, score=score,
                 left_monitor=left_monitor)
     (out / "score.json").write_text(json.dumps(info, indent=2), encoding="utf8")
@@ -239,8 +262,10 @@ if __name__ == "__main__":
                         help="Start the visible browser on the leftmost monitor")
     parser.add_argument("--compact", action="store_true",
                         help="Use an 850 x 650 viewport in the lower-left corner (Windows)")
+    parser.add_argument("--diagnostic", action="store_true",
+                        help="Log script steps and collect a timeline instead of a score")
     options = parser.parse_args()
     if options.compact and os.name != "nt":
         parser.error("--compact requires Windows")
     run(options.exe, options.source, options.output,
-        left_monitor=options.left_monitor, compact=options.compact)
+        left_monitor=options.left_monitor, compact=options.compact, diagnostic=options.diagnostic)
