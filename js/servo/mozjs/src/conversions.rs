@@ -33,13 +33,16 @@ use crate::error::throw_type_error;
 use crate::jsapi::Heap;
 use crate::jsapi::JS;
 use crate::jsapi::{JSObject, JSString};
-use crate::jsapi::JSPROP_ENUMERATE;
+use crate::jsapi::{JS_DeprecatedStringHasLatin1Chars, JSPROP_ENUMERATE};
 use crate::jsval::{BooleanValue, DoubleValue, Int32Value, NullValue, UInt32Value, UndefinedValue};
-use crate::jsval::{JSVal, ObjectOrNullValue, ObjectValue, SymbolValue};
+use crate::jsval::{JSVal, ObjectOrNullValue, ObjectValue, StringValue, SymbolValue};
 use crate::rooted;
 use crate::rust::for_of;
 use crate::rust::maybe_wrap_value;
-use crate::rust::wrappers2::{AssertSameCompartment, JS_DefineElement, NewArrayObject1};
+use crate::rust::wrappers2::{
+    AssertSameCompartment, JS_DefineElement, JS_GetLatin1StringCharsAndLength,
+    JS_GetTwoByteStringCharsAndLength, JS_NewStringCopyUTF8N, NewArrayObject1,
+};
 use crate::rust::ForOfIterationFailure;
 use crate::rust::{maybe_wrap_object_or_null_value, maybe_wrap_object_value, ToString};
 use crate::rust::{HandleValue, MutableHandleValue};
@@ -52,7 +55,7 @@ use std::ffi::CStr;
 use std::ops::ControlFlow;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::ptr;
+use std::{ptr, slice};
 
 trait As<O>: Copy {
     fn cast(self) -> O;
@@ -575,29 +578,48 @@ impl FromJSValConvertible for f64 {
     }
 }
 
-/// Copies a one-byte JavaScript string. J8 uses this representation for ASCII.
+/// Converts a `JSString`, encoded in "Latin1" (i.e. U+0000-U+00FF encoded as 0x00-0xFF) into a
+/// `String`.
 ///
 /// ### Safety
-/// `s` must point to a live `JSString`.
-pub unsafe fn latin1_to_string(_cx: &crate::context::JSContext, s: NonNull<JSString>) -> String {
-    let text = crate::engine::to_str(s.as_ptr());
-    assert!(text.get().unit_ascii());
-    text.get().as_str().to_owned()
+/// `s` must points to a valid `JSString`
+pub unsafe fn latin1_to_string(cx: &crate::context::JSContext, s: NonNull<JSString>) -> String {
+    assert!(unsafe { JS_DeprecatedStringHasLatin1Chars(s.as_ptr()) });
+
+    let mut length = 0;
+    let chars = unsafe {
+        let chars = JS_GetLatin1StringCharsAndLength(cx, s.as_ptr(), &mut length);
+        assert!(!chars.is_null());
+
+        slice::from_raw_parts(chars, length as usize)
+    };
+    // The `encoding.rs` documentation for `convert_latin1_to_utf8` states that:
+    // > The length of the destination buffer must be at least the length of the source
+    // > buffer times two.
+    let mut v = vec![0; chars.len() * 2];
+    let real_size = encoding_rs::mem::convert_latin1_to_utf8(chars, v.as_mut_slice());
+
+    v.truncate(real_size);
+
+    // Safety: convert_latin1_to_utf8 converts the raw bytes to utf8 and the
+    // buffer is the size specified in the documentation, so this should be safe.
+    unsafe { String::from_utf8_unchecked(v) }
 }
 
-/// Copies a JavaScript string into Rust's UTF-8 representation.
+/// Converts a `JSString` into a `String`, regardless of used encoding.
 ///
 /// ### Safety
-/// `jsstr` must point to a live `JSString`.
-pub unsafe fn jsstr_to_string(_cx: &crate::context::JSContext, jsstr: NonNull<JSString>) -> String {
-    let text = crate::engine::to_str(jsstr.as_ptr());
-    let text = text.get();
-    // Keep the original replacement rules at the WebIDL boundary. For
-    // well-formed text J8 already has the UTF-8 bytes, including for views.
-    if text.lone_surrogates() {
-        return String::from_utf16_lossy(text.wide().expect("surrogates require wide storage"));
+/// `jsstr` must points to a valid `JSString`
+pub unsafe fn jsstr_to_string(cx: &crate::context::JSContext, jsstr: NonNull<JSString>) -> String {
+    if unsafe { JS_DeprecatedStringHasLatin1Chars(jsstr.as_ptr()) } {
+        return latin1_to_string(cx, jsstr);
     }
-    text.as_str().to_owned()
+
+    let mut length = 0;
+    let chars = unsafe { JS_GetTwoByteStringCharsAndLength(cx, jsstr.as_ptr(), &mut length) };
+    assert!(!chars.is_null());
+    let char_vec = unsafe { slice::from_raw_parts(chars, length as usize) };
+    String::from_utf16_lossy(char_vec)
 }
 
 // https://heycam.github.io/webidl/#es-USVString
@@ -605,12 +627,17 @@ impl ToJSValConvertible for str {
     #[inline]
     #[deny(unsafe_op_in_unsafe_fn)]
     fn to_jsval(&self, cx: &mut JSContext, mut rval: MutableHandleValue) {
-        // Rust str is already valid UTF-8. Use the same realm and string
-        // constructor as JS_NewStringCopyUTF8N without validating it again.
-        // SAFETY: use this context immediately and root the returned value
-        // before another call can trigger collection.
-        let string = crate::engine::Cx::from_raw(unsafe { cx.raw_cx() }).scope().string(self);
-        rval.set(crate::engine::from_value(string.into()));
+        // Spidermonkey will automatically only copy latin1
+        // or similar if the given encoding can be small enough.
+        // So there is no need to distinguish between ascii only or similar.
+        let s = Utf8Chars::from(self);
+        let jsstr = unsafe { JS_NewStringCopyUTF8N(cx, &*s as *const _) };
+        if jsstr.is_null() {
+            panic!("JS String copy routine failed");
+        }
+        unsafe {
+            rval.set(StringValue(&*jsstr));
+        }
     }
 }
 
