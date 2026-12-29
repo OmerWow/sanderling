@@ -183,7 +183,7 @@ pub struct Shape<'scope> {
     len: u32,
     bytes: u32,
     searches: IsoCell<u32>,
-    /// See [`Shape::DIGITS`] and [`Shape::FIXED`].
+    /// See [`Shape::DIGITS`], [`Shape::FIXED`] and [`Shape::name_bit`].
     traits: u32,
     /// The [`Shape::id`] of the shape without keys that this comes from, or [`Shape::NOBODY`]; 0 if it comes from none.
     root: usize,
@@ -429,9 +429,20 @@ impl<'scope> Shape<'scope> {
     /// A property may be one that is not configurable.
     const FIXED: u32 = 2;
 
+    /// Bits 2 through 31 summarize the names without making a shape
+    /// larger. A clear bit rules out the key. A set bit proves nothing.
+    #[inline]
+    fn name_bit(key: &str) -> u32 {
+        let bytes = key.as_bytes();
+        let first = usize::from(bytes.first().copied().unwrap_or(0));
+        let last = usize::from(bytes.last().copied().unwrap_or(0));
+        let bucket = (first * 17 + last * 7 + (bytes.len() & 255)) % 30;
+        4u32 << bucket
+    }
+
     fn traits_of(key: &str, attrs: Attrs) -> u32 {
         let digit = key.as_bytes().first().is_some_and(u8::is_ascii_digit);
-        (if digit { Self::DIGITS } else { 0 }) | if attrs.configurable() { 0 } else { Self::FIXED }
+        Self::name_bit(key) | (if digit { Self::DIGITS } else { 0 }) | if attrs.configurable() { 0 } else { Self::FIXED }
     }
 
     pub fn len(&self) -> usize {
@@ -460,7 +471,7 @@ impl<'scope> Shape<'scope> {
     }
 
     pub fn find(&self, key: &str) -> Option<usize> {
-        if self.is_empty() {
+        if self.is_empty() || self.traits & Self::name_bit(key) == 0 {
             return None;
         }
         // Only larger shapes build an index. Small shapes can have a side
