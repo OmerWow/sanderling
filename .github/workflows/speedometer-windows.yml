@@ -9,7 +9,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: ${{ contains(github.event.head_commit.message, '[checks only]') && 'speedometer-executor-tests' || 'speedometer-windows-engine' }}
+  group: ${{ contains(github.event.head_commit.message, '[checks only]') && 'speedometer-executor-tests' || 'speedometer-windows-dispatch' }}
   cancel-in-progress: false
 
 jobs:
@@ -75,6 +75,11 @@ jobs:
           persist-credentials: false
       - name: Check instruction entry points and normal executor behavior
         # Match mozjs's whole-heap layout and the browser's unified hashbrown features.
+        run: cargo test --manifest-path js/crates/j8framework/Cargo.toml --release -p j8framework -p j8executor --features j8framework/whole,hashbrown/default-hasher --lib
+
+      - name: Check the interpreter without nightly tail calls
+        env:
+          J8_TAIL_CALLS: "0"
         run: cargo test --manifest-path js/crates/j8framework/Cargo.toml --release -p j8framework -p j8executor --features j8framework/whole,hashbrown/default-hasher --lib
 
   compare:
@@ -215,7 +220,7 @@ jobs:
         timeout-minutes: 175
         run: python -u harness/tools/bench_windows.py
 
-      - name: Check pricing, reports and mixed workloads in separate processes
+      - name: Check pricing and reports in separate processes
         timeout-minutes: 20
         run: |
           $builds = @()
