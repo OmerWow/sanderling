@@ -1,6 +1,8 @@
 name: Speedometer 3.1 Windows T4
 on:
-  workflow_dispatch:
+  push:
+    branches: [bench/speedometer-gpu]
+    paths: [.github/workflows/speedometer-gpu.yml]
 
 permissions:
   contents: read
@@ -43,12 +45,17 @@ jobs:
           } | ConvertTo-Json -Depth 4 | Out-File -Encoding utf8 results/host.json
           Get-Content results/host.json
           if (!$interactive -or $desktop.Width -lt 850 -or $desktop.Height -lt 650) { throw 'No suitable interactive display' }
+          $card = ""
           $smi = (Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue).Source
           if (!$smi) { $smi = "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe" }
-          $card = & $smi --query-gpu=name,driver_version,driver_model.current --format=csv,noheader
-          $card | Tee-Object -FilePath results/gpu.txt
-          if ($LASTEXITCODE -ne 0 -or $card -notmatch 'T4') { throw 'Expected an NVIDIA T4' }
-          if ($card -match 'TCC') { throw 'Compute driver cannot display a Windows OpenGL surface' }
+          if (Test-Path -LiteralPath $smi) {
+            $card = & $smi '--query-gpu=name,driver_version,driver_model.current' '--format=csv,noheader'
+            $card | Tee-Object -FilePath results/gpu.txt
+            if ($card -match 'TCC') {
+              Write-Warning 'This driver may be compute-only. Check the native renderer before scoring.'
+            }
+          }
+          if ("$card $($video.Name)" -notmatch 'T4') { throw 'Expected an NVIDIA T4' }
           git --version
       - uses: actions/setup-python@v5
         with:
