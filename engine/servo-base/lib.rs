@@ -14,6 +14,9 @@ pub mod generic_channel;
 #[macro_use]
 pub mod id;
 pub mod print_tree;
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+pub mod sample_native;
 mod rope;
 pub mod text;
 pub mod threadboost;

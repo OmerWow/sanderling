@@ -42,6 +42,9 @@ fn main() {
     println!("cargo:rerun-if-changed=packaging/sanderling.ico");
     if std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|env| env == "msvc") {
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        if let Some(path) = std::env::var_os("SANDERLING_DIAGNOSTIC_MAP") {
+            println!("cargo:rustc-link-arg-bin=sanderling=/MAP:{}", std::path::Path::new(&path).display());
+        }
         for library in NOT_FOR_PAGES {
             let end = if library.contains('.') { "" } else { ".dll" };
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{library}{end}");
