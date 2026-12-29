@@ -1,9 +1,12 @@
 //! Checks that compressed pages are unpacked correctly, however their bytes arrive.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
 use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,7 +16,8 @@ use futures::StreamExt;
 use mzstd::{Compressor, EncoderConfig, Level};
 use net::test::ZstdDecoder;
 use servo::{
-    Preferences, ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate,
+    JSValue, Preferences, ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder,
+    WebViewDelegate,
 };
 use tokio::io::AsyncReadExt;
 use tokio_util::io::StreamReader;
@@ -151,7 +155,7 @@ impl WebViewDelegate for Page {
 }
 
 /// Fails when the browser has closed the connection.
-fn answer(mut stream: TcpStream) -> io::Result<()> {
+fn answer(mut stream: TcpStream, is_cancelled: &Barrier, is_over: &AtomicBool) -> io::Result<()> {
     let mut lines = BufReader::new(stream.try_clone()?).lines();
     let first = lines.next().unwrap_or(Ok(String::new()))?;
     // Longer than a block, and than what the decoder reads at once.
@@ -160,7 +164,13 @@ fn answer(mut stream: TcpStream) -> io::Result<()> {
         Some("/") => {
             let page = "<!DOCTYPE html><title>none</title><script src='/good.js'></script>\
                 <script src='/broken.js'></script>\
-                <script>document.title += ' to the end'</script>";
+                <script>document.title += ' to the end'</script>\
+                <script>addEventListener('load', async () => {\
+                    const reader = (await fetch('/late.txt')).body.getReader();\
+                    await reader.read();\
+                    await reader.cancel();\
+                    fetch('/cancelled');\
+                })</script>";
             ("text/html", packed(page.as_bytes(), 3))
         }
         Some("/good.js") => {
@@ -168,6 +178,28 @@ fn answer(mut stream: TcpStream) -> io::Result<()> {
             ("text/javascript", packed(script.as_bytes(), 3))
         }
         Some("/broken.js") => ("text/javascript", b"document.title = 'not packed'".to_vec()),
+        // It only turns out to be broken when the page has cancelled it. That once ended the page.
+        Some("/late.txt") => {
+            let mut body = packed(&content(400_000), 3);
+            let half = body.len() / 2;
+            body[half..].fill(0xff);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\n\
+                 Content-Encoding: zstd\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )?;
+            stream.write_all(&body[..half])?;
+            is_cancelled.wait();
+            stream.write_all(&body[half..])?;
+            thread::sleep(Duration::from_millis(500));
+            is_over.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+        Some("/cancelled") => {
+            is_cancelled.wait();
+            return Ok(());
+        }
         _ => return Ok(()),
     };
     write!(
@@ -183,9 +215,13 @@ fn answer(mut stream: TcpStream) -> io::Result<()> {
 fn a_page_with_a_script() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let site = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let is_cancelled = Arc::new(Barrier::new(2));
+    let is_over = Arc::new(AtomicBool::new(false));
+    let has_ended = is_over.clone();
     thread::spawn(move || {
         for stream in listener.incoming() {
-            thread::spawn(move || answer(stream.unwrap()));
+            let (is_cancelled, is_over) = (is_cancelled.clone(), is_over.clone());
+            thread::spawn(move || answer(stream.unwrap(), &is_cancelled, &is_over));
         }
     });
     let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(800, 600)).unwrap());
@@ -201,9 +237,22 @@ fn a_page_with_a_script() {
         .url(site)
         .build();
     let deadline = Instant::now() + TIMEOUT;
-    while webview.page_title().as_deref() != Some("unpacked to the end") {
+    while webview.page_title().as_deref() != Some("unpacked to the end")
+        || !has_ended.load(Ordering::Relaxed)
+    {
         assert!(Instant::now() < deadline, "{:?}", webview.page_title());
         servo.spin_event_loop();
         thread::sleep(Duration::from_millis(1));
     }
+    let result = Rc::new(RefCell::new(None));
+    let answer = result.clone();
+    webview.evaluate_javascript("document.scripts.length", move |value| {
+        *answer.borrow_mut() = Some(value);
+    });
+    while result.borrow().is_none() {
+        assert!(Instant::now() < deadline, "the page has ended");
+        servo.spin_event_loop();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(result.take().unwrap().unwrap(), JSValue::Number(4.0));
 }

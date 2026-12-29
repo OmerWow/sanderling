@@ -32,7 +32,7 @@ const MAX_BALANCED_LINES: usize = 6;
 
 /// How a block shortens its lines.
 #[derive(Clone, Copy, Default)]
-pub(super) struct Shortening {
+pub(crate) struct Shortening {
     /// Whether each line that is too long ends with an ellipsis.
     long_lines: bool,
     /// The number of the last line.
@@ -40,7 +40,7 @@ pub(super) struct Shortening {
 }
 
 impl Shortening {
-    pub(super) fn new(style: &ComputedValues) -> Self {
+    pub(crate) fn new(style: &ComputedValues) -> Self {
         if style.get_box().overflow_x == Overflow::Visible {
             return Self::default();
         }
@@ -61,6 +61,20 @@ impl Shortening {
             ),
             max_lines,
         }
+    }
+
+    /// For the lines of an anonymous block, whose parent says what happens to long ones. Text gets
+    /// such a block next to other blocks, and also when a float comes before it.
+    pub(super) fn in_anonymous_block(parent_style: &ComputedValues) -> Self {
+        Self {
+            max_lines: None,
+            ..Self::new(parent_style)
+        }
+    }
+
+    /// Whether lines that are too long are shortened.
+    pub(crate) fn shortens_long_lines(self) -> bool {
+        self.long_lines
     }
 
     /// The smallest space for which text needs as few lines as with `space`, for
@@ -227,14 +241,14 @@ impl InlineFormattingContextLayout<'_> {
     }
 }
 
-fn is_content(item: &LineItem) -> bool {
+pub(super) fn is_content(item: &LineItem) -> bool {
     matches!(
         item,
         LineItem::TextRun(..) | LineItem::Atomic(..) | LineItem::Tab { .. }
     )
 }
 
-fn content_advance(item: &LineItem) -> Au {
+pub(super) fn content_advance(item: &LineItem) -> Au {
     match item {
         LineItem::TextRun(_, run) => run.text.iter().map(|slice| slice.total_advance()).sum(),
         LineItem::Atomic(_, atomic) => atomic.size.inline,

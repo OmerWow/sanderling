@@ -462,6 +462,15 @@ impl IndependentFormattingContext {
         )
     }
 
+    /// Sanderling: the grid that this is, if it is one.
+    #[inline]
+    pub(crate) fn grid_container(&self) -> Option<&TaffyContainer> {
+        match &self.contents {
+            IndependentFormattingContextContents::Grid(container) => Some(container),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub(crate) fn is_grid(&self) -> bool {
         matches!(

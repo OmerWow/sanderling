@@ -793,6 +793,17 @@ impl Row<'_> {
         })
     }
 
+    /// The bytes of a text or blob as they are in the file. Empty for anything else.
+    pub fn raw(&self, column: usize) -> Result<Vec<u8>> {
+        let (kind, start) = self.values[column];
+        let end = start.saturating_add(size_of(kind));
+        if kind < 12 {
+            return Ok(Vec::new());
+        }
+        self.read_to(end)?;
+        Ok(self.bytes.borrow()[start..end].to_vec())
+    }
+
     /// 0 if there is none.
     pub fn integer(&self, column: usize) -> Result<i64> {
         Ok(match self.value(column)? {

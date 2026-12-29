@@ -20,20 +20,17 @@ use super::permissions::are_covered;
 use super::protocol::SCHEME;
 
 /// Manifest keys that do something Sanderling cannot do yet.
-const UNSUPPORTED_KEYS: [&str; 4] = [
-    "devtools_page",
-    "externally_connectable",
-    "omnibox",
-    "side_panel",
-];
+const UNSUPPORTED_KEYS: [&str; 3] = ["devtools_page", "externally_connectable", "omnibox"];
 
 /// Permissions for functions that Sanderling does not have yet.
-const UNSUPPORTED_PERMISSIONS: [&str; 5] = [
+const UNSUPPORTED_PERMISSIONS: [&str; 7] = [
     "clipboardRead",
     "debugger",
+    "desktopCapture",
     "history",
     "identity",
     "nativeMessaging",
+    "tabCapture",
 ];
 
 pub struct Extension {
@@ -47,6 +44,8 @@ pub struct Extension {
     /// The page that opens from the extension's button, within its folder.
     pub popup: Option<String>,
     pub options_page: Option<String>,
+    /// The page for the panel at the side of the window.
+    pub(super) side_panel: Option<String>,
     pub commands: Vec<Command>,
     /// What the button looks like at first: a picture, and a text for when the mouse is over it.
     pub icon: Option<PathBuf>,
@@ -184,6 +183,7 @@ struct Manifest {
     page_action: Option<Action>,
     options_page: Option<String>,
     options_ui: Option<Options>,
+    side_panel: Option<SidePanel>,
     #[serde(default)]
     commands: BTreeMap<String, ManifestCommand>,
     #[serde(default)]
@@ -235,6 +235,11 @@ struct Action {
     /// A path, or several by size.
     #[serde(default)]
     default_icon: Value,
+}
+
+#[derive(Deserialize)]
+struct SidePanel {
+    default_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -350,13 +355,14 @@ impl Extension {
         let parts = self.unsupported.iter().map(|name| match name.as_str() {
             "clipboardRead" => "reading what you copy",
             "debugger" => "controlling pages as a developer tool",
+            "desktopCapture" => "recording the screen",
             "devtools_page" => "developer tools",
             "externally_connectable" => "messages from websites",
             "history" => "your browsing history",
             "identity" => "signing in through the browser",
             "nativeMessaging" => "other programs on this computer",
             "omnibox" => "words of its own in the address bar",
-            "side_panel" => "the panel at the side",
+            "tabCapture" => "recording a tab",
             other => other,
         });
         parts.collect::<Vec<_>>().join(", ")
@@ -589,6 +595,9 @@ impl Extension {
                 .options_ui
                 .and_then(|options| options.page)
                 .or(manifest.options_page),
+            side_panel: (manifest.side_panel)
+                .and_then(|panel| panel.default_path)
+                .filter(|path| !path.is_empty()),
             commands,
             permissions,
             host_patterns: parse_patterns(&hosts)?,
@@ -665,7 +674,11 @@ impl ManifestBackground {
             .collect();
         // A service worker's page has the address of its script, for `location`. See `protocol.rs`.
         let page = match &self.service_worker {
-            Some(script) => script.trim_start_matches('/').to_owned(),
+            Some(script) => {
+                // Some write `./worker.js`, which no address of a page has.
+                let script = script.trim_start_matches("./");
+                script.trim_start_matches('/').to_owned()
+            }
             None => "_generated_background_page.html".to_owned(),
         };
         (!scripts.is_empty()).then(|| Background {
@@ -783,9 +796,12 @@ pub(super) fn parse_patterns(patterns: &[String]) -> Result<Vec<MatchPattern>, B
     patterns
         .iter()
         // Chrome skips patterns for schemes that it does not know, such as ftp.
-        // An extension's pages are not for other extensions.
+        // An extension's pages are not for other extensions, and `chrome://favicon/` is for
+        // pictures alone, see `permissions::ICONS`.
         .filter(|pattern| {
-            !pattern.starts_with("ftp://") && !pattern.starts_with("chrome-extension://")
+            !["ftp://", "chrome-extension://", "chrome://"]
+                .iter()
+                .any(|scheme| pattern.starts_with(scheme))
         })
         .map(|pattern| {
             pattern

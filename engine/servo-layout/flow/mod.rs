@@ -510,6 +510,7 @@ impl BlockFormattingContext {
             sequential_layout_state.as_mut(),
             CollapsibleWithParentStartMargin(false),
             ignore_block_margins_for_stretch,
+            None, /* anonymous_block_parent */
         );
         debug_assert!(
             !flow_layout
@@ -908,6 +909,9 @@ fn compute_inline_content_sizes_for_block_level_boxes(
 }
 
 impl BlockContainer {
+    /// Sanderling: `anonymous_block_parent` is the style of the parent if this is in an anonymous
+    /// block.
+    #[expect(clippy::too_many_arguments)]
     fn layout(
         &self,
         layout_context: &LayoutContext,
@@ -916,6 +920,7 @@ impl BlockContainer {
         sequential_layout_state: Option<&mut SequentialLayoutState>,
         collapsible_with_parent_start_margin: CollapsibleWithParentStartMargin,
         ignore_block_margins_for_stretch: LogicalSides1D<bool>,
+        anonymous_block_parent: Option<&ComputedValues>,
     ) -> IndependentFormattingContextLayoutResult {
         match self {
             BlockContainer::BlockLevelBoxes(child_boxes) => layout_block_level_children(
@@ -934,6 +939,7 @@ impl BlockContainer {
                 sequential_layout_state,
                 collapsible_with_parent_start_margin,
                 ignore_block_margins_for_stretch,
+                anonymous_block_parent,
             ),
         }
     }

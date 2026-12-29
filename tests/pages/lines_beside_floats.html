@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>lines running</title>
+<!-- The expected places are Chrome's. The page shows "lines ready" there too. -->
+<style>
+    * { margin: 0; padding: 0 }
+    body { font: 10px/20px sans-serif }
+    .case { display: flow-root; width: 300px }
+    .left { float: left; width: 20px; height: 20px }
+    .right { float: right; width: 20px; height: 20px }
+    .row { display: flex; width: 300px }
+    .subject, .preview { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+    .preview { flex: 1 1 0; min-width: 0 }
+    .dash { float: left }
+    b { display: inline-block; height: 10px }
+</style>
+<body>
+<!-- A row of Gmail's list of messages: a subject, a dash that floats, and a preview. -->
+<div class="row" id="row">
+    <div class="subject">A made-up subject</div>
+    <span class="preview"><span class="dash">&nbsp;-&nbsp;</span><span id="text">A made-up preview that is so long that it does not fit into the row, whatever font there is</span></span>
+</div>
+<script>
+// Boxes instead of words, so that no font is involved. Each case: the style of the block, what is
+// in it, and then the left and top edge of each float and each box, and the height.
+const L = "<i class=left></i>", R = "<i class=right></i>";
+const word = width => `<b style="width:${width}px"></b>`;
+const wide = width => `<i class=left style="width:${width}px"></i>`;
+const nowrap = "white-space:nowrap";
+const cases = [
+    ["one line, too long", nowrap, L + word(290), "0,0 20,0 h20"],
+    ["one line that fits", nowrap, L + word(270), "0,0 20,0 h20"],
+    ["one line, two boxes", nowrap, L + word(200) + word(200), "0,0 20,0 220,0 h20"],
+    ["one line, float at the right", nowrap, R + word(290), "280,0 0,0 h20"],
+    ["one line, floats on both sides", nowrap, L + R + word(290), "0,0 280,0 20,0 h20"],
+    ["one line, float as wide as the block", nowrap, wide(300) + word(50), "0,0 300,0 h20"],
+    ["one line, float wider than the block", nowrap, wide(310) + word(50), "0,0 310,0 h20"],
+    ["one line, float in the middle that fits", nowrap, word(100) + L + word(290), "20,0 0,0 120,0 h20"],
+    ["one line, float in the middle that does not fit", nowrap, word(290) + L + word(50), "0,0 0,20 290,0 h40"],
+    ["one line, float at the end", nowrap, word(310) + L, "0,0 0,20 h40"],
+    ["white-space: pre", "white-space:pre", L + word(290), "0,0 20,0 h20"],
+    ["may wrap, too long", "", L + word(290), "0,0 0,20 h40"],
+    ["may wrap, fits", "", L + word(270), "0,0 20,0 h20"],
+    ["may wrap, two boxes", "", L + word(200) + word(200), "0,0 20,0 0,20 h40"],
+    ["only the text may not wrap", "", L + `<span style="${nowrap}">${word(290)}</span>`, "0,0 0,20 h40"],
+];
+const errors = [];
+for (const [name, style, content, expected] of cases) {
+    const block = document.createElement("div");
+    block.className = "case";
+    block.innerHTML = `<div style="${style}">${content}</div>`;
+    document.body.append(block);
+    const start = block.getBoundingClientRect();
+    const places = [...block.querySelectorAll("i, b")].map(box => {
+        const place = box.getBoundingClientRect();
+        // Boxes stand on the baseline, so only their line counts.
+        return `${Math.round(place.left - start.left)},${Math.floor((place.top - start.top) / 20) * 20}`;
+    });
+    const found = [...places, `h${Math.round(start.height)}`].join(" ");
+    if (found !== expected) errors.push(`${name}: ${found} instead of ${expected}`);
+}
+const height = document.getElementById("row").offsetHeight;
+if (height !== 20) errors.push(`the row is ${height} pixels high instead of 20`);
+const dash = document.querySelector(".dash").getBoundingClientRect();
+const text = document.getElementById("text").getBoundingClientRect();
+if (Math.abs(dash.right - text.left) > 1) errors.push("the preview does not follow the dash");
+// Chrome gives text that is cut off several places, and Sanderling one that ends sooner.
+const preview = document.querySelector(".preview").getBoundingClientRect();
+if (text.right > preview.right && document.getElementById("text").getClientRects().length === 1) {
+    errors.push("the preview does not end with an ellipsis");
+}
+document.title = errors.length ? errors.join("; ") : "lines ready";
+</script>

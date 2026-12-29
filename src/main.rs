@@ -41,6 +41,7 @@ mod session;
 mod settings;
 mod settings_page;
 mod side;
+mod side_panel;
 mod sign_in;
 #[cfg(unix)]
 mod signals;

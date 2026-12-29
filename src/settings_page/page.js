@@ -17,6 +17,8 @@ let state = null;
 /** What sites keep. Null until it has been asked for. */
 let sites = null;
 let extensionList = [];
+/** The extensions of other browsers. */
+let moves = { is_looking: true, profiles: [] };
 let filter = "";
 /** The button whose question is open. */
 let asking = null;
@@ -57,7 +59,7 @@ const set = (name, value) => wish({ set: { [name]: value } });
 
 window.refresh = async () => {
   try {
-    extensionList = await send("extensions");
+    [extensionList, moves] = await Promise.all([send("extensions"), send("extension_moves")]);
   } catch (error) {
     tell(error.message);
   }
@@ -197,6 +199,11 @@ function general() {
         "Import from Brave or Chrome",
         "Bookmarks, history, sign-ins and settings.",
         make("button", { disabled: !state.can_import, onclick: () => wish("import") }, "Import…"),
+      ),
+      row(
+        "Extensions from Brave or Chrome",
+        "With their settings and everything they have saved.",
+        make("button", { disabled: !state.can_import, onclick: () => go("/extensions") }, "Choose…"),
       ),
     ),
   ];
@@ -432,7 +439,76 @@ function extension(item) {
 function extensions() {
   const add = button("add extension", "Add extension…", () => extensionWish("add"), "main");
   const none = "None yet. Extensions for Chrome and Brave work here, from .crx and .zip files.";
-  return [card(row("Your extensions", extensionList.length ? null : none, add), ...extensionList.map(extension))];
+  return [
+    card(row("Your extensions", extensionList.length ? null : none, add), ...extensionList.map(extension)),
+    ...otherBrowsers(),
+  ];
+}
+
+function lookForExtensions() {
+  if (part()[0] === "extensions" && state?.can_import) extensionWish("look");
+}
+
+function otherBrowsers() {
+  if (!state.can_import) return [];
+  if (!moves.profiles.length) {
+    const text = moves.is_looking ? "Looking…" : "Brave and Chrome have no extensions on this computer.";
+    return [heading("From Brave or Chrome"), card(row(text))];
+  }
+  return moves.profiles.flatMap((profile, index) => {
+    const { browser, name, items, error } = profile;
+    const left = items.filter((item) => item.can_move && !item.state);
+    const all = left.length > 1
+      ? button(`move all ${index}`, "Move all", () => extensionWish({ move_from: index }), "main")
+      : null;
+    const top = row(
+      "Move your extensions here",
+      error ?? `They keep their settings, sign-ins and files. ${browser} keeps its copy.`,
+      all,
+    );
+    return [
+      heading(name ? `From ${browser}: ${name}` : `From ${browser}`),
+      card(top, ...items.map((item) => otherExtension(item, index, browser))),
+    ];
+  });
+}
+
+function otherExtension(item, profile, browser) {
+  const { id, name, state } = item;
+  const act = () => extensionWish({ move_from: profile, id });
+  const title = item.version ? `${name} ${item.version}` : name;
+  const note = make("div");
+  const line = (text, className = "") => note.append(make("div", { className }, text));
+  if (item.error) line(item.error, "problem");
+  if (item.result && state === "here") line(item.result);
+  else for (const text of item.notes) line(text);
+  const control = (label, kind) => {
+    const it = button(`move ${profile} ${id}`, label, act, kind);
+    it.setAttribute("aria-label", `${label} ${name}`);
+    return it;
+  };
+  let element;
+  if (state === "here" && item.result) {
+    element = row(title, note, make("span", { className: "note" }, "Moved"));
+  } else if (state === "here" && item.can_move) {
+    element = risky(
+      `move ${profile} ${id}`,
+      title,
+      note,
+      "Replace…",
+      `Replace the one in Sanderling, and what it has saved here, with the one from ${browser}?`,
+      act,
+    );
+    if (asking !== `move ${profile} ${id}`) element.lastChild.before(make("span", { className: "note" }, "In Sanderling"));
+  } else {
+    const isBusy = state === "moving" || state === "waiting";
+    const label = { moving: "Moving…", waiting: "Waiting…" }[state] ?? (item.error ? "Try again" : "Move");
+    const move = item.can_move ? control(label) : null;
+    if (move) move.disabled = isBusy;
+    element = row(title, note, ...(move ? [move] : []));
+  }
+  if (item.icon) element.prepend(make("img", { src: item.icon, alt: "" }));
+  return element;
 }
 
 function performance() {
@@ -517,6 +593,7 @@ function go(path) {
   if (path !== location.pathname) history.pushState(null, "", path);
   show();
   scrollTo(0, 0);
+  lookForExtensions();
 }
 
 document.getElementById("parts").addEventListener("click", (event) => {
@@ -531,10 +608,11 @@ addEventListener("popstate", () => {
   asking = null;
   sites = null;
   show();
+  lookForExtensions();
 });
 // Sites may have stored something while another tab was in front.
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && sites) loadSites();
 });
 
-window.refresh();
+window.refresh().then(lookForExtensions);

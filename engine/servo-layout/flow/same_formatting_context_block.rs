@@ -21,6 +21,7 @@ use style::servo::selector_parser::PseudoElement;
 use crate::containing_block::{ConstraintSpace, ContainingBlock};
 use crate::context::LayoutContext;
 use crate::flow::float::{Clear, ContainingBlockPositionInfo, SequentialLayoutState};
+use crate::flow::inline::ellipsis::Shortening;
 use crate::flow::{
     BlockContainer, CollapsibleWithParentStartMargin, ContainingBlockPaddingAndBorder,
     ResolvedMargins, solve_containing_block_padding_and_border_for_in_flow_box, solve_margins,
@@ -96,7 +97,13 @@ impl SameFormattingContextBlock {
         ignore_block_margins_for_stretch: LogicalSides1D<bool>,
         has_inline_parent: bool,
     ) -> WithLogicalRect<Arc<BoxFragment>> {
-        let mut allows_caching = sequential_layout_state.is_none();
+        // Sanderling: the lines of an anonymous block also depend on `overflow` and `text-overflow`
+        // of its parent, and a change of those does not reach the cache here.
+        let is_shortened_by_parent = matches!(
+            self.base.style.pseudo(),
+            Some(PseudoElement::ServoAnonymousBox)
+        ) && Shortening::new(containing_block.style).shortens_long_lines();
+        let mut allows_caching = sequential_layout_state.is_none() && !is_shortened_by_parent;
 
         if allows_caching &&
             let Some(cached_result) = self
@@ -314,6 +321,7 @@ impl SameFormattingContextBlock {
             sequential_layout_state.as_deref_mut(),
             CollapsibleWithParentStartMargin(start_margin_can_collapse_with_children),
             ignore_block_margins_for_stretch,
+            is_anonymous.then_some(containing_block.style),
         );
         let mut content_block_size = flow_layout.content_block_size;
 

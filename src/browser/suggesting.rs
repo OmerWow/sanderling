@@ -135,7 +135,7 @@ impl Browser {
             return self.redraw_strip();
         }
         let bar = self.with_view(|view, _| view.address_area());
-        let room = self.room();
+        let room = self.window_room();
         let context = self.context.clone();
         self.suggestions
             .get_or_insert_with(|| Suggestions::new(context))

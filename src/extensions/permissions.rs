@@ -127,21 +127,26 @@ const HARMLESS: [&str; 22] = [
     "webRequestBlocking",
 ];
 
+/// The older way to ask for the permission `favicon`, among the sites.
+const ICONS: &str = "chrome://favicon";
+const READ_ICONS: &str = "read the icons of websites you have visited";
 const READ_HISTORY: &str = "read your browsing history";
 const CHANGE_HISTORY: &str = "read and change your browsing history";
 
 /// What it lets an extension do, each to go after "can".
 pub fn wishes(access: &Access) -> Vec<String> {
     let mut wishes = Vec::new();
-    if access
+    let (icons, origins): (Vec<_>, Vec<_>) = access
         .origins
         .iter()
-        .any(|origin| origin == "<all_urls>" || parts(origin).is_some_and(|(_, host)| host == "*"))
+        .partition(|origin| origin.starts_with(ICONS));
+    if origins
+        .iter()
+        .any(|origin| *origin == "<all_urls>" || parts(origin).is_some_and(|(_, host)| host == "*"))
     {
         wishes.push("read and change everything on all websites".to_owned());
-    } else if !access.origins.is_empty() {
-        let mut hosts: Vec<_> = access
-            .origins
+    } else if !origins.is_empty() {
+        let mut hosts: Vec<_> = origins
             .iter()
             .filter_map(|origin| Some(parts(origin)?.1.trim_start_matches("*.")))
             .collect();
@@ -155,6 +160,9 @@ pub fn wishes(access: &Access) -> Vec<String> {
         }
         wishes.push(format!("read and change everything on {names}"));
     }
+    if !icons.is_empty() {
+        wishes.push(READ_ICONS.into());
+    }
     let permissions = access.permissions.iter();
     let permissions = permissions.filter(|name| !HARMLESS.contains(&name.as_str()));
     for name in permissions {
@@ -165,7 +173,7 @@ pub fn wishes(access: &Access) -> Vec<String> {
             "cookies" => "read and change cookies of the websites that it may use".into(),
             "declarativeNetRequest" => "block content on any page".into(),
             "downloads" => "manage your downloads".into(),
-            "favicon" => "read the icons of websites you have visited".into(),
+            "favicon" => READ_ICONS.into(),
             "history" => CHANGE_HISTORY.into(),
             "notifications" => "show notifications".into(),
             "tabs" | "webNavigation" | "declarativeNetRequestFeedback" => READ_HISTORY.into(),
@@ -253,6 +261,14 @@ mod tests {
         assert_eq!(
             wishes(&access(&["tabs", "history", "storage"], &[])),
             [CHANGE_HISTORY]
+        );
+        // As Tampermonkey asks for it.
+        assert_eq!(
+            wishes(&access(
+                &["favicon"],
+                &["chrome://favicon/", "https://a.example/*"]
+            )),
+            ["read and change everything on a.example", READ_ICONS]
         );
     }
 }

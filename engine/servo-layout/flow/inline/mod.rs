@@ -69,7 +69,7 @@
 //!
 
 pub mod construct;
-mod ellipsis;
+pub(crate) mod ellipsis;
 mod full_width;
 pub mod inline_box;
 pub mod line;
@@ -1469,10 +1469,27 @@ impl InlineFormattingContextLayout<'_> {
     }
 
     fn available_line_space(&self) -> Au {
+        let containing_block_size = self.containing_block().inline_size();
         match self.current_line.placement_among_floats.get() {
-            Some(placement_among_floats) => placement_among_floats.size.inline,
-            None => self.containing_block().inline_size(),
+            // Sanderling: the placement of a line that is too long is as long as the line, and
+            // goes past the end of the block. That part is no space for `text-overflow`.
+            Some(placement) => placement
+                .size
+                .inline
+                .min(containing_block_size - placement.start_corner.inline)
+                .max(Au::zero()),
+            None => containing_block_size,
         }
+    }
+
+    /// Sanderling: whether the block has `white-space: nowrap` or the like. Its lines then stay
+    /// next to floats even if they are too long for the space there, as in other browsers.
+    fn lines_stay_next_to_floats(&self) -> bool {
+        self.containing_block()
+            .style
+            .get_inherited_text()
+            .text_wrap_mode ==
+            TextWrapMode::Nowrap
     }
 
     /// Given the amount of whitespace trimmed from the line and taking into consideration
@@ -1614,6 +1631,7 @@ impl InlineFormattingContextLayout<'_> {
         &mut self,
         float_item: &mut FloatLineItem,
         potential_line_length: Au,
+        has_content: bool,
     ) {
         let containing_block = self.containing_block();
         let float_fragment = &float_item.fragment;
@@ -1633,7 +1651,6 @@ impl InlineFormattingContextLayout<'_> {
         // children of this line's hierarchy of inline boxes (for the purposes of properly
         // parenting in their stacking contexts). Once all the line content is gathered we
         // will place them later.
-        let has_content = self.current_line.has_content || self.current_line_segment.has_content;
         let fits_on_line = !has_content || inline_size <= available_inline_size;
         let needs_placement_later =
             self.current_line.has_floats_waiting_to_be_placed || !fits_on_line;
@@ -1676,17 +1693,24 @@ impl InlineFormattingContextLayout<'_> {
         };
 
         let ceiling = self.current_line_block_start_considering_placement_among_floats();
+        let inline_size_to_fit = if self.lines_stay_next_to_floats() {
+            // This fits even next to floats that are wider than the block.
+            -MAX_AU
+        } else {
+            potential_line_size.inline
+        };
         let mut placement = PlacementAmongFloats::new(
             &sequential_layout_state.floats,
             ceiling + ifc_offset_in_float_container.block,
             LogicalVec2 {
-                inline: potential_line_size.inline,
+                inline: inline_size_to_fit,
                 block: potential_line_size.block,
             },
             &PaddingBorderMargin::zero(),
         );
 
         let mut placement_rect = placement.place();
+        placement_rect.size.inline.max_assign(Au::zero());
         placement_rect.start_corner -= ifc_offset_in_float_container;
         placement_rect
     }
@@ -2143,6 +2167,12 @@ impl InlineFormattingContextLayout<'_> {
         self.current_line.trailing_hangable_white_space = new_hangable_space;
         self.current_line.trailing_removable_white_space = new_removable_space;
 
+        // Sanderling: a segment that cannot wrap may be the whole text of a block. Then only what
+        // comes before a float decides whether it still fits on the line.
+        let stays_next_to_floats = self.lines_stay_next_to_floats();
+        let mut length_before_float = self.current_line.inline_position;
+        let mut has_content_before_float = self.current_line.has_content;
+
         self.current_line.inline_position += self.current_line_segment.inline_size;
         self.current_line.max_block_size = self
             .current_line_max_block_size_including_nested_containers()
@@ -2153,8 +2183,22 @@ impl InlineFormattingContextLayout<'_> {
 
         for item in segment_items.iter_mut() {
             if let LineItem::Float(_, float_item) = item {
-                self.place_float_line_item_for_commit_to_line(float_item, potential_line_length);
+                let (length, has_content) = if stays_next_to_floats {
+                    (length_before_float, has_content_before_float)
+                } else {
+                    (
+                        potential_line_length,
+                        self.current_line.has_content || self.current_line_segment.has_content,
+                    )
+                };
+                self.place_float_line_item_for_commit_to_line(float_item, length, has_content);
             }
+            length_before_float += match item {
+                LineItem::InlineStartBoxPaddingBorderMargin(state) => state.pbm_inline_start(),
+                LineItem::InlineEndBoxPaddingBorderMargin(state) => state.pbm_inline_end(),
+                _ => ellipsis::content_advance(item),
+            };
+            has_content_before_float |= ellipsis::is_content(item);
             if let LineItem::InlineStartBoxPaddingBorderMargin(state) = item &&
                 !state.writing_direction_reversed
             {
@@ -2357,6 +2401,7 @@ impl InlineFormattingContext {
             .to_used_value(containing_block.size.inline_size.unwrap_or_default())
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn layout(
         &self,
         layout_context: &LayoutContext,
@@ -2365,9 +2410,13 @@ impl InlineFormattingContext {
         sequential_layout_state: Option<&mut SequentialLayoutState>,
         collapsible_with_parent_start_margin: CollapsibleWithParentStartMargin,
         ignore_block_margins_for_stretch: LogicalSides1D<bool>,
+        anonymous_block_parent: Option<&ComputedValues>,
     ) -> IndependentFormattingContextLayoutResult {
         let style = containing_block.style;
-        let shortening = Shortening::new(style);
+        let shortening = match anonymous_block_parent {
+            Some(parent_style) => Shortening::in_anonymous_block(parent_style),
+            None => Shortening::new(style),
+        };
         let balanced_space = if sequential_layout_state.is_none() && self.can_balance(style) {
             let count_lines = |space| {
                 let (_, lines) = self.layout_lines(

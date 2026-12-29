@@ -25,7 +25,7 @@
     addEventListener, clearTimeout, decodeURIComponent, dispatchEvent, encodeURIComponent, setTimeout, structuredClone,
   } = globalThis;
   const {
-    BroadcastChannel, DOMException, EventTarget, FileReader, MessageChannel, MessageEvent, Request, Response, URL,
+    BroadcastChannel, DOMException, Event: PageEvent, EventTarget, FileReader, MessageChannel, MessageEvent, Request, Response, URL,
     Uint32Array, XMLHttpRequest, btoa, crypto, indexedDB, navigator, performance,
   } = isContentScript ? {} : globalThis;
   const console = isContentScript ? { error: (...args) => globalThis.console?.error(...args) } : globalThis.console;
@@ -722,29 +722,67 @@
       };
     }
     if (needs("sidePanel")) {
-      const noPanel = (callback) => answer(Promise.reject(new Error("Sanderling has no side panel yet.")), callback);
-      const options = {};
       chrome.sidePanel = {
-        setOptions: (details, callback) => answer(Promise.resolve(void Object.assign(options, details)), callback),
-        getOptions: (_, callback) => answer(Promise.resolve({ ...options }), callback),
-        setPanelBehavior: (_, callback) => answer(Promise.resolve(), callback),
-        getPanelBehavior: (callback) => answer(Promise.resolve({ openPanelOnActionClick: false }), callback),
-        open: (_, callback) => noPanel(callback),
+        ...remote("sidePanel", ["setOptions", "getOptions", "setPanelBehavior", "getPanelBehavior", "getLayout", "open", "close"]),
+        ...eventsOf("sidePanel", ["onOpened", "onClosed"]),
+        Side: { LEFT: "left", RIGHT: "right" },
       };
     }
+    const capitals = (names) => Object.fromEntries(names.map((name) => [name.toUpperCase(), name]));
     const missing = {
       browsingData: [["remove", "removeCache", "removeCookies", "removeHistory", "removeLocalStorage", "settings"]],
       debugger: [["attach", "detach", "sendCommand", "getTargets"], ["onEvent", "onDetach"]],
+      gcm: [["register", "unregister", "send"], ["onMessage", "onMessagesDeleted", "onSendError"]],
+      mdns: [["forceDiscovery"], ["onServiceList"]],
+      printerProvider: [[], ["onGetPrintersRequested", "onGetUsbPrinterInfoRequested", "onGetCapabilityRequested", "onPrintRequested"]],
       history: [["search", "getVisits", "addUrl", "deleteUrl", "deleteRange", "deleteAll"], ["onVisited", "onVisitRemoved"]],
       identity: [["getAuthToken", "launchWebAuthFlow", "getProfileUserInfo", "removeCachedAuthToken", "clearAllCachedAuthTokens", "getAccounts"], ["onSignInChanged"]],
       search: [["query"]],
       sessions: [["getRecentlyClosed", "getDevices", "restore"], ["onChanged"]],
+      tabCapture: [["capture", "getCapturedTabs", "getMediaStreamId"], ["onStatusChanged"]],
       tabGroups: [["get", "query", "update", "move"], ["onCreated", "onUpdated", "onRemoved", "onMoved"]],
       topSites: [["get"]],
+      webAuthenticationProxy: [["attach", "detach", "completeCreateRequest", "completeGetRequest", "completeIsUvpaaRequest"], ["onCreateRequest", "onGetRequest", "onIsUvpaaRequest", "onRequestCanceled", "onRemoteSessionStateChange"]],
       tts: [["speak", "stop", "pause", "resume", "isSpeaking", "getVoices"]],
     };
     for (const [name, [functions, eventNames]] of Object.entries(missing)) {
       if (needs(name)) chrome[name] = stubs(name, functions, eventNames);
+    }
+    if (chrome.identity && !chrome.identity.getRedirectURL) {
+      Object.assign(chrome.identity, {
+        getRedirectURL: (path = "") => `https://${extension.id}.chromiumapp.org/${String(path).replace(/^\//, "")}`,
+        AccountStatus: { SYNC: "SYNC", ANY: "ANY" },
+        // As in Chrome when nobody is signed in to the browser.
+        getProfileUserInfo: (...args) => answer(Promise.resolve({ email: "", id: "" }), splitCallback(args)[1]),
+      });
+    }
+    if (chrome.tabGroups && !chrome.tabGroups.Color) {
+      Object.assign(chrome.tabGroups, { TAB_GROUP_ID_NONE: -1, Color: capitals(["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"]) });
+    }
+    if (chrome.tabCapture && !chrome.tabCapture.TabCaptureState) {
+      chrome.tabCapture.TabCaptureState = capitals(["pending", "active", "stopped", "error"]);
+    }
+    if (chrome.search) chrome.search.Disposition ??= { CURRENT_TAB: "CURRENT_TAB", NEW_TAB: "NEW_TAB", NEW_WINDOW: "NEW_WINDOW" };
+    // The one screen that the page knows of.
+    const getScreens = async () => {
+      const { width, height, availLeft = 0, availTop = 0, availWidth, availHeight, orientation } = screen;
+      const dpi = 96 * devicePixelRatio;
+      const area = { left: availLeft, top: availTop, width: availWidth, height: availHeight };
+      const none = { left: 0, top: 0, right: 0, bottom: 0 };
+      return [{
+        id: "0", name: "", isPrimary: true, isInternal: false, isEnabled: true, isUnified: false, mirroringSourceId: "", mirroringDestinationIds: [],
+        dpiX: dpi, dpiY: dpi, rotation: orientation?.angle ?? 0, bounds: { left: 0, top: 0, width, height }, workArea: area, overscan: none, modes: [],
+        hasTouchSupport: false, hasAccelerometerSupport: false, availableDisplayZoomFactors: [], displayZoomFactor: 1,
+      }];
+    };
+    if (permissions.has("system.display") && !chrome.system?.display) {
+      (chrome.system ??= {}).display = {
+        getInfo: (...args) => answer(getScreens(), splitCallback(args)[1]),
+        onDisplayChanged: new Event(),
+      };
+    }
+    if (permissions.has("system.network") && !chrome.system?.network) {
+      (chrome.system ??= {}).network = stubs("system.network", ["getNetworkInterfaces"]);
     }
     if (permissions.has("nativeMessaging") && !runtime.sendNativeMessage) {
       Object.assign(runtime, stubs("runtime", ["sendNativeMessage"]));
@@ -820,27 +858,46 @@
   const pageFetch = globalThis.fetch;
 
   const addPageApis = () => {
+    // Servo has none. Some define a class on top of it that they need only for sound, and would stop
+    // at that.
+    if (!isBackground && typeof AudioNode === "function" && !("AudioWorkletNode" in globalThis)) {
+      const AudioWorkletNode = class AudioWorkletNode extends AudioNode {
+        constructor() {
+          throw new DOMException("Sanderling has no audio worklets yet.", "NotSupportedError");
+        }
+      };
+      Object.defineProperty(globalThis, "AudioWorkletNode", { value: AudioWorkletNode, writable: true, configurable: true });
+    }
     Object.assign(
       runtime,
       remote("runtime", ["getPlatformInfo", "openOptionsPage", "setUninstallURL", "reload"]),
       eventsOf("runtime", ["onInstalled", "onStartup", "onSuspend", "onSuspendCanceled", "onUpdateAvailable", "onMessageExternal", "onConnectExternal", "onUserScriptMessage", "onUserScriptConnect"]),
     );
-    // There is no list of the popups and tabs. This is mostly used to look for the offscreen page.
-    const getContexts = async ({ contextTypes } = {}) => {
-      const context = (contextType, documentUrl) => ({
-        contextType, contextId: documentUrl, documentUrl, documentOrigin: runtime.getURL("").slice(0, -1),
-        documentId: "", tabId: -1, windowId: -1, frameId: contextType === "BACKGROUND" ? -1 : 0, incognito: false,
+    // There is no list of the popups and tabs. This is mostly used to look for the offscreen page
+    // and the side panel.
+    const getPanels = async () => (permissions.has("sidePanel") ? (await send("call", { api: "runtime.getPanels", args: [] })).value : []);
+    const getContexts = async (filter = {}) => {
+      const context = (contextType, documentUrl, windowId = -1, contextId = documentUrl) => ({
+        contextType, contextId, documentUrl, documentOrigin: runtime.getURL("").slice(0, -1),
+        documentId: "", tabId: -1, windowId, frameId: contextType === "BACKGROUND" ? -1 : 0, incognito: false,
       });
       const contexts = [];
       if (extension.background) contexts.push(context("BACKGROUND", runtime.getURL(extension.worker ?? extension.background)));
       const offscreen = await offscreenUrl();
       if (offscreen) contexts.push(context("OFFSCREEN_DOCUMENT", offscreen));
-      return contexts.filter((it) => !contextTypes || contextTypes.includes(it.contextType));
+      for (const { url, windowId, tab } of await getPanels()) {
+        contexts.push(context("SIDE_PANEL", url, windowId, `side panel ${windowId} ${tab ?? ""}`));
+      }
+      // As in `contextTypes: ["TAB"]`, for each of the properties.
+      const isWanted = (it) =>
+        Object.entries(it).every(([name, value]) => !Array.isArray(filter?.[`${name}s`]) || filter[`${name}s`].includes(value));
+      return contexts.filter(isWanted);
     };
     runtime.getContexts = (filter, callback) => answer(getContexts(filter), callback);
     runtime.ContextType = { TAB: "TAB", POPUP: "POPUP", BACKGROUND: "BACKGROUND", OFFSCREEN_DOCUMENT: "OFFSCREEN_DOCUMENT", SIDE_PANEL: "SIDE_PANEL" };
     chrome.management = {
       ...stubs("management", ["getAll", "get", "setEnabled", "uninstallSelf"], ["onInstalled", "onUninstalled", "onEnabled", "onDisabled"]),
+      ExtensionInstallType: { ADMIN: "admin", DEVELOPMENT: "development", NORMAL: "normal", SIDELOAD: "sideload", OTHER: "other" },
       getSelf: (callback) => {
         const { name, version, description = "", homepage_url = "", short_name = name } = manifest;
         const self = {
@@ -856,8 +913,19 @@
       remote("extension", ["isAllowedFileSchemeAccess", "isAllowedIncognitoAccess"]),
       { getBackgroundPage: () => null, getViews: () => [] },
     );
+    const WindowType = { NORMAL: "normal", POPUP: "popup", PANEL: "panel", APP: "app", DEVTOOLS: "devtools" };
     chrome.tabs = {
       TAB_ID_NONE: -1,
+      TAB_INDEX_NONE: -1,
+      MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND: 2,
+      TabStatus: { UNLOADED: "unloaded", LOADING: "loading", COMPLETE: "complete" },
+      MutedInfoReason: { USER: "user", CAPTURE: "capture", EXTENSION: "extension" },
+      WindowType,
+      ZoomSettingsMode: { AUTOMATIC: "automatic", MANUAL: "manual", DISABLED: "disabled" },
+      ZoomSettingsScope: { PER_ORIGIN: "per-origin", PER_TAB: "per-tab" },
+      // Tabs stay in their window.
+      onAttached: new Event(),
+      onDetached: new Event(),
       ...remote("tabs", ["query", "get", "getCurrent", "create", "update", "remove", "reload", "detectLanguage", "goBack", "goForward", "duplicate", "getZoom", "setZoom", "captureVisibleTab"]),
       ...eventsOf("tabs", ["onCreated", "onUpdated", "onActivated", "onRemoved", "onReplaced", "onMoved", "onHighlighted", "onZoomChange"]),
       sendMessage(tab, message, ...rest) {
@@ -888,6 +956,10 @@
     chrome.windows = {
       WINDOW_ID_NONE: -1,
       WINDOW_ID_CURRENT: -2,
+      WindowType,
+      WindowState: { NORMAL: "normal", MINIMIZED: "minimized", MAXIMIZED: "maximized", FULLSCREEN: "fullscreen", LOCKED_FULLSCREEN: "locked-fullscreen" },
+      CreateType: { NORMAL: "normal", POPUP: "popup", PANEL: "panel" },
+      onBoundsChanged: new Event(),
       ...remote("windows", ["get", "getCurrent", "getLastFocused", "getAll", "create", "update"]),
       ...eventsOf("windows", ["onCreated", "onRemoved", "onFocusChanged"]),
     };
@@ -939,6 +1011,7 @@
           return setIcon(details, ...(callback ? [callback] : []));
         },
         onClicked: new Event("action.onClicked"),
+        onUserSettingsChanged: new Event(),
       };
     }
 
@@ -1226,7 +1299,7 @@
       mode: { value: isNavigation ? "navigate" : request.mode },
     });
     let answer;
-    fireInWorker(new globalThis.Event("fetch"), {
+    fireInWorker(new PageEvent("fetch"), {
       request,
       clientId: isNavigation ? "" : clientId,
       resultingClientId: "",
@@ -1394,7 +1467,7 @@
     addEventListener("load", () => {
       for (const type of ["install", "activate"]) {
         // `addRoutes` only makes things faster, and see `protocol.rs` for what is asked at all.
-        fireInWorker(new globalThis.Event(type), { addRoutes: async () => {} });
+        fireInWorker(new PageEvent(type), { addRoutes: async () => {} });
       }
       listen();
       send("ready").catch(() => {});

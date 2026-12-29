@@ -34,6 +34,8 @@ pub struct Settings {
     pub narrow_tabs: bool,
     /// How wide it is otherwise.
     pub tabs_width: Option<f64>,
+    /// How wide the side panel of extensions is.
+    pub panel_width: Option<f64>,
     /// None is the system's folder for downloads.
     pub downloads: Option<PathBuf>,
     /// How large pages are, where 1 is normal.

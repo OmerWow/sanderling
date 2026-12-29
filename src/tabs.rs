@@ -349,6 +349,11 @@ pub struct Tabs {
     /// How much of the window the list of tabs at the side takes, before scaling. None if the tabs
     /// are at the top. Call `resize` after changing it.
     pub side: Cell<Option<f64>>,
+    /// The width of the side panel of an extension, before scaling. None if there is none. Call
+    /// `resize` after changing it.
+    pub panel: Cell<Option<f64>>,
+    /// The page in it.
+    pub panel_page: Cell<Option<WebViewId>>,
     /// Pages that have a new icon, with their addresses.
     pub new_icons: RefCell<Vec<(Url, WebView)>>,
     /// Where the tabs have been.
@@ -413,6 +418,8 @@ impl Tabs {
             filled_since: Cell::default(),
             shows_bookmarks: Cell::default(),
             side: Cell::default(),
+            panel: Cell::default(),
+            panel_page: Cell::default(),
             new_icons: RefCell::default(),
             seen: RefCell::default(),
             theme: Cell::new(theme),
@@ -1192,6 +1199,26 @@ impl Tabs {
             .is_ok_and(|asks| pressed_on.is_some_and(|pressed_on| is_same_site(pressed_on, &asks)))
     }
 
+    /// Opens a page from the side panel of an extension, next to the active tab.
+    pub fn open_from_panel(&self, request: CreateNewWebViewRequest) {
+        if request.url.as_ref().is_some_and(settings_page::is_own) {
+            return;
+        }
+        let url = request.url.clone();
+        let url = url.or_else(|| Url::parse("about:blank").ok());
+        let webview = self.prepare(request.builder(self.area.clone())).build();
+        webview.notify_theme_change(self.theme.get());
+        webview.set_page_zoom(self.zoom.get());
+        let tab = Tab {
+            webview: Some(webview),
+            url,
+            is_from_link: true,
+            must_stay: true,
+            ..Tab::default()
+        };
+        self.add(self.active.get() + 1, tab, true);
+    }
+
     /// Closes everything, so that Servo can shut down.
     pub fn close_all(&self) {
         self.controls.take();
@@ -1235,11 +1262,24 @@ impl Tabs {
         }
     }
 
+    /// The width of the side panel on the screen. A good part of the window stays for the page.
+    pub fn panel_width(&self) -> u32 {
+        match self.panel.get() {
+            Some(width) if !self.is_fullscreen.get() => {
+                let window = self.window.inner_size().width.saturating_sub(self.side_width());
+                let most = f64::from(window) * 0.6;
+                (width * self.window.scale_factor()).min(most).round() as u32
+            }
+            _ => 0,
+        }
+    }
+
     pub fn devtools_width(&self) -> u32 {
         if !self.devtools_open.get() || self.is_fullscreen.get() {
             return 0;
         }
-        let available = self.window.inner_size().width.saturating_sub(self.side_width());
+        let taken = self.side_width() + self.panel_width();
+        let available = self.window.inner_size().width.saturating_sub(taken);
         let scale = self.window.scale_factor();
         let width = (f64::from(available) / scale * 0.38).clamp(320., 420.);
         ((width * scale).round() as u32).min(available.saturating_sub(1))
@@ -1248,7 +1288,7 @@ impl Tabs {
     fn page_size(&self) -> PhysicalSize<u32> {
         let window = self.window.inner_size();
         PhysicalSize::new(
-            window.width.saturating_sub(self.side_width() + self.devtools_width()).max(1),
+            window.width.saturating_sub(self.side_width() + self.panel_width() + self.devtools_width()).max(1),
             window.height.saturating_sub(self.strip_height()).max(1),
         )
     }

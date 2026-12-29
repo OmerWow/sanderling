@@ -6,6 +6,8 @@ makes that ready on GitHub's Windows machine, for `package.py` in the steps afte
 is in packaging/signing.json. Without that file, nothing is signed. There is no secret: GitHub says
 to Microsoft which repository and branch asks, and Microsoft keeps the key of the certificate.
 
+With --try it signs a program of Windows instead, to find out before a long build whether that works.
+
 updater/README.md says what has to exist at Microsoft first.
 """
 
@@ -128,7 +130,7 @@ def certificate_from_service(client, folder, settings):
     return "/dlib", str(client), "/dmdf", str(description)
 
 
-def main():
+def main(is_try):
     if not SETTINGS.exists():
         print("::warning::The programs will not be signed: packaging/signing.json is missing.")
         return
@@ -137,9 +139,13 @@ def main():
     client = get_client(folder)
     sign_in(settings["tenant"], settings["client"])
     arguments = "\n".join(certificate_from_service(client, folder, settings))
+    if is_try:
+        os.environ.update({CERTIFICATE: arguments, PUBLISHER: settings["publisher"]})
+        sign(shutil.copy(Path(os.environ["SystemRoot"], "System32", "where.exe"), folder))
+        return
     with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
         output.write(f"{CERTIFICATE}<<END\n{arguments}\nEND\n{PUBLISHER}={settings['publisher']}\n")
 
 
 if __name__ == "__main__":
-    main()
+    main("--try" in sys.argv[1:])

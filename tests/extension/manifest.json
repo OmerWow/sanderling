@@ -4,7 +4,7 @@
   "name": "__MSG_name__",
   "version": "1.0",
   "default_locale": "en",
-  "permissions": ["storage", "alarms", "offscreen"],
+  "permissions": ["storage", "alarms", "offscreen", "chrome://favicon/", "gcm", "identity", "printerProvider", "system.display", "tabCapture", "tabGroups"],
   "host_permissions": ["http://127.0.0.1/*", "http://plain.example/*"],
   "background": { "service_worker": "background/worker.js" },
   "action": { "default_popup": "page.html" },

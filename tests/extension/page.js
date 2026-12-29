@@ -122,6 +122,22 @@ addEventListener("load", async () => {
     return JSON.stringify([answer, had, await chrome.offscreen.hasDocument()]) === '[[true,"string"],true,false]' || answer;
   });
   await check("MediaSource", () => !MediaSource.isTypeSupported("video/unknown"));
+  // Many extensions take these for granted at their start.
+  await check("names of what is missing", async () => {
+    const { action, gcm, identity, printerProvider, system, tabCapture, tabGroups, windows } = chrome;
+    const events = [tabs.onAttached, tabs.onDetached, action.onUserSettingsChanged, gcm.onMessage, printerProvider.onPrintRequested, system.display.onDisplayChanged, tabCapture.onStatusChanged, windows.onBoundsChanged];
+    for (const event of events) event.addListener(() => {});
+    const names = [tabs.TabStatus.LOADING, tabGroups.Color.BLUE, windows.CreateType.POPUP, identity.AccountStatus.ANY].join();
+    const [{ bounds, isPrimary }] = await system.display.getInfo();
+    return names === "loading,blue,popup,ANY" && isPrimary && bounds.width === screen.width
+      && identity.getRedirectURL("/a") === `https://${runtime.id}.chromiumapp.org/a` && (await fails(() => gcm.register(["1"]), "does not support"));
+  });
+  // Google's scripts refuse to go on without it.
+  await check("templates are frozen", () => {
+    const parts = (strings) => strings;
+    const strings = parts`a${1}b`;
+    return Object.isFrozen(strings) && Object.isFrozen(strings.raw) && strings.raw.join() === "a,b" && Object.isFrozen(parts``);
+  });
   await check("lastError", () => new Promise((resolve) => tabs.get(999, (tab) => {
     resolve(tab === undefined && /No tab/.test(runtime.lastError.message));
     setTimeout(() => (document.documentElement.dataset.lastError = typeof runtime.lastError));

@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "Mover test",
+  "version": "1.2.0",
+  "description": "Keeps one of everything.",
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "alarms",
+    "declarativeNetRequest"
+  ],
+  "optional_permissions": [
+    "bookmarks"
+  ],
+  "host_permissions": [
+    "http://*/*"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "action": {
+    "default_popup": "page.html"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA6ehuvos2qWltkKJBn2YsW0zxXaRqzXIRxyejKOQG1WK0tS5xaORMbiAWIEyBttBpaxYKXeU5CdMi2LR+JdjsJVVXf2xTTJCJl5Ij2F7Wx98yPiiDs9DQoQIb6PWnxHLO4f0pMwHnBSrUP+TIN2FSIfYSzkACSLaZaplqcWnCEGeoO8efOtT8LBmEATO//2MJP6zblBsdwPqNwc3znnbMafRBbQKAsGnYJFAHuu+RnoPnrt+2uaykr23MXSgdBTpt4teckcG32sXrSCSYaLGuNw0k2GYrXohq0zhRddTrJJyuF2oV+sJQJx+oBM447OHZgbK+rAwfwph53RYozzlPwwIDAQAB",
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "first",
+        "enabled": true,
+        "path": "rules.json"
+      },
+      {
+        "id": "second",
+        "enabled": false,
+        "path": "rules.json"
+      }
+    ]
+  },
+  "icons": {
+    "32": "icon.png"
+  }
+}
