@@ -135,7 +135,9 @@ impl Connection {
 
             let (mut egl_major_version, mut egl_minor_version) = (0, 0);
             let ok = egl.Initialize(egl_display, &mut egl_major_version, &mut egl_minor_version);
-            assert_ne!(ok, egl::FALSE);
+            if ok == egl::FALSE {
+                return Err(Error::DeviceOpenFailed);
+            }
 
             let owned_display = if is_owned {
                 Some(wayland_display)

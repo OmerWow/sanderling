@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Days, NaiveDate, Utc};
+use sanderling::whole_file;
 use serde::{Deserialize, Serialize};
 use servo::Downloader;
 use url::Url;
@@ -93,7 +94,7 @@ impl Record {
 
     fn save(&self, path: &Path) {
         let text = serde_json::to_vec_pretty(self).map_err(std::io::Error::other);
-        if let Err(error) = text.and_then(|text| std::fs::write(path, text)) {
+        if let Err(error) = text.and_then(|text| whole_file::write(path, &text)) {
             eprintln!("sanderling: could not save {}: {error}", path.display());
         }
     }

@@ -49,17 +49,20 @@ struct Page {
     loaded: Cell<bool>,
     console: RefCell<Vec<String>>,
     menu: RefCell<Option<ContextMenu>>,
+    /// Shows in place of the first one, if there is one.
+    second_tab: RefCell<Option<WebView>>,
 }
 
-struct OneTab(WebView);
+struct TestTabs(WebView, Rc<Page>);
 
-impl Tabs for OneTab {
+impl Tabs for TestTabs {
     fn all(&self) -> Vec<WebView> {
-        vec![self.0.clone()]
+        let second = self.1.second_tab.borrow().clone();
+        [self.0.clone()].into_iter().chain(second).collect()
     }
 
     fn active(&self) -> Option<WebViewId> {
-        Some(self.0.id())
+        self.all().last().map(WebView::id)
     }
 
     fn open(&self, _: Url, _: bool) -> Result<WebView, String> {
@@ -373,6 +376,7 @@ fn extension_on_a_hostile_page() {
         loaded: Cell::new(false),
         console: RefCell::default(),
         menu: RefCell::default(),
+        second_tab: RefCell::default(),
     });
     let webview = WebViewBuilder::new(&servo, rendering_context.clone())
         .user_content_manager(content.clone())
@@ -385,7 +389,7 @@ fn extension_on_a_hostile_page() {
         &servo,
         rendering_context,
         content,
-        Rc::new(OneTab(webview.clone())),
+        Rc::new(TestTabs(webview.clone(), page.clone())),
     );
     let browser = Browser {
         servo,
@@ -706,6 +710,7 @@ fn check_blocker(browser: &Browser, site: &Url, id: &str) {
     check_menus(browser, site, id);
     check_notifications(browser, id);
     check_bookmarks(browser);
+    check_tabs(browser);
     check_cookies(browser, site);
     check_user_scripts(browser, site);
     check_downloads(browser, site, id);
@@ -863,6 +868,35 @@ fn check_notifications(browser: &Browser, id: &str) {
     ]);
     assert_eq!(ask(browser, "'heard'"), expected);
     assert!(extensions.notifications().is_empty());
+}
+
+/// The user opens a tab, and closes it again.
+fn check_tabs(browser: &Browser) {
+    let page = &browser.page;
+    let first = ask(browser, "'tabs.query', { active: true }")[0]["id"].clone();
+    let context = SoftwareRenderingContext::new(PhysicalSize::new(300, 200)).unwrap();
+    let second = WebViewBuilder::new(&browser.servo, Rc::new(context)).build();
+    *page.second_tab.borrow_mut() = Some(second.clone());
+    page.extensions.tick();
+    let id = ask(browser, "'tabs.query', { active: true }")[0]["id"].clone();
+    assert_ne!(id, first);
+    let window = 1;
+    let expected = serde_json::json!([
+        ["onCreated", id],
+        ["onActivated", { "tabId": id, "windowId": window }]
+    ]);
+    assert_eq!(ask(browser, "'heard'"), expected);
+    // Nothing is said twice.
+    page.extensions.tick();
+    assert_eq!(ask(browser, "'heard'"), serde_json::json!([]));
+    page.second_tab.take();
+    page.extensions.tab_closed(second.id());
+    let expected = serde_json::json!([
+        ["onRemoved", id],
+        ["onActivated", { "tabId": first, "windowId": window }]
+    ]);
+    page.extensions.tick();
+    assert_eq!(ask(browser, "'heard'"), expected);
 }
 
 fn check_bookmarks(browser: &Browser) {

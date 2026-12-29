@@ -306,6 +306,8 @@ impl FontFace {
         // DOMException named "SyntaxError"
         font_status_promise
             .reject_error(cx, Error::Syntax(Some("Failed to parse font face".into())));
+        // Pages see it when they ask for the font, not as an error of the page.
+        font_status_promise.set_promise_is_handled(cx);
 
         // set font face’s corresponding attributes to the empty string, and set font face’s status
         // attribute to "error"
@@ -607,6 +609,8 @@ impl FontFace {
             // and set font face’s status attribute to "error".
             self.font_status_promise
                 .reject_error(cx, Error::Syntax(Some("Failed to parse font data".into())));
+            // Pages see it when they ask for the font, not as an error of the page.
+            self.font_status_promise.set_promise_is_handled(cx);
             self.status.set(FontFaceLoadStatus::Error);
 
             // For each FontFaceSet font face is in:

@@ -14,7 +14,7 @@ use servo::WebViewId;
 use url::Url;
 
 use super::calls::Answer;
-use super::storage::write_whole;
+use crate::whole_file::write as write_whole;
 use super::{Extensions, Installed};
 
 /// How long after the user has done something an extension may open its panel.

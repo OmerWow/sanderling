@@ -29,6 +29,30 @@
     Uint32Array, XMLHttpRequest, btoa, crypto, indexedDB, navigator, performance,
   } = isContentScript ? {} : globalThis;
   const console = isContentScript ? { error: (...args) => globalThis.console?.error(...args) } : globalThis.console;
+  // Extensions made for Chrome look for its name, and take what they do not know for Firefox. So
+  // they see it, with ours behind it, in their own pages and in the worlds of their content scripts.
+  // Websites do not, and neither do servers. The version must be raised now and then: some
+  // extensions want a recent one.
+  if (!isUserScript) {
+    const { navigator } = globalThis;
+    const version = "159";
+    const [, system = ""] = /\(([^)]*)\)/.exec(navigator.userAgent) ?? [];
+    const place = system.replace(/; rv:[\d.]+/, "").replace(/Mac OS X [\d._]+/, "Mac OS X 10_15_7");
+    const [, own = "0"] = /Sanderling\/(\S+)/.exec(navigator.userAgent) ?? [];
+    const appVersion = `5.0 (${place}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version}.0.0.0 Safari/537.36 Sanderling/${own}`;
+    const brands = [{ brand: "Chromium", version }, { brand: "Sanderling", version: own.split(".")[0] }];
+    const low = { brands, mobile: false, platform: /^Win/.test(place) ? "Windows" : /^Mac/.test(place) ? "macOS" : "Linux" };
+    const high = { ...low, architecture: "", bitness: "64", model: "", platformVersion: "", uaFullVersion: `${version}.0.0.0`, fullVersionList: brands };
+    const userAgentData = {
+      ...low,
+      getHighEntropyValues: async (hints) => Object.fromEntries(Object.entries(high).filter(([key]) => key in low || hints.includes(key))),
+      toJSON: () => low,
+    };
+    const values = { userAgent: `Mozilla/${appVersion}`, appVersion, vendor: "Google Inc.", productSub: "20030107", userAgentData };
+    for (const [name, value] of Object.entries(values)) {
+      Object.defineProperty(Object.getPrototypeOf(navigator), name, { get: () => value, enumerable: true, configurable: true });
+    }
+  }
   // A sandboxed page has no part in the extension's powers.
   if (!isContentScript && globalThis.origin === "null") return;
   const isBackground = !isContentScript && location.pathname === `/${extension.background}`;
@@ -391,14 +415,16 @@
     });
     return port;
   };
-  const connect = (target, name) => {
+  const openPort = (name, open) => {
     // The id is chosen here, so that the caller can have the port right away.
     const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
     const port = makePort(id, name, undefined);
-    send("connect", { port: id, name, target }).catch((error) => ports.get(id)?.close(error.message));
+    open(id).catch((error) => ports.get(id)?.close(error.message));
     listen();
     return port;
   };
+
+  const connect = (target, name) => openPort(name, (port) => send("connect", { port, name, target }));
 
   const { onMessage, onConnect } = eventsOf("runtime", ["onMessage", "onConnect"]);
   const isOptions = (value) =>
@@ -785,15 +811,17 @@
       (chrome.system ??= {}).network = stubs("system.network", ["getNetworkInterfaces"]);
     }
     if (permissions.has("nativeMessaging") && !runtime.sendNativeMessage) {
-      Object.assign(runtime, stubs("runtime", ["sendNativeMessage"]));
-      runtime.connectNative = () => {
-        const port = { name: "", onMessage: new Event(), onDisconnect: new Event(), postMessage() {}, disconnect() {} };
-        setTimeout(() => {
-          lastError = { message: "Specified native messaging host not found." };
-          Event.fire(port.onDisconnect, port);
-          lastError = undefined;
-        });
-        return port;
+      const check = (name) => {
+        if (typeof name !== "string") throw new TypeError("The name of the native messaging host must be a string.");
+      };
+      runtime.connectNative = (name) => {
+        check(name);
+        return openPort("", (port) => send("connect_program", { port, name }));
+      };
+      runtime.sendNativeMessage = (name, message, callback) => {
+        check(name);
+        const asked = send("ask_program", { name, message: message ?? null });
+        return answer(asked.then(({ value }) => value), callback);
       };
     }
     if (needs("power")) chrome.power = { requestKeepAwake() {}, releaseKeepAwake() {} };

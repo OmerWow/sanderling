@@ -47,6 +47,13 @@ fn as_address(typed: &str) -> Option<Url> {
     without_scheme(typed)
 }
 
+/// The address that another program wants to have opened: a website, or a file by its path. Nothing
+/// that belongs to the browser or its extensions.
+pub fn from_outside(text: &str) -> Option<Url> {
+    let url = as_address(text)?;
+    matches!(url.scheme(), "http" | "https" | "file").then_some(url)
+}
+
 /// Such as `brave.com/about`, `localhost:8000` or `192.168.0.1`.
 fn without_scheme(typed: &str) -> Option<Url> {
     if typed.contains(char::is_whitespace) {

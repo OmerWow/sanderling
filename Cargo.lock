@@ -6518,6 +6518,7 @@ dependencies = [
  "content-security-policy",
  "cookie 0.18.4",
  "data-url",
+ "encoding_rs",
  "euclid",
  "flate2",
  "futures",
@@ -6579,6 +6580,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "winit",
  "winresource",
+ "x11rb",
 ]
 
 [[package]]
@@ -6864,8 +6866,6 @@ dependencies = [
 [[package]]
 name = "selectors"
 version = "0.43.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "474a2075f58859e8482495e1a2ae9634754ee383ad09a3c4093b8d9a51910fa3"
 dependencies = [
  "bitflags 2.13.2",
  "cssparser",
@@ -8235,8 +8235,6 @@ dependencies = [
 [[package]]
 name = "servo-script-traits"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "161a7013b2f3da2a37bf41bcac35a3ccef1ac208e746436969f4c56fe19fbc2a"
 dependencies = [
  "accesskit",
  "bitflags 2.13.2",
@@ -8926,8 +8924,6 @@ dependencies = [
 [[package]]
 name = "stylo_malloc_size_of"
 version = "0.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f78482ed9795b770ec8e6f87fa4e18f0eceb3a38017ac97733a486085a008c05"
 dependencies = [
  "app_units",
  "cssparser",

@@ -239,6 +239,13 @@ impl extensions::Tabs for Windows {
         self.current_tabs()?.active()
     }
 
+    fn shown(&self) -> Vec<(u64, WebViewId)> {
+        let windows = self.list().into_iter();
+        windows
+            .filter_map(|(id, tabs)| Some((id, tabs.active()?)))
+            .collect()
+    }
+
     fn windows(&self) -> (Vec<u64>, u64) {
         let ids = self.all.borrow().iter().map(|(id, _)| *id).collect();
         (ids, self.current.get())

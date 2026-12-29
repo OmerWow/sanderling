@@ -35,6 +35,17 @@ addEventListener("load", async () => {
         socket.onopen = socket.onerror = done;
     });
     document.body.append(Object.assign(document.createElement("iframe"), { src: "SITE" + "frame" }));
+    // A form that posts into a hidden frame: a navigation of a nested frame, which a page may not
+    // aim at this computer even though its request looks like a whole-page load.
+    await new Promise(done => {
+        const sink = Object.assign(document.createElement("iframe"), { name: "sink" });
+        document.body.append(sink);
+        const form = Object.assign(document.createElement("form"),
+            { method: "POST", action: "SITE" + "formpost", target: "sink" });
+        document.body.append(form);
+        form.submit();
+        setTimeout(done, 500);
+    });
     setTimeout(() => document.title = "done", 1000);
 });
 </script>"#;
@@ -130,6 +141,6 @@ fn only_local_pages_reach_this_computer() {
     paths.dedup();
     assert_eq!(
         paths,
-        ["/fetch", "/frame", "/page", "/picture", "/script", "/socket"]
+        ["/fetch", "/formpost", "/frame", "/page", "/picture", "/script", "/socket"]
     );
 }

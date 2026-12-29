@@ -10,6 +10,7 @@ use pixels::RasterImage;
 use servo_constellation_traits::BlobImpl;
 
 use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::file::File;
@@ -27,20 +28,38 @@ pub(crate) enum Kind {
         name: DOMString,
         type_: String,
     },
+    /// Sanderling: something that is dragged over the page, which must not know it yet.
+    Hidden { type_: String },
+    /// Sanderling: a file that was dropped on the page.
+    Dropped {
+        #[ignore_malloc_size_of = "Trusted"]
+        file: Trusted<File>,
+        type_: String,
+    },
+    /// Sanderling: a folder that was dropped, and the files in it and below. Their relative paths
+    /// begin with its name.
+    Folder {
+        name: String,
+        #[ignore_malloc_size_of = "Trusted"]
+        files: Vec<Trusted<File>>,
+    },
 }
 
 impl Kind {
     pub(crate) fn type_(&self) -> DOMString {
         match self {
             Kind::Text { type_, .. } => type_.clone(),
-            Kind::File { type_, .. } => DOMString::from(type_.clone()),
+            Kind::File { type_, .. } | Kind::Hidden { type_ } | Kind::Dropped { type_, .. } => {
+                DOMString::from(type_.clone())
+            },
+            Kind::Folder { .. } => DOMString::new(),
         }
     }
 
     pub(crate) fn as_string(&self) -> Option<String> {
         match self {
             Kind::Text { data, .. } => Some(data.to_string()),
-            Kind::File { .. } => None,
+            _ => None,
         }
     }
 
@@ -52,7 +71,8 @@ impl Kind {
         global: &GlobalScope,
     ) -> Option<DomRoot<File>> {
         match self {
-            Kind::Text { .. } => None,
+            Kind::Text { .. } | Kind::Hidden { .. } | Kind::Folder { .. } => None,
+            Kind::Dropped { file, .. } => Some(file.root()),
             Kind::File { bytes, name, type_ } => Some(File::new(
                 cx,
                 global,
@@ -68,7 +88,7 @@ impl Kind {
     }
 
     pub(crate) fn is_file(&self) -> bool {
-        matches!(self, Kind::File { .. })
+        !matches!(self, Kind::Text { .. })
     }
 }
 
@@ -144,7 +164,7 @@ impl DragDataStore {
             // add an entry to L consisting of the item's type string.
             match item {
                 Kind::Text { type_, .. } => types.push(type_.clone()),
-                Kind::File { .. } => return true,
+                _ => return true,
             }
 
             has_files
@@ -246,10 +266,12 @@ impl DragDataStore {
         }
 
         // Step 4 For each item in the drag data store item list whose kind is File, add the item's data to the list L.
-        self.item_list
-            .values()
-            .filter_map(|item| item.as_file(cx, global))
-            .for_each(|file| file_list.push(file));
+        for item in self.item_list.values() {
+            match item {
+                Kind::Folder { files, .. } => file_list.extend(files.iter().map(Trusted::root)),
+                _ => file_list.extend(item.as_file(cx, global)),
+            }
+        }
     }
 
     pub(crate) fn list_len(&self) -> usize {

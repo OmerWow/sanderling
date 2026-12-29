@@ -23,13 +23,12 @@ use super::protocol::SCHEME;
 const UNSUPPORTED_KEYS: [&str; 3] = ["devtools_page", "externally_connectable", "omnibox"];
 
 /// Permissions for functions that Sanderling does not have yet.
-const UNSUPPORTED_PERMISSIONS: [&str; 7] = [
+const UNSUPPORTED_PERMISSIONS: [&str; 6] = [
     "clipboardRead",
     "debugger",
     "desktopCapture",
     "history",
     "identity",
-    "nativeMessaging",
     "tabCapture",
 ];
 
@@ -360,7 +359,6 @@ impl Extension {
             "externally_connectable" => "messages from websites",
             "history" => "your browsing history",
             "identity" => "signing in through the browser",
-            "nativeMessaging" => "other programs on this computer",
             "omnibox" => "words of its own in the address bar",
             "tabCapture" => "recording a tab",
             other => other,

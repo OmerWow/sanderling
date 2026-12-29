@@ -111,8 +111,12 @@ impl Browser {
                 Wish::Close => Some(false),
                 Wish::Nothing | Wish::Open => None,
             };
-            if let (Some(answer), Ok(id)) = (answer, id.parse()) {
+            if let (Some(answer), Ok(id)) = (answer, id.parse())
+                && self.extensions.is_question_calm(id)
+            {
                 self.extensions.answer_question(id, answer);
+                // The list of extensions shows what was allowed.
+                self.shared.are_settings_stale.set(true);
                 self.update_notices();
             }
             return true;

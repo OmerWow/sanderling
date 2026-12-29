@@ -17,7 +17,10 @@ use style::values::AtomIdent;
 use crate::dom::bindings::root::LayoutDom;
 use crate::dom::document::Document;
 use crate::event_loop::script_thread::SharedRwLocks;
-use crate::layout_dom::{ServoDangerousStyleElement, ServoDangerousStyleNode, ServoLayoutElement};
+use crate::layout_dom::{
+    ServoDangerousStyleElement, ServoDangerousStyleNode, ServoDangerousStyleShadowRoot,
+    ServoLayoutElement,
+};
 
 /// A wrapper around documents that ensures layout can only ever access safe properties.
 ///
@@ -93,6 +96,11 @@ impl<'dom> ServoDangerousStyleDocument<'dom> {
     /// The encoding that was used to decode the document.
     pub fn encoding(&self) -> &'static Encoding {
         self.document.encoding_for_layout()
+    }
+
+    /// Sanderling: all shadow roots in the document, also those inside of others.
+    pub fn shadow_roots(&self) -> impl Iterator<Item = ServoDangerousStyleShadowRoot<'dom>> {
+        self.document.shadow_roots_for_layout().map(Into::into)
     }
 
     /// Flush the the stylesheets of all descendant shadow roots.

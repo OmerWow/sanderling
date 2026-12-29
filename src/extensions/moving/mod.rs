@@ -29,7 +29,8 @@ use servo::{EventLoopWaker, WebView};
 use self::indexed_db::{Blob, Content, Database, Record};
 use self::installed::Installed;
 use super::library::{Place, delete, icon};
-use super::storage::{Items, Limits, StorageArea, write_whole};
+use super::storage::{Items, Limits, StorageArea};
+use crate::whole_file::write as write_whole;
 use super::{Extension, Extensions, library, random_name};
 
 /// In the folder for an extension's data: what its page still has to write.

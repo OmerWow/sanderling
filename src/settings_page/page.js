@@ -177,12 +177,26 @@ const field = (name) => document.querySelector(`input[data-name="${CSS.escape(na
 
 // The parts
 
+/** Systems that cannot be asked have none of this. */
+function defaultBrowser() {
+  const now = state.default_browser;
+  if (!now) return [];
+  if (now === "yes") return [card(row("Sanderling is your default browser", "Links from other programs open here.")), space()];
+  const isInstalled = now !== "not_installed";
+  const note = isInstalled
+    ? "Links from other programs then open here."
+    : "Only an installed Sanderling can be that. Get the installer from sanderlingbrowser.com.";
+  const make = isInstalled ? button("default browser", "Make default", () => wish("become_default_browser"), "main") : null;
+  return [card(row("Default browser", note, make)), space()];
+}
+
 function general() {
   const engines = state.engines.map(({ name, address }) => [name, address]);
   if (engines.every(([, address]) => address !== state.search)) {
     engines.push(["Imported search engine", state.search]);
   }
   return [
+    ...defaultBrowser(),
     card(choice("search", "Search engine", "For words typed in the address bar.", engines)),
     heading("When Sanderling starts"),
     card(toggle("reopen_tabs", "Open the tabs of last time again")),
@@ -417,7 +431,14 @@ function extension(item) {
   if (item.permissions?.length) line(`It can: ${item.permissions.join("; ")}`);
   if (item.unsupported) line(`Sanderling does not have all it needs yet: ${item.unsupported}`);
   if (item.source) line(item.source);
+  const programs = item.programs ?? [];
+  for (const { path, is_allowed } of programs) {
+    line(is_allowed ? `May start this program: ${path}` : `Not allowed to start this program: ${path}`);
+  }
   const controls = [];
+  if (programs.length) {
+    controls.push(button(`programs ${id}`, "Ask again", () => extensionWish({ forget_programs: id })));
+  }
   if (id && !item.error) {
     if (item.options) {
       controls.push(button(`options ${id}`, "Options", () => extensionWish({ options: id })));
@@ -614,5 +635,9 @@ addEventListener("popstate", () => {
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && sites) loadSites();
 });
+
+// The user may come back from the settings of the system. The browser looks there again, and says so
+// if something has changed. Showing everything again right now could take a button from under the mouse.
+addEventListener("focus", () => send("get").catch(() => {}));
 
 window.refresh().then(lookForExtensions);

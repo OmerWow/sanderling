@@ -85,7 +85,7 @@ impl DataTransferItemMethods<crate::DomTypeHolder> for DataTransferItem {
         self.item_kind()
             .map_or(DOMString::new(), |item| match *item {
                 Kind::Text { .. } => DOMString::from_static("string"),
-                Kind::File { .. } => DOMString::from_static("file"),
+                _ => DOMString::from_static("file"),
             })
     }
 
@@ -175,6 +175,15 @@ impl DataTransferItemMethods<crate::DomTypeHolder> for DataTransferItem {
         //  with entries. Each entry is a member of a root directory unique to the
         //  drag data store."
         let filesystem = self.list.filesystem(cx);
+
+        // Sanderling: folders are in there from the start.
+        let folder = self.item_kind().and_then(|item| match &*item {
+            Kind::Folder { name, .. } => Some(name.clone()),
+            _ => None,
+        });
+        if let Some(name) = folder {
+            return filesystem.root().child(&name);
+        }
 
         // Step 5. Return a new FileSystemEntry object representing the entry.
         let file = self.item_kind()?.as_file(cx, &global)?;

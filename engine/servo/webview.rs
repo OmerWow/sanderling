@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::hash::Hash;
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
 use accesskit::{
@@ -12,10 +13,10 @@ use accesskit::{
 };
 use dpi::PhysicalSize;
 use embedder_traits::{
-    ContextMenuAction, ContextMenuItem, Cursor, EmbedderControlId, EmbedderControlRequest, Image,
-    InputEvent, InputEventAndId, InputEventId, JSValue, JavaScriptEvaluationError, LoadStatus,
-    MediaSessionActionType, NewWebViewDetails, ScreenGeometry, ScreenshotCaptureError, Scroll,
-    Theme, TraversalId, UrlRequest, ViewportDetails, WebViewPoint, WebViewRect,
+    ContextMenuAction, ContextMenuItem, Cursor, EmbedderControlId, EmbedderControlRequest,
+    FileDragAction, FileDragEvent, Image, InputEvent, InputEventAndId, InputEventId, JSValue,
+    JavaScriptEvaluationError, LoadStatus, MediaSessionActionType, NewWebViewDetails,
+    ScreenGeometry, ScreenPoint, ScreenshotCaptureError, Scroll, Theme, TraversalId, UrlRequest, ViewportDetails, WebViewPoint, WebViewRect,
 };
 use euclid::{Scale, Size2D};
 use image::RgbaImage;
@@ -147,6 +148,9 @@ pub(crate) struct WebViewInner {
 
     /// The current opened context menu.
     open_context_menu: Cell<Option<EmbedderControlId>>,
+
+    /// Sanderling: what the user has dropped on the page, until it asks for the files.
+    dropped_files: Vec<PathBuf>,
 }
 
 impl Drop for WebViewInner {
@@ -202,6 +206,7 @@ impl WebView {
             back_forward_list_index: 0,
             user_content_manager: builder.user_content_manager.clone(),
             open_context_menu: Default::default(),
+            dropped_files: Vec::new(),
         })));
 
         let viewport_details = webview.viewport_details();
@@ -573,6 +578,37 @@ impl WebView {
         self.servo()
             .constellation_proxy()
             .send(EmbedderToConstellationMessage::Reload(self.id()))
+    }
+
+    /// Added for Sanderling: stops waiting for the next page and for what is missing of this one,
+    /// which stays as it is.
+    pub fn stop_loading(&self) {
+        self.servo()
+            .constellation_proxy()
+            .send(EmbedderToConstellationMessage::StopLoading(self.id()))
+    }
+
+    /// Added for Sanderling: tells the page that the user has let go of these files over it. When
+    /// the event has been handled without [`InputEventResult::Consumed`], the page did not take
+    /// them, and [`Self::take_dropped_files`] has them back.
+    pub fn drop_files(
+        &self,
+        files: Vec<PathBuf>,
+        point: WebViewPoint,
+        screen_point: Option<ScreenPoint>,
+        types: Vec<String>,
+    ) -> InputEventId {
+        self.inner_mut().dropped_files = files;
+        self.notify_input_event(InputEvent::FileDrag(FileDragEvent {
+            action: FileDragAction::Drop,
+            point: Some(point),
+            screen_point,
+            types,
+        }))
+    }
+
+    pub fn take_dropped_files(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.inner_mut().dropped_files)
     }
 
     /// Whether or not this [`WebView`] can go backward in its navigation history.

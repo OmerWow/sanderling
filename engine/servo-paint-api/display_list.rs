@@ -615,7 +615,16 @@ impl ScrollTree {
         context: ScrollType,
     ) -> Option<(ExternalScrollId, LayoutVector2D)> {
         let scroll_node_id = self.node_with_external_scroll_node_id(external_id)?;
-        let result = self.scroll_node_or_ancestor_inner(scroll_node_id, scroll_location, context);
+        let mut result =
+            self.scroll_node_or_ancestor_inner(scroll_node_id, scroll_location, context);
+        if result.is_none() {
+            // Added for Sanderling: what has a fixed position isn't below the page's own scroll node
+            // in this tree. Without this, the page stood still while the mouse was over a box that
+            // can scroll in a fixed bar, such as the question about cookies on nba.com.
+            result = self
+                .node_with_external_scroll_node_id(ExternalScrollId(0, external_id.1))
+                .and_then(|root| self.scroll_node_or_ancestor_inner(root, scroll_location, context));
+        }
         if result.is_some() {
             self.invalidate_cached_transforms();
         }

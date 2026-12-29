@@ -23,6 +23,7 @@ use winit::window::{Window, WindowId};
 
 use super::pages::Pages;
 use crate::browser::left_monitor_position;
+use crate::drawing::Failed;
 use crate::keys;
 
 /// How far one notch of the mouse wheel scrolls.
@@ -103,7 +104,7 @@ impl AgentWindow {
             window.window_handle()?,
             window.inner_size(),
         )
-        .map_err(|error| format!("could not set up drawing for the window: {error:?}"))?;
+        .map_err(|error| Failed(format!("{error:?}")))?;
         context
             .make_current()
             .map_err(|error| format!("could not draw to the window: {error:?}"))?;

@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<!-- Checks `@scope` and `:host-context()`. The values that this expects are those of Chromium:
+     open the page there with `#print` in its address to see them. See scope.rs. -->
+<meta charset="utf-8">
+<title>scope</title>
+<style>
+    @scope (.card) to (.slot) {
+        :scope { order: 1 }
+        p { order: 2 }
+        .theme :scope > p { order: 3 }
+        :where(:scope) p { flex-grow: 4 }
+        & > b { order: 5 }
+        flex-shrink: 6;
+        @media all { p { flex-shrink: 7 } }
+        ul > li { order: 8 }
+    }
+    @scope (.light) { p { z-index: 1 } }
+    @scope (.dark) { p { z-index: 2 } }
+    @scope (.light) { i { z-index: 1 } }
+    @scope (.dark) { :scope i { z-index: 2 } }
+    @scope (.outer) { @scope (.inner) { p { row-gap: 9px } } }
+    @scope (.a) to (:scope > .b) { p { column-gap: 3px } }
+    :host-context(.theme) p, .plain { column-gap: 11px }
+    @scope { p { order: 7 } }
+</style>
+<div id="fixed">
+    <div class="theme"><div class="card"><p></p><div><p></p></div><b></b><div class="slot"><p></p></div><ul><li></li></ul></div></div>
+    <div class="card"><p></p><section><b></b></section></div>
+    <div class="light"><div class="dark"><p></p><i></i><div class="light"><p></p><i></i></div></div></div>
+    <div class="inner"><p></p></div><div class="outer"><div class="inner"><p></p></div><p></p></div>
+    <div class="a"><p></p><div class="b"><p></p></div><div><div class="b"><p></p></div></div></div>
+    <p class="plain"></p>
+    <div><style>@scope { p { order: 21 } :scope { order: 22 } } @scope to (.slot) { b { order: 23 } }</style><p></p><b></b><div class="slot"><b></b></div></div>
+</div>
+<div id="hosts"></div>
+<div id="room"></div>
+<script>
+const NAMES = ["order", "flex-grow", "flex-shrink", "z-index", "row-gap", "column-gap", "opacity"];
+const faults = [];
+const print = location.hash == "#print";
+const styleOf = element => {
+    const style = getComputedStyle(element);
+    return NAMES.map(name => style.getPropertyValue(name)).join(" ");
+};
+const all = root => [...root.querySelectorAll("*")]
+    .filter(element => element.localName != "style")
+    .flatMap(element => [element, ...(element.shadowRoot ? all(element.shadowRoot) : [])]);
+const check = (name, value, right) => {
+    value = String(value);
+    if (print) console.log(JSON.stringify(name) + ": " + JSON.stringify(value) + ",");
+    else if (value != right) faults.push(`${name}: ${value} not ${right}`);
+};
+
+const RIGHT = {
+    "fixed 0": "0 0 1 auto normal normal 1",
+    "fixed 1": "1 0 6 auto normal normal 1",
+    "fixed 2": "3 4 7 auto normal normal 1",
+    "fixed 3": "0 0 1 auto normal normal 1",
+    "fixed 4": "2 4 7 auto normal normal 1",
+    "fixed 5": "5 0 1 auto normal normal 1",
+    "fixed 6": "0 0 1 auto normal normal 1",
+    "fixed 7": "0 0 1 auto normal normal 1",
+    "fixed 8": "0 0 1 auto normal normal 1",
+    "fixed 9": "8 0 1 auto normal normal 1",
+    "fixed 10": "1 0 6 auto normal normal 1",
+    "fixed 11": "2 4 7 auto normal normal 1",
+    "fixed 12": "0 0 1 auto normal normal 1",
+    "fixed 13": "0 0 1 auto normal normal 1",
+    "fixed 14": "0 0 1 auto normal normal 1",
+    "fixed 15": "0 0 1 auto normal normal 1",
+    "fixed 16": "0 0 1 2 normal normal 1",
+    "fixed 17": "0 0 1 2 normal normal 1",
+    "fixed 18": "0 0 1 auto normal normal 1",
+    "fixed 19": "0 0 1 1 normal normal 1",
+    "fixed 20": "0 0 1 2 normal normal 1",
+    "fixed 21": "0 0 1 auto normal normal 1",
+    "fixed 22": "0 0 1 auto normal normal 1",
+    "fixed 23": "0 0 1 auto normal normal 1",
+    "fixed 24": "0 0 1 auto normal normal 1",
+    "fixed 25": "0 0 1 auto 9px normal 1",
+    "fixed 26": "0 0 1 auto normal normal 1",
+    "fixed 27": "0 0 1 auto normal normal 1",
+    "fixed 28": "0 0 1 auto normal 3px 1",
+    "fixed 29": "0 0 1 auto normal normal 1",
+    "fixed 30": "0 0 1 auto normal normal 1",
+    "fixed 31": "0 0 1 auto normal normal 1",
+    "fixed 32": "0 0 1 auto normal normal 1",
+    "fixed 33": "0 0 1 auto normal 3px 1",
+    "fixed 34": "0 0 1 auto normal 11px 1",
+    "fixed 35": "22 0 1 auto normal normal 1",
+    "fixed 36": "21 0 1 auto normal normal 1",
+    "fixed 37": "23 0 1 auto normal normal 1",
+    "fixed 38": "0 0 1 auto normal normal 1",
+    "fixed 39": "0 0 1 auto normal normal 1",
+    "hosts 0": "0 0 1 auto normal normal 1",
+    "hosts 1": "0 0 1 auto normal normal 1",
+    "hosts 2": "0 0 1 auto normal normal 1",
+    "hosts 3": "0 0 1 auto normal normal 1",
+    "hosts 4": "0 0 1 auto normal normal 1",
+    "hosts 5": "0 0 1 5 normal normal 1",
+    "hosts 6": "0 0 1 auto normal normal 1",
+    "hosts 7": "1 0 1 auto normal normal 1",
+    "hosts 8": "0 0 1 auto normal normal 1",
+    "hosts 9": "1 0 1 auto normal normal 1",
+    "hosts 10": "0 0 1 5 normal normal 1",
+    "hosts 11": "      ",
+    "hosts 12": "2 0 1 auto normal normal 1",
+    "hosts 13": "1 2 1 3 normal normal 1",
+    "hosts 14": "0 0 1 auto normal normal 1",
+    "hosts 15": "1 0 1 4 normal normal 1",
+    "hosts 16": "0 0 1 auto normal normal 1",
+    "hosts 17": "0 0 1 auto normal normal 1",
+    "hosts 18": "0 0 1 auto normal normal 1",
+    "hosts 19": "0 0 1 auto normal normal 1",
+    "hosts 20": "0 0 1 auto normal normal 1",
+    "hosts 21": "0 0 1 auto normal normal 1",
+    "hosts 22": "0 0 1 auto normal normal 1",
+    "hosts 23": "0 0 1 5 normal normal 1",
+    "hosts 24": "0 0 1 auto normal normal 1",
+    "hosts 25": "2 0 1 auto normal normal 1",
+    "hosts 26": "0 0 1 auto normal normal 1",
+    "hosts 27": "5 0 1 auto normal normal 1",
+    "hosts 28": "1 0 1 3 normal normal 0.5",
+    "hosts 29": "1 2 1 3 normal normal 1",
+    "hosts 30": "0 0 1 auto normal normal 1",
+    "hosts 31": "1 0 1 4 normal normal 1",
+    "hosts 32": "0 0 1 auto normal normal 1",
+    "hosts 33": "0 0 1 auto normal normal 1",
+    "hosts 34": "0 0 1 auto normal normal 1",
+    "hosts 35": "1 0 1 auto normal normal 1",
+    "hosts 36": "0 0 1 auto normal normal 1",
+    "hosts 37": "1 0 1 auto normal normal 1",
+    "hosts 38": "0 0 1 5 normal normal 1",
+    "hosts 39": "0 0 1 auto normal normal 1",
+    "hosts 40": "1 0 1 auto normal normal 1",
+    "hosts 41": "0 0 1 auto normal normal 1",
+    "hosts 42": "1 0 1 auto normal normal 1",
+    "hosts 43": "0 0 1 5 normal normal 1",
+    "hosts 44": "      ",
+    "hosts 45": "2 0 1 auto normal normal 1",
+    "hosts 46": "1 2 1 3 normal normal 1",
+    "hosts 47": "0 0 1 auto normal normal 1",
+    "hosts 48": "1 0 1 4 normal normal 1",
+    "hosts 49": "9 0 1 auto normal normal 1",
+    "hosts 50": "0 0 1 auto normal normal 1",
+    "hosts 51": "0 0 1 auto normal normal 1",
+    "hosts 52": "0 0 1 auto normal normal 1",
+    "hosts 53": "1 0 1 auto normal normal 1",
+    "hosts 54": "0 0 1 auto normal normal 1",
+    "hosts 55": "1 0 1 auto normal normal 1",
+    "hosts 56": "0 0 1 5 normal normal 1",
+    "hosts 57": "0 0 1 auto normal normal 1",
+    "hosts 58": "2 0 1 auto normal normal 1",
+    "hosts 59": "0 0 1 auto normal normal 1",
+    "hosts 60": "5 0 1 auto normal normal 1",
+    "hosts 61": "1 0 1 3 normal normal 0.5",
+    "hosts 62": "1 2 1 3 normal normal 1",
+    "hosts 63": "0 0 1 auto normal normal 1",
+    "hosts 64": "1 0 1 4 normal normal 1",
+    "hosts 65": "9 0 1 auto normal normal 1",
+    "hosts 66": "0 0 1 auto normal normal 1",
+    "hosts 67": "2 0 1 auto normal normal 1",
+    "hosts 68": "1 0 1 auto normal normal 1",
+    "hosts 69": "0 0 1 auto normal normal 1",
+    "hosts 70": "1 0 1 auto normal normal 1",
+    "hosts 71": "0 0 1 5 normal normal 1",
+    "hosts 72": "2 0 1 auto normal normal 1",
+    "hosts 73": "1 0 1 auto 6px normal 1",
+    "hosts 74": "0 0 1 auto normal normal 1",
+    "hosts 75": "1 0 1 auto 6px normal 1",
+    "hosts 76": "0 0 1 5 normal normal 1",
+    "hosts 77": "      ",
+    "hosts 78": "2 0 1 auto normal normal 1",
+    "hosts 79": "1 2 1 3 normal normal 1",
+    "hosts 80": "0 0 1 auto normal normal 1",
+    "hosts 81": "1 0 1 4 normal normal 1",
+    "hosts 82": "9 0 1 auto normal normal 1",
+    "hosts 83": "0 0 1 auto normal normal 1",
+    "hosts 84": "0 0 1 auto normal normal 1",
+    "hosts 85": "2 0 1 auto normal normal 1",
+    "hosts 86": "1 0 1 auto normal normal 1",
+    "hosts 87": "0 0 1 auto normal normal 1",
+    "hosts 88": "1 0 1 auto normal normal 1",
+    "hosts 89": "0 0 1 5 normal normal 1",
+    "hosts 90": "0 0 1 auto normal normal 1",
+    "hosts 91": "2 0 1 auto normal normal 1",
+    "hosts 92": "0 0 1 auto normal normal 1",
+    "hosts 93": "5 0 1 auto normal normal 1",
+    "hosts 94": "1 0 1 3 normal normal 0.5",
+    "hosts 95": "1 2 1 3 normal normal 1",
+    "hosts 96": "0 0 1 auto normal normal 1",
+    "hosts 97": "1 0 1 4 normal normal 1",
+    "hosts 98": "9 0 1 auto normal normal 1",
+    "hosts 99": "0 0 1 auto normal normal 1",
+    "hosts 100": "0 0 1 auto normal normal 1",
+    "hosts 101": "0 3 4 auto normal normal 1",
+    "hosts 102": "0 0 1 auto normal normal 1",
+    "hosts 103": "0 0 4 auto normal normal 1",
+    "hosts 104": "0 0 4 5 normal normal 1",
+    "class": "CSSScopeRule",
+    "type": "0",
+    "start and end": ".card .slot null null",
+    "text": "@scope (.light) { p { z-index: 1; } }",
+    "texts": "@scope (.outer) { @scope (.inner) { p { row-gap: 9px; } } } @scope (.a) to (:scope > .b) { p { column-gap: 3px; } } :host-context(.theme) p, .plain { column-gap: 11px; } @scope { p { order: 7; } }",
+    "supports": "true",
+    ":host-context()": "SyntaxError",
+    ":host-context": "SyntaxError",
+    ":host-context(.a .b)": "SyntaxError",
+    ":host-context(.a, .b)": "SyntaxError",
+    ":host-context(::before)": "SyntaxError",
+    "inserted": "77",
+    "deleted": "2",
+    "focus": "0,6,0",
+    "round 1": "-1523822489",
+    "round 2": "-1144537808",
+    "round 3": "-33136769",
+    "round 4": "168624897",
+    "round 5": "971681993",
+    "round 6": "1433046894",
+    "round 7": "189013001",
+    "round 8": "-1312210378",
+    "round 9": "-586539422",
+    "round 10": "-115330189",
+    "round 11": "1083158906",
+    "round 12": "-1448054315",
+    "round 13": "-732011677",
+    "round 14": "1240188239",
+    "round 15": "1403527458",
+    "round 16": "-866918871",
+    "round 17": "1223987317",
+    "round 18": "1190070148",
+    "round 19": "-2056330277",
+    "round 20": "884832681",
+    "round 21": "1905361743",
+    "round 22": "1802371420",
+    "round 23": "1708893162",
+    "round 24": "-2053727954",
+    "round 25": "-1194032950",
+    "round 26": "153374981",
+    "round 27": "573814665",
+    "round 28": "90403878",
+    "round 29": "226369016",
+    "round 30": "-868494806",
+    "round 31": "600888751",
+    "round 32": "-766343427",
+    "round 33": "-970904032",
+    "round 34": "-1049583951",
+    "round 35": "1169017267",
+    "round 36": "320863013",
+    "round 37": "717324227",
+    "round 38": "-1760234857",
+    "round 39": "-709711447",
+    "round 40": "-439176379",
+};
+
+// Places in the document.
+all(fixed).forEach((element, index) => check(`fixed ${index}`, styleOf(element), RIGHT[`fixed ${index}`]));
+
+// Shadow trees.
+const host = (parent, css, html, classes = "") => {
+    const element = document.createElement("div");
+    element.className = classes;
+    parent.append(element);
+    const root = element.attachShadow({ mode: "open" });
+    root.innerHTML = html;
+    if (css) {
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(css);
+        root.adoptedStyleSheets = [sheet];
+    }
+    return element;
+};
+const CONTEXT = `
+    :host-context(.theme) p { order: 1 }
+    :host-context(.theme.dark) { order: 2 }
+    :host-context([data-k="1"]) > p { flex-grow: 3 }
+    :host-context(#x) :is(p, b) { flex-shrink: 4 }
+    :host-context(:not(.theme)) b { z-index: 5 }
+    p:host-context(.theme) { z-index: 99 }
+    .theme :host-context(.dark) p { z-index: 98 }
+    :host(.theme):host-context(.dark) p { row-gap: 6px }
+    ::slotted(p) { row-gap: 7px }`;
+const SCOPES = `
+    @scope { p { order: 1 } :scope { order: 2 } }
+    @scope (:host) { p { z-index: 3 } :scope > p { flex-grow: 2 } }
+    @scope (.card) { p { z-index: 4 } }
+    @scope (:host-context(.theme)) { b { order: 9 } }`;
+const wrap = (classes, id = "") => {
+    const element = document.createElement("div");
+    element.className = classes;
+    element.id = id;
+    hosts.append(element);
+    return element;
+};
+const BODY = "<p></p><div class=card><p></p><b></b></div>";
+for (const classes of ["", "theme", "theme dark"]) {
+    const outer = wrap(classes);
+    host(outer, CONTEXT, BODY);
+    host(outer, CONTEXT, BODY, "theme").innerHTML = "<p></p>";
+    host(outer, SCOPES, BODY);
+    const inner = host(outer, "", "<div></div>", "dark");
+    host(inner.shadowRoot.firstChild, CONTEXT, BODY + "<slot></slot>");
+    host(inner.shadowRoot.firstChild, "", `<style>${SCOPES}</style><div><style>@scope { b { order: 5 } p { opacity: 0.5 } }</style><b></b><p></p></div>${BODY}`);
+}
+wrap("", "x").dataset.k = "1";
+host(x, CONTEXT, BODY);
+all(hosts).forEach((element, index) => check(`hosts ${index}`, styleOf(element), RIGHT[`hosts ${index}`]));
+
+// Scripts.
+const [sheet] = document.styleSheets;
+const scope = sheet.cssRules[0];
+const text = value => value.replace(/\s+/g, " ");
+check("class", scope.constructor.name, "CSSScopeRule");
+check("type", scope.type, 0);
+check("start and end", `${scope.start} ${scope.end} ${sheet.cssRules[8].start} ${sheet.cssRules[8].end}`, RIGHT["start and end"]);
+check("text", text(sheet.cssRules[1].cssText), RIGHT.text);
+check("texts", text([...sheet.cssRules].slice(5, 9).map(rule => rule.cssText).join(" ")), RIGHT.texts);
+check("supports", CSS.supports("selector(:host-context(.a))"), RIGHT.supports);
+for (const selector of [":host-context()", ":host-context", ":host-context(.a .b)", ":host-context(.a, .b)", ":host-context(::before)"]) {
+    let result = "valid";
+    try { document.querySelector(selector); } catch (error) { result = error.name; }
+    check(selector, result, RIGHT[selector]);
+}
+scope.insertRule("p { order: 77 }", scope.cssRules.length);
+const [paragraph] = document.querySelectorAll(".card:not(.theme .card) > p");
+check("inserted", getComputedStyle(paragraph).order, 77);
+scope.deleteRule(scope.cssRules.length - 1);
+check("deleted", getComputedStyle(paragraph).order, 2);
+
+// States of elements around a shadow tree.
+const focused = host(x, ":host-context(:focus) p { order: 6 }", "<p></p>").shadowRoot.firstChild;
+const orders = [getComputedStyle(focused).order];
+x.tabIndex = 0;
+x.focus();
+orders.push(getComputedStyle(focused).order);
+x.blur();
+orders.push(getComputedStyle(focused).order);
+check("focus", orders, "0,6,0");
+
+// Changes at random. Each number is made of the styles of all elements after each change.
+let seed;
+const random = limit => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0, (seed >>> 8) % limit);
+const pick = values => values[random(values.length)];
+const CLASSES = ["card", "slot", "theme", "light", "dark", "outer", "inner", "a", "b"];
+const make = depth => {
+    const element = document.createElement(pick(["div", "div", "div", "p", "b", "i"]));
+    if (random(3)) element.className = pick(CLASSES) + (random(3) ? "" : ` ${pick(CLASSES)}`);
+    if (!random(8)) element.dataset.k = "1";
+    if (!random(12)) element.id = "x";
+    if (depth && element.localName == "div" && !random(4)) {
+        const root = element.attachShadow({ mode: "open" });
+        if (random(2)) {
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync(pick([CONTEXT, SCOPES]));
+            root.adoptedStyleSheets = [sheet];
+        } else {
+            const style = document.createElement("style");
+            style.textContent = pick([CONTEXT, SCOPES]);
+            root.append(style);
+        }
+        for (let count = 1 + random(3); count; count--) root.append(make(depth - 1));
+        if (random(2)) root.append(document.createElement("slot"));
+    } else if (depth && !random(8)) {
+        const style = document.createElement("style");
+        style.textContent = "@scope { p { opacity: 0.25 } } @scope to (.slot) { b { opacity: 0.75 } }";
+        element.append(style);
+    }
+    if (depth) for (let count = random(4); count; count--) element.append(make(depth - 1));
+    return element;
+};
+const copy = node => {
+    const result = node.cloneNode(false);
+    if (node.shadowRoot) {
+        const root = result.attachShadow({ mode: "open" });
+        for (const child of node.shadowRoot.childNodes) root.append(copy(child));
+        root.adoptedStyleSheets = node.shadowRoot.adoptedStyleSheets;
+    }
+    for (const child of node.childNodes) result.append(copy(child));
+    return result;
+};
+const change = () => {
+    const elements = all(room);
+    const element = elements.length ? pick(elements) : room;
+    if (element == room) return room.append(make(4)), "append";
+    switch (random(8)) {
+        case 0: element.remove(); return "remove";
+        case 1: element.append(make(random(4))); return "append";
+        case 2: element.before(make(random(3))); return "before";
+        case 3: element.id = element.id ? "" : "x"; return "id";
+        case 4: element.dataset.k = element.dataset.k == "1" ? "2" : "1"; return "data";
+        default: { const name = pick(CLASSES); element.classList.toggle(name); return `class ${name}`; }
+    }
+};
+const hash = text => { let value = 7; for (const letter of text) value = Math.imul(value, 31) + letter.charCodeAt(0) | 0; return value; };
+const ROUNDS = 40;
+for (let round = 1; round <= ROUNDS; round++) {
+    seed = round * 7919;
+    room.replaceChildren(make(4), make(4));
+    let total = 0;
+    for (let step = 0; step < 25; step++) {
+        const what = change();
+        const now = all(room).map(styleOf);
+        total = hash(`${total} ${now}`);
+        if (print) continue;
+        const before = [...room.childNodes];
+        room.replaceChildren(...before.map(copy));
+        const right = all(room).map(styleOf);
+        room.replaceChildren(...before);
+        const wrong = right.findIndex((value, index) => value != now[index]);
+        if (wrong >= 0) {
+            faults.push(`round ${round}, step ${step}, ${what}: element ${wrong} has ${now[wrong]} not ${right[wrong]}`);
+            break;
+        }
+    }
+    check(`round ${round}`, total, RIGHT[`round ${round}`]);
+}
+room.replaceChildren();
+document.title = faults.length ? `${faults.length} faults: ${faults.slice(0, 6).join("; ")}` : "scope ready";
+</script>

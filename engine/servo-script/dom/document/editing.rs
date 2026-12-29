@@ -190,7 +190,7 @@ impl Document {
                         // Step 3.1.4. Queue tasks to fire any events that should fire due to
                         // the modification, see §5.3 Integration with other scripts and
                         // events for details.
-                        editing_context.fire_cut_events();
+                        editing_context.fire_cut_events(cx);
 
                         // This is how `true` is returned from this function.
                         event.mark_as_handled();
@@ -216,7 +216,7 @@ impl Document {
                         // Step 3.1.2. Queue tasks to fire any events that should fire due to
                         // the modification, see §5.3 Integration with other scripts and
                         // events for details.
-                        editing_context.fire_paste_events(&text_content);
+                        editing_context.fire_paste_events(cx, &text_content);
 
                         // This is how `true` is returned from this function.
                         event.mark_as_handled();
@@ -374,7 +374,7 @@ impl Document {
                             data.to_string(),
                         ));
                     },
-                    Kind::File { .. } => {
+                    _ => {
                         // Step 1.2.2 If data is of a type listed in the mandatory data types list, then
                         // Step 1.2.2.1 Place part on clipboard with the appropriate OS clipboard format description
                         // Step 1.2.3 Else this is left to the implementation
@@ -748,7 +748,7 @@ impl EditingContext {
         }
         if command == CommandName::InsertText {
             element.insert_content(cx, &text.str());
-            element.queue_input_event(Some(text.to_string()), InputEventType::InsertText);
+            element.fire_input_event(cx, Some(text.to_string()), InputEventType::InsertText);
             return Some(true);
         }
         let (action, input_type) = if command == CommandName::Delete {
@@ -761,7 +761,7 @@ impl EditingContext {
         };
         if element.has_uncollapsed_selection() {
             element.remove_the_contents_of_the_selection(cx);
-            element.queue_input_event(None, input_type);
+            element.fire_input_event(cx, None, input_type);
             return Some(true);
         }
         Some(element.perform_editing_action(cx, action))
@@ -808,12 +808,12 @@ impl EditingContext {
         }
     }
 
-    pub(crate) fn fire_cut_events(&self) {
+    pub(crate) fn fire_cut_events(&self, cx: &mut JSContext) {
         match self {
             EditingContext::TextControl(element) => {
                 element
                     .text_control_element()
-                    .queue_input_event(None, InputEventType::DeleteByCut);
+                    .fire_input_event(cx, None, InputEventType::DeleteByCut);
             },
             EditingContext::Document(..) => {},
         }
@@ -839,10 +839,11 @@ impl EditingContext {
         }
     }
 
-    pub(crate) fn fire_paste_events(&self, text_content: &str) {
+    pub(crate) fn fire_paste_events(&self, cx: &mut JSContext, text_content: &str) {
         match self {
             EditingContext::TextControl(element) => {
-                element.text_control_element().queue_input_event(
+                element.text_control_element().fire_input_event(
+                    cx,
                     Some(text_content.to_owned()),
                     InputEventType::InsertFromPaste,
                 );

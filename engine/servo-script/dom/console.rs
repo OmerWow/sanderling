@@ -5,7 +5,6 @@
 use std::convert::TryFrom;
 use std::fmt::Write as _;
 use std::ptr::{self, NonNull};
-use std::slice;
 
 #[cfg(feature = "devtools")]
 use devtools_traits::{
@@ -20,7 +19,7 @@ use js::gc::RootedVec;
 use js::jsapi::{self, ESClass, Heap, PropertyDescriptor};
 #[cfg(feature = "devtools")]
 use js::jsapi::{JS_GetFunctionArity, SavedFrameSelfHosted};
-use js::jsval::{Int32Value, JSVal, ObjectValue, UndefinedValue};
+use js::jsval::{JSVal, ObjectValue, UndefinedValue};
 #[cfg(feature = "devtools")]
 use js::realm::CurrentRealm;
 #[cfg(feature = "devtools")]
@@ -30,14 +29,15 @@ use js::rust::wrappers2::{
     JS_ValueToFunction, MapEntries, MapSize,
 };
 use js::rust::wrappers2::{
-    GetBuiltinClass, JS_ClearPendingException, JS_Stringify, JS_ValueToSource,
+    GetBuiltinClass, JS_ClearPendingException, JS_ValueToSource,
 };
 #[cfg(feature = "devtools")]
 use js::rust::{CapturedJSStack, describe_scripted_caller, for_of};
 use js::rust::{HandleObject, HandleValue, IdVector, ToNumber, ToString};
 #[cfg(feature = "devtools")]
 use script_bindings::codegen::PrototypeList::proto_id_to_name;
-use script_bindings::conversions::get_dom_class;
+use html5ever::local_name;
+use script_bindings::conversions::{get_dom_class, root_from_handlevalue};
 use script_bindings::js::{
     GetPropertyKeys, JS_GetOwnPropertyDescriptorById, JS_GetPropertyById, JS_GetPrototype,
     JS_IdToValue,
@@ -49,6 +49,7 @@ use crate::dom::bindings::error::report_pending_exception;
 #[cfg(feature = "devtools")]
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::str::DOMString;
+use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
 #[cfg(feature = "devtools")]
 use crate::dom::workerglobalscope::WorkerGlobalScope;
@@ -57,6 +58,8 @@ use crate::dom::workerglobalscope::WorkerGlobalScope;
 const MAX_LOG_DEPTH: usize = 10;
 /// The maximum elements in an object logged by console methods.
 const MAX_LOG_CHILDREN: usize = 15;
+/// The most characters shown of an attribute.
+const MAX_LOG_ATTRIBUTE: usize = 100;
 
 /// <https://developer.mozilla.org/en-US/docs/Web/API/Console>
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
@@ -184,7 +187,10 @@ impl Console {
 fn handle_value_to_string(cx: &mut JSContext, value: HandleValue) -> DOMString {
     match std::ptr::NonNull::new(unsafe { JS_ValueToSource(cx, value) }) {
         Some(js_str) => unsafe { jsstr_to_string(cx, js_str) }.into(),
-        None => DOMString::from_static("<error converting value to string>"),
+        None => {
+            unsafe { JS_ClearPendingException(cx) };
+            DOMString::from_static("<error converting value to string>")
+        },
     }
 }
 
@@ -730,61 +736,51 @@ pub(crate) fn stringify_handle_value(cx: &mut JSContext, message: HandleValue) -
     }
 
     rooted_vec!(let mut parents);
-    stringify_handle_value_inner(cx, message, &mut parents)
+    let result = stringify_handle_value_inner(cx, message, &mut parents);
+    // Added for Sanderling: a getter that throws is no error of the script that logs the object.
+    unsafe { JS_ClearPendingException(cx) };
+    result
 }
 
 #[expect(unsafe_code)]
 fn maybe_stringify_dom_object(cx: &mut JSContext, value: HandleValue) -> Option<DOMString> {
     // The standard object serialization is not effective for DOM objects,
     // since their properties generally live on the prototype object.
-    // Instead, fall back to the output of JSON.stringify combined
-    // with the class name extracted from the output of toString().
+    //
+    // Changed for Sanderling: Servo wrote them as JSON. Frameworks hang their whole tree on an
+    // element, so that took long, and with a circle in it `console.log(element)` threw an error
+    // into the page. An element is now shown as its tag, and others by their name.
     rooted!(&in(cx) let obj = value.to_object());
     let is_dom_class = unsafe { get_dom_class(obj.get()).is_ok() };
     if !is_dom_class {
         return None;
     }
+    if let Ok(element) = root_from_handlevalue::<Element>(cx, value) {
+        let mut repr = format!("<{}", element.local_name());
+        for name in [local_name!("id"), local_name!("class"), local_name!("src"), local_name!("href")] {
+            let text = element.get_string_attribute(&name);
+            if !text.is_empty() {
+                let text: String = text.str().chars().take(MAX_LOG_ATTRIBUTE).collect();
+                repr.push_str(&format!(" {name}=\"{text}\""));
+            }
+        }
+        repr.push('>');
+        return Some(repr.into());
+    }
     rooted!(&in(cx) let class_name = unsafe { ToString(cx, value) });
     let Some(class_name) = NonNull::new(class_name.get()) else {
+        // Saying something never ends the script that says it.
+        unsafe { JS_ClearPendingException(cx) };
         return Some(DOMString::from_static(
             "<error converting DOM object to string>",
         ));
     };
-    let class_name = unsafe { jsstr_to_string(cx, class_name) }
-        .replace("[object ", "")
-        .replace("]", "");
-    let mut repr = format!("{} ", class_name);
-    rooted!(&in(cx) let mut value = value.get());
-
-    #[expect(unsafe_code)]
-    unsafe extern "C" fn stringified(
-        string: *const u16,
-        len: u32,
-        data: *mut std::ffi::c_void,
-    ) -> bool {
-        let s = data as *mut String;
-        let string_chars = unsafe { slice::from_raw_parts(string, len as usize) };
-        unsafe { (*s).push_str(&String::from_utf16_lossy(string_chars)) };
-        true
-    }
-
-    rooted!(&in(cx) let space = Int32Value(2));
-    let stringify_result = unsafe {
-        JS_Stringify(
-            cx,
-            value.handle_mut(),
-            HandleObject::null(),
-            space.handle(),
-            Some(stringified),
-            &mut repr as *mut String as *mut _,
-        )
-    };
-    if !stringify_result {
-        return Some(DOMString::from_static(
-            "<error converting DOM object to string>",
-        ));
-    }
-    Some(repr.into())
+    Some(
+        unsafe { jsstr_to_string(cx, class_name) }
+            .replace("[object ", "")
+            .replace("]", "")
+            .into(),
+    )
 }
 
 /// Apply sprintf-style substitutions to console format arguments per the WHATWG Console spec.

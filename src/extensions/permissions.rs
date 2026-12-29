@@ -3,11 +3,14 @@
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use serde_json::{Value, json};
 use servo::StringRequest;
 
+use super::companions::Program;
 use super::manifest::{Access, Extension, parse_patterns};
+use crate::whole_file;
 
 /// The file in the extension's folder with what the user has allowed.
 const FILE: &str = "permissions.json";
@@ -18,9 +21,18 @@ const MOST_NAMES: usize = 4;
 pub struct Question {
     pub id: u64,
     pub extension_id: String,
-    /// What is new of what it asks for.
-    pub access: Access,
-    pub request: StringRequest,
+    pub wish: Wish,
+    pub asked_at: Instant,
+}
+
+pub enum Wish {
+    Access {
+        /// What is new of what it asks for.
+        access: Access,
+        request: StringRequest,
+    },
+    /// To start it, and talk to it.
+    Program(Program),
 }
 
 /// What a call asks for.
@@ -208,10 +220,7 @@ pub fn load(extension: &Extension, folder: &Path) -> Result<(), Box<dyn Error>> 
 
 pub fn save(extension: &Extension, folder: &Path) -> Result<(), String> {
     let text = json!(extension.granted_access()).to_string();
-    let unfinished = folder.join("permissions.new");
-    std::fs::create_dir_all(folder)
-        .and_then(|()| std::fs::write(&unfinished, text))
-        .and_then(|()| std::fs::rename(&unfinished, path(folder)))
+    whole_file::write(&path(folder), text.as_bytes())
         .map_err(|error| format!("The permissions could not be saved: {error}"))
 }
 

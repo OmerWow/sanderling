@@ -13,6 +13,9 @@ for (const name of ["onClicked", "onButtonClicked", "onClosed"]) {
 for (const name of ["onCreated", "onRemoved", "onChanged", "onMoved"]) {
   chrome.bookmarks[name].addListener((id) => heard.push([name, id]));
 }
+chrome.tabs.onCreated.addListener(({ id }) => heard.push(["onCreated", id]));
+chrome.tabs.onActivated.addListener((info) => heard.push(["onActivated", info]));
+chrome.tabs.onRemoved.addListener((id) => heard.push(["onRemoved", id]));
 chrome.cookies.onChanged.addListener(({ removed, cause, cookie }) => heard.push([removed, cause, cookie.value]));
 chrome.downloads.onCreated.addListener(({ url, state }) => heard.push(["onCreated", url, state]));
 chrome.downloads.onChanged.addListener(({ id, state, error, exists }) => heard.push(["onChanged", id, state?.current, error?.current, exists?.current]));

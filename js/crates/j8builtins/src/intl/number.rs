@@ -834,7 +834,7 @@ impl NumberFormat {
             let symbol = if unit == "byte" && display == UnitDisplay::Narrow { "B" } else { symbol.unwrap_or(unit) };
             return (display != UnitDisplay::Narrow && !symbol.starts_with(['°', '%']), String::from(symbol));
         }
-        let one = matches!(x, Numeric::Finite(d) if self.rounded(d).0.to_string() == "1");
+        let one = matches!(x, Numeric::Finite(d) if self.counted(d).to_string() == "1");
         let (first, rest) = unit.split_once('-').unwrap_or((unit, ""));
         let text = match first {
             "celsius" | "fahrenheit" => format!("degree{} {}{}", if one { "" } else { "s" }, first[..1].to_ascii_uppercase(), &first[1..]),
@@ -863,10 +863,21 @@ impl NumberFormat {
         Some((String::from(before), String::from(after)))
     }
 
+    /// The rounded number that decides between singular and plural.
+    fn counted(&self, x: &Decimal) -> Decimal {
+        let (mut value, exponent) = self.rounded(x);
+        // "1E4 bits": all of the number counts, not the 1 in front. Many sites load their own
+        // `Intl.NumberFormat` if they find this wrong (the test in @formatjs/intl-numberformat).
+        if matches!(self.settings.notation, Notation::Scientific | Notation::Engineering) {
+            value.absolute.multiply_pow10(exponent);
+        }
+        value
+    }
+
     /// What decides between singular and plural.
     fn operands(&self, x: &Numeric) -> icu_plurals::PluralOperands {
         match x {
-            Numeric::Finite(d) => icu_plurals::PluralOperands::from(&self.rounded(d).0),
+            Numeric::Finite(d) => icu_plurals::PluralOperands::from(&self.counted(d)),
             _ => icu_plurals::PluralOperands::from(0u8),
         }
     }

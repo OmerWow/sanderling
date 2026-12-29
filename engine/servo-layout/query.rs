@@ -989,7 +989,15 @@ pub fn get_the_text_steps(node: ServoLayoutNode<'_>) -> String {
 
     // Step 3: For each child node node of element:
     let mut state = Default::default();
-    for child in node.dom_children() {
+    // Added for Sanderling: a `select` asked for its own text has the same one as inside another element.
+    let is_select = matches!(
+        node.type_id(),
+        Some(LayoutNodeType::Element(LayoutElementType::HTMLSelectElement))
+    );
+    if is_select {
+        collect_text_of_options(node, &mut results);
+    }
+    for child in node.dom_children().filter(|_| !is_select) {
         // Step 1: Let current be the list resulting in running the rendered text collection steps with node.
         let mut current = rendered_text_collection_steps(child, &mut state);
         // Step 2: For each item item in current, append item to results.
@@ -1061,6 +1069,40 @@ impl Default for RenderedTextCollectionState {
             did_truncate_trailing_white_space: false,
             within_table: false,
             within_table_content: false,
+        }
+    }
+}
+
+/// Added for Sanderling: the text of each `option` in a `select` or `optgroup`, on a line of its own.
+fn collect_text_of_options(node: ServoLayoutNode<'_>, items: &mut Vec<InnerOrOuterTextItem>) {
+    for child in node.dom_children() {
+        // Layout has no type for comments, so ask if this is an element first.
+        if child.as_element().is_none() {
+            continue;
+        }
+        match child.type_id() {
+            Some(LayoutNodeType::Element(LayoutElementType::HTMLOptGroupElement)) => {
+                collect_text_of_options(child, items);
+            },
+            Some(LayoutNodeType::Element(LayoutElementType::HTMLOptionElement)) => {
+                let mut text = String::new();
+                collect_text(child, &mut text);
+                let words: Vec<_> = text.split_ascii_whitespace().collect();
+                items.push(InnerOrOuterTextItem::RequiredLineBreakCount(1));
+                items.push(InnerOrOuterTextItem::Text(Cow::Owned(words.join(" "))));
+                items.push(InnerOrOuterTextItem::RequiredLineBreakCount(1));
+            },
+            _ => {},
+        }
+    }
+}
+
+fn collect_text(node: ServoLayoutNode<'_>, text: &mut String) {
+    for child in node.dom_children() {
+        if child.is_text_node() {
+            text.push_str(&child.text_content());
+        } else if child.is_element() {
+            collect_text(child, text);
         }
     }
 }
@@ -1395,6 +1437,11 @@ fn rendered_text_collection_steps(
                         state.did_truncate_trailing_white_space = false;
                     };
                     state.may_start_with_whitespace = false;
+                },
+                // Added for Sanderling: the options are only laid out while they are shown, so they may
+                // have no style, and their text was left out.
+                Some(LayoutNodeType::Element(LayoutElementType::HTMLSelectElement)) => {
+                    collect_text_of_options(node, &mut items);
                 },
                 _ => {
                     // Now we can finally iterate over all children, appending whatever

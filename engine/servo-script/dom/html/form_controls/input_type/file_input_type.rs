@@ -183,6 +183,7 @@ impl SpecificInputType for FileInputType {
                     allow_select_multiple: input.Multiple(),
                     accept_current_paths_for_testing,
                     select_directory: input.Webkitdirectory(),
+                    is_drop: false,
                 }),
                 None,
             );

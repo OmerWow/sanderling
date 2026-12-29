@@ -361,11 +361,11 @@ impl TextControlElement for HTMLTextAreaElement {
         match action {
             KeyReaction::TriggerDefaultAction => (),
             KeyReaction::DispatchInput(text, input_type) => {
-                self.queue_input_event(text, input_type);
                 self.changed_by_user_while_focused.set(true);
                 self.value_dirty.set(true);
                 self.handle_text_content_changed(cx);
                 self.maybe_update_shared_selection();
+                self.fire_input_event(cx, text, input_type);
             },
             KeyReaction::RedrawSelection => {
                 self.maybe_update_shared_selection();

@@ -4,6 +4,7 @@
 "use strict";
 // Everything a page could do to a script that is not isolated from it.
 var pageVariable = "page";
+document.documentElement.dataset.pageUserAgent = navigator.userAgent + typeof navigator.userAgentData;
 function pageFunction() {}
 window.leaks = [];
 Element.prototype.getAttribute = () => "hacked";

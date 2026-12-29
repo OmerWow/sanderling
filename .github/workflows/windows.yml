@@ -76,6 +76,8 @@ jobs:
           done
       # Before the long ones: installing, updating and going back.
       - run: cargo test --release --locked -p sanderling-updater -p sanderling-release
+      # Writes to the registry of the user, so it only runs here.
+      - run: cargo test --release --locked -p sanderling-updater comes_and_goes -- --ignored
       # All tests in `tests`, with pages in the sandbox, as in the browser that people get. The most
       # important ones come first. One that hangs does not stop the others.
       - name: Test with pages in the sandbox

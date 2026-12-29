@@ -9,6 +9,7 @@
 
 mod bookmarks;
 mod calls;
+mod companions;
 mod cookies;
 mod downloads;
 mod idle;
@@ -31,7 +32,6 @@ mod session;
 mod side_panel;
 mod storage;
 
-pub(crate) use self::storage::write_whole;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -61,9 +61,10 @@ use crate::downloads::Downloads;
 
 use self::bookmarks::Bookmarks;
 pub use self::bookmarks::{BookmarkChange, BookmarkItem};
+use self::companions::Companions;
 use self::cookies::CookieChanges;
-use self::library::Library;
 pub use self::library::{Candidate, InstallQuestion, Opener};
+use self::library::{Library, short_name};
 pub use self::manifest::Extension;
 use self::manifest::{Access, ContentScript, ScriptPlace, SourceFile};
 use self::menus::Menus;
@@ -73,10 +74,10 @@ pub use self::moving::{Found, Moved, Mover, Prepared};
 use self::notifications::Notifications;
 pub use self::notifications::{Icon, Notification};
 use self::offscreen::Offscreen;
-use self::permissions::Question;
+use self::permissions::{Question, Wish};
 pub use self::protocol::SCHEME;
-pub use self::proxy::FILE as PROXY_FILE;
 use self::protocol::Served;
+pub use self::proxy::FILE as PROXY_FILE;
 use self::rules::Rules;
 use self::rulesets::RuleSets;
 use self::scripting::{Content, Origin, Registered};
@@ -91,6 +92,8 @@ const STARTUP_DELAY: Duration = Duration::from_secs(3);
 const IDLE_LIMIT: Duration = Duration::from_secs(30);
 /// How long the engine may take to close a background page.
 const RELEASE_DELAY: Duration = Duration::from_secs(2);
+/// How long a question is there before a click on it counts.
+const CALM: Duration = Duration::from_millis(500);
 
 /// What extensions can do with the browser's tabs. There is one window.
 pub trait Tabs {
@@ -106,6 +109,13 @@ pub trait Tabs {
     fn all(&self) -> Vec<WebView>;
     /// That of the window that was used last.
     fn active(&self) -> Option<WebViewId>;
+    /// The windows with the tab that each shows.
+    fn shown(&self) -> Vec<(u64, WebViewId)> {
+        let window = self.windows().1;
+        (self.active().into_iter())
+            .map(|tab| (window, tab))
+            .collect()
+    }
     /// The address and the title of a tab whose page has been let go to save memory. It comes back
     /// when the tab is chosen.
     fn asleep(&self, _tab: WebViewId) -> Option<(Url, String)> {
@@ -156,6 +166,8 @@ pub struct Extensions {
     cookie_changes: Arc<CookieChanges>,
     /// What extensions have heard about.
     known_downloads: RefCell<downloads::Known>,
+    /// None while no extension wants to hear about tabs.
+    known_tabs: RefCell<Option<KnownTabs>>,
     /// When the user has last done something in the window.
     last_input: Cell<Instant>,
     /// The oldest first.
@@ -170,6 +182,14 @@ pub struct Extensions {
     unfinished: RefCell<Vec<String>>,
     moved: RefCell<Vec<Moved>>,
     waker: RefCell<Option<Arc<dyn EventLoopWaker>>>,
+}
+
+/// The tabs that extensions have heard about.
+struct KnownTabs {
+    all: HashSet<WebViewId>,
+    /// The windows with the tab that each shows.
+    shown: Vec<(u64, WebViewId)>,
+    window: u64,
 }
 
 /// What it takes to open background pages.
@@ -220,6 +240,7 @@ struct Installed {
     user_preludes: [OnceCell<Arc<String>>; 2],
     notifications: RefCell<Notifications>,
     idle: RefCell<idle::Watch>,
+    companions: RefCell<Companions>,
     /// None without the permission.
     menus: RefCell<Option<Menus>>,
     side_panel: RefCell<side_panel::Settings>,
@@ -300,6 +321,16 @@ enum Request {
     },
     PortDisconnect {
         port: String,
+    },
+    /// For `chrome.runtime.connectNative`.
+    ConnectProgram {
+        port: String,
+        name: String,
+    },
+    /// For `chrome.runtime.sendNativeMessage`.
+    AskProgram {
+        name: String,
+        message: Box<RawValue>,
     },
     /// A script from `chrome.scripting.executeScript` has run.
     Executed {
@@ -418,6 +449,7 @@ impl Extensions {
             bookmarks: RefCell::default(),
             cookie_changes: Arc::default(),
             known_downloads: RefCell::default(),
+            known_tabs: RefCell::default(),
             last_input: Cell::new(Instant::now()),
             questions: RefCell::default(),
             last_question: Cell::default(),
@@ -475,6 +507,7 @@ impl Extensions {
         }
         installed.close_offscreen(self);
         self.forget_panels_of(id);
+        installed.companions.borrow_mut().stop();
         installed.session.borrow_mut().sleep();
         self.questions
             .borrow_mut()
@@ -522,6 +555,11 @@ impl Extensions {
     pub fn set_local_network(&self, sites: &[String]) {
         self.rules.local_network.allow_sites(sites);
         set_request_filter(Some(self.rules.clone()));
+    }
+
+    /// The user has asked for this address, which may be in the local network.
+    pub fn allow_opened(&self, url: &Url) {
+        (self.rules.local_network).allow(url.host_str().unwrap_or_default());
     }
 
     /// Only these sites may reach the local network from now on.
@@ -618,6 +656,7 @@ impl Extensions {
     pub fn stop(&self) {
         for installed in self.all().iter() {
             installed.close_offscreen(self);
+            installed.companions.borrow_mut().stop();
             installed.session.borrow_mut().sleep();
         }
         self.moves.borrow_mut().clear();
@@ -631,6 +670,7 @@ impl Extensions {
         self.pass_on_cookies();
         self.pass_on_downloads();
         self.pass_on_proxies();
+        self.pass_on_tabs();
         let now = Instant::now();
         let startup_at = self.startup_at.get().filter(|startup_at| {
             let is_due = *startup_at <= now;
@@ -650,9 +690,11 @@ impl Extensions {
         self.all()
             .iter()
             .filter_map(|installed| {
+                let heard = installed.hear_programs(now);
                 let mut session = installed.session.borrow_mut();
                 let was_awake = session.is_awake();
                 let next = session.tick(now, self.idle_limit.get(), &|e| self.open(e));
+                let next = next.into_iter().chain(heard).min();
                 if was_awake && !session.is_awake() {
                     self.release_at.set(Some(now + RELEASE_DELAY));
                     return next.into_iter().chain(self.release_at.get()).min();
@@ -723,6 +765,49 @@ impl Extensions {
                     installed.fire(self, &name, &args);
                 }
             }
+        }
+    }
+
+    /// Tells extensions about new tabs and about those that the user goes to.
+    fn pass_on_tabs(&self) {
+        const EVENTS: [&str; 4] = [
+            "tabs.onCreated",
+            "tabs.onActivated",
+            "tabs.onHighlighted",
+            "windows.onFocusChanged",
+        ];
+        let all = self.all();
+        let is_wanted = all.iter().any(|installed| {
+            let session = installed.session.borrow();
+            EVENTS.iter().any(|name| session.has_listeners(name))
+        });
+        let environment = self.environment().filter(|_| is_wanted);
+        let Some(environment) = environment else {
+            self.known_tabs.take();
+            return;
+        };
+        let tabs = environment.tabs.all();
+        let now = KnownTabs {
+            all: tabs.iter().map(|tab| tab.id()).collect(),
+            shown: environment.tabs.shown(),
+            window: environment.tabs.windows().1,
+        };
+        let (shown, window) = (now.shown.clone(), now.window);
+        let Some(known) = self.known_tabs.replace(Some(now)) else {
+            return;
+        };
+        for tab in tabs.iter().filter(|tab| !known.all.contains(&tab.id())) {
+            self.tab_event(tab, "tabs.onCreated", |_, tab| json!([tab]));
+        }
+        for (window, tab) in shown.iter().filter(|shown| !known.shown.contains(shown)) {
+            let id = self.tab_id(*tab);
+            let args = json!([{ "tabId": id, "windowId": window }]);
+            self.fire("tabs.onActivated", &args.to_string());
+            let args = json!([{ "tabIds": [id], "windowId": window }]);
+            self.fire("tabs.onHighlighted", &args.to_string());
+        }
+        if window != known.window {
+            self.fire("windows.onFocusChanged", &json!([window]).to_string());
         }
     }
 
@@ -1084,10 +1169,22 @@ impl Extensions {
         questions
             .iter()
             .filter_map(|question| {
-                let name = self.get(&question.extension_id)?.extension.name.clone();
-                Some((question.id, name, permissions::describe(&question.access)))
+                let installed = self.get(&question.extension_id)?;
+                let wish = match &question.wish {
+                    Wish::Access { access, .. } => permissions::describe(access),
+                    Wish::Program(program) => self.describe_program(&installed, program),
+                };
+                Some((question.id, short_name(&installed.extension.name), wish))
             })
             .collect()
+    }
+
+    /// Whether a question has been there for long enough. A click right after it has appeared was
+    /// meant for something else.
+    pub fn is_question_calm(&self, id: u64) -> bool {
+        let questions = self.questions.borrow();
+        let question = questions.iter().find(|question| question.id == id);
+        question.is_some_and(|question| question.asked_at.elapsed() >= CALM)
     }
 
     /// The user has allowed an extension to do what it asked for, or not.
@@ -1099,26 +1196,30 @@ impl Extensions {
         };
         let Some(question) = question else { return };
         self.notifications_changed.set(true);
-        let Some(installed) = self.get(&question.extension_id) else {
-            return question.request.failure("The extension is gone.".into());
+        let installed = self.get(&question.extension_id);
+        let (new, request) = match question.wish {
+            Wish::Access { access, request } => (access, request),
+            Wish::Program(program) => {
+                if let Some(installed) = installed {
+                    self.decide_about_program(&installed, program, is_allowed);
+                }
+                return;
+            }
+        };
+        let Some(installed) = installed else {
+            return request.failure("The extension is gone.".into());
         };
         if is_allowed {
             let mut access = installed.extension.granted_access();
-            access
-                .permissions
-                .extend(question.access.permissions.iter().cloned());
-            access
-                .origins
-                .extend(question.access.origins.iter().cloned());
+            access.permissions.extend(new.permissions.iter().cloned());
+            access.origins.extend(new.origins.iter().cloned());
             if let Err(error) = self.change_access(&installed, access) {
-                return question.request.failure(error);
+                return request.failure(error);
             }
-            let args = json!([question.access]).to_string();
+            let args = json!([new]).to_string();
             installed.fire(self, "permissions.onAdded", &args);
         }
-        question
-            .request
-            .success(json!({ "value": is_allowed }).to_string());
+        request.success(json!({ "value": is_allowed }).to_string());
     }
 
     fn change_access(&self, installed: &Installed, access: Access) -> Result<(), String> {
@@ -1150,20 +1251,22 @@ impl Extensions {
             Ok(access) => {
                 let mut questions = self.questions.borrow_mut();
                 // Asking again takes the place of asking before.
-                let old = questions
-                    .iter()
-                    .position(|question| question.extension_id == extension.id);
-                if let Some(old) = old {
-                    let old = questions.remove(old);
-                    old.request.success(r#"{"value":false}"#.into());
+                let is_old = |question: &mut Question| {
+                    question.extension_id == extension.id
+                        && matches!(question.wish, Wish::Access { .. })
+                };
+                for old in questions.extract_if(.., is_old) {
+                    if let Wish::Access { request, .. } = old.wish {
+                        request.success(r#"{"value":false}"#.into());
+                    }
                 }
                 let id = self.last_question.get() + 1;
                 self.last_question.set(id);
                 questions.push(Question {
                     id,
                     extension_id: extension.id.clone(),
-                    access,
-                    request,
+                    wish: Wish::Access { access, request },
+                    asked_at: Instant::now(),
                 });
                 self.notifications_changed.set(true);
             }
@@ -1322,6 +1425,7 @@ impl Installed {
             side_panel: RefCell::new(side_panel::Settings::new(folder)),
             notifications: RefCell::default(),
             idle: RefCell::default(),
+            companions: RefCell::new(Companions::open(folder)),
             session: RefCell::new(Session::new(extension.clone(), folder)?),
             offscreen: RefCell::default(),
             areas: RefCell::default(),
@@ -1599,9 +1703,31 @@ impl Installed {
                 }
             }
             Request::PortMessage { port, message } => {
+                let mut companions = self.companions.borrow_mut();
+                if companions.has_port(place.document, &port) {
+                    companions.send(&mut session, place.document, &port, message.get());
+                    return request.success("null".into());
+                }
                 session.port_message(place.document, &port, message.get());
             }
-            Request::PortDisconnect { port } => session.port_disconnect(place.document, &port),
+            Request::PortDisconnect { port } => {
+                (self.companions.borrow_mut()).disconnect(place.document, &port);
+                session.port_disconnect(place.document, &port);
+            }
+            Request::ConnectProgram { port, name } if place.is_page => {
+                session.know(place);
+                drop(session);
+                let connected = extensions.connect_program(self, place.document, port, &name);
+                if let Err(error) = connected {
+                    return request.failure(error);
+                }
+            }
+            Request::AskProgram { name, message } if place.is_page => {
+                session.know(place);
+                drop(session);
+                let page = place.document;
+                return extensions.ask_program(self, page, &name, message.get(), request);
+            }
             Request::Executed { id, result } => {
                 session.executed(place, id, result.unwrap_or_default());
             }
@@ -1663,6 +1789,8 @@ impl Installed {
             }
             Request::TabMessage { .. }
             | Request::Call { .. }
+            | Request::ConnectProgram { .. }
+            | Request::AskProgram { .. }
             | Request::Lock(_)
             | Request::Locks {}
             | Request::Clients {}

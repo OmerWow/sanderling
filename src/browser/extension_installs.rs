@@ -80,8 +80,8 @@ impl Browser {
         self.extensions.list()
     }
 
-    /// Does what the page about extensions asks for: `"add"`, or `turn_on`, `turn_off`, `remove` or
-    /// `options` with an id. `"look"` and `move_from` are about other browsers.
+    /// Does what the page about extensions asks for: `"add"`, or `turn_on`, `turn_off`, `remove`,
+    /// `options` or `forget_programs` with an id. `"look"` and `move_from` are about other browsers.
     pub(super) fn extension_wish(&mut self, wish: &Value) {
         if !self.can_change_extensions() {
             return;
@@ -103,6 +103,11 @@ impl Browser {
             self.switch_extension(&id, false);
         } else if let Some(id) = id("remove") {
             self.ask_to_remove(&id);
+        } else if let Some(id) = id("forget_programs") {
+            if let Err(error) = self.extensions.forget_programs(&id) {
+                self.say("The choice could not be forgotten", error);
+            }
+            self.shared.are_settings_stale.set(true);
         } else if let Some((_, Some(page))) =
             id("options").and_then(|id| self.extensions.about(&id))
         {

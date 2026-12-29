@@ -81,6 +81,7 @@ use style::logical_geometry::WritingMode;
 use style::properties::style_structs::Font;
 use style::properties::{ComputedValues, PropertyId};
 use style::selector_parser::{PseudoElement, RestyleDamage, Snapshot};
+use style::stylesheets::scope_rule::ImplicitScopeRoot;
 use style::stylesheets::{CssRule, DocumentStyleSheet, Stylesheet};
 use style::stylist::Stylist;
 #[cfg(debug_assertions)]
@@ -345,11 +346,13 @@ pub trait Layout {
     /// Add a stylesheet to this Layout's `Stylist`.
     ///
     /// The second stylesheet is the insertion point (if it exists, the sheet needs to be
-    /// inserted before it).
+    /// inserted before it). Sanderling: `scope_root` is the root of `@scope` rules without a
+    /// selector, if it isn't the document element.
     fn add_stylesheet(
         &mut self,
         stylesheet: ServoArc<Stylesheet>,
         before_stylesheet: Option<ServoArc<Stylesheet>>,
+        scope_root: Option<ImplicitScopeRoot>,
     );
 
     /// Inform the layout that its ScriptThread is about to exit.

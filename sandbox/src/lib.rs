@@ -16,6 +16,8 @@ mod launch;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+mod outside;
 
 #[cfg(windows)]
 pub use launch::{Child, Policy, spawn};
@@ -23,6 +25,8 @@ pub use launch::{Child, Policy, spawn};
 pub use linux::{close_inherited, confine};
 #[cfg(target_os = "macos")]
 pub use macos::{Child, confine, spawn};
+#[cfg(windows)]
+pub use outside::{Outside, spawn_outside};
 
 use std::fs::File;
 use std::io::{PipeWriter, Read, Write};

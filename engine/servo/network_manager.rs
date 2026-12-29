@@ -3,15 +3,20 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::collections::HashSet;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
 
 use http::{HeaderMap, HeaderValue, Method, header};
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::request::{
-    CacheMode, CredentialsMode, RedirectMode, Referrer, RequestBuilder,
+    CacheMode, CredentialsMode, RedirectMode, Referrer, RequestBuilder, RequestId,
     create_request_body_with_content,
 };
-use net_traits::{FetchResponseMsg, ResourceThreads, fetch_async};
+use net_traits::{
+    FetchResponseMsg, Metadata, ResourceThreads, cancel_and_forget_async_fetch, fetch_async,
+};
 use servo_base::generic_channel;
+use servo_base::id::WebViewId;
 use servo_constellation_traits::EmbedderToConstellationMessage;
 use servo_url::ServoUrl;
 use url::Url;
@@ -116,6 +121,165 @@ impl Downloader {
             }
         }
         None
+    }
+}
+
+/// Sanderling: what a server says about a file before it sends it.
+#[derive(Clone, Debug)]
+pub struct FileHead {
+    /// After redirects.
+    pub url: Url,
+    pub mime_type: Option<String>,
+    /// The character set that the server names.
+    pub charset: Option<String>,
+    /// The `Content-Disposition` header, which can have a name.
+    pub disposition: Option<Vec<u8>>,
+    pub length: Option<u64>,
+}
+
+/// Sanderling: why there is no file.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FileProblem {
+    /// The server's answer, such as 404.
+    Status(u16),
+    Network(String),
+}
+
+pub enum FilePart {
+    Bytes(Vec<u8>),
+    /// Everything has arrived, or something went wrong.
+    End(Result<(), FileProblem>),
+    /// Nothing has come for as long as the caller wanted to wait.
+    Nothing,
+}
+
+/// Sanderling: a file that the user wants to keep, as it arrives. Dropping it stops that.
+pub struct FileStream {
+    threads: ResourceThreads,
+    id: RequestId,
+    messages: Receiver<FetchResponseMsg>,
+    /// How many bytes are missing, if the server has said how many there are.
+    left: Option<u64>,
+}
+
+impl Downloader {
+    /// Fetches a file with the user's cookies. If it is of a `page`, it comes the way that the page
+    /// has loaded it, from what is kept if possible. Otherwise it is as if the user had opened the
+    /// address.
+    pub fn stream(&self, url: Url, page: Option<&Url>, webview: Option<WebViewId>) -> FileStream {
+        let url = ServoUrl::from_url(url);
+        let page = page.cloned().map(ServoUrl::from_url);
+        let origin = page.as_ref().unwrap_or(&url).origin();
+        let cache_mode = match page {
+            Some(_) => CacheMode::ForceCache,
+            None => CacheMode::NoStore,
+        };
+        let request = RequestBuilder::new(
+            webview,
+            UrlWithBlobClaim::from_url_without_having_claimed_blob(url),
+            page.map_or(Referrer::NoReferrer, Referrer::ReferrerUrl),
+        )
+        .origin(origin)
+        .credentials_mode(CredentialsMode::Include)
+        .cache_mode(cache_mode);
+        let id = request.id;
+        let (sender, messages) = channel();
+        fetch_async(
+            &self.0.core_thread,
+            request,
+            None,
+            Box::new(move |message| {
+                let _ = sender.send(message);
+            }),
+        );
+        FileStream {
+            threads: self.0.clone(),
+            id,
+            messages,
+            left: None,
+        }
+    }
+}
+
+impl FileStream {
+    /// Waits for what the server says about the file. Call this once, first.
+    pub fn head(&mut self, longest_wait: Duration) -> Result<FileHead, FileProblem> {
+        let until = Instant::now() + longest_wait;
+        loop {
+            let wait = until.saturating_duration_since(Instant::now());
+            let message = self.messages.recv_timeout(wait);
+            match message.map_err(|_| FileProblem::Network("The server does not answer".into()))? {
+                FetchResponseMsg::ProcessResponse(_, Ok(response)) => {
+                    let metadata = Metadata::from(response);
+                    if !metadata.status.is_success() {
+                        return Err(FileProblem::Status(metadata.status.raw_code()));
+                    }
+                    let headers = metadata.headers.as_ref();
+                    let header = |name| headers.and_then(|headers| headers.get(name));
+                    let has_encoding = header(header::CONTENT_ENCODING).is_some();
+                    self.left = header(header::CONTENT_LENGTH)
+                        .filter(|_| !has_encoding)
+                        .and_then(|length| length.to_str().ok()?.trim().parse().ok());
+                    let content_type = metadata.content_type.map(|kind| kind.into_inner().to_string());
+                    return Ok(FileHead {
+                        url: metadata.final_url.into_url(),
+                        mime_type: content_type
+                            .and_then(|kind| Some(kind.split(';').next()?.trim().to_ascii_lowercase())),
+                        charset: metadata.charset,
+                        disposition: header(header::CONTENT_DISPOSITION)
+                            .map(|value| value.as_bytes().to_vec()),
+                        length: self.left,
+                    });
+                },
+                FetchResponseMsg::ProcessResponse(_, Err(error)) |
+                FetchResponseMsg::ProcessResponseEOF(_, Err(error), _) => {
+                    return Err(FileProblem::Network(format!("{error:?}")));
+                },
+                FetchResponseMsg::ProcessResponseEOF(..) => {
+                    return Err(FileProblem::Network("There was no answer".into()));
+                },
+                _ => {},
+            }
+        }
+    }
+
+    /// The next part of the content.
+    pub fn next(&mut self, longest_wait: Duration) -> FilePart {
+        let until = Instant::now() + longest_wait;
+        loop {
+            let wait = until.saturating_duration_since(Instant::now());
+            match self.messages.recv_timeout(wait) {
+                Ok(FetchResponseMsg::ProcessResponseChunk(_, chunk)) => {
+                    if let Some(left) = &mut self.left {
+                        *left = left.saturating_sub(chunk.len() as u64);
+                    }
+                    return FilePart::Bytes(chunk.to_vec());
+                },
+                Ok(FetchResponseMsg::ProcessResponseEOF(_, result, _)) => {
+                    let result = match result {
+                        Err(error) => Err(FileProblem::Network(format!("{error:?}"))),
+                        Ok(()) if self.left.is_some_and(|left| left > 0) => {
+                            Err(FileProblem::Network("The connection broke off".into()))
+                        },
+                        Ok(()) => Ok(()),
+                    };
+                    return FilePart::End(result);
+                },
+                Ok(_) => {},
+                Err(RecvTimeoutError::Timeout) => return FilePart::Nothing,
+                Err(RecvTimeoutError::Disconnected) => {
+                    let problem = FileProblem::Network("The connection broke off".into());
+                    return FilePart::End(Err(problem));
+                },
+            }
+        }
+    }
+}
+
+impl Drop for FileStream {
+    fn drop(&mut self) {
+        // Does nothing if everything has arrived.
+        cancel_and_forget_async_fetch(vec![self.id], &self.threads.core_thread);
     }
 }
 

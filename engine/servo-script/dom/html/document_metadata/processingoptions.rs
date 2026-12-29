@@ -338,7 +338,8 @@ pub(crate) fn determine_cors_settings_for_token(token: &str) -> Option<CorsSetti
     match_ignore_ascii_case! { token,
         "anonymous" => Some(CorsSettings::Anonymous),
         "use-credentials" => Some(CorsSettings::UseCredentials),
-        _ => None,
+        // Changed for Sanderling: `crossorigin` without a value means "anonymous" too.
+        _ => Some(CorsSettings::Anonymous),
     }
 }
 

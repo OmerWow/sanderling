@@ -217,3 +217,26 @@ fn test_scroll_tree_chain_through_overflow_hidden() {
         Some(LayoutVector2D::new(0.0, 0.0))
     );
 }
+
+// Added for Sanderling.
+#[test]
+fn test_scroll_chains_from_fixed_box_to_viewport() {
+    let mut scroll_tree = ScrollTree::default();
+    let (_, viewport) = add_mock_scroll_node(&mut scroll_tree);
+    let (fixed, fixed_external) = add_mock_scroll_node(&mut scroll_tree);
+    // What has a fixed position isn't below the scroll node of the viewport.
+    scroll_tree.get_node_mut(fixed).parent = None;
+
+    let mut scroll = || {
+        scroll_tree
+            .scroll_node_or_ancestor(
+                fixed_external,
+                ScrollLocation::Delta(LayoutVector2D::new(0.0, 100.0)),
+                ScrollType::InputEvents,
+            )
+            .map(|(id, _)| id)
+    };
+    assert_eq!(scroll(), Some(fixed_external));
+    assert_eq!(scroll(), Some(viewport));
+    assert_eq!(scroll(), None);
+}

@@ -129,6 +129,7 @@ pub enum Target {
     NewTab,
     Back,
     Forward,
+    /// Stops while the page loads.
     Reload,
     Address,
     /// The button of the ad blocker.
@@ -164,6 +165,8 @@ pub struct TabView {
     pub title: String,
     pub icon: Option<Arc<Pixmap>>,
     pub is_loading: bool,
+    /// Whether the button for loading it again stops that instead.
+    pub can_stop: bool,
     /// How far along the line under the address bar is, from 0 to 1.
     pub progress: f64,
 }
@@ -689,7 +692,9 @@ impl Strip {
             FORWARD,
             view.can_go_forward,
         );
-        button(layout.reload, Target::Reload, RELOAD_ARROW, true);
+        let stops = (view.tabs.get(view.active)).is_some_and(|tab| tab.can_stop);
+        let reload = if stops { STOP } else { RELOAD_ARROW };
+        button(layout.reload, Target::Reload, reload, true);
         let mut arc = BezPath::new();
         let center = layout.reload.center();
         for step in 0..=24 {
@@ -703,7 +708,9 @@ impl Strip {
                 _ => arc.line_to(point),
             }
         }
-        canvas.stroke(&arc, 1.5 * scale, colors.text);
+        if !stops {
+            canvas.stroke(&arc, 1.5 * scale, colors.text);
+        }
 
         if view.hovered == Some(Target::Menu) {
             canvas.fill(&rounded(layout.menu, 6.0, scale), colors.hover);
@@ -1369,6 +1376,7 @@ const URGENT: Color = Color::from_rgb8(0xb3, 0x3a, 0x1e);
 const STROKE: &[&[(f64, f64)]] = &[&[(-7.0, 6.0), (7.0, -6.0)]];
 pub const PLUS: &[&[(f64, f64)]] = &[&[(-5.0, 0.0), (5.0, 0.0)], &[(0.0, -5.0), (0.0, 5.0)]];
 pub const CROSS: &[&[(f64, f64)]] = &[&[(-3.5, -3.5), (3.5, 3.5)], &[(-3.5, 3.5), (3.5, -3.5)]];
+const STOP: &[&[(f64, f64)]] = &[&[(-4.5, -4.5), (4.5, 4.5)], &[(-4.5, 4.5), (4.5, -4.5)]];
 const MINIMIZE: &[&[(f64, f64)]] = &[&[(-5.0, 0.0), (5.0, 0.0)]];
 const MAXIMIZE: &[&[(f64, f64)]] = &[&[
     (-5.0, -5.0),

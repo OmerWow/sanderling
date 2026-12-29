@@ -269,7 +269,7 @@ impl ScriptThreadUserContents {
         let mut user_stylesheets = Vec::new();
         let mut filtered_stylesheets = Vec::new();
         for user_stylesheet in &user_contents.stylesheets {
-            let stylesheet = DocumentStyleSheet(ServoArc::new(Stylesheet::from_str(
+            let stylesheet = Stylesheet::from_str(
                 user_stylesheet.source(),
                 user_stylesheet.url().into(),
                 Origin::User,
@@ -279,7 +279,8 @@ impl ScriptThreadUserContents {
                 Some(&RustLogReporter),
                 QuirksMode::NoQuirks,
                 AllowImportRules::Yes,
-            )));
+            );
+            let stylesheet = DocumentStyleSheet(ServoArc::new(stylesheet), None);
             match user_stylesheet.filter() {
                 Some(filter) => filtered_stylesheets.push((filter.clone(), stylesheet)),
                 None => user_stylesheets.push(stylesheet),
@@ -2708,6 +2709,9 @@ impl ScriptThread {
                 self.handle_css_error_reporting(pipeline_id, filename, line, column, msg)
             },
             ScriptThreadMessage::Reload(pipeline_id) => self.handle_reload(cx, pipeline_id),
+            ScriptThreadMessage::StopLoading(pipeline_id) => {
+                self.handle_stop_loading(cx, pipeline_id)
+            },
             ScriptThreadMessage::Resize(id, size, size_type) => {
                 self.handle_resize_message(id, size, size_type);
             },
@@ -5634,6 +5638,15 @@ impl ScriptThread {
         let window = self.documents.borrow().find_window(pipeline_id);
         if let Some(window) = window {
             window.Location(cx).reload_without_origin_check(cx, &window);
+        }
+    }
+
+    /// Added for Sanderling.
+    fn handle_stop_loading(&self, cx: &mut JSContext, pipeline_id: PipelineId) {
+        let window = self.documents.borrow().find_window(pipeline_id);
+        if let Some(window) = window {
+            let mut realm = enter_auto_realm(cx, &*window);
+            window.stop_loading(&mut realm.current_realm());
         }
     }
 

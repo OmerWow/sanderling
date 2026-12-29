@@ -4,6 +4,8 @@ pub mod announcement;
 pub mod bundle;
 pub mod install;
 #[cfg(windows)]
+pub mod default_browser;
+#[cfg(windows)]
 pub mod windows;
 
 pub use minisign_verify::PublicKey;
@@ -11,6 +13,10 @@ pub use semver::Version;
 
 /// What the program is called, wherever people see it.
 pub const NAME: &str = "Sanderling";
+
+/// Goes before an address from another program. Nothing after it is an option, whatever quotes and
+/// spaces are in it: an address could otherwise tell the browser to do anything.
+pub const OPEN: &str = "--open";
 
 /// The browser's program in the folder of its version, and the launcher in the one above.
 pub const PROGRAM: &str = if cfg!(windows) {

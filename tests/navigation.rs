@@ -9,13 +9,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use servo::{
-    Preferences, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
+    LoadStatus, Preferences, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
     WebViewBuilder, WebViewDelegate,
 };
 use url::Url;
 use winit::dpi::PhysicalSize;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Waits for a picture that never comes.
+const HALF: &str = r#"<p id="text">Text</p><img src="/slow"><script>
+onload = () => document.title = "loaded";
+</script>"#;
 
 /// The title is the path. `slow` never gets an answer.
 const LINKS: &str = r#"<a id="slow" href="/slow">a</a><a id="other" href="/other">b</a>"#;
@@ -93,6 +98,7 @@ fn answer(mut stream: TcpStream) -> std::io::Result<()> {
     let content = match path.as_str() {
         "/counting" => COUNTING,
         "/busy" => BUSY,
+        "/half" => HALF,
         "/frames" => FRAMES,
         "/ticking" => "<script>setInterval(() => parent.postMessage('tick', '*'), 20)</script>",
         "/late" => {
@@ -179,6 +185,36 @@ fn the_latest_navigation_wins() {
         thread::sleep(Duration::from_millis(1));
     }
     assert!(webview.can_go_back());
+
+    // The user stops waiting, and the page that is there goes on.
+    webview.load(at("counting"));
+    wait_for(&servo, &page, "/counting 3");
+    webview.load(at("late"));
+    wait_milliseconds(&servo, 50);
+    webview.stop_loading();
+    page.titles.borrow_mut().clear();
+    wait_milliseconds(&servo, 1000);
+    let titles = page.titles.take();
+    assert!(
+        titles.len() > 3 && titles.iter().all(|title| title.starts_with("/counting")),
+        "after stopping: {titles:?}"
+    );
+    assert_eq!(webview.url(), Some(at("counting")));
+    // Of a page that is half there, what is there stays.
+    webview.load(at("half"));
+    wait_for(&servo, &page, "/half");
+    wait_a_little(&servo);
+    assert_ne!(webview.load_status(), LoadStatus::Complete);
+    webview.stop_loading();
+    let deadline = Instant::now() + TIMEOUT;
+    while webview.load_status() != LoadStatus::Stopped {
+        assert!(Instant::now() < deadline, "it goes on loading");
+        wait_milliseconds(&servo, 10);
+    }
+    webview.evaluate_javascript("document.title = text.textContent", |_| {});
+    wait_for(&servo, &page, "Text");
+    webview.reload();
+    wait_for(&servo, &page, "/half");
 
     // Several at once: the last one counts.
     for path in ["one", "two", "three"] {
