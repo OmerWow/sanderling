@@ -14,6 +14,7 @@ mod dropping;
 mod finding;
 mod importing;
 mod main_menu;
+mod moving_tabs;
 mod passkeys;
 mod pop_ups;
 mod print_page;
@@ -64,7 +65,7 @@ use servo::{
 use url::Url;
 use vello_cpu::Pixmap;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{
     ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
 };
@@ -124,13 +125,13 @@ use crate::strip::{
     UpdateView, View,
 };
 use crate::suggestions::Suggestions;
-use crate::tabs::{PageArea, Tabs};
+use crate::tabs::{PageArea, TabId, Tabs};
 use crate::text::Fonts;
 use crate::text_field::{Motion, TextField};
 use crate::text_size::TextSize;
 use crate::updates::{self, Updates};
 use crate::usage::Usage;
-use crate::window::Window;
+use crate::window::{Window, first_size};
 
 /// How long a loaded page is left alone before its memory is measured.
 const SETTLE: Duration = Duration::from_secs(2);
@@ -428,6 +429,8 @@ struct Browser {
     /// Since when it is the one about counting users.
     usage_note: Option<Instant>,
     tab_drag: Option<TabDrag>,
+    /// The last click on a tab, when and where it was, until a second one makes it a double click.
+    tab_press: Option<(TabId, Instant, DevicePoint)>,
     /// None while measuring.
     session: Option<Session>,
     /// Whether the tabs of the last time can still be opened again.
@@ -454,6 +457,8 @@ struct Browser {
     are_bookmarks_indexed: bool,
     /// By host. None for one that has no icon, or that is still being looked for.
     page_icons: HashMap<String, Option<Arc<Pixmap>>>,
+    /// How wide the icons are that this window has put in the history, by host.
+    kept_icons: HashMap<String, u32>,
 
     /// The text box on the page that an input method can write in.
     page_input: Option<EmbedderControlId>,
@@ -513,9 +518,12 @@ impl Browser {
             SystemTheme::new(waker.clone_box(), follows)
         });
 
+        // Wayland does not say which one is the main one, and keeps windows from being too large.
+        let screen = (event_loop.primary_monitor())
+            .map(|screen| screen.size().to_logical(screen.scale_factor()));
         let mut attributes = winit::window::Window::default_attributes()
             .with_title(NAME)
-            .with_inner_size(LogicalSize::new(1280.0, 800.0))
+            .with_inner_size(first_size(settings.window_size, screen))
             // Measuring opens many windows in a row, which must not disturb anyone.
             .with_visible(!options.is_hidden() && !options.left_monitor)
             .with_active(!options.is_hidden() && !options.left_monitor);
@@ -529,14 +537,16 @@ impl Browser {
             if let Some(position) = from.position {
                 attributes = attributes.with_position(position);
             }
-            attributes = attributes.with_maximized(from.is_maximized);
         }
+        let is_maximized = (start.from.as_ref()).map_or(settings.is_maximized, |from| from.is_maximized);
         // The system's frame should not show for a moment, so Windows shows the window only once it
         // has ours.
         let has_own_frame = !options.is_hidden() && !settings.system_frame;
         let is_shown_later = has_own_frame && cfg!(windows);
         if is_shown_later {
             attributes = attributes.with_visible(false);
+        } else {
+            attributes = attributes.with_maximized(is_maximized);
         }
         attributes = frame::prepare(attributes, has_own_frame);
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -571,6 +581,12 @@ impl Browser {
         frame.set_theme(&window, frame_theme(first_theme));
         let window = Rc::new(Window::new(window, frame, text_size.get()));
         window.set_interface_size(settings.interface_size());
+        if is_shown_later && is_maximized {
+            // Only now, because the frame takes the title bar away from the size that the window
+            // goes back to, and cannot do that once it is maximized.
+            window.set_maximized(true);
+            window.frame.refresh(&window);
+        }
         if is_shown_later || (options.left_monitor && !options.is_hidden()) {
             // Windows opens it on the main monitor and then moves it, so show it only now.
             window.set_visible(true);
@@ -665,6 +681,7 @@ impl Browser {
         let has_reopened = reopened.is_some();
         let others = match reopened {
             Some(reopened) => reopened.open(&tabs),
+            None if start.is_for_tab => Vec::new(),
             None => {
                 tabs.open(first, true);
                 Vec::new()
@@ -749,6 +766,7 @@ impl Browser {
             pop_up_notice: None,
             usage_note: None,
             tab_drag: None,
+            tab_press: None,
             printing: None,
             session,
             has_last_session: false,
@@ -766,6 +784,7 @@ impl Browser {
             shared,
             are_bookmarks_indexed: false,
             page_icons: HashMap::new(),
+            kept_icons: HashMap::new(),
             page_input: None,
             is_ime_on: false,
             is_composing: false,
@@ -802,15 +821,18 @@ impl Browser {
         if has_reopened && let Some(session) = &browser.session {
             // These tabs are open already.
             session.take_last();
+        } else if has_crashed || !browser.settings.reopen_tabs {
+            browser.open_pinned();
         }
         browser.has_last_session = browser.session.as_ref().is_some_and(Session::has_last);
-        if has_crashed {
+        if has_crashed && browser.has_last_session {
             browser.offer_session();
         } else if browser.settings.reopen_tabs && browser.has_last_session {
+            let asked_for = browser.tabs.id_at(0).filter(|_| has_address);
             browser.reopen_session();
-            if has_address {
+            if let Some(index) = asked_for.and_then(|tab| browser.tabs.index_of(tab)) {
                 // What the user has just asked for, such as a link in a mail, stays in front.
-                browser.tabs.activate(0);
+                browser.tabs.activate(index);
             }
         }
         if is_first_start && !has_address {
@@ -1369,6 +1391,8 @@ impl Browser {
         self.side_panel.set_scale(self.window.page_scale());
         self.button_icons.clear();
         self.page_icons.clear();
+        // Asks for its icons again, in the new size.
+        self.start_page = None;
         self.update_buttons();
         self.bookmarks_changed();
         self.resized();
@@ -1414,6 +1438,7 @@ impl Browser {
     /// Call this when the window has another size.
     fn resized(&mut self) {
         self.frame_changed();
+        self.window.note_size();
         self.close_popup();
         self.close_lists();
         self.arrange_side();
@@ -1864,7 +1889,7 @@ impl Browser {
             return;
         }
         if !is_down && button == MouseButton::Left {
-            self.tab_drag = None;
+            self.release_tab();
             self.release_side_edge();
             self.release_panel_edge();
             if let Some(overlay) = overlay(&mut self.overlays, &self.tabs) {
@@ -2789,6 +2814,7 @@ impl App {
         self.answer_settings_pages(&shared, changes.has_update_news);
         self.share_changes(&shared);
         self.fulfil_wishes(event_loop, &shared);
+        let travel_needs = self.travel(event_loop, &shared);
         if !self.close_finished(&shared) || shared.restart.borrow().is_some() {
             event_loop.exit();
             return;
@@ -2808,7 +2834,7 @@ impl App {
             if self.options.pdf.is_some() {
                 self.save_pdf(event_loop);
             }
-            let mut next = extensions_need;
+            let mut next = extensions_need.into_iter().chain(travel_needs).min();
             for window in &mut self.windows {
                 next = next.into_iter().chain(window.tick()).min();
             }
@@ -2959,6 +2985,9 @@ impl App {
                 }
                 WindowWish::Private(url) => self.private_windows.open(url),
                 WindowWish::Normal(url) => private::open_normal(url.as_ref()),
+                WindowWish::MoveTab { tab, from, to } => {
+                    self.move_tab(event_loop, shared, tab, from, to);
+                }
                 WindowWish::Restart => self.prepare_restart(shared),
             }
         }
@@ -3008,11 +3037,14 @@ impl App {
         let Some(shared) = self.shared.take() else {
             return;
         };
+        let current = shared.windows.current();
+        if let Some(window) = self.windows.iter().find(|window| window.id == current) {
+            window.save_window();
+        }
         // Writing can take a moment, which nobody has to watch.
         for window in &mut self.windows {
             window.window.set_visible(false);
         }
-        let current = shared.windows.current();
         // The others come back with the window that was used last.
         self.windows.sort_by_key(|window| window.id == current);
         let mut others = Vec::new();
@@ -3111,6 +3143,9 @@ impl ApplicationHandler<Wake> for App {
             for browser in &self.windows {
                 browser.tabs.note_use();
             }
+        }
+        if self.travel_takes(&event) {
+            return self.turn(event_loop);
         }
         let browser = &mut self.windows[index];
         if matches!(
@@ -3416,6 +3451,7 @@ fn start_engine(
         questions,
         are_settings_stale: Cell::default(),
         moves: Default::default(),
+        travelling: Default::default(),
     }))
 }
 
