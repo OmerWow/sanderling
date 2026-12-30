@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - unscored process tree sampling with Preview 23 resources
+name: Speedometer 3.1 - unscored script process sampling with Preview 23 resources
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -89,7 +89,7 @@ jobs:
           "$perf_path" --version | tee results/profiler.txt
           test "$(stat -c %u "$perf_path")" = 0
           echo "PERF=$perf_path" >> "$GITHUB_ENV"
-      - name: Profile the PR control including its script process
+      - name: Profile only the PR control script process
         timeout-minutes: 13
         shell: bash
         run: |

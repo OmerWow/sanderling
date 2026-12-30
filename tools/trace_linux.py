@@ -95,6 +95,36 @@ def timeline(browser, out):
 
 
 class Diagnostic(Browser):
+    profiling = False
+    profiler = None
+
+    def start_profiler(self):
+        # Wait for the script process handling the actual page. Auxiliary
+        # processes, such as the proxy resolver, can exit during startup.
+        for _ in range(50):
+            ids = {group for group, _, name in threads(self.proc.pid) if name.startswith("Script#")}
+            if ids:
+                break
+            time.sleep(.1)
+        require(len(ids) == 1, f"Expected one script process, saw {ids}")
+        targets = str(ids.pop())
+        print("Profiling browser script process", targets)
+        perf = Path(os.environ["PERF"]).resolve(strict=True)
+        require(perf.name == "perf" and perf.is_relative_to("/usr/lib")
+                and perf.stat().st_uid == 0, "Expected the system profiler")
+        args = ["sudo", "-n", str(perf), "record", "--clockid", "mono",
+                "-e", "cpu-clock:u", "-c", "1000003", "-p", targets, "-o", "-"]
+        with open("browser.perf", "wb") as samples:
+            self.profiler = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=samples)
+        time.sleep(.5)
+        require(self.profiler.poll() is None, "Profiler failed at startup")
+
+    def call(self, name, **args):
+        value = super().call(name, **args)
+        if self.profiling and name == "open" and self.profiler is None:
+            self.start_profiler()
+        return value
+
     def request(self, method, params):
         # A profiler may print a startup banner before the first MCP reply.
         if method != "initialize":
@@ -133,25 +163,11 @@ def run(profile):
             with subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=log, text=True, encoding="utf8") as proc:
                 done = threading.Event()
-                watch = profiler = None
+                watch = browser = None
                 try:
                     browser = Diagnostic(proc)
-                    if profile:
-                        # Azure runners restrict perf. Keep the browser under the
-                        # runner account and target only this browser tree. The
-                        # profiler inherits new threads of these processes.
-                        ids = {group for group, _, _ in threads(proc.pid)}
-                        targets = ",".join(map(str, sorted(ids)))
-                        perf = Path(env["PERF"]).resolve(strict=True)
-                        require(perf.name == "perf" and perf.is_relative_to("/usr/lib")
-                                and perf.stat().st_uid == 0, "Expected the system profiler")
-                        args = ["sudo", "-n", str(perf), "record", "--clockid", "mono",
-                                "-e", "cpu-clock:u", "-c", "1000003", "-p", targets, "-o", "-"]
-                        with open("browser.perf", "wb") as samples:
-                            profiler = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=samples)
-                        time.sleep(.5)
-                        require(profiler.poll() is None, "Profiler failed at startup")
-                    else:
+                    browser.profiling = profile
+                    if not profile:
                         watch = threading.Thread(target=sample, args=(proc.pid, done), daemon=True)
                         watch.start()
                     epoch_start = time.time_ns() - time.monotonic_ns()
@@ -171,8 +187,8 @@ def run(profile):
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         raise
-                    if profiler:
-                        require(profiler.wait(timeout=45) == 0, "Profiler did not finish")
+                    if browser and browser.profiler and browser.profiler.poll() is None:
+                        require(browser.profiler.wait(timeout=45) == 0, "Profiler did not finish")
                     server.shutdown()
             require(proc.returncode == 0, "Unexpected browser exit")
     require(b"panicked at" not in (out/"browser.log").read_bytes(), "Browser panic")
