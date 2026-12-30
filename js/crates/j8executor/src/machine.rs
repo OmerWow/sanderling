@@ -278,7 +278,10 @@ impl MachineCtx {
         }
         let f = st.f_mut();
         // SAFETY: a frame's code lives until a collection, after which the generation is another.
-        let Some(next) = unsafe { f.loaded.get() }.prepared().heat.entry(f.pc) else { return false };
+        let prepared = unsafe { f.loaded.get() }.prepared();
+        let Some(next) = prepared.heat.entry(f.pc) else { return false };
+        // Keep the data and its entry together until launch or a direct call consumes them.
+        self.prepared = prepared;
         f.insn = f.pc;
         f.pc += 1;
         self.next = Some(next);
@@ -458,9 +461,10 @@ impl MachineCtx {
             self.top = regs.add(st.regs.len()).cast();
             self.known = InContext::NONE;
             let window = regs.add((*self.frame).base).cast();
-            let prepared = self.running().1;
+            // run_machine and turn both record the data when selecting the entry.
+            debug_assert!(core::ptr::eq(self.prepared, self.running().1));
             // It is left from the executor's functions only, which bring the execution up to date.
-            (launcher.launch)(self, window, number, prepared, enter);
+            (launcher.launch)(self, window, number, self.prepared, enter);
         }
     }
 }
@@ -2410,7 +2414,8 @@ impl Executor<'_> {
                 return status as usize;
             }
             ctx.next = None;
-            (ctx.number, ctx.prepared) = (number, ctx.running().1);
+            debug_assert!(core::ptr::eq(ctx.prepared, ctx.running().1));
+            ctx.number = number;
             enter.0.get()
         }
     }
