@@ -16,12 +16,18 @@ def timeout(*_):
     raise TimeoutError("Single session exceeded 20 minutes")
 
 
-def compare(tiers=False):
+def compare(mode):
+    tiers = mode != '--tags'
     names = {"R": "Preview 23", "J": "PR on Preview 23"}
     if tiers:
-        names.update({"D": "Stack depth", "S": "Depth and size"})
+        extra = {"D": "Stack depth", "S": "Depth and size"} if mode == "--tiers" else {
+            "L": "Later compile", "H": "Also shared code",
+        }
+        names.update(extra)
         # Two balanced rotations. Each binary starts twice in each position.
-        orders = ("RJSD", "JDRS", "DSJR", "SRDJ", "RSJD", "SDRJ", "DJSR", "JRDS")
+        trials = ("RJSD", "JDRS", "DSJR", "SRDJ", "RSJD", "SDRJ", "DJSR", "JRDS")
+        aliases = str.maketrans("DS", "".join(extra))
+        orders = tuple(trial.translate(aliases) for trial in trials)
     else:
         names["T"] = "Six-bit tags"
         orders = ("RTJ", "JTR", "TJR", "RJT", "JRT", "TRJ")
@@ -42,7 +48,7 @@ def compare(tiers=False):
     if not tiers:
         require(hashes["T"] == (out/"tags.sha256").read_text().split()[0], "Wrong tag build")
     if tiers:
-        for k in "DS":
+        for k in extra:
             require(hashes[k] == (out/f"{k}.sha256").read_text().split()[0], "Wrong tier executable")
         for four in (orders[:4], orders[4:]):
             require(all(set(column) == set(names) for column in zip(*four)), "Unbalanced starting positions")
@@ -70,11 +76,13 @@ def compare(tiers=False):
             scores[k].append(info["score"])
         lines.append(f"| {i} | {order} | " + " | ".join(f"{scores[k][-1]:.5f}" for k in names) + " |")
     lines += ["", "| Comparison | Paired change | Wins |", "| --- | ---: | ---: |"]
-    pairs = ("JR", "DR", "SR", "DJ", "SJ", "SD") if tiers else ("JR", "TR", "TJ")
+    pairs = ["JR", "TR", "TJ"]
+    if tiers:
+        pairs = [p.translate(aliases) for p in ("JR", "DR", "SR", "DJ", "SJ", "SD")]
     for a,b in pairs:
         ratios = [x/y for x,y in zip(scores[a], scores[b], strict=True)]
         change = statistics.geometric_mean(ratios) - 1
-        lines.append(f"| {a} vs {b} | {change:+.2%} | {sum(x>1 for x in ratios)}/6 |")
+        lines.append(f"| {a} vs {b} | {change:+.2%} | {sum(x>1 for x in ratios)}/{len(ratios)} |")
     text = "\n".join(lines) + "\n"
     print(text)
     (out/"summary.md").write_text(text)
@@ -83,5 +91,5 @@ def compare(tiers=False):
 
 
 if __name__ == "__main__":
-    require(sys.argv[1:] in (["--tags"], ["--tiers"]), "Specify --tags or --tiers")
-    compare(tiers=sys.argv[1:] == ["--tiers"])
+    require(sys.argv[1:] in (["--tags"], ["--tiers"], ["--cold"]), "Specify --tags, --tiers or --cold")
+    compare(sys.argv[1])
