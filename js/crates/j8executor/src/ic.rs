@@ -378,6 +378,13 @@ impl Ic {
         Some(Hint::Given { above, slot: u16::from_be_bytes(slot), gives })
     }
 
+    /// A data property in the receiver's own store with no recorded shape change.
+    /// This only schedules a compilation. Generated code must still check the shape.
+    pub fn steady_read(&self) -> bool {
+        self.shape.get() > DICT && self.far.get().is_none_or(|far| !far.varied.get())
+            && matches!(self.hint(), Hint::Found { above: 0, .. })
+    }
+
     /// What machine code is to look for first.
     pub fn hint(&self) -> Hint {
         if self.exported().is_some() {
