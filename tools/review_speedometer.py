@@ -7,7 +7,8 @@ import statistics
 
 
 def validate(source):
-    trials, binaries = {}, {}
+    trials, binaries, runs, slots = {}, {}, {}, {}
+    orders = ("PACB", "ABPC", "BCAP", "CPBA")
     with source.open(encoding="utf8", newline="") as data:
         for row in csv.DictReader(data):
             label = row["binary"]
@@ -20,13 +21,25 @@ def validate(source):
                 score, float(row["score"]), rel_tol=1e-12
             ):
                 raise ValueError(f"Invalid score for {label}")
-            trial = trials.setdefault(row["trial"], {})
+            name = row["trial"]
+            if runs.setdefault(name, int(row["run"])) != int(row["run"]):
+                raise ValueError(f"Multiple jobs recorded for {name}")
+            trial = trials.setdefault(name, {})
             group = trial.setdefault(label, {})
             round_id = int(row["round"])
+            position = int(row["position"])
+            if round_id not in range(1, 5) or position not in range(1, 5):
+                raise ValueError("Round and position must be between 1 and 4")
+            order = ("PABC", "ACPB", "CBAP", "BPCA") if name == "switch" else orders
+            slot = row["slot"]
+            if slot != order[round_id - 1][position - 1] or slots.setdefault((name, slot), label) != label:
+                raise ValueError(f"Unexpected rotation for {label} in {name}")
             if round_id in group:
                 raise ValueError(f"Repeated round for {label}")
-            group[round_id] = (score, int(row["position"]))
-    if len(trials) != 6 or len(set(binaries.values())) != len(binaries):
+            group[round_id] = (score, position)
+    if set(trials) != {"main", "switch", "native", "pgo", "clip", "transition", "launch"}:
+        raise ValueError("Missing or unexpected run")
+    if len(set(runs.values())) != len(trials) or len(set(binaries.values())) != len(binaries):
         raise ValueError("Wrong number of comparisons or duplicate executables")
     expected = {1, 2, 3, 4}
     for name, groups in trials.items():
