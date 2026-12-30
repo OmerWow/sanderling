@@ -19,7 +19,7 @@ from bench_window import compact_window
 from bench_windows import LABELS
 
 
-def image(hwnd, pid):
+def image(hwnd, pid, cell="195a70"):
     user, gdi = c.windll.user32, c.windll.gdi32
     owner = w.DWORD()
     handle = w.HWND(hwnd)
@@ -50,7 +50,7 @@ def image(hwnd, pid):
     rgb = bytearray(width * height * 3)
     for channel in range(3):
         rgb[channel::3] = bgra[2-channel::4]
-    if rgb[:3] != bytes.fromhex("15304c") or rgb.count(bytes.fromhex("195a70")) < 1000:
+    if rgb[:3] != bytes.fromhex("15304c") or rgb.count(bytes.fromhex(cell)) < 1000:
         raise ValueError("Missing background or cell colors")
     return bytes(rgb)
 

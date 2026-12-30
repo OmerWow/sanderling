@@ -91,23 +91,24 @@ def capture(exe, label, url):
                 time.sleep(1)
                 def grab():
                     if windows:
-                        return image(handle, p.pid)
+                        # The second set removes all of the original teal cells.
+                        return image(handle, p.pid, cell="90e1ba")
                     return base64.b64decode(browser.call("screenshot")["data"], validate=True)
                 first = grab()
                 time.sleep(.4)
                 frame = grab()
                 require(frame==first, "Frame did not settle")
+                (folder / f"{stage}.json").write_text(json.dumps(geometry), encoding="utf8")
+                encoded = png(frame) if windows else frame
+                (folder / f"{stage}.{ext}").write_bytes(encoded)
                 if windows:
                     for name,x,y,w,h,hit,color in geometry:
                         pos=3*(850*(int(y)+17)+int(x)+17)
                         rgb=(bytes((220,40+int(name[6:]),120)) if name.startswith("bitmap")
                              else bytes.fromhex(color[1:]))
-                        require(frame[pos:pos+3]==rgb, f"Wrong image at {name}")
-                    frame=png(frame)
-                frames.append(frame)
-                (folder / f"{stage}.{ext}").write_bytes(frame)
-                (folder / f"{stage}.json").write_text(json.dumps(geometry), encoding="utf8")
-                print(label, stage, count, hashlib.sha256(frame).hexdigest(), flush=True)
+                        require(frame[pos:pos+3]==rgb, f"Wrong image at {name}: {frame[pos:pos+3].hex()} vs {rgb.hex()}")
+                frames.append(encoded)
+                print(label, stage, count, hashlib.sha256(encoded).hexdigest(), flush=True)
         finally:
             p.stdin.close()
             try:

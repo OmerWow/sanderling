@@ -17,64 +17,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: shared22
-            revision: 4856cf9d1e89891b9d4175a86fc9e56ed06f9cf3
-          - label: ahead22
-            revision: 8cdca289cc0637dfeb826cd9f28c20f9ca361daa
-    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
-    runs-on: windows-2022
-    timeout-minutes: 210
-    env:
-      CARGO_INCREMENTAL: 0
-      LIBCLANG_PATH: C:\Program Files\LLVM\bin
-      PYTHONUTF8: "1"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.revision }}
-          persist-credentials: false
-      - uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            target
-          key: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
-          restore-keys: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
-      - name: Check the Windows archive and build with the preview settings
-        shell: pwsh
-        run: |
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a hosted VM' }
-          $archive = 'packaging/profile/windows.profdata.xz'
-          python packaging/profile/build.py --profile preview --locked --bin sanderling
-          if ($LASTEXITCODE) { throw 'Profile build failed' }
-          python -c "from pathlib import Path; import lzma,sys; assert Path('target/profile/often.profdata').read_bytes() == lzma.decompress(Path(sys.argv[1]).read_bytes())" $archive
-          if ($LASTEXITCODE) { throw 'Wrong compiler record selected' }
-          $exe = 'target/preview/sanderling.exe'
-          New-Item -ItemType Directory -Path binary | Out-Null
-          Copy-Item $exe binary/
-          [ordered]@{
-            revision = (git rev-parse HEAD)
-            profile = (Get-FileHash $archive).Hash
-            lock = (Get-FileHash Cargo.lock).Hash
-            sha256 = (Get-FileHash $exe).Hash
-            bytes = (Get-Item $exe).Length
-            rust = (rustc --version)
-          } | ConvertTo-Json | Tee-Object -FilePath binary/build.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: engine-${{ matrix.label }}
-          path: binary/
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 2
-
   compare:
-    needs: build
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 246
@@ -164,6 +107,8 @@ jobs:
       - name: Get the two trial builds
         uses: actions/download-artifact@v4
         with:
+          github-token: ${{ github.token }}
+          run-id: 52782217489
           pattern: engine-*
           path: engines
 
