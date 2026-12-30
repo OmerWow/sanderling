@@ -75,6 +75,13 @@ impl ApplicationHandler<()> for State {
         }
     }
 
+    // AppKit can deliver a queued wake before the pump starts waiting. Let it
+    // return to Servo on this turn even if no other event follows the wake.
+    #[cfg(target_os = "macos")]
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, (): ()) {
+        event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+    }
+
     fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         self.events.push(event);
     }
@@ -127,6 +134,9 @@ impl AgentWindow {
             let mut state = self.state.borrow_mut();
             let mut event_loop = self.event_loop.borrow_mut();
             event_loop.pump_app_events(Some(limit), &mut *state);
+            // A wake applies to just this turn. An idle window can sleep again.
+            #[cfg(target_os = "macos")]
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
             std::mem::take(&mut state.events)
         };
         let mut is_closed = false;
