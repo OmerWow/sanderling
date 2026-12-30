@@ -45,6 +45,14 @@ function walk(pair) {
     return sum;
 }
 if (walk([1, null, 3]) !== 4) throw Error("wrong destination");
+let copy = {};
+const original = { name: 1, value: 2 };
+let iterations = 0;
+for (let k in original) {
+    if (++iterations > 2) throw Error("repeated enumeration");
+    copy[k] = original[k] + 1;
+}
+if (copy.name !== 2 || copy.value !== 3) throw Error("bad indexed assignment");
 "#;
     debugger.eval(&mut isolate, &context, &Source {text, file:"walk.js"}).expect("debug script");
     let trace = watch.0.lock().unwrap();
