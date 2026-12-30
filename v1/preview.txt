@@ -1,19 +1,19 @@
 untrusted comment: signature from rsign secret key
-RUTMWmsIQPL9MXUQfpZBIVX2f3CVhCezfJGI10Wwr1BQlbARmTe0xlG5qXs2lOprHFyObRUwYLujAd3RtvXkDoUsgA8v8g1Zkwc=
-trusted comment: timestamp:1798568150
-kw/Nt0B97l8ghEc07G4CvCsF6GWe2wqHO3uIJx+G0DO+2cxv3ZX/FeDsaSxO2z763HQMvBCJXqrSio7jY287Bg==
+RUTMWmsIQPL9MZQUUqWf55pCkPz2nCCSqC6f38HtzfnaYEb+xSNb15tPxqk9l/JkTK4jKFj1mxYTXnSXa+V3+aoKixXIztDqJwQ=
+trusted comment: timestamp:1798589235
+OjJ7s5kBfHEeX6HK/FojRn/BFtYUwDk5JGTYuW9snARYM+9rgTF7tdcvdzH8yzm/20HredmdY6wTSDTxakOZDA==
 {
   "product": "sanderling",
   "channel": "preview",
-  "version": "0.1.0-preview.19",
+  "version": "0.1.0-preview.20",
   "is_urgent": false,
   "oldest_safe": "0.1.0-preview.7",
-  "expires": 1806344150,
+  "expires": 1806365235,
   "packages": {
     "windows-x64": {
-      "url": "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.19/sanderling-0.1.0-preview.19-windows-x64.tar.zst",
-      "size": 43802361,
-      "sha256": "e0c43e44e067a1d0c3e28cc95c7113564f301de696db6d97fed8fc0664be5d29"
+      "url": "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.20/sanderling-0.1.0-preview.20-windows-x64.tar.zst",
+      "size": 43792780,
+      "sha256": "8bcb9401c403d11f6c4bb4d3905236ec9fe0693f4001cd7dca8d8396c359f845"
     }
   }
 }
