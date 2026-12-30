@@ -43,7 +43,8 @@ Use the same compiler and source for recording and building. On x64 Windows, use
 `x86_64-pc-windows-msvc` in the recording command above. The [recording job](https://github.com/sanderlingbrowser/sanderling/actions/runs/52608545960)
 used a local grid, an article and a mailbox with filtering, sorting and canvas drawing.
 The [page driver](https://github.com/sanderlingbrowser/sanderling/blob/fd80e631b95f89f43be0df0dffa6de97cc371b8b/tools/record_profile.py)
-checks the page results. The timing workloads were kept separate.
+checks the page results. Training excluded Speedometer, pricing and report aggregation.
+The repository's article and grid benchmarks reuse content from these training pages.
 
 Merge the browser's raw files into `windows-only.profdata` using `llvm-profdata merge --sparse`.
 With `llvm-profdata` on the path, run these commands from `packaging/profile` in a clean working tree.
