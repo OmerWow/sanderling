@@ -6000,7 +6000,10 @@ impl<'a> Script<'a> {
             // that made it. For an own-property query, ask_map checks the
             // native at run time (both natives for a forwarded call) and
             // uses the current context's property table.
-            let portable = !self.source.guesses() && matches!(asks, Asks::HasOwn | Asks::HasOwnOf | Asks::HasOwnCalled);
+            // The other queries below inspect their argument or the
+            // current collection. Keep mutating operations on the old path.
+            let portable = !self.source.guesses()
+                && matches!(asks, Asks::HasOwn | Asks::HasOwnOf | Asks::HasOwnCalled | Asks::IsArray | Asks::MapGet | Asks::MapHas | Asks::SetHas);
             w.a() >= asks.least()
                 && (asks != Asks::Push || w.a() == 1 && Layout::PLAIN_WRITES)
                 && !self.is_cold()
