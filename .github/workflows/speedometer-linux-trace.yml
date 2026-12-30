@@ -76,13 +76,19 @@ jobs:
         run: |
           set -euo pipefail
           find_perf() {
-            find /usr/lib/linux-tools -type f -name perf -executable 2>/dev/null | sort -V | tail -1
+            for exe in /usr/lib/linux-tools/*/perf /usr/lib/linux-tools-*/perf /usr/lib/linux-azure-tools-*/perf; do
+              if [[ -x "$exe" ]]; then
+                readlink -f "$exe"
+                return
+              fi
+            done
           }
           perf_path=$(find_perf || true)
           if [[ -z "$perf_path" ]]; then
             sudo apt-get install --no-install-recommends -y linux-tools-generic
             perf_path=$(find_perf)
           fi
+          echo "Profiler path $perf_path"
           test -x "$perf_path"
           "$perf_path" --version | tee results/profiler.txt
           "$perf_path" record --clockid mono -e cpu-clock:u -c 1000003 -o probe.perf -- true
