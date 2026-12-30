@@ -5828,8 +5828,6 @@ impl ScriptThread {
                 .map(|(_id, document)| DomRoot::from_ref(document.window().upcast()))
                 .collect();
 
-            #[cfg(all(windows, target_arch = "x86_64"))]
-            let _scope = servo_base::sample_native::phase(2, js::classify_sample);
             let _step = Step::new("microtasks");
             job_queue_microtask_checkpoint(cx, globals)
         }

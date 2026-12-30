@@ -6793,8 +6793,6 @@ impl<'a> Script<'a> {
     #[expect(clippy::too_many_lines, reason = "one arm per operation")]
     fn instruction(&mut self, w: Insn) -> Option<bool> {
         let op = w.op()?;
-        let sample_op = u32::from(op.code()) | (u32::from(self.inner.is_some()) << 12);
-        self.b.set_srcloc(ir::SourceLoc::new(sample_op));
         let [d, x, y] = [w.d(), w.a(), w.b()].map(|r| self.first() + usize::from(r));
         let to = Shape::target(self.pc, w, op);
         let imm = |s: &mut Self| s.b.ins().f64const(f64::from(w.b().cast_signed()));

@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A shorter step is not worth a line.
-const SLOW: Duration = Duration::from_micros(200);
+const SLOW: Duration = Duration::from_millis(20);
 /// Nor is a shorter wait, or a shorter round of all that was waiting: a page that is slow anyway
 /// would fill the log with them. Together they leave no gap in the log that nobody can explain.
 const LONG: Duration = Duration::from_millis(60);
@@ -74,7 +74,7 @@ fn write(name: &impl Debug, took: Duration) {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
         let line = format!(
-            "{{\"ended\":{:.6},\"ms\":{:.3},\"thread\":\"{}\",\"step\":\"{}\"}}\n",
+            "{{\"ended\":{:.3},\"ms\":{:.1},\"thread\":\"{}\",\"step\":\"{}\"}}\n",
             ended.as_secs_f64(),
             took.as_secs_f64() * 1e3,
             std::thread::current()

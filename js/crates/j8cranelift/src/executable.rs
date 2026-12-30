@@ -120,7 +120,6 @@ impl Executable {
 
 impl Drop for Executable {
     fn drop(&mut self) {
-        crate::sampled::retire(self.base, self.size);
         let page = region::page::size();
         let mut pieces = PIECES.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(i) = pieces.all.iter().position(|piece| {
