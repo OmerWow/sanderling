@@ -11,6 +11,7 @@ use std::time::Duration;
 use accesskit::ActionRequest;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 pub use embedder_traits::*;
+use embedder_traits::extension_clipboard::clipboard_access;
 use env_logger::Builder as EnvLoggerBuilder;
 use fonts::{SystemFontService, SystemFontServiceProxy};
 #[cfg(all(
@@ -84,6 +85,7 @@ use servo_constellation::UnprivilegedContent;
 use servo_constellation::content_process_sandbox_profile;
 use servo_constellation::{
     Constellation, ConstellationToEmbedderMsg, FromEmbedderLogger, InitialConstellationState,
+    is_active,
 };
 #[cfg(feature = "multiprocess")]
 use servo_constellation::{FromScriptLogger, NewScriptEventLoopProcessInfo};
@@ -103,7 +105,7 @@ use style::global_style_data::StyleThreadPool;
 #[cfg(feature = "webxr")]
 use webxr::WebXrRegistry;
 
-use crate::clipboard_delegate::{ClipboardFilesRequest, StringRequest};
+use crate::clipboard_delegate::{ClipboardFilesRequest, ClipboardWriteRequest, StringRequest};
 #[cfg(feature = "gamepad")]
 use crate::gamepad_delegate::{GamepadHapticEffectRequest, GamepadHapticEffectRequestType};
 use crate::geolocation_delegate::{PositionRequest, PositionWatch};
@@ -662,6 +664,23 @@ impl ServoInner {
             EmbedderMsg::SetClipboardText(webview_id, string) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.clipboard_delegate().set_text(webview, string);
+                }
+            },
+            // The gateway has noted it.
+            EmbedderMsg::BeginClipboardWrite(_) => {},
+            EmbedderMsg::SetClipboard(webview_id, contents, result_sender) => {
+                let request = ClipboardWriteRequest::new(contents, result_sender);
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.clipboard_delegate().set_contents(webview, request);
+                }
+            },
+            EmbedderMsg::GetClipboardAccess(webview_id, extension, response_sender) => {
+                let mut access = clipboard_access(&extension);
+                // Extensions have frames in web pages, and get to know about keys and clicks from
+                // the page around them. Chrome lets them write even without any.
+                access.can_write |= is_active(webview_id);
+                if let Err(error) = response_sender.send(access) {
+                    warn!("Failed to respond to GetClipboardAccess: {error}");
                 }
             },
             EmbedderMsg::Passkey(webview_id, origin, request, callback) => {

@@ -494,6 +494,8 @@ pub(crate) struct Window {
     #[no_trace]
     #[ignore_malloc_size_of = "tiny"]
     user_script_stages_run: RefCell<Vec<UserScriptRunAt>>,
+    /// See [`Window::count_departure`].
+    departures: Cell<u32>,
 
     /// Sanderling: a separate global for each extension with a content script on this page.
     isolated_worlds: DomRefCell<Vec<IsolatedWorld>>,
@@ -991,6 +993,16 @@ impl Window {
 
     pub(crate) fn paint_api(&self) -> &CrossProcessPaintApi {
         &self.paint_api
+    }
+
+    /// Notes that this window goes to another page.
+    pub(crate) fn count_departure(&self) {
+        self.departures.set(self.departures.get() + 1);
+    }
+
+    /// How often this window has gone to another page, or tried to.
+    pub(crate) fn departures(&self) -> u32 {
+        self.departures.get()
     }
 
     pub(crate) fn user_script_stages_run(&self) -> &RefCell<Vec<UserScriptRunAt>> {
@@ -3924,6 +3936,23 @@ impl Window {
         })
     }
 
+    /// Sanderling: everything that is painted at a point, the topmost first.
+    #[expect(unsafe_code)]
+    pub(crate) fn nodes_at_point(
+        &self,
+        cx: &mut JSContext,
+        point_in_frame: Point2D<f32, CSSPixel>,
+    ) -> Vec<DomRoot<Node>> {
+        let flags = HitTestFlags::IgnorePointerEvents;
+        let result = self.elements_from_point_query(cx, flags, point_in_frame.cast_unit());
+        let node = |node: OpaqueNode| {
+            let address = UntrustedNodeAddress(node.0 as *const c_void);
+            // SAFETY: as in `hit_test_from_point_in_viewport`.
+            unsafe { from_untrusted_node_address(address) }
+        };
+        result.items.into_iter().map(|item| node(item.node)).collect()
+    }
+
     pub(crate) fn init_window_proxy(&self, window_proxy: &WindowProxy) {
         assert!(
             self.window_proxy
@@ -4269,6 +4298,11 @@ impl Window {
     pub(crate) fn start_hidden(&self) {
         self.never_shown.set(true);
         self.set_throttled(true);
+    }
+
+    /// Added for Sanderling: whether an extension keeps this page behind the scenes.
+    pub(crate) fn is_extension_page_never_shown(&self) -> bool {
+        self.never_shown.get() && self.get_url().scheme() == "chrome-extension"
     }
 
     pub(crate) fn throttled(&self) -> bool {
@@ -4796,6 +4830,7 @@ impl Window {
             paint_api,
             user_scripts: RefCell::new(user_scripts),
             user_script_stages_run: Default::default(),
+            departures: Default::default(),
             isolated_worlds: Default::default(),
             hiding: Default::default(),
             has_sent_to_host: Default::default(),

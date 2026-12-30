@@ -119,7 +119,7 @@ use embedder_traits::{
     JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, LoadStatus,
     MediaSessionActionType,
     MediaSessionEvent, MediaSessionPlaybackState, MouseButtonAction, MouseButtonEvent,
-    NewWebViewDetails, PaintHitTestResult, Theme, ViewportDetails, WakeLockDelegate, WakeLockType,
+    NewWebViewDetails, PaintHitTestResult, Theme, TouchEventType, ViewportDetails, WakeLockDelegate, WakeLockType,
     WebDriverCommandMsg, WebDriverLoadStatus, WebDriverLoadStatusMessage, WebDriverScriptCommand,
 };
 use euclid::default::Size2D as UntypedSize2D;
@@ -3898,7 +3898,9 @@ where
         if matches!(
             event.event,
             InputEvent::MouseButton(_) | InputEvent::Keyboard(_) | InputEvent::EditingAction(_)
-        ) {
+        ) || matches!(&event.event, InputEvent::Touch(touch)
+            if matches!(touch.event_type, TouchEventType::Down | TouchEventType::Up))
+        {
             gateway::note_input(webview_id);
         }
 
@@ -6414,6 +6416,7 @@ where
         for pipeline in self.pipelines.values() {
             if pipeline.webview_id == webview_id {
                 pipeline.send_throttle_messages(hidden);
+                pipeline.send_hidden_message(hidden);
             }
         }
         if hidden {
@@ -7515,9 +7518,14 @@ where
         };
 
         // Sanderling: The menu can have been open for a while.
-        if let EmbedderControlResponse::ContextMenu(Some(ContextMenuAction::Paste)) = response {
-            gateway::note_input(id.webview_id);
-            pipeline.event_loop.note_paste(id.webview_id);
+        if let EmbedderControlResponse::ContextMenu(Some(action)) = &response {
+            use ContextMenuAction::*;
+            if matches!(action, Copy | CopyImageLink | CopyLink | Cut | Paste) {
+                gateway::note_input(id.webview_id);
+            }
+            if matches!(action, Paste) {
+                pipeline.event_loop.note_paste(id.webview_id);
+            }
         }
 
         if let Err(error) = pipeline

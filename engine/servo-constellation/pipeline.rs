@@ -184,6 +184,7 @@ impl Pipeline {
         if webview_hidden {
             pipeline.send_throttle_messages(true);
         }
+        pipeline.send_hidden_message(webview_hidden);
 
         pipeline
     }
@@ -261,6 +262,16 @@ impl Pipeline {
         // If the active document has gone away, throttle the WebView.
         if !self.has_active_document {
             self.send_throttle_messages(true);
+        }
+    }
+
+    /// Added for Sanderling: tells the page whether its tab is hidden, for `visibilitychange`.
+    pub(crate) fn send_hidden_message(&self, is_hidden: bool) {
+        if let Err(error) = self
+            .event_loop
+            .send(ScriptThreadMessage::SetHidden(self.id, is_hidden))
+        {
+            warn!("Sending SetHidden to script failed ({error}).");
         }
     }
 

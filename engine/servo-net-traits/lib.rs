@@ -1059,6 +1059,8 @@ impl FetchThread {
                     active_fetch.get_mut()(fetch_response_msg);
                     if fetch_finished {
                         let _ = active_fetch.remove();
+                        // The page has been told by now.
+                        forget_awaited_fetch(request_id);
                     }
                 },
                 Ok(ToFetchThreadMessage::Cancel {
@@ -1069,6 +1071,7 @@ impl FetchThread {
                     if forget {
                         for request_id in &request_ids {
                             self.active_fetches.remove(request_id);
+                            forget_awaited_fetch(*request_id);
                         }
                     }
 
@@ -1133,6 +1136,38 @@ struct FetchThreadHandle {
 
 static FETCH_THREAD: OnceLock<FetchThreadHandle> = OnceLock::new();
 
+/// Sanderling: the frames, scripts, stylesheets and answers to scripts that the pages of this process
+/// have asked for and not got yet. Agents wait for those. This is noted here and not asked of the
+/// network, as it takes a while until that knows of a request, and until a page has its answer.
+static AWAITED_FETCHES: std::sync::Mutex<AwaitedFetches> =
+    std::sync::Mutex::new(AwaitedFetches { asked: 0, running: Vec::new() });
+
+struct AwaitedFetches {
+    /// How many there have been.
+    asked: u64,
+    running: Vec<(RequestId, Option<WebViewId>, std::time::Instant)>,
+}
+
+fn awaited_fetches() -> std::sync::MutexGuard<'static, AwaitedFetches> {
+    AWAITED_FETCHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Sanderling: how much this process has asked for so far, and how much of what a tab has asked for
+/// is on its way for less than `limit`. See [`AWAITED_FETCHES`].
+pub fn count_awaited_fetches(webview: WebViewId, limit: std::time::Duration) -> (u64, usize) {
+    let fetches = awaited_fetches();
+    let running = fetches.running.iter().filter(|(_, owner, since)| {
+        owner.is_none_or(|owner| owner == webview) && since.elapsed() < limit
+    });
+    (fetches.asked, running.count())
+}
+
+fn forget_awaited_fetch(id: RequestId) {
+    awaited_fetches().running.retain(|(running, ..)| *running != id);
+}
+
 /// Instruct the fetch thread to start a new asynchronous fetch request.
 pub fn fetch_async(
     core_resource_thread: &CoreResourceThread,
@@ -1140,6 +1175,24 @@ pub fn fetch_async(
     response_init: Option<ResponseInit>,
     callback: BoxedFetchCallback,
 ) {
+    use request::Destination;
+    if matches!(
+        request.destination,
+        Destination::None |
+            Destination::Frame |
+            Destination::IFrame |
+            Destination::Script |
+            Destination::Style
+    ) {
+        let mut fetches = awaited_fetches();
+        // A redirect goes on with the same one.
+        if !fetches.running.iter().any(|(id, ..)| *id == request.id) {
+            fetches.asked += 1;
+            fetches
+                .running
+                .push((request.id, request.target_webview_id, std::time::Instant::now()));
+        }
+    }
     FetchThread::fetch_async(core_resource_thread, request, response_init, callback);
 }
 

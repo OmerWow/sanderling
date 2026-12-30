@@ -2033,7 +2033,24 @@ async fn http_network_or_cache_fetch_once(
         // we must wait for it to finish in case it is still receiving from the network.
         // Note: this means only the fetch from which the original network response originated
         // will be able to stream it; all others receive a cached response in one chunk.
+        let waits = done_chan.is_some();
         wait_for_inflight_requests(done_chan, &mut response).await;
+        // Sanderling: the other request ended before everything had come, so this one asks itself. The cache no
+        // longer answers with what that one got.
+        if waits &&
+            response
+                .as_ref()
+                .is_some_and(|response| response.aborted.load(Ordering::Acquire))
+        {
+            return http_network_or_cache_fetch_once(
+                fetch_params,
+                authentication_fetch_flag,
+                cors_flag,
+                done_chan,
+                context,
+            )
+            .await;
+        }
     }
 
     let http_request = &mut http_fetch_params.request;
@@ -2278,6 +2295,31 @@ fn spawn_stale_while_revalidate(
         let _ = fetch(revalidation_request, &mut target, &context).await;
         revalidation_guard.store(false, Ordering::Release);
     });
+}
+
+/// Added for Sanderling: whether something can be shown when its connection ended too early, as in other
+/// browsers. A script or a stylesheet would do something else than its author wrote.
+fn makes_do_with_a_part(destination: Destination, headers: &HeaderMap) -> bool {
+    matches!(
+        destination,
+        Destination::Document |
+            Destination::Frame |
+            Destination::IFrame |
+            Destination::Embed |
+            Destination::Object |
+            Destination::Image |
+            Destination::Audio |
+            Destination::Video |
+            Destination::Track
+    ) ||
+        // `EventSource` connects again when its answer ends, which it always does like this.
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|kind| kind.to_str().ok())
+            .is_some_and(|kind| {
+                let kind = kind.split(';').next().unwrap_or_default().trim();
+                kind.eq_ignore_ascii_case("text/event-stream")
+            })
 }
 
 /// Added for Sanderling: see [`wait_for_inflight_requests`].
@@ -2813,11 +2855,17 @@ async fn http_network_fetch(
     let cancellation_listener3 = cancellation_listener.clone();
     let response_body3 = response_body.clone();
     let done_sender4 = done_sender.clone();
+    // Sanderling: set before a body that is not whole counts as done, so that the cache never hands it out.
+    let aborted = response.aborted.clone();
+    let aborted2 = aborted.clone();
+    let aborted3 = aborted.clone();
+    let makes_do_with_a_part = makes_do_with_a_part(request.destination, &response.headers);
 
     let reading = response_stream
             .into_body()
             .try_fold(response_body, move |response_body_accumulator, chunk| {
                 if cancellation_listener.cancelled() {
+                    aborted.store(true, Ordering::Release);
                     *response_body_accumulator.lock() = ResponseBody::Done(vec![]);
                     let _ = done_sender.send(Data::Cancelled);
                     return future::ready(Err(std::io::Error::new(
@@ -2873,6 +2921,7 @@ async fn http_network_fetch(
                 future::ready(Ok(()))
             })
             .map_err(move |error| {
+                aborted2.store(true, Ordering::Release);
                 if let std::io::ErrorKind::InvalidData = error.kind() {
                     debug!("Content decompression error for {:?}", url2);
                     let _ = done_sender3.send(Data::Error(NetworkError::DecompressionError));
@@ -2880,8 +2929,8 @@ async fn http_network_fetch(
 
                     *body = ResponseBody::Done(vec![]);
                 }
-                if cancellation_listener2.is_detached() {
-                    // A page makes do with what it has, but half a file is of no use.
+                if cancellation_listener2.is_detached() || !makes_do_with_a_part {
+                    // Half a file or half a script is of no use.
                     let error = NetworkError::ResourceLoadError(error.to_string());
                     let _ = done_sender3.send(Data::Error(error));
                 }
@@ -2901,6 +2950,7 @@ async fn http_network_fetch(
             biased;
             _ = reading => {},
             () = cancellation_listener3.wait() => {
+                aborted3.store(true, Ordering::Release);
                 *response_body3.lock() = ResponseBody::Done(vec![]);
                 let _ = done_sender4.send(Data::Cancelled);
             },

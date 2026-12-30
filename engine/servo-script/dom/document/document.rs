@@ -694,6 +694,9 @@ pub(crate) struct Document {
     fonts: MutNullableDom<FontFaceSet>,
     /// <https://html.spec.whatwg.org/multipage/#visibility-state>
     visibility_state: Cell<DocumentVisibilityState>,
+    /// Added for Sanderling: whether the tab of this document is hidden, which is the "system
+    /// visibility state" of the specification.
+    is_tab_hidden: Cell<bool>,
     /// <https://www.iana.org/assignments/http-status-codes/http-status-codes.xhtml>
     status_code: Option<u16>,
     /// <https://html.spec.whatwg.org/multipage/#is-initial-about:blank>
@@ -1460,12 +1463,15 @@ impl Document {
                 let window = document.window();
                 // Step 4.6.1
                 if document.page_showing.get() {
+                    // Sanderling: the tab may have changed while the document was not active.
+                    document.follow_tab_visibility(cx);
                     return;
                 }
                 // Step 4.6.2 Set document's page showing flag to true.
                 document.page_showing.set(true);
                 // Step 4.6.3 Update the visibility state of document to "visible".
-                document.update_visibility_state(cx, DocumentVisibilityState::Visible);
+                // Sanderling: or to that of the tab, which may be in the back.
+                document.follow_tab_visibility(cx);
                 // Step 4.6.4 Fire a page transition event named pageshow at document's relevant
                 // global object with true.
                 let event = PageTransitionEvent::new(
@@ -4956,10 +4962,9 @@ impl Document {
             declarative_refresh: Default::default(),
             resize_observers: Default::default(),
             fonts: Default::default(),
-            // TODO: This is intended to workaround the issue where `visibilityState`
-            // is always hidden. This should really be hooked with system visibility
-            // which involves more work.
+            // Changed for Sanderling: see `start_in_hidden_tab` and `set_tab_hidden`.
             visibility_state: Cell::new(DocumentVisibilityState::Visible),
+            is_tab_hidden: Cell::new(false),
             status_code,
             is_initial_about_blank: Cell::new(is_initial_about_blank),
             allow_declarative_shadow_roots: Cell::new(allow_declarative_shadow_roots),
@@ -6105,6 +6110,57 @@ impl Document {
             .fire_bubbling_event(cx, atom!("visibilitychange"));
     }
 
+    /// Added for Sanderling: the document is made in a tab that is hidden. Nobody can have heard of
+    /// another state, so there is no event.
+    ///
+    /// Pages that extensions keep behind the scenes stay visible for themselves.
+    pub(crate) fn start_in_hidden_tab(&self) {
+        if self.url().scheme() == "chrome-extension" {
+            return;
+        }
+        self.is_tab_hidden.set(true);
+        self.visibility_state.set(DocumentVisibilityState::Hidden);
+    }
+
+    pub(crate) fn is_tab_hidden(&self) -> bool {
+        self.is_tab_hidden.get()
+    }
+
+    /// Added for Sanderling: the tab has been hidden or shown.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#system-visibility-state>
+    pub(crate) fn set_tab_hidden(&self, is_hidden: bool) {
+        if self.is_tab_hidden.get() == is_hidden ||
+            (is_hidden && self.window.is_extension_page_never_shown())
+        {
+            return;
+        }
+        self.is_tab_hidden.set(is_hidden);
+        // One that has been left is hidden already, and learns the rest when it is back.
+        if !self.is_fully_active() {
+            return;
+        }
+        let document = Trusted::new(self);
+        self.owner_global()
+            .task_manager()
+            .user_interaction_task_source()
+            .queue(task!(update_visibility_state: move |cx| {
+                let document = document.root();
+                if document.is_fully_active() {
+                    document.follow_tab_visibility(cx);
+                }
+            }));
+    }
+
+    fn follow_tab_visibility(&self, cx: &mut JSContext) {
+        let state = if self.is_tab_hidden.get() {
+            DocumentVisibilityState::Hidden
+        } else {
+            DocumentVisibilityState::Visible
+        };
+        self.update_visibility_state(cx, state);
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#is-initial-about:blank>
     pub(crate) fn is_initial_about_blank(&self) -> bool {
         self.is_initial_about_blank.get()
@@ -6411,6 +6467,14 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     // https://html.spec.whatwg.org/multipage/#globaleventhandlers
     global_event_handlers!();
+
+    // Added for Sanderling.
+    // https://html.spec.whatwg.org/multipage/#handler-onvisibilitychange
+    event_handler!(
+        visibilitychange,
+        GetOnvisibilitychange,
+        SetOnvisibilitychange
+    );
 
     // https://html.spec.whatwg.org/multipage/#handler-onreadystatechange
     event_handler!(

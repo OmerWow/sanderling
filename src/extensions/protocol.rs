@@ -17,6 +17,7 @@ use net_traits::request::{
 use percent_encoding::percent_decode_str;
 use serde_json::json;
 use servo::ServoUrl;
+use servo::extension_clipboard::ClipboardAccess;
 use servo::protocol_handler::{
     DoneChannel, FetchContext, NetworkError, ProtocolHandler, Request, ResourceFetchTiming,
     Response, ResponseBody,
@@ -24,7 +25,7 @@ use servo::protocol_handler::{
 use url::Url;
 
 use super::downloads;
-use super::manifest::{Extension, fill_in_messages, resolve};
+use super::manifest::{CLIPBOARD_READ, Extension, fill_in_messages, resolve};
 use super::moving;
 use super::requests::Fetched;
 use super::rules::Rules;
@@ -73,6 +74,16 @@ impl Served {
     pub fn remove(&self, id: &str) {
         let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         entries.remove(id);
+    }
+
+    /// What an extension may do with the clipboard at any time.
+    pub fn clipboard_access(&self, id: &str) -> ClipboardAccess {
+        let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
+        let has = |name| (entries.get(id)).is_some_and(|entry| entry.extension.has_permission(name));
+        ClipboardAccess {
+            can_read: has(CLIPBOARD_READ),
+            can_write: has("clipboardWrite"),
+        }
     }
 
     pub(super) fn set_moving(&self, id: &str, page: Option<Arc<moving::Page>>) {

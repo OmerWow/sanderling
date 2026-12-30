@@ -58,7 +58,7 @@ The tabs are up in the frame of the window, which Sanderling draws by itself. Th
 
 Printing shows the sheets first, as they will come out. It uses the styles that a page has for `print`, and leaves backgrounds out unless "Backgrounds" is ticked. `src/printing.rs` describes how it works. The printer, the paper and that choice are remembered (`printer`, `paper` and `print_backgrounds` in `settings.json`). Linux needs CUPS (`lp`) for printers, but not for PDFs. `sanderling --pdf page.pdf https://example.com` saves a page as a PDF without opening a window.
 
-A right click on a picture, a video or a link saves it, and one on the page saves the whole page, as does Ctrl+S. A page becomes one HTML file with its pictures, styles and fonts in it, as it looks at that moment. It has no scripts, asks nobody for anything when you open it, and its videos are left out (`src/saving`).
+A right click on a picture, a video or a link saves it, and one on the page saves the whole page, as does Ctrl+S. What is saved is the file as the site has it. This also finds pictures and videos that lie under a link, a shade or a player's buttons, and pictures in the background. "Copy image" copies the picture itself, "Copy video link" the address of the video. Videos that a script puts together from pieces, as on YouTube, are no files and cannot be saved. On sites that block the right click, hold Shift. A page becomes one HTML file with its pictures, styles and fonts in it, as it looks at that moment. It has no scripts, asks nobody for anything when you open it, and its videos are left out (`src/saving`).
 
 Files can be dragged from other programs onto a page that takes them, such as an upload box. A page learns their names and contents only once you let go. Where a page does not want them, they open in new tabs. This does not work on Linux with Wayland yet (`src/browser/dropping.rs`).
 
@@ -132,7 +132,7 @@ An agent on the same computer can use Sanderling right away: it has an [MCP](htt
 claude mcp add sanderling -- "C:\path\to\sanderling.exe" --mcp
 ```
 
-The agent then has eleven tools: `open`, `read`, `click`, `fill`, `press`, `scroll`, `go`, `tabs`, `wait`, `screenshot` and `evaluate`. Pages come as text, with a number for each link, button and field, and at most 10,000 characters at a time. After a click the agent gets only what is new on the page. There is no window, unless you add `--show`: then you can watch, help by signing in, and stop the agent by closing the window.
+The agent then has twelve tools: `open`, `read`, `click`, `fill`, `steps`, `press`, `scroll`, `go`, `tabs`, `wait`, `screenshot` and `evaluate`. Pages come as text, with a number for each link, button and field, and at most 10,000 characters at a time. After a click the agent gets only what is new on the page, as soon as the page is done, and menus that it knows already are left out. With `steps` it does several things in one call, and it can name a button by its words instead of its number: open a shop, search, and click the first result. There is no window, unless you add `--show`: then you can watch, help by signing in, and stop the agent by closing the window.
 
 `sanderling --read URL` prints the text of one page, for scripts.
 
@@ -234,6 +234,7 @@ These parts work:
 - `chrome.idle`. On Windows it knows about the whole system, and whether the screen is locked. Elsewhere it only knows about Sanderling's own window.
 - `chrome.runtime.connectNative` and `sendNativeMessage`, for extensions with a companion program on your computer. See below.
 - Databases (`indexedDB`), and `navigator.locks` between an extension's own pages.
+- `navigator.clipboard`: without the permission `clipboardRead`, you are asked before an extension's page reads what you copied. Writing without a click or a key needs `clipboardWrite`.
 
 The original uBlock Origin, which Chrome no longer runs, works without changes, as far as it was tried on Linux: it blocks requests, hides ads, and its popup, settings, filter lists, element picker and "Block element…" in the right-click menu open.
 

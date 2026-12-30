@@ -138,11 +138,15 @@ const SETTLE: Duration = Duration::from_secs(2);
 
 /// The file with what pages have downloaded. Give it another name when Servo's `CachedResource`
 /// changes, because Servo cannot tell.
-const DISK_CACHE: &str = "cache-0.9.0-2.redb";
+const DISK_CACHE: &str = "cache-0.9.0-3.redb";
 
 /// Those of earlier versions, which nothing reads any more. The first ones could have pages from
-/// the local network in them.
-const EARLIER_DISK_CACHES: [&str; 2] = ["cache-0.9.0.sqlite3", "cache-0.9.0-2.sqlite3"];
+/// the local network in them, and the last one files that had been cut off.
+const EARLIER_DISK_CACHES: [&str; 3] = [
+    "cache-0.9.0.sqlite3",
+    "cache-0.9.0-2.sqlite3",
+    "cache-0.9.0-2.redb",
+];
 
 /// How much of what pages have downloaded is kept for the next time, in bytes.
 const DISK_CACHE_SIZE: u64 = 256 * 1024 * 1024;
@@ -268,6 +272,8 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
         options,
         shared: None,
         windows: Vec::new(),
+        front: None,
+        is_front_due: false,
         failure: None,
         only,
     };
@@ -878,6 +884,7 @@ impl Browser {
         self.update_passkeys();
         self.open_chosen_files();
         self.ask_where_to_save();
+        self.take_copied_picture();
         self.update_extensions();
         self.take_chosen_folder();
         for webview in &changes.started_from {
@@ -1363,6 +1370,7 @@ impl Browser {
             Outcome::Copy(url) => copy(&address::for_copying(&url)),
             Outcome::SaveLink(page, url) => self.save_file(url, SavedFrom::Link, page),
             Outcome::SaveFile(page, url, from) => self.save_file(url, SavedFrom::Page(from), page),
+            Outcome::CopyPicture(page, url, from) => self.copy_picture(url, from, page),
             Outcome::SavePage => self.save_page(),
             Outcome::Extension(click) => self.extensions.menu_clicked(
                 click.page,
@@ -2760,6 +2768,11 @@ struct App {
     /// None before the first window.
     shared: Option<Rc<Shared>>,
     windows: Vec<Browser>,
+    /// The window that is to be in front although the mouse was pressed in another. macOS brings
+    /// that one to the front once more when the button is let go.
+    front: Option<u64>,
+    /// The button has been let go since then.
+    is_front_due: bool,
     failure: Option<Box<dyn Error>>,
     /// None for those that do not share, and once this one has finished.
     only: Option<running::Only>,
@@ -2996,7 +3009,10 @@ impl App {
     fn open_window(&mut self, event_loop: &ActiveEventLoop, start: Start) {
         let shared = self.shared.clone();
         match Browser::open(event_loop, &self.waker, &self.options, shared, start) {
-            Ok(window) => self.windows.push(window),
+            Ok(window) => {
+                self.front = Some(window.id);
+                self.windows.push(window);
+            }
             Err(error) => eprintln!("sanderling: could not open a window: {error}"),
         }
     }
@@ -3120,6 +3136,13 @@ impl ApplicationHandler<Wake> for App {
     /// Input and redraws are done. A busy page wakes the event loop all the time, and would never
     /// let them through if its work came first.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if cfg!(target_os = "macos") && std::mem::take(&mut self.is_front_due) {
+            // Only now, because macOS does it after the event.
+            let front = self.front.take();
+            if let Some(window) = self.windows.iter().find(|window| Some(window.id) == front) {
+                window.window.focus_window();
+            }
+        }
         if self.is_awake {
             self.turn(event_loop);
         }
@@ -3142,6 +3165,12 @@ impl ApplicationHandler<Wake> for App {
             // The memory that is given back while nobody uses the browser is that of all windows.
             for browser in &self.windows {
                 browser.tabs.note_use();
+            }
+        }
+        if let WindowEvent::MouseInput { state, .. } = &event {
+            match state {
+                ElementState::Pressed => self.front = None,
+                ElementState::Released => self.is_front_due = self.front.is_some(),
             }
         }
         if self.travel_takes(&event) {
