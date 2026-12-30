@@ -62,6 +62,44 @@ impl<'a, F: Function> Env<'a, F> {
     ) -> AllocRegResult<'b> {
         trace!("try_to_allocate_bundle_to_reg: {:?} -> {:?}", bundle, reg);
         conflicts.clear();
+        // A one-range bundle can use the same tree walk for the conflict
+        // check and the insertion. LiveRangeKey compares overlaps as equal.
+        // A partial overlap might conceal other conflicts, so in that case
+        // use the ordered scan below to preserve spill and eviction order.
+        let ranges = &self.ctx.bundles[bundle].ranges;
+        if ranges.len() == 1 {
+            use alloc::collections::btree_map::Entry;
+            let range = &ranges[0];
+            let key = LiveRangeKey::from_range(&range.range);
+            match self.ctx.pregs[reg.index()].allocations.btree.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(range.index);
+                    let alloc = Allocation::reg(PReg::from_index(reg.index()));
+                    self.ctx.bundles[bundle].allocation = alloc;
+                    return AllocRegResult::Allocated(alloc);
+                }
+                Entry::Occupied(slot) if slot.key().from <= key.from && key.to <= slot.key().to => {
+                    // PReg allocations are disjoint. A range fully contained
+                    // in this one cannot conflict with any other allocation.
+                    let index = *slot.get();
+                    if !index.is_valid() {
+                        return AllocRegResult::ConflictWithFixed(
+                            0,
+                            ProgPoint::from_index(slot.key().from),
+                        );
+                    }
+                    let owner = self.ctx.ranges[index].bundle;
+                    conflicts.push(owner);
+                    if max_allowable_cost.is_some_and(|limit| {
+                        self.ctx.bundles[owner].cached_spill_weight() > limit
+                    }) {
+                        return AllocRegResult::ConflictHighCost;
+                    }
+                    return AllocRegResult::Conflict(conflicts, ProgPoint::from_index(key.from));
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
         self.ctx.conflict_set.clear();
         let mut max_conflict_weight = 0;
         // Traverse the BTreeMap in order by requesting the whole
