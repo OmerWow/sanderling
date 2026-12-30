@@ -2098,8 +2098,8 @@ impl Executor<'_> {
         }
         if matches!(*heat.stage.borrow(), Stage::New) {
             let machine = self.shelf_of(loaded).and_then(|shelf| shelf.find(loaded.bytecode(), loaded.nature()));
-            // A hit has already passed the bytecode and calling convention checks.
-            // It needs neither compiler time nor a turn in the startup queue.
+            /// So often a function runs before it gets the machine code that was kept, for what better one is to go by.
+            const LEARN: u32 = 16;
             let found = machine.is_some();
             if found {
                 let made = Arc::new(OnceBox::default());
@@ -2108,12 +2108,11 @@ impl Executor<'_> {
             } else {
                 heat.stage.replace(Stage::Interpreted);
             }
-            if found && self.machine_threshold.0 > 16 && !self.lasts(loaded) && self.debug.is_none() {
-                // Record calls during fallback for a future page-specific job.
-                // Install the portable entry points on the first invocation,
-                // just as for an extension with machine code on disk.
+            if found && self.machine_threshold.0 > LEARN && !self.lasts(loaded) && self.debug.is_none() {
+                prepared.watch();
                 prepared.record_calls(loaded.bytecode());
                 heat.simple.set(true);
+                return heat.count.set(self.machine_threshold.0 - LEARN);
             }
             if !found && self.machine_threshold.0 > 1 {
                 if self.wasm_tier.is_some() && self.debug.is_none() {
@@ -2186,11 +2185,9 @@ impl Executor<'_> {
         let more = if trusts { MachineCtx::SPARE - 2 } else { 0 };
         let first = heat.all.borrow().is_empty();
         let simple = first && self.begins_simple(loaded);
-        // Reuse the existing one-level extension path for repeated scripts.
-        // The shelf stores each callee's digest, never a page-specific pointer.
-        // Page-local code can still spend the budget across two levels.
-        let portable = shelf.as_ref().is_some_and(|shelf| !shelf.lasts());
-        let early = simple && ((trusts && self.busy_loop(prepared)) || portable) && self.steady_calls(prepared);
+        // Only page-local jobs can rely on the observed callees. Retain the
+        // normal promotion path if the loop outlives this small first job.
+        let early = simple && trusts && self.busy_loop(prepared) && self.steady_calls(prepared);
         let alone = simple && !early;
         heat.simple.set(simple || first && shelf.is_some_and(|shelf| !shelf.lasts()));
         heat.samples.set(0);
