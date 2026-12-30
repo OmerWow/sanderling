@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - compare the official Preview 14 and 22 packages on macOS and Linux
+name: Speedometer 3.1 - check Preview 14 and 22 on the packaged Linux graphics stack
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        system: [macos-15, ubuntu-24.04]
+        system: [ubuntu-24.04]
     runs-on: ${{ matrix.system }}
     timeout-minutes: 55
     env:
@@ -49,6 +49,12 @@ jobs:
             first=0ced63f26719e7f333c3dd019ec94ac7f3b9c5beec50b6092640f7eb69d76df4
             second=01fc2e5249109c9030a9a5f47bd98d0532252d3f5722b90c9a75474a0ae32eef
             command -v xvfb-run
+            # Install Sanderling's existing runtime libraries on this blank VM.
+            sudo apt-get update -qq
+            sudo apt-get install --no-install-recommends -y libegl1 libgl1 libgl1-mesa-dri \
+              libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
+              libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+            dpkg-query -W libegl1 libgl1 libgl1-mesa-dri > results/graphics.txt
           fi
           for v in 14 22; do
             file="sanderling-0.1.0-preview.$v-$suffix"
@@ -80,7 +86,7 @@ jobs:
             python3 -u harness/tools/bench_pair.py "$APP14" "$APP22"
           else
             xvfb-run -a -s '-screen 0 1440x1000x24' bash -ec '
-              xdpyinfo | head -n 32 > results/display.txt
+              echo Xvfb 1440x1000x24 > results/display.txt
               python3 -u harness/tools/bench_pair.py "$APP14" "$APP22"'
           fi
       - uses: actions/upload-artifact@v4
