@@ -20,17 +20,27 @@ jobs:
       - name: Link a window probe against the project's locked winit
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          cargo build --release --locked -p winit
-          libs=(target/release/deps/libwinit-*.rlib)
-          test "${#libs[@]}" -eq 1 && test -f "${libs[0]}"
-          rustc --edition 2024 -O tools/mac_wake.rs -L dependency=target/release/deps --extern "winit=${libs[0]}" -o target/mac_wake
+          cargo build --release --locked -p winit --message-format=json > built.jsonl
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, subprocess
+          items = [json.loads(x) for x in Path('built.jsonl').read_text().splitlines()]
+          archives = [Path(f) for r in items if r.get('reason') == 'compiler-artifact'
+                      and r['target']['name'] == 'winit' for f in r['filenames'] if f.endswith('.rlib')]
+          print("Library paths", archives, flush=True)
+          lib, = archives
+          deps = lib.parent if lib.parent.name == 'deps' else lib.parent / 'deps'
+          subprocess.run(['rustc', '--edition=2024', '-O', 'tools/mac_wake.rs',
+                          '-L', f'dependency={deps}', '--extern', f'winit={lib}',
+                          '-o', 'mac_wake'], check=True)
+          PY
           git diff --exit-code -- Cargo.toml Cargo.lock
       - name: Cross over both policies with queued, waiting and idle events
         timeout-minutes: 3
         shell: bash
         run: |
           set -euo pipefail
-          target/mac_wake | tee observations.csv
+          ./mac_wake | tee observations.csv
       - uses: actions/upload-artifact@v4
         with:
           name: mac-wake22
