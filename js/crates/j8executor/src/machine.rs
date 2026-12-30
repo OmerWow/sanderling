@@ -563,6 +563,8 @@ pub struct Helpers {
     view: Answer,
     /// [`j8framework::Reads::WORKS`].
     works: [Work; j8framework::Reads::WORKS.len()],
+    /// Like `find_in`, including the names table probe for a non-length access.
+    find_cached: Answer,
 }
 
 impl Helpers {
@@ -627,6 +629,7 @@ impl Helpers {
     /// Where the instruction is in what [`Self::find_in`] gets, above the address of the function's data.
     pub const PC_SHIFT: u32 = 48;
     pub const FIND_IN: usize = core::mem::offset_of!(Self, find_in);
+    pub const FIND_CACHED: usize = core::mem::offset_of!(Self, find_cached);
     pub const OWNS: usize = core::mem::offset_of!(Self, owns);
     pub const NOT_SPREAD: u32 = u32::MAX;
     /// With the number of arguments for [`Self::spread`]: it is for an [`Op::CallArguments`], or with the other an [`Op::ApplyArguments`].
@@ -648,7 +651,7 @@ impl Helpers {
     }
 }
 
-static HELPERS: Helpers = Helpers { same_text, call: Executor::machine_call, construct: Executor::machine_construct, getter: Executor::machine_getter, find: Executor::machine_find, find_in: Executor::machine_find_in, import, leave: Executor::machine_return, global, global_of, site: Executor::machine_site, apart: Executor::machine_apart, stray: Executor::machine_stray, missed: Executor::machine_missed, misses: Executor::machine_misses, length: Executor::machine_length, spread: Executor::machine_spread, quick: Executor::machine_quick, next: Executor::machine_next, join, add, order, entry, yields: Executor::machine_yields, waits: Executor::machine_waits, keyed: Executor::machine_keyed::<true>, keyed_other: Executor::machine_keyed::<false>, argument: Executor::machine_argument, names, owns, set_keyed: Executor::machine_set_keyed, room: Executor::machine_room, has, instance, loosely, answers: [answer::<0>, answer::<1>, answer::<2>, answer::<3>, answer::<4>, answer::<5>, answer::<6>, answer::<7>, answer::<8>, answer::<9>, answer::<10>, answer::<11>, answer::<12>, answer::<13>], reach, direct, ahead, ahead_of, view, works: [work::<0>, work::<1>, work::<2>, work::<3>, work::<4>, work::<5>, work::<6>, work::<7>, work::<8>, work::<9>, work::<10>, work::<11>, work::<12>, work::<13>, work::<14>, work::<15>] };
+static HELPERS: Helpers = Helpers { same_text, call: Executor::machine_call, construct: Executor::machine_construct, getter: Executor::machine_getter, find: Executor::machine_find, find_in: Executor::machine_find_in::<false>, find_cached: Executor::machine_find_in::<true>, import, leave: Executor::machine_return, global, global_of, site: Executor::machine_site, apart: Executor::machine_apart, stray: Executor::machine_stray, missed: Executor::machine_missed, misses: Executor::machine_misses, length: Executor::machine_length, spread: Executor::machine_spread, quick: Executor::machine_quick, next: Executor::machine_next, join, add, order, entry, yields: Executor::machine_yields, waits: Executor::machine_waits, keyed: Executor::machine_keyed::<true>, keyed_other: Executor::machine_keyed::<false>, argument: Executor::machine_argument, names, owns, set_keyed: Executor::machine_set_keyed, room: Executor::machine_room, has, instance, loosely, answers: [answer::<0>, answer::<1>, answer::<2>, answer::<3>, answer::<4>, answer::<5>, answer::<6>, answer::<7>, answer::<8>, answer::<9>, answer::<10>, answer::<11>, answer::<12>, answer::<13>], reach, direct, ahead, ahead_of, view, works: [work::<0>, work::<1>, work::<2>, work::<3>, work::<4>, work::<5>, work::<6>, work::<7>, work::<8>, work::<9>, work::<10>, work::<11>, work::<12>, work::<13>, work::<14>, work::<15>] };
 
 native! {
     /// See [`Helpers::answers`]: the one with number `WHICH`. It runs no script, collects nothing and changes nothing that a script can see.
@@ -2989,13 +2992,21 @@ impl Executor<'_> {
 
     native! {
         /// See [`Helpers::find_in`].
-        fn machine_find_in[](ctx: *mut MachineCtx, at: u64, of: u64) -> u64 {
+        fn machine_find_in[const CACHED: bool](ctx: *mut MachineCtx, at: u64, of: u64) -> u64 {
             // SAFETY: the machine code's, which got the address from the site of the function, and gives a value.
             let (exe, a, prepared, of) = unsafe {
                 let prepared = core::ptr::with_exposed_provenance::<ExecutionData>((at & ((1 << Helpers::PC_SHIFT) - 1)) as usize);
                 (&*(*ctx).exe.cast::<Executor<'_>>(), &*(*ctx).a.cast::<Scope<'_, '_>>(), &*prepared, j8framework::Value::from_bits(of))
             };
-            exe.find_for(a, prepared, (at >> Helpers::PC_SHIFT) as u32, of)
+            let pc = (at >> Helpers::PC_SHIFT) as u32;
+            // A miss at the site can still be a hit in Places. Only return
+            // data here. Getters and lazy properties take the usual path.
+            if CACHED && let Some(o) = of.as_object()
+                && let Some(Found::Value(value)) = exe.lookups.near(o, prepared.known_name(pc as usize))
+            {
+                return value.bits();
+            }
+            exe.find_for(a, prepared, pc, of)
         }
     }
 
