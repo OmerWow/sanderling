@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Clipping layers</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; background: #15304c; color: #0d2438; font: bold 16px Arial }
+main { position: absolute; left: 16px; top: 18px; width: 810px; height: 600px;
+       overflow: hidden; border-radius: 46px 8px; background: #e6bb6d }
+section { display: inline-block; vertical-align: top; width: 246px; height: 164px;
+          margin: 12px; border: 5px solid #b74f32; border-radius: 17px; overflow: hidden;
+          background: #fff8d8 }
+section:nth-child(3n) { opacity: .79; transform: translate(11px, 12px) }
+section:nth-child(3n+1) { clip-path: inset(0 8px 12px 3px round 32px) }
+section:nth-child(4n) { position: relative; z-index: 2; transform: translate(-32px, -58px) }
+div { display: block; overflow: hidden; border-radius: 12px; width: 225px; margin: 3px;
+      height: 90px; background: #8bdccf }
+b { display: inline-block; width: 64px; height: 31px; margin: 3px; padding: 5px;
+    background: #195a70; border-radius: 6px 17px; color: white }
+b:nth-child(even) { background: #ef754d; transform: translate(-9px, 4px) }
+.changed section:nth-child(2n) { overflow: visible; opacity: .53 }
+.changed div { width: 187px; border-radius: 25px; transform: translate(17px, 0) }
+</style>
+<main></main>
+<script>
+const panel = document.querySelector("main")
+for (let i = 0; i < 15; ++i) {
+    const box = document.createElement("section")
+    panel.appendChild(box)
+    for (let j = 0; j < 2; ++j) {
+        let row = document.createElement("div")
+        row.id = "row" + (2 * i + j)
+        box.appendChild(row)
+        for (let k = 0; k < 12; ++k) {
+            const cell = document.createElement("b")
+            cell.id = "cell" + (24 * i + 12 * j + k)
+            cell.textContent = "N " + (24 * i + 12 * j + k)
+            row.appendChild(cell)
+        }
+    }
+}
+function inspectFrame(stage) {
+    if (stage === 1) {
+        panel.scrollTop = 211
+        for (const row of panel.querySelectorAll("div")) row.scrollTop = 23
+    } else if (stage === 2) {
+        panel.className = "changed"
+        panel.prepend(panel.lastElementChild)
+        panel.scrollTop = 61
+        panel.children[4].remove()
+    }
+    const boxes = Array.from(panel.querySelectorAll("section,div"), el => {
+        const r = el.getBoundingClientRect()
+        return [el.id, r.x, r.y, r.width, r.height, el.scrollTop]
+    })
+    const hits = []
+    for (let y = 20; y < 618; y += 37)
+        for (let x = 20; x < 828; x += 41) {
+            const e = document.elementFromPoint(x,y)
+            hits.push(e.id || e.tagName)
+        }
+    return JSON.stringify([panel.scrollTop, boxes, hits])
+}
+</script>

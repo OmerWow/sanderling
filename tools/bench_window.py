@@ -65,6 +65,7 @@ def compact_window(pid):
         # Keep the current z-order and activation state.
         if not position(hwnd, None, area.left, area.bottom - height, width, height, 0x0014):
             raise c.WinError(c.get_last_error())
+        return hwnd
     finally:
         if previous:
             dpi_context(previous)
