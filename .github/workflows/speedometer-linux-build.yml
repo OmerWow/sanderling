@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - build the PR on Preview 23 for Linux x64
+name: Speedometer 3.1 - build six-bit property tags for the Linux comparison
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -16,22 +16,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: f4be6d136c8759e46077047a65c9ca80095279c8
+          ref: 678376be9c309fb2e613e2182031933c812bcca8
           persist-credentials: false
-      - name: Record the host tools available for diagnostics
+      - name: Verify the source revision and Linux toolchain
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$(git rev-parse HEAD)" = f4be6d136c8759e46077047a65c9ca80095279c8
+          test "$(git rev-parse HEAD)" = 678376be9c309fb2e613e2182031933c812bcca8
           df -h /
           rustc -vV
           command -v xvfb-run
           command -v llvm-strip || command -v strip
-          if command -v perf >/dev/null; then
-            perf version || true
-            perf stat -e cpu-clock:u -- true || true
-          fi
-          cat /proc/sys/kernel/perf_event_paranoid || true
       - name: Build the locked Linux browser using the shared preview compiler record
         run: |
           set -euo pipefail
@@ -43,7 +38,7 @@ jobs:
           sha256sum -c output/inputs.sha256
           git diff --exit-code -- Cargo.lock Cargo.toml js src engine
           cmp target/profile/often.profdata <(xz -dc packaging/profile/often.profdata.xz)
-          # Keep the symbols outside the timed binary for separate profiles.
+          # Use the exact same stripping step as the control build.
           cp target/preview/sanderling output/sanderling.debug
           if command -v llvm-strip >/dev/null; then
             llvm-strip --strip-all -o output/sanderling target/preview/sanderling
@@ -59,11 +54,10 @@ jobs:
           df -h /
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-inline23
+          name: linux-byte23
           path: |
             output/*.txt
             output/*.sha256
             output/sanderling
-            output/sanderling.debug
           retention-days: 3
           if-no-files-found: error
