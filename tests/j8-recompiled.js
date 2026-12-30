@@ -137,5 +137,41 @@
     check(thrown, error);
     check(calls, 3);
 
+    // Enter an arm that earlier visits and the initial warmup never took.
+    // The getter changes after the call becomes hot and finally runs even
+    // when the value conversion below throws.
+    let exits = 0;
+    function select(item, enabled) {
+        try {
+            if (enabled) return +item.adjustment;
+            return item.base + 1;
+        } finally {
+            ++exits;
+        }
+    }
+    const ticket = { base: 5, adjustment: "17" };
+    for (let i = 0; i < 65536; ++i)
+        check(select(ticket, false), 6);
+    let extraExits = 0;
+    if (visit >= 2) {
+        check(select(ticket, true), 17);
+        let reads = 0;
+        Object.defineProperty(ticket, "adjustment", {
+            get() {
+                if (++reads === 2049) return { valueOf() { throw error; } };
+                return reads & 1 ? "-0" : visit;
+            }
+        });
+        for (let i = 1; i <= 2048; ++i)
+            check(select(ticket, true), i & 1 ? -0 : visit);
+        let raised;
+        try { select(ticket, true); } catch (ex) { raised = ex; }
+        check(raised, error);
+        check(reads, 2049);
+        extraExits = 2050;
+    }
+    check(select(ticket, false), 6);
+    check(exits, 65537 + extraExits);
+
     document.title = window.checkTiers();
 }());
