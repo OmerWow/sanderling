@@ -57,5 +57,27 @@
     check(hits, 3);
     check(choose({a: NaN}, false), 3);
     check(choose({a: -0}, false), 3);
+    function method(o, n) { return o.work(n); }
+    const base = { work(n) { return this.k + n; } };
+    const task = Object.create(base);
+    task.k = 21;
+    for (let i = 0; i < 8192; ++i) check(method(task, i), 21 + i);
+    task.work = function (n) { return this.k - n; };
+    check(method(task, 4), 17);
+    delete task.work;
+    check(method(task, 4), 25);
+    let gets = 0;
+    Object.defineProperty(base, "work", {get() {
+        ++gets;
+        this.k = -9;
+        return function (n) { return this.k * n; };
+    }});
+    check(method(task, 4), -36);
+    check(gets, 1);
+    const marker = {};
+    let thrown;
+    try { method({get work() { throw marker; }}, 0); } catch (e) { thrown = e; }
+    check(thrown, marker);
+    check(method({k: 8, work: function(n) { return this.k + n; }}, 7), 15);
     return "paths ok";
 })()

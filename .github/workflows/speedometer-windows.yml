@@ -1,4 +1,4 @@
-name: Speedometer preparation - verify guarded paths and measure emitted loads and branches
+name: Speedometer preparation - compare the code size and compile time of property miss paths
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -24,17 +24,17 @@ jobs:
           sparse-checkout: js/crates/j8cranelift/src
       - uses: actions/checkout@v4
         with:
-          ref: b7faa346df595de7a1308a23c970aad0141159ca
-          path: headers
+          ref: 151d6b4e2146614acb410ffc655e03fe0b3c1c4a
+          path: native
           persist-credentials: false
           sparse-checkout: js/crates/j8cranelift/src
       - name: Verify the intermediate representation and execute each variant
-        run: python -u tools/bench_paths.py
+        run: python -u tools/bench_lookups.py
       - name: Save compiler measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: speedometer-windows-paths21
-          path: paths.csv
+          name: speedometer-windows-lookups21
+          path: lookups.csv
           if-no-files-found: warn
           retention-days: 7
