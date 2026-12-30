@@ -74,6 +74,31 @@ The [second VM](https://github.com/sanderlingbrowser/sanderling/actions/runs/526
 
 A separate [experiment with builtin calls](https://github.com/sanderlingbrowser/sanderling/actions/runs/52674102454) initially gained 1.07% over the Preview 21 candidate. Reversing the order on the second VM gave a 1.21% loss. The combined result was −0.07%. This experiment stays on the benchmark branch.
 
+### Preview 21 results across four Windows VMs
+
+The same Preview 21 executable with this change beat Preview 14 in all 16 paired Speedometer 3.1 rounds. The geometric mean of the within-round score ratios gave a 7.24% gain. Each row shows medians from four complete sessions per build. The SHA-256 hashes for each build matched across VMs.
+
+| Run | CPU | Preview 14 | Preview 21 with change | Paired gain |
+| --- | --- | ---: | ---: | ---: |
+| [Initial comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/52671126187) | Xeon 8573C | 5.107 | 5.442 | 6.55% |
+| [Builtin calls](https://github.com/sanderlingbrowser/sanderling/actions/runs/52674102454) | EPYC 9V74 | 6.089 | 6.481 | 7.86% |
+| [Reverse order](https://github.com/sanderlingbrowser/sanderling/actions/runs/52682823985) | EPYC 9V45 | 8.057 | 8.603 | 6.37% |
+| [Compiler passes](https://github.com/sanderlingbrowser/sanderling/actions/runs/52688489894) | EPYC 7763 | 4.658 | 5.049 | 8.19% |
+
+The same four VMs also ran the pricing and report fixtures in fresh processes. The table gives geometric means of paired time ratios. A negative change means less time. Wins count pairs where the modified Preview 21 finished sooner.
+
+| Measurement | vs Preview 14 | Wins | vs earlier PR at e5b858e | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| Pricing load | −28.34% | 60/80 | −0.85% | 47/80 |
+| Cold pricing call | −7.57% | 67/80 | −3.07% | 59/80 |
+| Eight warmed calls | −18.52% | 80/80 | −1.48% | 53/80 |
+| Report load | −19.95% | 42/48 | −9.64% | 35/48 |
+| Aggregation | −22.66% | 48/48 | −5.58% | 33/48 |
+
+Pricing loads varied widely against e5b858e, from 18.15% faster to 15.96% slower across hosts. The data gives little confidence in an improvement on that measure.
+
+The last run also tested two changes to J8’s compiler passes. Together they cut [isolated compile time](https://github.com/sanderlingbrowser/sanderling/actions/runs/52687659524) by 4.53% across 96 jobs with identical machine code and entry points. Relative to this PR on Preview 21, Speedometer rose 0.66% (approximate paired 95% interval −1.40% to +2.77%) and aggregation took 5.10% longer (−8.20% to +20.33%). Both changes remain on the benchmark branch.
+
 ## Reproduction
 
 Use the [comparison workflow](https://github.com/sanderlingbrowser/sanderling/blob/fdca7abec1260a4b1c5d538a4440a1d0a0391dee/.github/workflows/speedometer-windows.yml) for build identifiers, binary hashes, software graphics and ordering. The browser builds used the preview profile. The [Speedometer driver](../tools/bench_speedometer.py) runs [Speedometer 3.1](https://github.com/WebKit/Speedometer/tree/1386415be8fef2f6b6bbdbe1828872471c5d802a) in a visible 850 × 650 CSS pixel window at scale 1 with a fresh profile. Each build runs once in each position. Each of the 16 sessions includes all 10 iterations, 20 suites and 580 actions.
