@@ -1,0 +1,36 @@
+name: Speedometer investigation - measure macOS wake delivery independently of the browser
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths:
+      - .github/workflows/speedometer-mac-wake.yml
+      - tools/mac_wake.rs
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Link a window probe against the project's locked winit
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          cargo build --release --locked -p winit
+          rustc --edition 2024 -O tools/mac_wake.rs -L dependency=target/release/deps --extern winit=target/release/libwinit.rlib -o target/mac_wake
+          git diff --exit-code -- Cargo.toml Cargo.lock
+      - name: Cross over both policies with queued, waiting and idle events
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/mac_wake | tee observations.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-wake22
+          path: observations.csv
+          retention-days: 7
