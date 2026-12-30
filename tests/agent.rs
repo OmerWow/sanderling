@@ -298,6 +298,16 @@ fn small_loop_calls_follow_changed_targets() {
 }
 
 #[test]
+fn property_name_collisions_preserve_slots_and_order() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let script = include_str!("j8-packed-tags.js");
+    let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+    has(&answer, &["packed ok"]);
+}
+
+#[test]
 fn branches_calls_and_exception_continuations() {
     let site = serve(None);
     let mut agent = Agent::start();
