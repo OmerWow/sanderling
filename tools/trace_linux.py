@@ -120,11 +120,7 @@ def run(profile):
     app = Path("engines/J/sanderling").resolve()
     cmd = [str(app), "--mcp", "--show"]
     env = os.environ.copy()
-    if profile:
-        # Sample only our own launch and its descendants, in user space.
-        cmd = [env["PERF"], "record", "--clockid", "mono", "-e", "cpu-clock:u",
-               "-c", "1000003", "-o", "browser.perf", "--"] + cmd
-    else:
+    if not profile:
         env["SANDERLING_SLOW_STEPS"] = str((out/"steps.jsonl").resolve())
     with tempfile.TemporaryDirectory() as folder:
         expected = export(Path("benchmark"), Path(folder))
@@ -137,10 +133,25 @@ def run(profile):
             with subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=log, text=True, encoding="utf8") as proc:
                 done = threading.Event()
-                watch = None
+                watch = profiler = None
                 try:
                     browser = Diagnostic(proc)
-                    if not profile:
+                    if profile:
+                        # Azure runners restrict perf. Keep the browser under the
+                        # runner account and target only this browser tree. The
+                        # profiler inherits new threads of these processes.
+                        ids = {group for group, _, _ in threads(proc.pid)}
+                        targets = ",".join(map(str, sorted(ids)))
+                        perf = Path(env["PERF"]).resolve(strict=True)
+                        require(perf.name == "perf" and perf.is_relative_to("/usr/lib")
+                                and perf.stat().st_uid == 0, "Expected the system profiler")
+                        args = ["sudo", "-n", str(perf), "record", "--clockid", "mono",
+                                "-e", "cpu-clock:u", "-c", "1000003", "-p", targets, "-o", "-"]
+                        with open("browser.perf", "wb") as samples:
+                            profiler = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=samples)
+                        time.sleep(.5)
+                        require(profiler.poll() is None, "Profiler failed at startup")
+                    else:
                         watch = threading.Thread(target=sample, args=(proc.pid, done), daemon=True)
                         watch.start()
                     epoch_start = time.time_ns() - time.monotonic_ns()
@@ -160,6 +171,8 @@ def run(profile):
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         raise
+                    if profiler:
+                        require(profiler.wait(timeout=45) == 0, "Profiler did not finish")
                     server.shutdown()
             require(proc.returncode == 0, "Unexpected browser exit")
     require(b"panicked at" not in (out/"browser.log").read_bytes(), "Browser panic")
