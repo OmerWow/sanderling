@@ -31,6 +31,29 @@ module.write_text(prefix + base.split("\n")[0] + """
 std::thread_local!(pub static MODE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 """, encoding="utf8")
 
+# Prove the tested programs pass through the new helper, including hits in
+# the shared table. Only the standalone diagnostic includes these counters.
+executor = Path("js/crates/j8executor/src/machine.rs")
+machine = executor.read_text(encoding="utf8")
+anchor = "            if CACHED && let Some(o) = of.as_object()"
+assert machine.count(anchor) == 1
+machine = machine.replace(anchor, """            if CACHED { ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+""" + anchor)
+anchor = "                return value.bits();\n            }\n            exe.find_for(a, prepared, pc, of)"
+assert machine.count(anchor) == 1
+machine = machine.replace(anchor, """                HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+""" + anchor)
+executor.write_text(machine + """
+use std::sync::atomic::{AtomicUsize, Ordering as CountOrder};
+static HITS: AtomicUsize = AtomicUsize::new(0);
+static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+impl Helpers {
+    pub fn probe_counts() -> (usize,usize) {
+        (ATTEMPTS.load(CountOrder::Relaxed), HITS.load(CountOrder::Relaxed))
+    }
+}
+""", encoding="utf8")
+
 lib = src / "lib.rs"
 code = lib.read_text(encoding="utf8")
 start = code.index("    fn script(&mut self, isa: &OwnedTargetIsa, job: &MachineJob)")
@@ -91,10 +114,25 @@ driver = tool.read_text(encoding="utf8")
 anchor = "    for (script, expected) in ["
 assert driver.count(anchor) == 1
 driver = driver.replace(anchor, anchor + """
+        (include_str!("../tests/j8-secondary-lookup.js"), "secondary ok"),
         (include_str!("../tests/j8-header-paths.js"), "paths ok"),
         (include_str!("../tests/j8-builtin-queries.js"), "queries ok"),
         (include_str!("../tests/j8-paired-calls.js"), "12288,8192,8192,4096"),
 """)
+assert driver.count("    for (script, expected) in [") == 1
+anchor = "\n}\n\nfn main()"
+assert driver.count(anchor) == 1
+driver = driver.replace(anchor, r"""
+    let (calls, hits) = j8::executor::Helpers::probe_counts();
+    let selected = std::env::var("J8_CASE").unwrap();
+    let opt = std::env::var("J8_OPT").unwrap();
+    println!("counts,{opt},{selected},{calls},{hits}");
+    if selected == "0" {
+        assert_eq!((calls, hits), (0, 0));
+    } else if opt == "0" {
+        assert!(calls > 0 && hits > 0 && hits <= calls);
+    }
+""" + anchor)
 tool.write_text(driver, encoding="utf8")
 with Path("js/Cargo.toml").open("a", encoding="utf8") as manifest:
     manifest.write('\n[[bin]]\nname = "lookup-check"\npath = "../tools/bench_codegen.rs"\n')
@@ -107,7 +145,7 @@ with open("lookups.csv","w",encoding="utf8") as f:
         for mode in range(3):
             env = dict(os.environ, J8_CASE=str(mode), J8_OPT=trusts)
             subprocess.run([str(target/"release/lookup-check.exe")], stdout=f, env=env, timeout=400, check=True)
-            print(f"Nine cases passed with J8_OPT={trusts}, executing mode {mode}")
+            print(f"Ten cases passed with J8_OPT={trusts}, executing mode {mode}")
 rows = [s for s in Path("lookups.csv").read_text().splitlines() if s.startswith("code,")]
 assert len(rows) >= 18 and len(rows) % 3 == 0
 print(len(rows)//3, "jobs compared")
