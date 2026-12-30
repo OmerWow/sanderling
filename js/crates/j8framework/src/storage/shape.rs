@@ -330,10 +330,11 @@ impl<'scope> Shape<'scope> {
         for (i, (key, attrs)) in keys.clone().enumerate() {
             traits |= Self::traits_of(key, attrs);
             if len <= LINEAR {
-                tags |= Self::tag(key) << (4 * i);
+                tags |= Self::tag(key) << (8 * i);
             }
         }
-        let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: n(len), bytes: n(bytes), searches: IsoCell::new(tags), traits, root };
+        traits |= (tags >> 32) as u32;
+        let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: n(len), bytes: n(bytes), searches: IsoCell::new(tags as u32), traits, root };
         let fill = |t: &mut [core::mem::MaybeUninit<u8>]| {
             let (ends, rest) = t.split_at_mut(KEY_END * len);
             let (attrs, text) = rest.split_at_mut(len);
@@ -355,9 +356,9 @@ impl<'scope> Shape<'scope> {
         let end = n(bytes + key.len());
         // With one more, the store may be in more than one piece.
         let marks: &[IsoCell<u16>] = if len < INLINE + Store::WIDE { self.marks() } else { &[] };
-        let tags = if len < LINEAR { self.searches.get() | (Self::tag(key) << (4 * len)) } else { 0 };
-        let traits = self.traits | Self::traits_of(key, attrs);
-        let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: n(len + 1), bytes: end, searches: IsoCell::new(tags), traits, root: self.root() };
+        let tags = if len < LINEAR { self.tags() | (Self::tag(key) << (8 * len)) } else { 0 };
+        let traits = (self.traits & (Self::DIGITS | Self::FIXED)) | (tags >> 32) as u32 | Self::traits_of(key, attrs);
+        let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: n(len + 1), bytes: end, searches: IsoCell::new(tags as u32), traits, root: self.root() };
         // SAFETY: see `table`.
         let ends = unsafe { core::slice::from_raw_parts(self.table(), KEY_END * len) };
         Self::alloc_marked(mc, s, marks, |t| {
@@ -468,12 +469,19 @@ impl<'scope> Shape<'scope> {
         ScopeLocal::get(s)
     }
 
-    // The index probe counter is unused on shapes with at most eight
-    // entries. Give each slot a four-bit tag in that word.
+    // Small shapes can use the counter and the upper 30 trait bits for eight
+    // six-bit tags. Reserve the low two bits of every byte for the trait flags.
     #[inline]
-    fn tag(key: &str) -> u32 {
+    fn tag(key: &str) -> u64 {
         let first = key.as_bytes().first().copied().unwrap_or(0);
-        ((key.len() as u32).wrapping_mul(11) ^ u32::from(first)) & 15
+        let last = key.as_bytes().last().copied().unwrap_or(0);
+        let hash = (key.len() as u64).wrapping_mul(11) ^ u64::from(first) ^ (u64::from(last) << 2);
+        (hash & 63) << 2
+    }
+
+    #[inline]
+    fn tags(&self) -> u64 {
+        u64::from(self.searches.get()) | (u64::from(self.traits & !3) << 32)
     }
 
     pub fn find(&self, key: &str) -> Option<usize> {
@@ -484,11 +492,11 @@ impl<'scope> Shape<'scope> {
             }
             // A zero lane marks a candidate. Check the full name to reject
             // collisions and any extra candidates from borrowing across lanes.
-            const ONES: u32 = 0x1111_1111;
-            let diff = self.searches.get() ^ (Self::tag(key) * ONES);
-            let mut hits = diff.wrapping_sub(ONES) & !diff & (ONES << 3);
+            const ONES: u64 = 0x0101_0101_0101_0101;
+            let diff = self.tags() ^ (Self::tag(key) * ONES);
+            let mut hits = diff.wrapping_sub(ONES) & !diff & (ONES << 7);
             loop {
-                let slot = hits.trailing_zeros() as usize / 4;
+                let slot = hits.trailing_zeros() as usize / 8;
                 if slot >= self.len() {
                     return None;
                 }
