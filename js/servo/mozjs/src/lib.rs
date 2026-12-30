@@ -69,7 +69,6 @@ pub mod panic;
 pub mod realm;
 pub mod typedarray;
 
-pub use j8::cranelift::classify_sample;
 /// Keeps the machine code of scripts for the next run of the program.
 pub use j8::cranelift::keep as keep_machine_code;
 /// Machine code of the scripts of pages, from one process to the next: see there.
