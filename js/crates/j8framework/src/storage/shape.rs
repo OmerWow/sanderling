@@ -122,11 +122,36 @@ paragc::brand!(pub ShapeBrand = for<'heap, 'scope> Shape<'scope>);
 /// With the shape that it leads to, if that is still there, and the key of it.
 type Transition<'scope> = (SmallStr, Attrs, Weak<'scope, ShapeBrand>, ShapeKey);
 
-/// A chain of objects with the same property order needs one weak edge at
-/// each step. Only a fork needs a separately allocated hash table.
+// On 64-bit hosts the weak reference and shape key take three words.
+// Five bytes of text, length, attributes and tag fit in one more word.
+const SHORT_KEY: usize = 5;
+
+struct ShortKey {
+    bytes: [u8; SHORT_KEY],
+    len: u8,
+}
+
+impl ShortKey {
+    fn from_key(key: &str) -> Self {
+        let mut bytes = [0; SHORT_KEY];
+        bytes[..key.len()].copy_from_slice(key.as_bytes());
+        Self { bytes, len: u8::try_from(key.len()).expect("a short property name") }
+    }
+
+    fn matches(&self, key: &str) -> bool {
+        self.bytes[..usize::from(self.len)] == *key.as_bytes()
+    }
+
+    fn get(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("copied from a str")
+    }
+}
+
+/// Keep one short transition in the space occupied by a table. Longer
+/// property names and branching paths use the ordinary hash table.
 enum Transitions<'scope> {
     Empty,
-    One(Transition<'scope>),
+    One { name: ShortKey, attrs: Attrs, weak: Weak<'scope, ShapeBrand>, shape: ShapeKey },
     Many(hashbrown::HashTable<Transition<'scope>>),
 }
 
@@ -134,23 +159,23 @@ impl<'scope> Transitions<'scope> {
     fn known(&self, key: &str, attrs: Attrs) -> Option<ShapeKey> {
         let entry = match self {
             Self::Empty => return None,
-            Self::One(entry) => {
-                if entry.1 != attrs || *entry.0 != *key {
-                    return None;
-                }
-                entry
+            Self::One { name, attrs: a, weak, shape } => {
+                return (*a == attrs && name.matches(key) && !weak.is_cleared()).then_some(*shape);
             }
             Self::Many(ts) => ts.find(transition_hash(key, attrs), |(k, a, ..)| *a == attrs && **k == *key)?,
         };
         (!entry.2.is_cleared()).then_some(entry.3)
     }
 
-    /// Called only on the first branch. Move the weak reference, leaving
+    /// For a branch or a long key, move any live weak reference, leaving
     /// its identity and lifetime unchanged.
     #[cold]
     fn branch(&mut self) {
         let mut table = hashbrown::HashTable::with_capacity(2);
-        if let Self::One(entry) = core::mem::replace(self, Self::Empty) {
+        if let Self::One { name, attrs, weak, shape } = core::mem::replace(self, Self::Empty)
+            && !weak.is_cleared()
+        {
+            let entry = (SmallStr::from(name.get()), attrs, weak, shape);
             table.insert_unique(transition_hash(&entry.0, entry.1), entry, |(k, a, ..)| transition_hash(k, *a));
         }
         *self = Self::Many(table);
@@ -160,7 +185,7 @@ impl<'scope> Transitions<'scope> {
     fn capacity(&self) -> usize {
         match self {
             Self::Empty => 0,
-            Self::One(_) => 1,
+            Self::One { .. } => 1,
             Self::Many(ts) => ts.capacity(),
         }
     }
@@ -649,19 +674,23 @@ impl<'scope> Shape<'scope> {
     fn next(&self, mc: &Mutation<'scope>, key: &str, attrs: Attrs, make: impl FnOnce() -> ShapeRef<'scope>) -> ShapeRef<'scope> {
         let mut edges = self.side_or_new(mc).transitions.borrow_mut();
         if !matches!(*edges, Transitions::Many(_)) {
-            if let Transitions::One((name, a, weak, _)) = &*edges
-                && *a == attrs && **name == *key
+            if let Transitions::One { name, attrs: a, weak, .. } = &*edges
+                && *a == attrs && name.matches(key)
                 && let Some(child) = mc.upgrade(weak)
             {
                 return child.get().handle(mc);
             }
-            if matches!(&*edges, Transitions::One((_, _, weak, _)) if !weak.is_cleared()) {
-                edges.branch();
-            } else {
+            if key.len() <= SHORT_KEY && !matches!(&*edges, Transitions::One { weak, .. } if !weak.is_cleared()) {
                 let child = make();
-                *edges = Transitions::One((SmallStr::from(key), attrs, mc.weak::<ShapeBrand>(child.get()), ShapeKey::from(child)));
+                *edges = Transitions::One {
+                    name: ShortKey::from_key(key),
+                    attrs,
+                    weak: mc.weak::<ShapeBrand>(child.get()),
+                    shape: ShapeKey::from(child),
+                };
                 return child;
             }
+            edges.branch();
         }
         let Transitions::Many(ts) = &mut *edges else { unreachable!() };
         let hash = transition_hash(key, attrs);
