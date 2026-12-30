@@ -4,6 +4,7 @@
 //! What is asked for again far away is computed again, as registers are few.
 
 use cranelift_codegen::flowgraph::ControlFlowGraph;
+use cranelift_codegen::ir::condcodes::{CondCode, IntCC};
 use cranelift_codegen::ir::{Block, BlockArg, BlockCall, Function, Inst, InstructionData, Opcode, Type, Value, ValueDef};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
@@ -59,14 +60,64 @@ fn flipped(func: &Function, v: Value) -> Option<(Value, i64)> {
     Some((func.dfg.resolve_aliases(a), bits))
 }
 
+/// Either the same SSA condition, or a fresh comparison of the same
+/// operands. Keep the width as constants alone have no type in Name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Test {
+    Nonzero(Value),
+    Compare(IntCC, Type, Name, Name),
+}
+
+impl Test {
+    fn of(func: &Function, arg: Value) -> Self {
+        let arg = func.dfg.resolve_aliases(arg);
+        if let ValueDef::Result(inst, _) = func.dfg.value_def(arg)
+            && let InstructionData::IntCompare { opcode: Opcode::Icmp, cond, args: [a, b] } = func.dfg.insts[inst]
+        {
+            return Self::Compare(cond, func.dfg.value_type(a), name(func, a), name(func, b));
+        }
+        Self::Nonzero(arg)
+    }
+
+    fn opposite(self) -> Option<Self> {
+        let Self::Compare(cc, ty, a, b) = self else { return None };
+        Some(Self::Compare(cc.complement(), ty, a, b))
+    }
+}
+
 /// Facts only for a straight line of blocks with one way in. At a fork
 /// one successor can take the facts. The other starts with none.
 #[derive(Default)]
 struct Path {
     fields: Vec<((Value, i32, Type), Value)>,
+    tests: Vec<(Test, bool)>,
 }
 
 impl Path {
+    fn enter(&mut self, func: &Function, block: Block, branch: Inst) {
+        if self.tests.len() < NEAR && let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[branch] {
+            let [yes, no] = blocks.map(|way| way.block(&func.dfg.value_lists) == block);
+            if yes != no {
+                self.tests.push((Test::of(func, arg), yes));
+            }
+        }
+    }
+
+    fn branch(&self, func: &mut Function, inst: Inst) {
+        let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[inst] else { return };
+        let test = Test::of(func, arg);
+        let opposite = test.opposite();
+        for &(known, mut taken) in self.tests.iter().rev() {
+            if Some(known) == opposite {
+                taken = !taken;
+            } else if known != test {
+                continue;
+            }
+            func.dfg.insts[inst] = InstructionData::Jump { opcode: Opcode::Jump, destination: blocks[usize::from(!taken)] };
+            break;
+        }
+    }
+
     fn read(&mut self, func: &mut Function, inst: Inst) {
         let InstructionData::Load { opcode: Opcode::Load, arg, offset, .. } = func.dfg.insts[inst] else { return };
         let result = func.dfg.first_result(inst);
@@ -96,6 +147,7 @@ pub fn tidy(func: &mut Function, headers: &HashSet<Inst>) {
             // Registers are better used for what is on the common way.
             (Some(one), None) if func.layout.is_cold(block) == func.layout.is_cold(one.block) => {
                 path = paths.remove(&one.block).unwrap_or_default();
+                path.enter(func, block, one.inst);
                 after.get(&one.block).cloned().unwrap_or_default()
             }
             _ => Made::default(),
@@ -112,12 +164,17 @@ pub fn tidy(func: &mut Function, headers: &HashSet<Inst>) {
             if opcode.can_store() || opcode.is_call() || opcode.other_side_effects() || matches!(opcode, Opcode::AtomicLoad | Opcode::Fence | Opcode::SetPinnedReg) {
                 path.fields.clear();
             }
+            if opcode == Opcode::Brif {
+                path.branch(func, inst);
+                continue;
+            }
             if opcode == Opcode::Load && headers.contains(&inst) {
                 path.read(func, inst);
                 continue;
             }
             if opcode.is_call() || opcode == Opcode::SetPinnedReg {
                 // Over a call all would have to be kept in memory.
+                path.tests.clear();
                 made.clear();
                 window = None;
                 continue;
@@ -145,7 +202,7 @@ pub fn tidy(func: &mut Function, headers: &HashSet<Inst>) {
             }
             made.insert(key, (v, count));
         }
-        if !path.fields.is_empty() {
+        if !path.fields.is_empty() || !path.tests.is_empty() {
             paths.insert(block, path);
         }
         after.insert(block, made);
