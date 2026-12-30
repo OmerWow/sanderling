@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - trace macOS stalls in an unscored Preview 22 run
+name: Speedometer 3.1 - sample idle intervals during an unscored Mac session
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -40,13 +40,13 @@ jobs:
           hdiutil detach "$PWD/disk"
           codesign --verify --strict Sanderling.app
           echo "APP22=$PWD/Sanderling.app/Contents/MacOS/sanderling" >> "$GITHUB_ENV"
-      - name: Measure CPU use and collect event loop steps during the complete suite
+      - name: Measure CPU use and sample long waits during the complete suite
         timeout-minutes: 23
         run: python3 -u harness/tools/trace_mac.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: mac-trace22
+          name: mac-waits22
           path: results/
           retention-days: 7
           if-no-files-found: warn

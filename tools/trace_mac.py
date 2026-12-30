@@ -16,7 +16,7 @@ from bench_speedometer import Browser, Page, Server, REVISION, export, require, 
 ROOT = Path("results")
 WATCH = ("perf.webkit.org/public/v3/", "newssite/news-next/dist/index.html",
          "charts/dist/chartjs.html")
-SAMPLES = {4, 6, 8, 10}
+MAX_SAMPLES = 12
 
 
 def command(*args):
@@ -43,7 +43,7 @@ def processes(browser):
         own.update(more)
 
 
-def inspect_at(browser, suite, index):
+def inspect_at(browser, index):
     if browser.poll() is not None:
         return
     folder = ROOT / "samples"
@@ -52,8 +52,10 @@ def inspect_at(browser, suite, index):
         if browser.poll() is not None:
             break
         # Use the ordinary macOS sampling tool on this browser and its own subprocesses.
-        path = folder / f"{suite}-{index}-{pid}"
+        path = folder / f"{index}-{pid}"
         start = time.time()
+        with path.with_suffix(".threads").open("wb") as details:
+            subprocess.run(["ps", "-M", "-p", str(pid)], stdout=details, stderr=details)
         with path.with_suffix(".log").open("wb") as log:
             proc = subprocess.Popen(["sample", str(pid), "2", "10", "-file", str(path.with_suffix(".txt"))],
                                     stdout=log, stderr=log)
@@ -65,11 +67,16 @@ def inspect_at(browser, suite, index):
             proc.kill()
             proc.wait()
         path.with_suffix(".json").write_text(json.dumps([start, time.time(), proc.returncode]))
+    return any(p.returncode == 0 and path.with_suffix(".txt").is_file() for path, p, _ in pending)
 
 
 def watch(browser, stop):
     with (ROOT / "resources.jsonl").open("w") as log:
         i = 0
+        last = None
+        previous = started = time.time()
+        index = 0
+        can_sample = True
         while not stop.is_set() and browser.poll() is None:
             start = time.time()
             data = {"t": start, "ps": processes(browser.pid)}
@@ -77,6 +84,25 @@ def watch(browser, stop):
                 data["memory"] = command("vm_stat")
             data["end"] = time.time()
             print(json.dumps(data), file=log, flush=True)
+            # Later iterations can serve all their pages from the normal HTTP cache.
+            # A period with both processes nearly idle is visible independently of the URL.
+            current = data["ps"]
+            if (last and len(current) >= 2 and last["ps"].keys() == current.keys() and
+                    start - started >= 50 and start - previous >= 7 and index < MAX_SAMPLES):
+                used = sum(values[2] - last["ps"][pid][2] for pid, values in current.items())
+                if used < .12 * (start - last["t"]):
+                    previous = start
+                    index += 1
+                    if can_sample:
+                        can_sample = inspect_at(browser, index)
+                        print("Observed idle interval", index, round(used, 3), can_sample, flush=True)
+                    else:
+                        # The signed app may decline profiling. Keep only public CPU statistics.
+                        for pid in current:
+                            file = ROOT / "samples" / f"{index}-{pid}.threads"
+                            with file.open("wb") as out:
+                                subprocess.run(["ps", "-M", "-p", str(pid)], stdout=out, stderr=out)
+            last = data
             i += 1
             stop.wait(.35)
 
@@ -90,11 +116,6 @@ class Observer(Page):
                 index = self.server.visits[suite]
                 with (ROOT / "requests.jsonl").open("a") as log:
                     print(json.dumps([time.time(), suite, index, match]), file=log)
-                if index in SAMPLES and self.server.browser is not None:
-                    timer = threading.Timer(1.25 if suite == 0 else .7, inspect_at,
-                                            (self.server.browser, suite, index))
-                    timer.daemon = True
-                    timer.start()
                 break
         super().do_GET()
 
@@ -127,14 +148,11 @@ def main():
         expected = export(Path("benchmark"), folder)
         with Server(("127.0.0.1", 0), lambda *a: Observer(*a, directory=folder)) as server:
             server.visits = Counter()
-            server.browser = None
             threading.Thread(target=server.serve_forever, daemon=True).start()
-            env = dict(os.environ, SANDERLING_SLOW_STEPS=str((ROOT / "steps.jsonl").resolve()))
             with (ROOT / "browser.log").open("wb") as err, subprocess.Popen(
                 [str(exe), "--mcp", "--show"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=err, env=env, text=True, encoding="utf8",
+                stderr=err, text=True, encoding="utf8",
             ) as p:
-                server.browser = p
                 stop = threading.Event()
                 observer = threading.Thread(target=watch, args=(p, stop), daemon=True)
                 observer.start()
@@ -158,7 +176,7 @@ def main():
                         raise
                     server.shutdown()
             require(p.returncode == 0, "Unexpected browser termination")
-            for file in ("steps.jsonl", "browser.log", "resources.jsonl", "requests.jsonl"):
+            for file in ("browser.log", "resources.jsonl", "requests.jsonl"):
                 path = ROOT / file
                 print(file, path.stat().st_size if path.exists() else "absent")
 
