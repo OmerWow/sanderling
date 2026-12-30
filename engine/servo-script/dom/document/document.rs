@@ -95,7 +95,8 @@ use style::selector_parser::Snapshot;
 use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::str::{split_html_space_chars, str_join};
 use style::stylesheet_set::DocumentStylesheetSet;
-use style::stylesheets::{CssRule, Origin, OriginSet, Stylesheet, StylesheetInDocument};
+use style::stylesheets::scope_rule::ImplicitScopeRoot;
+use style::stylesheets::{CssRule, Origin, OriginSet, Stylesheet};
 use style::stylist::Stylist;
 use stylo_atoms::Atom;
 use time::Duration as TimeDuration;
@@ -720,6 +721,8 @@ pub(crate) struct Document {
     intersection_observers: DomRefCell<Vec<Dom<IntersectionObserver>>>,
     /// <https://html.spec.whatwg.org/multipage/#lazy-load-intersection-observer>
     lazy_load_intersection_observer: MutNullableDom<IntersectionObserver>,
+    /// Added for Sanderling: watches which videos can be seen.
+    video_intersection_observer: MutNullableDom<IntersectionObserver>,
     /// The node that is currently highlighted by the devtools
     highlighted_dom_node: MutNullableDom<Node>,
     /// Resolved LCP candidate elements, keyed by their [LCPCandidateID].
@@ -4202,6 +4205,22 @@ impl Document {
         }
     }
 
+    /// Added for Sanderling: the video hears when it comes near the visible part of the page
+    /// and when it leaves it.
+    pub(crate) fn watch_video(&self, cx: &mut JSContext, video: &Element) {
+        let observer = self
+            .video_intersection_observer
+            .or_init(|| IntersectionObserver::new_for_videos(cx, &self.window));
+        observer.Observe(cx.no_gc(), video);
+    }
+
+    /// Added for Sanderling: the end of [`Self::watch_video`].
+    pub(crate) fn stop_watching_video(&self, no_gc: &NoGC, video: &Element) {
+        if let Some(observer) = self.video_intersection_observer.get() {
+            observer.Unobserve(no_gc, video);
+        }
+    }
+
     /// <https://w3c.github.io/IntersectionObserver/#update-intersection-observations-algo>
     pub(crate) fn update_intersection_observer_steps(
         &self,
@@ -4949,6 +4968,7 @@ impl Document {
             intersection_observer_task_queued: Cell::new(false),
             intersection_observers: Default::default(),
             lazy_load_intersection_observer: Default::default(),
+            video_intersection_observer: Default::default(),
             highlighted_dom_node: Default::default(),
             lcp_candidates: DomRefCell::new(Default::default()),
             paint_timing_info: Cell::new(PaintTimingInfo::now()),
@@ -5724,12 +5744,14 @@ impl Document {
         );
 
         if self.has_browsing_context() {
-            #[cfg_attr(crown, expect(crown::unrooted_must_root))] // `owner_node` is rooted.
-            let scope_root = ServoStylesheetInDocument {
-                sheet: sheet.clone(),
-                owner: StylesheetSource::Element(Dom::from_ref(owner_node)),
-            }
-            .implicit_scope_root();
+            // Sanderling: see `implicit_scope_root` of `ServoStylesheetInDocument`, which is only for
+            // layout. The parent is never a shadow root here.
+            let scope_root = owner_node
+                .upcast::<Node>()
+                .GetParentElement()
+                .map(|parent| {
+                    ImplicitScopeRoot::InLightTree(parent.upcast::<Node>().to_opaque_element())
+                });
             self.window.layout_mut().add_stylesheet(
                 sheet.clone(),
                 insertion_point.as_ref().map(|s| s.sheet.clone()),

@@ -40,6 +40,8 @@ const TICK: Duration = Duration::from_millis(50);
 const KEPT_BEFORE_PLAYING: Duration = Duration::from_secs(1);
 const KEPT_AT_END: Duration = Duration::from_secs(2);
 const KEPT_IN_PAUSE: Duration = Duration::from_secs(15);
+/// How long a script waits that reads the picture of a video nobody saw. This happens once a video.
+const LONGEST_WAIT_FOR_PICTURE: Duration = Duration::from_millis(500);
 
 pub type Renderer = Arc<Mutex<dyn VideoFrameRenderer>>;
 
@@ -73,6 +75,10 @@ struct Control {
     audible: bool,
     /// Whether there are pictures to go on with, or none are needed.
     visible: bool,
+    /// Whether nobody can see the pictures: they are left out while it plays.
+    out_of_sight: bool,
+    /// Whether pictures were left out, and none was shown since.
+    outdated: bool,
 }
 
 impl Control {
@@ -361,6 +367,10 @@ struct VideoThread {
     idle: Option<Instant>,
     /// Whether the decoder is gone until it plays again.
     parked: bool,
+    /// Whether pictures are left out because nobody sees them.
+    resting: bool,
+    /// Whether there ever was a picture. The page needs one, also out of sight.
+    began: bool,
     at_end: bool,
     failures: u32,
     /// The group that was decoded again after a failure, and how often.
@@ -370,6 +380,60 @@ struct VideoThread {
     /// Whether a decoder failed after a long wait. The chip does not answer then, and may not
     /// for a while, so the processor does it until something else is wanted.
     stuck: bool,
+    haste: Haste,
+}
+
+/// Whether the computer is too slow for the pictures. Decoding would take all processors then, and
+/// the page would stand still. Nobody hears that a silent film stumbles, so it leaves them time.
+struct Haste {
+    /// Since when it counts.
+    since: Instant,
+    /// How many samples were decoded since.
+    samples: u32,
+    /// How many pictures were due since, and how many of them too late.
+    due: u32,
+    late: u32,
+    /// For how many more seconds it pauses between samples. Then it tries again without.
+    pausing: u32,
+    /// How long each sample takes then, with the pause. Not measured while decoding one: decoders
+    /// with threads of their own go on with others meanwhile.
+    pace: Duration,
+}
+
+impl Haste {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            samples: 0,
+            due: 0,
+            late: 0,
+            pausing: 0,
+            pace: Duration::ZERO,
+        }
+    }
+
+    fn count(&mut self, behind: Micros) {
+        self.due += 1;
+        self.late += u32::from(behind > SECOND / 10);
+    }
+
+    fn look(&mut self, may_pause: bool) {
+        let elapsed = self.since.elapsed();
+        if !may_pause {
+            *self = Self::new();
+        } else if elapsed >= Duration::from_secs(1) {
+            let mut next = Self::new();
+            if self.pausing > 0 {
+                next.pausing = self.pausing - 1;
+                next.pace = self.pace;
+            } else if self.late * 2 > self.due {
+                next.pausing = 5;
+                // A third of what it can do.
+                next.pace = (elapsed * 3 / self.samples.max(1)).min(Duration::from_secs(1));
+            }
+            *self = next;
+        }
+    }
 }
 
 impl VideoThread {
@@ -385,11 +449,14 @@ impl VideoThread {
             played: false,
             idle: None,
             parked: false,
+            resting: false,
+            began: false,
             at_end: false,
             failures: 0,
             again: (None, 0),
             given_up: 0,
             stuck: false,
+            haste: Haste::new(),
         }
     }
 
@@ -409,9 +476,11 @@ impl VideoThread {
         let mut precise = None;
         loop {
             let version = self.shared.source.version();
-            let (closed, generation, clock, playing) = {
+            let (closed, generation, clock, playing, unseen, silent) = {
                 let control = self.shared.control();
-                (control.closed, control.generation, control.clock, control.playing)
+                let unseen = control.out_of_sight && control.playing;
+                let silent = control.muted || control.volume <= 0.0;
+                (control.closed, control.generation, control.clock, control.playing, unseen, silent)
             };
             if closed {
                 return;
@@ -426,6 +495,26 @@ impl VideoThread {
                 self.given_up = 0;
                 self.stuck = false;
                 self.go_to(clock.position);
+            }
+            if unseen && self.began {
+                if !std::mem::replace(&mut self.resting, true) {
+                    self.decoder = None;
+                    self.pictures = VecDeque::new();
+                    self.at_end = false;
+                    self.parked = false;
+                    self.shared.control().outdated = true;
+                }
+                // Playback waits neither for pictures nor, after a seek, for the first one.
+                self.shared.set_visible(true);
+                self.shared.primed(Kind::Video, self.generation);
+                self.shared.source.wait(version, Duration::from_secs(60));
+                continue;
+            }
+            if std::mem::take(&mut self.resting) {
+                // Shows where playback is now, also if it stands still.
+                self.shown = false;
+                self.idle = None;
+                self.go_to(clock.now());
             }
             if self.parked {
                 if !playing || self.at_end {
@@ -449,7 +538,12 @@ impl VideoThread {
                 && self.shared.source.can_skip(Kind::Video, &self.cursor, now)
             {
                 self.go_to(now);
+                if self.haste.pausing > 0 {
+                    // Shows the first picture that can be decoded, as it won't catch up anyway.
+                    self.from = 0;
+                }
             }
+            self.haste.look(clock.running && silent);
             let missing = match self.fill() {
                 Ok(missing) => missing,
                 Err(reason) => return self.shared.fail(reason),
@@ -469,6 +563,8 @@ impl VideoThread {
                     continue;
                 }
                 self.shown = true;
+                self.began = true;
+                self.shared.control().outdated = false;
                 self.shared.primed(Kind::Video, self.generation);
                 continue;
             }
@@ -476,6 +572,7 @@ impl VideoThread {
             let mut due = None;
             while self.pictures.front().is_some_and(|picture| picture.pts <= now) {
                 self.shared.frames.fetch_add(1, Ordering::Relaxed);
+                self.haste.count(now - self.pictures[0].pts);
                 #[cfg(test)]
                 self.shared.faults.took(&self.pictures[0]);
                 if due.replace(self.pictures.pop_front().unwrap()).is_some() {
@@ -528,9 +625,27 @@ impl VideoThread {
         }
     }
 
+    /// Waits, unless the page wants something else. New samples alone don't end it.
+    fn rest(&self, time: Duration) {
+        let end = Instant::now() + time;
+        loop {
+            let version = self.shared.source.version();
+            let left = end.saturating_duration_since(Instant::now());
+            let control = self.shared.control();
+            let changed = control.closed || !control.playing || control.generation != self.generation;
+            drop(control);
+            if left.is_zero() || changed {
+                return;
+            }
+            self.shared.source.wait(version, left);
+        }
+    }
+
     /// Decodes until there are some pictures. Returns whether it has to wait for samples.
     fn fill(&mut self) -> Result<bool, String> {
         let wanted = match self.pictures.front() {
+            // One after the other, to pause in between.
+            _ if self.haste.pausing > 0 => 1,
             Some(picture) if picture.pixels.len() > 4 << 20 => 3,
             _ => 5,
         };
@@ -555,6 +670,8 @@ impl VideoThread {
                             begin = Instant::now();
                             let (_, decoder) = self.decoder.as_mut().unwrap();
                             #[cfg(test)]
+                            self.shared.faults.dawdle();
+                            #[cfg(test)]
                             let decoder: &mut dyn VideoDecoder =
                                 if self.shared.faults.hit(sample.pts) {
                                     thread::sleep(*self.shared.faults.wait.lock().unwrap());
@@ -572,6 +689,10 @@ impl VideoThread {
             };
             if begin.elapsed() > Duration::from_millis(500) {
                 log::warn!("Decoding one picture took {:?}", begin.elapsed());
+            }
+            self.haste.samples += 1;
+            if self.haste.pausing > 0 {
+                self.rest(self.haste.pace.saturating_sub(begin.elapsed()));
             }
             let start = self.from;
             self.pictures.extend(decoded.drain(..).filter(|picture| picture.pts >= start - 1_000));
@@ -989,6 +1110,8 @@ impl MediaPlayer {
                 video: None,
                 audible: false,
                 visible: true,
+                out_of_sight: false,
+                outdated: false,
             }),
             events: Mutex::new(events),
             renderer,
@@ -1183,6 +1306,19 @@ impl Player for MediaPlayer {
         Some(seconds(self.shared.control().clock.now()))
     }
 
+    fn set_out_of_sight(&self, out_of_sight: bool) {
+        if self.shared.control().out_of_sight != out_of_sight {
+            self.shared.change(|control| control.out_of_sight = out_of_sight);
+        }
+    }
+
+    fn wait_for_picture(&self) {
+        let start = Instant::now();
+        while self.shared.control().outdated && start.elapsed() < LONGEST_WAIT_FOR_PICTURE {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     fn frame_counts(&self) -> (u32, u32) {
         (
             self.shared.frames.load(Ordering::Relaxed),
@@ -1215,6 +1351,9 @@ mod tests {
         pub patient: std::sync::atomic::AtomicBool,
         /// How long it takes until a sample turns out not to be decoded.
         pub wait: Mutex<Duration>,
+        /// How long each sample takes on top, for a slow computer, and how long they took together.
+        pub slow: Mutex<Duration>,
+        pub spent: Mutex<Duration>,
         /// For each decoder, whether it was asked to use the processor.
         pub opened: Mutex<Vec<bool>>,
         /// The time and the width of each picture that was due, shown or too late.
@@ -1222,6 +1361,14 @@ mod tests {
     }
 
     impl Faults {
+        pub fn dawdle(&self) {
+            let time = *self.slow.lock().unwrap();
+            if !time.is_zero() {
+                thread::sleep(time);
+                *self.spent.lock().unwrap() += time;
+            }
+        }
+
         pub fn took(&self, picture: &Picture) {
             self.taken.lock().unwrap().push((picture.pts, picture.width));
         }
@@ -1398,6 +1545,72 @@ mod tests {
             });
             let (frames, _) = film.player.frame_counts();
             assert!((least..=150).contains(&frames), "{frames} pictures with {damaged:?}");
+        }
+    }
+
+    /// Out of sight, time goes on without pictures. Afterwards there are some at once.
+    #[test]
+    fn leaves_pictures_out() {
+        let _alone = decode::tests::alone();
+        let film = film(|_| {});
+        film.source.set_duration(6.08);
+        film.source.set_ended(true);
+        film.player.set_out_of_sight(true);
+        film.player.play().unwrap();
+        film.until("being ready", |event| matches!(event, PlayerEvent::StateChanged(_)));
+        while film.events.recv_timeout(Duration::from_millis(1_500)).is_ok()
+            && film.player.position().unwrap() < 1.5
+        {}
+        let (frames, _) = film.player.frame_counts();
+        assert!(film.player.position().unwrap() >= 1.0, "time stands still");
+        assert!(frames < 10, "{frames} pictures that nobody saw");
+
+        let is_picture = |event: &PlayerEvent| matches!(event, PlayerEvent::VideoFrameUpdated);
+        film.player.set_out_of_sight(false);
+        film.until("a picture", is_picture);
+        thread::sleep(Duration::from_secs(1));
+        let (seen, _) = film.player.frame_counts();
+        assert!((frames + 10..frames + 60).contains(&seen), "{seen} pictures after {frames}");
+
+        // A page that stops it, to draw it somewhere, gets the picture of that moment.
+        film.player.set_out_of_sight(true);
+        thread::sleep(Duration::from_millis(300));
+        while film.events.try_recv().is_ok() {}
+        film.player.pause().unwrap();
+        film.until("the picture of the pause", is_picture);
+
+        // One that is played to its end says so.
+        film.player.set_playback_rate(4.0).unwrap();
+        film.player.play().unwrap();
+        film.until("the end", |event| matches!(event, PlayerEvent::EndOfStream));
+        film.player.seek(1.0).unwrap();
+        film.until("the seek", |event| matches!(event, PlayerEvent::SeekDone(_)));
+    }
+
+    /// A silent film that the computer is too slow for leaves time for the page, but still moves.
+    #[test]
+    fn leaves_time_when_too_slow() {
+        let _alone = decode::tests::alone();
+        for (muted, slow, share) in [(true, 100, 0.0..0.5), (false, 100, 0.8..1.1), (true, 5, 0.0..0.3)] {
+            let film = film(|_| {});
+            film.source.set_duration(6.08);
+            film.source.set_ended(true);
+            film.player.set_mute(muted).unwrap();
+            film.until("being ready", |event| matches!(event, PlayerEvent::StateChanged(_)));
+            *film.player.shared.faults.slow.lock().unwrap() = Duration::from_millis(slow);
+            film.player.play().unwrap();
+            // It finds out in the first second or so.
+            thread::sleep(Duration::from_millis(1_800));
+            while film.events.try_recv().is_ok() {}
+            let spent = *film.player.shared.faults.spent.lock().unwrap();
+            thread::sleep(Duration::from_millis(2_500));
+            let spent = *film.player.shared.faults.spent.lock().unwrap() - spent;
+            let part = spent.as_secs_f64() / 2.5;
+            assert!(share.contains(&part), "decoded {part} of the time, muted {muted}, {slow} ms");
+            let shown = film.events.try_iter();
+            let shown = shown.filter(|event| matches!(event, PlayerEvent::VideoFrameUpdated)).count();
+            let least = if slow > 40 { 2 } else { 40 };
+            assert!(shown >= least, "{shown} pictures, muted {muted}, {slow} ms");
         }
     }
 

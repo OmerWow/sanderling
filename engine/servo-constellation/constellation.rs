@@ -114,7 +114,7 @@ use embedder_traits::resources::{self, Resource};
 use embedder_traits::user_contents::{UserContentManagerId, UserContents};
 use embedder_traits::{
     KEEPS_SPARE_PROCESS,
-    AnimationState, EmbedderControlId, EmbedderControlResponse, EmbedderMsg, EmbedderProxy,
+    AnimationState, ContextMenuAction, EmbedderControlId, EmbedderControlResponse, EmbedderMsg, EmbedderProxy,
     FocusSequenceNumber, GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome,
     JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, LoadStatus,
     MediaSessionActionType,
@@ -4692,9 +4692,7 @@ where
             // Worker only rAF may not produce a display list so request a frame
             // for the next refresh-driver tick.
             self.paint_proxy
-                .send(PaintMessage::GenerateFrame(vec![PainterId::from(
-                    provider_webview_id,
-                )]));
+                .send(PaintMessage::GenerateFrame(vec![provider_webview_id]));
         }
     }
 
@@ -7515,6 +7513,12 @@ where
             warn!("Not sending embedder control response for unknown pipeline {pipeline_id:?}");
             return;
         };
+
+        // Sanderling: The menu can have been open for a while.
+        if let EmbedderControlResponse::ContextMenu(Some(ContextMenuAction::Paste)) = response {
+            gateway::note_input(id.webview_id);
+            pipeline.event_loop.note_paste(id.webview_id);
+        }
 
         if let Err(error) = pipeline
             .event_loop

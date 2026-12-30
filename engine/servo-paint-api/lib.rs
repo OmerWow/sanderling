@@ -70,6 +70,20 @@ impl PaintProxy {
         self.route_msg(Ok(msg))
     }
 
+    /// Added for Sanderling: like [`Self::cross_process_paint_api`], but only for this process, and a
+    /// message is with the receiver as soon as it is sent. Over the router, a message of a page that
+    /// was sent later can come first.
+    pub fn in_process_paint_api(&self) -> CrossProcessPaintApi {
+        let sender = self.sender.clone();
+        let event_loop_waker = self.event_loop_waker.clone();
+        CrossProcessPaintApi::new(GenericCallback::new_in_process(move |message| {
+            if let Err(error) = sender.send(message) {
+                warn!("Failed to send response ({error:?}).");
+            }
+            event_loop_waker.wake();
+        }))
+    }
+
     /// Helper method to route a deserialized IPC message to the receiver.
     ///
     /// This method is a temporary solution, and will be removed when migrating
@@ -155,8 +169,8 @@ pub enum PaintMessage {
         display_list_data_receiver: GenericReceiver<SerializableDisplayListPayload>,
     },
     /// Ask the renderer to generate a frame for the current set of display lists
-    /// from the given `PainterId`s that have been sent to the renderer.
-    GenerateFrame(Vec<PainterId>),
+    /// for the given `WebViewId`s that have been sent to the renderer.
+    GenerateFrame(Vec<WebViewId>),
     /// Create a new image key. The result will be returned via the
     /// provided channel sender.
     GenerateImageKey(WebViewId, GenericSender<ImageKey>),
@@ -403,8 +417,8 @@ impl CrossProcessPaintApi {
     }
 
     /// Ask the Servo renderer to generate a new frame after having new display lists.
-    pub fn generate_frame(&self, painter_ids: Vec<PainterId>) {
-        if let Err(error) = self.0.send(PaintMessage::GenerateFrame(painter_ids)) {
+    pub fn generate_frame(&self, webview_ids: Vec<WebViewId>) {
+        if let Err(error) = self.0.send(PaintMessage::GenerateFrame(webview_ids)) {
             warn!("Error generating frame: {error}");
         }
     }
@@ -601,15 +615,15 @@ pub enum WebRenderImageHandlerType {
 pub struct SharedImages(Arc<Mutex<FxHashMap<ExternalImageId, Arc<GenericSharedMemory>>>>);
 
 impl SharedImages {
-    pub fn insert(&self, id: ExternalImageId, pixels: GenericSharedMemory) {
-        self.0.lock().unwrap().insert(id, Arc::new(pixels));
+    pub fn insert(&self, id: ExternalImageId, pixels: Arc<GenericSharedMemory>) {
+        self.0.lock().unwrap().insert(id, pixels);
     }
 
     pub fn remove(&self, id: &ExternalImageId) {
         self.0.lock().unwrap().remove(id);
     }
 
-    fn get(&self, id: &ExternalImageId) -> Option<Arc<GenericSharedMemory>> {
+    pub fn get(&self, id: &ExternalImageId) -> Option<Arc<GenericSharedMemory>> {
         self.0.lock().unwrap().get(id).cloned()
     }
 }
