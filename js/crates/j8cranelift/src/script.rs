@@ -1394,7 +1394,7 @@ impl<'a> Script<'a> {
     }
 
     /// The instructions the code can be entered at.
-    pub fn run(mut self) -> Option<(Box<[u32]>, Marks, bool)> {
+    pub fn run(mut self) -> Option<(Box<[u32]>, Marks)> {
         let which = self.b.block_params(self.b.current_block()?)[1];
         let entries: Vec<usize> = self.shape.entries.iter().copied().collect();
         let (called, others) = (self.block(), self.cold());
@@ -1420,9 +1420,8 @@ impl<'a> Script<'a> {
         let nothing = self.bits(ValueBits::UNDEFINED);
         self.b.ins().return_(&[leave, nothing]);
         self.b.seal_all_blocks();
-        let loops = self.shape.loops;
         self.b.finalize(self.target);
-        Some((entries.into_iter().map(|pc| u32::try_from(pc).ok()).collect::<Option<_>>()?, self.marks, loops))
+        Some((entries.into_iter().map(|pc| u32::try_from(pc).ok()).collect::<Option<_>>()?, self.marks))
     }
 
     /// Fills the registers of the function, which was just called: all but the first two and the parameters it was given.
