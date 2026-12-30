@@ -2179,7 +2179,7 @@ impl Executor<'_> {
         // What is kept would be wrong elsewhere.
         let trusts = TRUSTS.load(core::sync::atomic::Ordering::Relaxed) && shelf.is_none() && heat.all.borrow().len() < VERSIONS;
         let mut kept = trusts.then(crate::Relied::default);
-        let source = Source::new(self, loaded, prepared, kept.as_mut());
+        let mut source = Source::new(self, loaded, prepared, kept.as_mut());
         let (mut callees, mut all) = (Vec::new(), Vec::new());
         // Each level is a frame that may have to be opened.
         let more = if trusts { MachineCtx::SPARE - 2 } else { 0 };
@@ -2233,6 +2233,14 @@ impl Executor<'_> {
             all.codes.extend(kept.codes);
         }
         heat.unrun.set(source.unrun.len());
+        // Some hot functions keep returning to the interpreter for short
+        // branches they missed during warmup. On a later compilation, let
+        // the normal generator cover those instructions too. Keep the
+        // original observation count for detecting changes in coverage.
+        let limit = (source.code.insns.len() / 4).clamp(8, 64);
+        if heat.is_made() && source.unrun.len() <= limit && self.shelf_of(loaded).is_some_and(|s| !s.lasts()) {
+            source.unrun = Box::default();
+        }
         heat.missed.borrow_mut().new = false;
         heat.misses.set(0);
         heat.apart.set(false);
