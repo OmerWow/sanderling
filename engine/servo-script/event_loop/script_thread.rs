@@ -657,7 +657,9 @@ impl ScriptThreadFactory for ScriptThread {
         let script_thread_id = state.id;
         thread::Builder::new()
             .name(format!("Script#{script_thread_id}"))
-            .stack_size(8 * 1024 * 1024) // 8 MiB stack to be consistent with other browsers.
+            // Style and layout walk the DOM recursively. The stack is reserved address space, committed only
+            // as it is used.
+            .stack_size(32 * 1024 * 1024)
             .spawn(move || {
                 profile_traits::debug_event!(
                     "ScriptThread::spawned",
@@ -4911,6 +4913,15 @@ impl ScriptThread {
             .and_then(|h| h.typed_get::<ReferrerPolicyHeader>())
             .into();
         document.set_referrer_policy(referrer_policy);
+        // An `Origin-Agent-Cluster: ?1` response header asks for an origin-keyed agent cluster, so
+        // document.domain must not relax the origin (see Document::SetDomain).
+        let origin_keyed = metadata
+            .headers
+            .as_deref()
+            .and_then(|headers| headers.get("origin-agent-cluster"))
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim() == "?1");
+        document.set_origin_keyed(origin_keyed);
 
         self.documents
             .borrow_mut()

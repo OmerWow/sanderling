@@ -1048,6 +1048,7 @@ impl Extensions {
     pub fn menu(&self, info: &ContextMenuElementInformation) -> Vec<MenuEntry> {
         self.all()
             .iter()
+            .filter(|installed| installed.extension.may_call("contextMenus"))
             .flat_map(|installed| {
                 let menus = installed.menus.borrow();
                 menus
@@ -1060,7 +1061,8 @@ impl Extensions {
 
     /// What an extension adds to the menu of its button.
     pub fn button_menu(&self, extension_id: &str) -> Vec<MenuEntry> {
-        let Some(installed) = self.get(extension_id) else {
+        let installed = self.get(extension_id);
+        let Some(installed) = installed.filter(|it| it.extension.may_call("contextMenus")) else {
             return Vec::new();
         };
         let menus = installed.menus.borrow();
@@ -1265,6 +1267,7 @@ impl Extensions {
         extension.set_granted_access(access);
         permissions::save(extension, &self.storage_folder.join(&extension.id))?;
         self.use_permissions(extension);
+        self.stop_what_is_not_permitted(installed);
         if let Some(environment) = self.environment() {
             installed
                 .install_worlds(&environment.content, &self.language)
@@ -1272,6 +1275,41 @@ impl Extensions {
             installed.install_registered(&environment.content);
         }
         Ok(())
+    }
+
+    /// Ends what an extension has started with a permission that it does not have any more. Its
+    /// events, rules, registered scripts and menus go by the permissions of the moment, and are
+    /// there again if it gets them back.
+    fn stop_what_is_not_permitted(&self, installed: &Installed) {
+        let extension = &installed.extension;
+        installed.session.borrow_mut().check_request_events();
+        installed.update_request_events(&self.rules);
+        if !extension.may_call("alarms") {
+            let mut session = installed.session.borrow_mut();
+            if !session.alarms().is_empty() {
+                session.change_alarms(|alarms| alarms.clear());
+            }
+        }
+        if !extension.may_call("notifications") {
+            installed.notifications.take();
+            self.notifications_changed.set(true);
+        }
+        if !extension.may_call("offscreen") {
+            installed.close_offscreen(self);
+        }
+        if !extension.may_call("sidePanel") {
+            self.forget_panels_of(&extension.id);
+        }
+        if !extension.has_permission("nativeMessaging") {
+            let mut companions = installed.companions.borrow_mut();
+            companions.end_all(&mut installed.session.borrow_mut());
+        }
+        if extension.can_have_permission("proxy") {
+            self.proxy_choices.borrow_mut().is_stale = true;
+            self.pass_on_proxies();
+        }
+        // It can show how many requests were blocked.
+        self.buttons_changed.set(true);
     }
 
     /// `chrome.permissions.request`.
@@ -1595,7 +1633,7 @@ impl Installed {
     ) -> Result<(), Box<dyn Error>> {
         let extension = &self.extension;
         let mut scripts = Vec::new();
-        if self.registered.borrow().is_some() {
+        if self.registered.borrow().is_some() && extension.has_permission("scripting") {
             // Makes a world in each page, so that there is one when the extension wants to run a
             // script in it.
             let everywhere = UserScriptFilter {
@@ -1689,7 +1727,7 @@ impl Installed {
                     return request.failure(error);
                 }
                 if event.starts_with("webNavigation.")
-                    && !self.extension.has_permission("webNavigation")
+                    && !self.extension.may_call(&event)
                 {
                     return request.failure(
                         "The extension does not have the webNavigation permission.".into(),
@@ -1798,6 +1836,10 @@ impl Installed {
             }
             Request::Locks {} if place.is_page => {
                 return request.success(session.locks.describe().to_string());
+            }
+            Request::Call { api, .. } if place.is_page && !self.extension.may_call(&api) => {
+                return request
+                    .failure("The extension does not have the permission for this.".into());
             }
             Request::Call { api, args } if place.is_page => {
                 if let Some(name) = api.strip_prefix("scripting.")
@@ -1920,8 +1962,9 @@ impl Installed {
 
     fn update_request_events(&self, rules: &Rules) {
         if let Some(events) = self.session.borrow_mut().take_request_events()
-            && self.extension.has_permission("webRequest")
+            && self.extension.can_have_permission("webRequest")
         {
+            // Leaves out those that it has no permission for.
             rules.web_requests.set_listeners(&self.extension, &events);
         }
     }

@@ -994,7 +994,8 @@ impl<'a> Session<'a> {
             return Ok(());
         }
         // As a person would, so that the page notices.
-        if let Some(point) = self.locate(document, element)? {
+        let point = self.locate(document, element)?;
+        if let Some(point) = point {
             self.mouse(point, How::Click)?;
         }
         if answer["click"] == true {
@@ -1006,6 +1007,13 @@ impl<'a> Session<'a> {
         };
         let page = self.page()?;
         let selected = self.demand(document, "selectAll", json!({ "ref": element }))?;
+        if let Some(point) = point
+            && selected["hasMoved"] == true
+        {
+            // The page answers this behind what it says about the focus, which has to be known
+            // before the first key.
+            self.mouse(point, How::Hover)?;
+        }
         if selected["holds"] == true {
             self.send(&page, key_events(&Key::Named(NamedKey::Backspace), Modifiers::empty()))?;
         }

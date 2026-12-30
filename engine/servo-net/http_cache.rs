@@ -617,6 +617,25 @@ impl HttpCache {
         self.entries.len()
     }
 
+    /// Removes every cached response, in memory and on disk, whose URL has the given origin.
+    /// Used to honor the Clear-Site-Data `cache` directive. Scoped to the exact origin, so a
+    /// response clears only its own origin's cached entries.
+    pub async fn clear_for_origin(&self, url: &ServoUrl) {
+        let origin = url.origin();
+        let keys: Vec<CacheKey> = self
+            .entries
+            .iter()
+            .filter(|(key, _)| key.url().origin() == origin)
+            .map(|(key, _)| key)
+            .collect();
+        for key in keys {
+            self.entries.remove(&key);
+        }
+        if let Some(disk_cache) = &self.disk_cache {
+            disk_cache.delete_for_origin(&origin).await;
+        }
+    }
+
     /// Saves removes all elements from the memory cache and stores them in the disk cache.
     pub async fn drain_to_disk(&self) {
         if let Some(disk_cache) = &self.disk_cache {

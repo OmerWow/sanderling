@@ -13,6 +13,7 @@ use rustc_hash::FxHashMap;
 use sanderling_store::Store;
 use sanderling_store::redb::{Error, ReadableTable, TableDefinition};
 use servo_config::pref;
+use servo_url::ImmutableOrigin;
 use servo_url::ServoUrl;
 use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock};
 
@@ -336,6 +337,23 @@ impl DiskCache {
             error!("Could not save disk cache: {error}");
         }
         inner.store.compact();
+    }
+
+    /// Removes every disk-cached entry whose URL has the given origin, for the
+    /// Clear-Site-Data `cache` directive.
+    pub(crate) async fn delete_for_origin(&self, origin: &ImmutableOrigin) {
+        let mut inner = self.inner.lock().await;
+        let matching: Vec<(CacheKey, u64)> = inner
+            .index
+            .entries
+            .iter()
+            .filter(|(key, _)| key.url().origin() == *origin)
+            .map(|(key, (place, _))| (key.clone(), *place))
+            .collect();
+        for (key, _) in &matching {
+            inner.index.remove(key);
+        }
+        inner.delete(matching);
     }
 
     /// Clears the disk cache.

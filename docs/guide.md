@@ -66,7 +66,7 @@ Files can be dragged from other programs onto a page that takes them, such as an
 
 Ctrl+, or "Settings" in the menu button opens the settings, a page at `sanderling://settings`. What it changes is in `settings.json`, in the data folder. `src/settings_page/` has the page and `src/browser/settings_page.rs` what it does. Web pages and extensions can neither open nor ask it.
 
-A new start opens a window as large as the one that was used last, and maximized if that one was (`window_size` and `is_maximized` in `settings.json`). On a smaller screen it is no larger than the screen.
+A new start opens a window as large as the one that was used last, and maximized if that one was (`window_size` and `is_maximized` in `settings.json`). On a smaller screen it is no larger than the screen. The very first window is 1280 x 800, or maximized if the screen is no larger than that.
 
 "Privacy and security" there lists the sites that keep something on this computer. It deletes the cookies, storage, databases and caches of one site or of all, also from the disk. That signs you out. Extensions keep their data. A page that is still open can store something again.
 
@@ -148,7 +148,7 @@ Pages run in the sandbox, as in the browser. Uploads, downloads and permissions 
 
 ## Proxies
 
-Sanderling goes to the internet through the proxy that is set for the whole computer: in "Proxy" in the settings of Windows, in the network settings of a Mac, and in those of GNOME, KDE and other desktops on Linux. A change counts for the next page, on macOS and Linux once the window has the focus again. It knows proxies for HTTP, HTTPS and SOCKS (4 and 5), the list of exceptions, scripts that choose the proxy ("PAC", from an address), and finding such a script automatically. Pages do not wait while it looks for one. This computer itself is always reached without a proxy. On Linux, variables such as `https_proxy` come first; elsewhere they count if the system has no proxy. `"system_proxy": false` in `settings.json` leaves the system's proxy out.
+Sanderling goes to the internet through the proxy that is set for the whole computer: in "Proxy" in the settings of Windows, in the network settings of a Mac, and in those of GNOME, KDE and other desktops on Linux. A change counts for the next page, on macOS and Linux once the window has the focus again. It knows proxies for HTTP, HTTPS and SOCKS (4 and 5), the list of exceptions, scripts that choose the proxy ("PAC", from an address), and finding such a script automatically. Pages do not wait while it looks for one. This computer itself is always reached without a proxy. On Linux, the variables `http_proxy`, `https_proxy` and `all_proxy` come first, in small or capital letters; elsewhere they count if the system has no proxy. `all_proxy` is for what has no proxy of its own, and `no_proxy` lists the exceptions. `"system_proxy": false` in `settings.json` leaves the system's proxy out.
 
 Extensions can choose the proxy too, such as SwitchyOmega or ZeroOmega, and theirs comes first. If there are several, the one that was added last decides. Private windows use the same proxy, although no extensions run there.
 
@@ -225,7 +225,7 @@ These parts work:
 - `chrome.contextMenus`: entries in the right-click menu of a page. Those for an extension's button show when you click it with the right mouse button.
 - `chrome.notifications`: cards in the lower right corner of the window, with up to two buttons.
 - `chrome.bookmarks`, and `chrome.cookies` for the sites that the extension may use.
-- `chrome.permissions`: an extension can ask you for more than it has at first. The question is a card in the corner of the window. With `activeTab` it may use the page that is open when you click its button, and no other.
+- `chrome.permissions`: an extension can ask you for more than it has at first. The question is a card in the corner of the window. When it gives a permission back, its functions, events, rules and scripts for that permission stop at once. With `activeTab` it may use the page that is open when you click its button, and no other.
 - `chrome.userScripts`. Unlike Chrome, this works for every extension that asks for it.
 - A page of its own for new tabs, icons that a script draws for its button, and `chrome.tabs.captureVisibleTab`.
 - `chrome.webNavigation` and `chrome.offscreen`.

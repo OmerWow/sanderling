@@ -1035,6 +1035,11 @@ pub(crate) fn constellation(
                     _ = answer.send(rights.stored_code());
                     return;
                 },
+                Ok((webview, _, message @ ScriptToConstellationMessage::InputEventsHandled(_)))
+                    if !rights.has_webview(*webview) =>
+                {
+                    return refuse(&rights, message.into());
+                },
                 Ok((_, _, message)) if !rights.check_script_message(message) => {
                     return refuse(&rights, message.into());
                 },

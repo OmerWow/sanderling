@@ -805,7 +805,8 @@
     };
     if (permissions.has("system.display") && !chrome.system?.display) {
       (chrome.system ??= {}).display = {
-        getInfo: (...args) => answer(getScreens(), splitCallback(args)[1]),
+        getInfo: (...args) =>
+          answer(send("call", { api: "system.display.getInfo", args: [] }).then(getScreens), splitCallback(args)[1]),
         onDisplayChanged: new Event(),
       };
     }
@@ -1023,7 +1024,14 @@
       for (const name of added?.permissions ?? []) permissions.add(name);
       addOptionalApis();
     };
-    if (manifest.optional_permissions?.length) chrome.permissions.onAdded.addListener(gained);
+    // The functions stay, because the permission can come back. The browser refuses them.
+    const lost = (removed) => {
+      for (const name of removed?.permissions ?? []) permissions.delete(name);
+    };
+    if (manifest.optional_permissions?.length) {
+      chrome.permissions.onAdded.addListener(gained);
+      chrome.permissions.onRemoved.addListener(lost);
+    }
     if (manifest.commands) {
       chrome.commands = { ...remote("commands", ["getAll"]), ...eventsOf("commands", ["onCommand"]) };
     }
@@ -1066,7 +1074,7 @@
       if (!/^https?:/.test(request.url) || !extension.hosts) return pageFetch(request);
       const through = `${runtime.getURL("_sanderling/fetch")}?${encodeURIComponent(request.url)}`;
       const body = /^(GET|HEAD)$/.test(request.method) ? undefined : await request.arrayBuffer();
-      const result = await pageFetch(through, {
+      return pageFetch(through, {
         method: request.method,
         headers: request.headers,
         body,
@@ -1074,8 +1082,6 @@
         cache: request.cache,
         credentials: request.credentials,
       });
-      Object.defineProperty(result, "url", { value: request.url });
-      return result;
     };
   };
 

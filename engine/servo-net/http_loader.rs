@@ -140,6 +140,9 @@ pub struct HttpState {
     pub client: StdArc<Clients>,
     pub override_manager: CertificateErrorOverrideManager,
     pub embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+    /// Sanderling: whether this state belongs to private (incognito) windows. Used to clear only
+    /// the matching storage for a `Clear-Site-Data: "storage"` response.
+    pub is_private: bool,
 }
 
 impl HttpState {
@@ -461,6 +464,55 @@ fn set_cookies_from_headers(
         if let Ok(cookie_str) = std::str::from_utf8(cookie_bytes) {
             set_cookie_for_url(cookie_jar, url, cookie_str, context);
         }
+    }
+}
+
+/// Which Clear-Site-Data directives a response asked for.
+/// <https://w3c.github.io/webappsec-clear-site-data/>
+#[derive(Default)]
+struct ClearSiteData {
+    cookies: bool,
+    cache: bool,
+    storage: bool,
+}
+
+/// Parses the `Clear-Site-Data` response header. Its value is a list of quoted tokens, e.g.
+/// `"cookies", "storage"`. The `executionContexts` directive is not honored.
+fn parse_clear_site_data(headers: &HeaderMap) -> ClearSiteData {
+    let mut result = ClearSiteData::default();
+    for value in headers.get_all("clear-site-data") {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for directive in value.split(',') {
+            match directive.trim().trim_matches('"') {
+                "cookies" => result.cookies = true,
+                "cache" => result.cache = true,
+                "storage" => result.storage = true,
+                "*" => {
+                    result.cookies = true;
+                    result.cache = true;
+                    result.storage = true;
+                },
+                _ => {},
+            }
+        }
+    }
+    result
+}
+
+/// Processes the `cookies` part of the `Clear-Site-Data` response header.
+///
+/// Only honored over a potentially trustworthy (secure) connection, so one site cannot clear
+/// another's cookies over plain HTTP.
+fn clear_site_data(url: &ServoUrl, headers: &HeaderMap, cookie_jar: &RwLock<CookieStorage>) {
+    if !url.is_potentially_trustworthy() {
+        return;
+    }
+    if parse_clear_site_data(headers).cookies {
+        // clear_storage keys on the registrable domain, which matches the cookie store's own
+        // scope, so this clears the origin's cookies across its subdomains and no further.
+        cookie_jar.write().clear_storage(Some(url));
     }
 }
 
@@ -2987,6 +3039,24 @@ async fn http_network_fetch(
         .hsts_list
         .write()
         .update_hsts_list_from_response(&url, &response.headers);
+    clear_site_data(&url, &response.headers, &context.state.cookie_jar);
+    if url.is_potentially_trustworthy() {
+        let directives = parse_clear_site_data(&response.headers);
+        if directives.cache {
+            context.state.http_cache.clear_for_origin(&url).await;
+        }
+        if directives.storage {
+            // The embedder derives the site from this net-authenticated URL and clears the
+            // site's web/session/IndexedDB/Cache storage; the page cannot name another site.
+            context
+                .state
+                .embedder_proxy
+                .send(NetToEmbedderMsg::ClearStorageForOrigin(
+                    url.clone(),
+                    context.state.is_private,
+                ));
+        }
+    }
 
     // TODO these steps
     // Step 16
@@ -3547,5 +3617,101 @@ fn set_requests_referrer_policy_on_redirect(request: &mut Request, response: &Re
     // Step 2: If policy is not the empty string, then set request’s referrer policy to policy.
     if referrer_policy != ReferrerPolicy::EmptyString {
         request.referrer_policy = referrer_policy;
+    }
+}
+
+#[cfg(test)]
+mod clear_site_data_tests {
+    use http::HeaderValue;
+    use net_traits::CookieSource;
+    use net_traits::cookie_context::CookieContext;
+    use parking_lot::RwLock;
+    // For the list of public suffixes.
+    use servo_default_resources as _;
+    use servo_url::ServoUrl;
+
+    use super::{clear_site_data, parse_clear_site_data};
+    use crate::cookie::ServoCookie;
+    use crate::cookie_storage::CookieStorage;
+
+    fn jar_with_cookie(url: &ServoUrl) -> RwLock<CookieStorage> {
+        let mut storage = CookieStorage::new(5);
+        let cookie =
+            ServoCookie::from_cookie_string("sid=secret", url, CookieSource::HTTP).unwrap();
+        storage.push(cookie, url, CookieSource::HTTP);
+        RwLock::new(storage)
+    }
+
+    fn cookie_header(jar: &RwLock<CookieStorage>, url: &ServoUrl) -> Option<String> {
+        let mut jar = jar.write();
+        jar.remove_expired_cookies_for_url(url);
+        jar.cookies_for_url(url, CookieSource::HTTP, &CookieContext::unrestricted())
+    }
+
+    fn headers_with_clear_site_data(value: &str) -> super::HeaderMap {
+        let mut headers = super::HeaderMap::new();
+        headers.append("clear-site-data", HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn cookies_are_cleared_over_a_secure_connection() {
+        let url = ServoUrl::parse("https://example.org/").unwrap();
+        let jar = jar_with_cookie(&url);
+        assert_eq!(cookie_header(&jar, &url).as_deref(), Some("sid=secret"));
+
+        clear_site_data(&url, &headers_with_clear_site_data("\"cookies\""), &jar);
+        assert_eq!(cookie_header(&jar, &url), None);
+    }
+
+    #[test]
+    fn the_wildcard_clears_cookies() {
+        let url = ServoUrl::parse("https://example.org/").unwrap();
+        let jar = jar_with_cookie(&url);
+        clear_site_data(&url, &headers_with_clear_site_data("\"*\""), &jar);
+        assert_eq!(cookie_header(&jar, &url), None);
+    }
+
+    #[test]
+    fn cookies_are_not_cleared_over_an_insecure_connection() {
+        // A non-loopback http: origin is not potentially trustworthy, so one site cannot clear
+        // another's cookies over plain HTTP.
+        let url = ServoUrl::parse("http://example.org/").unwrap();
+        let jar = jar_with_cookie(&url);
+        clear_site_data(&url, &headers_with_clear_site_data("\"cookies\""), &jar);
+        assert_eq!(cookie_header(&jar, &url).as_deref(), Some("sid=secret"));
+    }
+
+    #[test]
+    fn unrelated_directives_leave_cookies_alone() {
+        let url = ServoUrl::parse("https://example.org/").unwrap();
+        let jar = jar_with_cookie(&url);
+        clear_site_data(
+            &url,
+            &headers_with_clear_site_data("\"storage\", \"cache\""),
+            &jar,
+        );
+        assert_eq!(cookie_header(&jar, &url).as_deref(), Some("sid=secret"));
+    }
+
+    #[test]
+    fn the_cache_directive_is_parsed() {
+        let d = parse_clear_site_data(&headers_with_clear_site_data("\"cache\""));
+        assert!(d.cache && !d.cookies);
+
+        let d = parse_clear_site_data(&headers_with_clear_site_data("\"cookies\", \"cache\""));
+        assert!(d.cache && d.cookies);
+
+        let wildcard = parse_clear_site_data(&headers_with_clear_site_data("\"*\""));
+        assert!(wildcard.cache && wildcard.cookies);
+
+        let storage = parse_clear_site_data(&headers_with_clear_site_data("\"storage\""));
+        assert!(storage.storage && !storage.cache && !storage.cookies);
+
+        let wildcard_storage = parse_clear_site_data(&headers_with_clear_site_data("\"*\""));
+        assert!(wildcard_storage.storage);
+
+        let unrelated = parse_clear_site_data(&headers_with_clear_site_data("\"executionContexts\""));
+        assert!(!unrelated.cache && !unrelated.cookies && !unrelated.storage);
     }
 }

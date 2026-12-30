@@ -1180,12 +1180,12 @@ impl WebGL2RenderingContext {
         Ok(())
     }
 
-    /// Whether uploads can come from the buffer bound to `PIXEL_UNPACK_BUFFER`, from `offset` on.
-    /// Generates an error if not.
-    fn validate_unpack_buffer(&self, offset: i64, with_images: bool) -> bool {
+    /// The number of bytes from `offset` to the end of the buffer bound to `PIXEL_UNPACK_BUFFER`,
+    /// if uploads can come from it. Generates an error if not.
+    fn validate_unpack_buffer(&self, offset: i64, with_images: bool) -> Option<usize> {
         let Some(buffer) = self.bound_pixel_unpack_buffer.get() else {
             self.base.webgl_error(InvalidOperation);
-            return false;
+            return None;
         };
         if self
             .bound_transform_feedback_buffer
@@ -1193,11 +1193,14 @@ impl WebGL2RenderingContext {
             .is_some_and(|feedback| feedback == buffer)
         {
             self.base.webgl_error(InvalidOperation);
-            return false;
+            return None;
         }
-        if offset < 0 || offset as usize > buffer.capacity() {
+        let available = usize::try_from(offset)
+            .ok()
+            .and_then(|offset| buffer.capacity().checked_sub(offset));
+        if available.is_none() {
             self.base.webgl_error(InvalidValue);
-            return false;
+            return None;
         }
         // TODO: Apply the unpack layout to pixel unpack buffer uploads.
         let mut layout = self.base.texture_unpack_layout();
@@ -1207,9 +1210,9 @@ impl WebGL2RenderingContext {
         }
         if layout != Default::default() {
             self.base.webgl_error(InvalidOperation);
-            return false;
+            return None;
         }
-        true
+        available
     }
 
     /// Checks what all `texSubImage3D` functions have in common, and generates the errors.
@@ -3725,9 +3728,9 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         type_: u32,
         pbo_offset: i64,
     ) -> Fallible<()> {
-        if !self.validate_unpack_buffer(pbo_offset, true) {
+        let Some(available) = self.validate_unpack_buffer(pbo_offset, true) else {
             return Ok(());
-        }
+        };
         let Ok(image) = TexImage3DValidator::new(
             &self.base,
             target,
@@ -3744,6 +3747,15 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         .validate() else {
             return Ok(());
         };
+        if !self.base.validate_unpack_size(
+            available,
+            image.width,
+            image.height,
+            Some(image.depth),
+            bytes_per_pixel(image.format, image.data_type),
+        ) {
+            return Ok(());
+        }
         if let Err(error) = image.texture.initialize(
             image.target,
             image.width,
@@ -3901,9 +3913,9 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         type_: u32,
         pbo_offset: i64,
     ) -> Fallible<()> {
-        if !self.validate_unpack_buffer(pbo_offset, true) {
+        let Some(available) = self.validate_unpack_buffer(pbo_offset, true) else {
             return Ok(());
-        }
+        };
         let offset = [xoffset, yoffset, zoffset];
         let size = [width, height, depth];
         let Some(image) =
@@ -3911,6 +3923,15 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         else {
             return Ok(());
         };
+        if !self.base.validate_unpack_size(
+            available,
+            image.size.width,
+            image.size.height,
+            Some(image.depth),
+            bytes_per_pixel(image.format, image.data_type),
+        ) {
+            return Ok(());
+        }
         self.base.send_command(WebGLCommand::TexSubImage3DPBO {
             target,
             level: image.level,
@@ -4228,9 +4249,9 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         type_: u32,
         pbo_offset: i64,
     ) -> Fallible<()> {
-        if !self.validate_unpack_buffer(pbo_offset, false) {
+        let Some(available) = self.validate_unpack_buffer(pbo_offset, false) else {
             return Ok(());
-        }
+        };
         let Ok(image) = TexImage2DValidator::new_sub_image(
             &self.base, target, level, width, height, format, type_,
         )
@@ -4258,6 +4279,15 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
             .contains(&image.data_type)
         {
             self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        }
+        if !self.base.validate_unpack_size(
+            available,
+            image.width,
+            image.height,
+            None,
+            bytes_per_pixel(image.format, image.data_type),
+        ) {
             return Ok(());
         }
         self.base.send_command(WebGLCommand::TexSubImage2DPBO {
@@ -4463,34 +4493,9 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         type_: u32,
         pbo_offset: i64,
     ) -> Fallible<()> {
-        let pixel_unpack_buffer = match self.bound_pixel_unpack_buffer.get() {
-            Some(pixel_unpack_buffer) => pixel_unpack_buffer,
-            None => {
-                self.base.webgl_error(InvalidOperation);
-                return Ok(());
-            },
+        let Some(available) = self.validate_unpack_buffer(pbo_offset, false) else {
+            return Ok(());
         };
-
-        if let Some(tf_buffer) = self.bound_transform_feedback_buffer.get() &&
-            pixel_unpack_buffer == tf_buffer
-        {
-            self.base.webgl_error(InvalidOperation);
-            return Ok(());
-        }
-
-        if pbo_offset < 0 || pbo_offset as usize > pixel_unpack_buffer.capacity() {
-            self.base.webgl_error(InvalidValue);
-            return Ok(());
-        }
-
-        // TODO: Apply the unpack layout to pixel unpack buffer uploads.
-        let mut layout = self.base.texture_unpack_layout();
-        layout.image_height = 0;
-        layout.skip_images = 0;
-        if layout != Default::default() {
-            self.base.webgl_error(InvalidOperation);
-            return Ok(());
-        }
 
         let unpacking_alignment = self.base.texture_unpacking_alignment();
 
@@ -4520,6 +4525,16 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
             Ok(result) => result,
             Err(_) => return Ok(()),
         };
+
+        if !self.base.validate_unpack_size(
+            available,
+            width,
+            height,
+            None,
+            bytes_per_pixel(format, data_type),
+        ) {
+            return Ok(());
+        }
 
         self.base.tex_image_2d(
             &texture,
@@ -5787,7 +5802,8 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
 
         match target {
             constants::TRANSFORM_FEEDBACK_BUFFER => {
-                if size % 4 != 0 && offset % 4 != 0 {
+                // Each of offset and size must be a multiple of 4.
+                if size % 4 != 0 || offset % 4 != 0 {
                     return self.base.webgl_error(InvalidValue);
                 }
             },
