@@ -20,6 +20,8 @@ mod executable;
 mod facts;
 mod kept;
 mod objects;
+mod sampled;
+pub use sampled::classify_sample;
 mod script;
 mod simd;
 mod sink;
@@ -129,9 +131,10 @@ impl Tier for Cranelift {
         let insns = job.source.code.insns.len() + job.callees.iter().map(|c| c.source.code.insns.len()).sum::<usize>();
         let work = insns * if self.behind { LATER } else { 1 } * if job.again { LATER } else { 1 };
         let job: Job = Box::new(move |c: &mut Compiler, batch: &mut Batch| match job.is_wanted().then(|| c.script(isa, &job)).flatten() {
-            Some((code, entries)) => {
+            Some((code, entries, locations)) => {
                 let size = code.len();
                 batch.add([code, Vec::new()], move |at, memory| {
+                    sampled::install(at[0], size, job.shelf.is_some(), job.again, locations);
                     if let Some(shelf) = job.shelf.clone().and_then(|s| s.as_any().downcast::<Kept>().ok()) {
                         shelf.keep(&job.source, &entries, job.sites, &script::merged(&job), &memory, at[0] - memory.base(), size);
                     }
@@ -428,8 +431,9 @@ impl Compiler {
     }
 
     /// The machine code of a function of JavaScript, and the instructions it can be entered at.
-    fn script(&mut self, isa: &OwnedTargetIsa, job: &MachineJob) -> Option<(Vec<u8>, Box<[u32]>)> {
+    fn script(&mut self, isa: &OwnedTargetIsa, job: &MachineJob) -> Option<(Vec<u8>, Box<[u32]>, sampled::Locations)> {
         let mut context = Context::new();
+        context.func.params.ensure_base_srcloc(cranelift_codegen::ir::SourceLoc::new(0));
         let entries = script::Script::new(&mut context.func, &mut self.frontend, job, convention(isa), isa.frontend_config()).and_then(script::Script::run);
         let Some((entries, marks)) = entries else {
             // It may have been left in the middle of a function.
@@ -442,7 +446,12 @@ impl Compiler {
         whole::whole(&mut context.func, counts);
         tidy::tidy(&mut context.func);
         tidy::unload(&mut context.func);
-        Some((Self::finish(isa, &mut context)?, entries))
+        let code = Self::finish(isa, &mut context)?;
+        let locations = context.compiled_code()?.buffer.get_srclocs_sorted().iter()
+            .filter(|s| s.loc.is_abs() && s.loc.as_abs().bits() < 8192)
+            .map(|s| (s.start, s.end, s.loc.as_abs().bits()))
+            .collect();
+        Some((code, entries, locations))
     }
 
     fn finish(isa: &OwnedTargetIsa, context: &mut Context) -> Option<Vec<u8>> {

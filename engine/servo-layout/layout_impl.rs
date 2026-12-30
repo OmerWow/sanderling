@@ -1014,6 +1014,37 @@ impl Layout for LayoutThread {
     }
 }
 
+// Diagnostic build only. Record elapsed time on the script thread, including
+// joins with parallel workers. Nested phases are accounted for offline.
+struct ReflowSample(&'static str, Option<Instant>);
+
+impl ReflowSample {
+    fn start(name: &'static str) -> Self {
+        static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ACTIVE.get_or_init(|| std::env::var_os("SANDERLING_SLOW_STEPS").is_some());
+        Self(name, enabled.then(Instant::now))
+    }
+}
+
+impl Drop for ReflowSample {
+    fn drop(&mut self) {
+        let Some(t0) = self.1 else { return };
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if ms < 0.1 {
+            return;
+        }
+        let ended = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        eprintln!(
+            "{{\"ended\":{ended:.6},\"ms\":{ms:.3},\"thread\":\"{}\",\"step\":\"{}\"}}",
+            std::thread::current().name().unwrap_or_default().split(':').next().unwrap_or_default(),
+            self.0,
+        );
+    }
+}
+
 impl LayoutThread {
     fn new(config: LayoutConfig) -> LayoutThread {
         // Let webrender know about this pipeline by sending an empty display list.
@@ -1304,6 +1335,10 @@ impl LayoutThread {
                     ..Default::default()
                 });
         }
+        let _reflow = ReflowSample::start(match &reflow_request.reflow_goal {
+            ReflowGoal::UpdateTheRendering => "frame reflow",
+            _ => "query reflow",
+        });
         self.has_scrolled.set(None);
 
         let document = unsafe { ServoLayoutNode::new(&reflow_request.document) };
@@ -1373,12 +1408,16 @@ impl LayoutThread {
             }
         }
 
+        let stacking = ReflowSample::start("stacking");
         if self.build_stacking_context_tree_for_reflow(&reflow_request) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
         }
+        drop(stacking);
+        let display = ReflowSample::start("display list");
         if self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltDisplayList);
         }
+        drop(display);
         if self.has_new_opacities.get() &&
             ReflowPhases::necessary(&reflow_request.reflow_goal)
                 .contains(ReflowPhases::DisplayListConstruction)
@@ -1524,6 +1563,7 @@ impl LayoutThread {
         image_resolver: &Arc<ImageResolver>,
         mut accessibility_damage: Option<&mut AccessibilityDamageMap<'dom>>,
     ) -> (ReflowPhasesRun, IFrameSizes, WebFontSetDifference) {
+        let setup = ReflowSample::start("style setup");
         let mut snapshot_map = SnapshotMap::new();
         let snapshot_setter = match reflow_request.restyle.as_mut() {
             Some(restyle) => SnapshotSetter::new(restyle, &mut snapshot_map),
@@ -1630,6 +1670,8 @@ impl LayoutThread {
             .as_ref()
             .expect("Should not get here if there is not restyle.");
 
+        drop(setup);
+        let styling = ReflowSample::start("style matching");
         let recalc_style_traversal;
         let mut dirty_root;
         {
@@ -1666,6 +1708,8 @@ impl LayoutThread {
             }
         }
 
+        drop(styling);
+        let boxes = ReflowSample::start("box tree");
         if layout_context.fades.pass_on(
             self.id,
             &mut self.fading_names.borrow_mut(),
@@ -1796,6 +1840,8 @@ impl LayoutThread {
 
         let box_tree = &*box_tree;
         let viewport_size = self.stylist.device().au_viewport_size();
+        drop(boxes);
+        let geometry = ReflowSample::start("fragments");
         let run_layout = || {
             box_tree
                 .as_ref()
@@ -1809,6 +1855,7 @@ impl LayoutThread {
         });
 
         self.replace_fragment_tree(fragment_tree);
+        drop(geometry);
 
         if self.debug.is_enabled(DiagnosticsLoggingOption::StyleTree) {
             println!(

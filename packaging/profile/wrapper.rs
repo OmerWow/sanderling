@@ -63,14 +63,6 @@ fn main() {
                 *a = number.clone().into();
             }
         }
-        // In the Windows trial, use the same training counts for LLVM's
-        // distance-aware placement of hot basic blocks.
-        if cfg!(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))
-            && var_os("PROFILE_USE").is_some()
-        {
-            args.push("-Cllvm-args=-enable-ext-tsp-block-placement".into());
-            args.push("-Cllvm-args=-hot-cold-split".into());
-        }
         for (from, flag) in [
             ("PROFILE_RECORD", "-Cprofile-generate="),
             ("PROFILE_USE", "-Cprofile-use="),
@@ -102,7 +94,7 @@ fn main() {
             if let Some(place) = var_os("PROFILE_USE") {
                 let record =
                     fs::read(&place).unwrap_or_else(|e| panic!("{}: {e}", place.display()));
-                println!("record: {:016x} ext-tsp split", sum(record));
+                println!("record: {:016x}", sum(record));
             } else if var_os("PROFILE_RECORD").is_some() {
                 println!("record: made");
             }
