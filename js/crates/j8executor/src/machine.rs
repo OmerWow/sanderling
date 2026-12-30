@@ -1932,12 +1932,12 @@ impl Executor<'_> {
     /// seen again and again get better one.
     #[cold]
     pub(crate) fn sample(&self, st: &State<'_>) {
-        /// So many frames are looked at: what runs may be merged into what called it.
-        const DEEP: usize = 3;
-        /// A million steps, some milliseconds. With 16 times as many, the most of a game's functions kept their simple code for minutes, and a frame took
-        /// twice as long.
-        const SEEN: u32 = 32;
-        for f in st.frames.iter().rev().take(DEEP) {
+        // The active function earns a full sample. Its callers can benefit
+        // from inlining, but they may spend most of their time in a callee
+        // that cannot be inlined. Count those observations in quarters.
+        const CREDIT: [u32; 3] = [4, 2, 1];
+        const SEEN: u32 = 32 * CREDIT[0];
+        for (f, credit) in st.frames.iter().rev().zip(CREDIT) {
             // SAFETY: a frame's code lives as long as the frame.
             let loaded: &Loaded = unsafe { f.loaded.get() };
             let Some(prepared) = loaded.prepared.get() else { continue };
@@ -1945,8 +1945,12 @@ impl Executor<'_> {
             if heat.is_made() && matches!(*heat.stage.borrow(), Stage::Asked(_)) {
                 self.take_up(loaded, prepared);
             } else if heat.simple.get() && matches!(*heat.stage.borrow(), Stage::Made) {
-                heat.samples.set(heat.samples.get() + 1);
-                if heat.samples.get() < SEEN {
+                heat.samples.set(heat.samples.get() + credit);
+                // A longer body costs more to recompile. Require another
+                // interval for each 128 instructions, capped so a busy
+                // large function still makes progress.
+                let intervals = 1 + (prepared.handlers.len() / 128).min(3) as u32;
+                if heat.samples.get() < SEEN * intervals {
                     continue;
                 }
                 heat.simple.set(false);
@@ -2179,7 +2183,7 @@ impl Executor<'_> {
         // What is kept would be wrong elsewhere.
         let trusts = TRUSTS.load(core::sync::atomic::Ordering::Relaxed) && shelf.is_none() && heat.all.borrow().len() < VERSIONS;
         let mut kept = trusts.then(crate::Relied::default);
-        let mut source = Source::new(self, loaded, prepared, kept.as_mut());
+        let source = Source::new(self, loaded, prepared, kept.as_mut());
         let (mut callees, mut all) = (Vec::new(), Vec::new());
         // Each level is a frame that may have to be opened.
         let more = if trusts { MachineCtx::SPARE - 2 } else { 0 };
@@ -2233,14 +2237,6 @@ impl Executor<'_> {
             all.codes.extend(kept.codes);
         }
         heat.unrun.set(source.unrun.len());
-        // Some hot functions keep returning to the interpreter for short
-        // branches they missed during warmup. For a script loaded again,
-        // let the normal generator cover those instructions. Keep the
-        // original observation count for detecting changes in coverage.
-        let limit = (source.code.insns.len() / 4).clamp(8, 64);
-        if source.unrun.len() <= limit && self.shelf_of(loaded).is_some_and(|s| !s.lasts()) {
-            source.unrun = Box::default();
-        }
         heat.missed.borrow_mut().new = false;
         heat.misses.set(0);
         heat.apart.set(false);
