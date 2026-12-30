@@ -71,8 +71,8 @@ struct Part {
     after: Vec<usize>,
     steps: Vec<Step>,
     /// At the start and the end; nothing before the block was gone through.
-    first: Option<Vec<Now>>,
-    last: Vec<Now>,
+    first: Option<Rc<[Now]>>,
+    last: Rc<[Now]>,
     /// Whether somebody may look at what is in memory at the start before it is written.
     live: Vec<bool>,
     /// Whether one of those before it ended with something new since it was gone through, or one after it began so.
@@ -136,6 +136,7 @@ impl Sink<'_> {
     fn parts(&mut self, cfg: &ControlFlowGraph, order: &[Block], marks: &Marks) -> Vec<Part> {
         let number: HashMap<Block, usize> = order.iter().copied().zip(0..).collect();
         let mut parts = Vec::with_capacity(order.len());
+        let empty: Rc<[Now]> = Rc::default();
         // Whether the pinned register is the window at the end of each: it is moved on for a call.
         let mut own: Vec<bool> = Vec::with_capacity(order.len());
         for &block in order {
@@ -181,7 +182,7 @@ impl Sink<'_> {
                 }
             }
             own.push(here);
-            parts.push(Part { block, before, after, steps, first: None, last: Vec::new(), live: Vec::new(), stale: true });
+            parts.push(Part { block, before, after, steps, first: None, last: Rc::clone(&empty), live: Vec::new(), stale: true });
         }
         for (block, unused) in &marks.unused {
             if let Some(&i) = number.get(block) {
@@ -223,9 +224,14 @@ impl Sink<'_> {
                 continue;
             }
             new = true;
-            let mut now = first.clone();
-            for step in &parts[i].steps {
-                self.pass(step, &mut now);
+            // A block that only tests a guard leaves all registers as they
+            // were. Materialize a separate output only when there is work.
+            let mut now = Rc::clone(&first);
+            if !parts[i].steps.is_empty() {
+                let slots = Rc::make_mut(&mut now);
+                for step in &parts[i].steps {
+                    self.pass(step, slots);
+                }
             }
             if parts[i].first.is_none() || parts[i].last != now {
                 for n in 0..parts[i].after.len() {
@@ -240,12 +246,17 @@ impl Sink<'_> {
     }
 
     /// What is known at the start of a block, by what is at the end of those before it that were gone through.
-    fn first(&self, parts: &[Part], i: usize) -> Vec<Now> {
+    fn first(&self, parts: &[Part], i: usize) -> Rc<[Now]> {
+        // With one incoming edge the same-value case below always wins,
+        // even for a block with parameters. Keep its predecessor's snapshot.
+        if i != 0 && let [from] = parts[i].before[..] && parts[from].first.is_some() {
+            return Rc::clone(&parts[from].last);
+        }
         let nothing = vec![Now::default(); self.places.len()];
         let before: Vec<&Part> = parts[i].before.iter().map(|&from| &parts[from]).filter(|part| part.first.is_some()).collect();
-        let Some((one, others)) = before.split_first() else { return nothing };
+        let Some((one, others)) = before.split_first() else { return nothing.into() };
         if i == 0 {
-            return nothing;
+            return nothing.into();
         }
         let given = self.given.get(&parts[i].block);
         // By parameter, what each of the blocks before gives.
@@ -272,7 +283,7 @@ impl Sink<'_> {
                 *now = Now { has: Some(Has::Value(param)), waits };
             }
         }
-        first
+        first.into()
     }
 
     fn pass(&self, step: &Step, now: &mut [Now]) {
@@ -352,7 +363,10 @@ impl Sink<'_> {
         let mut gone = HashSet::default();
         let mut dropped = Vec::new();
         for part in parts {
-            let mut now = part.first.clone().unwrap_or_default();
+            if part.steps.is_empty() {
+                continue;
+            }
+            let mut now = part.first.as_deref().unwrap_or_default().to_vec();
             for step in &part.steps {
                 match *step {
                     Step::Look(inst, _) => {
@@ -397,6 +411,9 @@ impl Sink<'_> {
             for (n, to) in to.into_iter().enumerate() {
                 let Some(after) = part.after.iter().map(|&i| &parts[i]).find(|after| after.block == to) else { continue };
                 let Some(first) = &after.first else { continue };
+                if Rc::ptr_eq(&part.last, first) {
+                    continue;
+                }
                 let all: Vec<(usize, Has)> = part.last.iter().enumerate().filter(|&(r, now)| now.waits && !first[r].waits && after.live[r]).filter_map(|(r, now)| Some((r, now.has?))).collect();
                 if all.is_empty() {
                     continue;
