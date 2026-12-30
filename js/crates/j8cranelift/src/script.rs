@@ -3963,7 +3963,11 @@ impl<'a> Script<'a> {
         {
             let helper = self.helper(Helpers::FIND_CACHED);
             let at = self.b.ins().iadd_imm_s(self.prepared, (u64::from(pc) << Helpers::PC_SHIFT).cast_signed());
-            let word = self.native(self.answer, helper, at, Some(word));
+            // Let register allocation choose what survives the probe. This
+            // helper cannot call JavaScript or move the register window.
+            let call = self.b.ins().call_indirect(self.answer, helper, &[self.ctx, at, word]);
+            self.reads(call);
+            let word = self.b.inst_results(call)[0];
             let there = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, ValueBits::UNINIT.cast_signed());
             self.need(there, ask);
             word
