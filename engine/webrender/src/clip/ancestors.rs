@@ -21,6 +21,23 @@ pub(crate) fn intersect(mut a: u32, mut b: u32, parent: impl Fn(u32) -> u32) -> 
     a
 }
 
+/// Consecutive primitives often use different leaves under the same node.
+/// After a node has contributed, adding it again cannot change the result.
+/// Once only the root is shared, the remaining leaves cannot change it either.
+#[inline]
+pub(crate) fn shared(mut nodes: impl Iterator<Item = u32>, combine: impl Fn(u32, u32) -> u32) -> Option<u32> {
+    let mut previous = nodes.next()?;
+    let mut common = previous;
+    while common != 0 {
+        let Some(node) = nodes.next() else { break };
+        if node != previous {
+            common = combine(common, node);
+            previous = node;
+        }
+    }
+    Some(common)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -54,6 +71,31 @@ mod tests {
     #[test]
     fn every_pair_on_every_ordered_tree_of_eight_nodes() {
         assert_eq!(enumerate(&mut [0; 8], 1), 5040);
+    }
+
+    #[test]
+    fn groups_match_intersection_of_all_paths() {
+        let parents = [0, 0, 1, 1, 2, 3, 3, 4, 0];
+        let join = |a, b| intersect(a, b, |i| parents[i as usize]);
+        assert_eq!(shared(std::iter::empty(), join), None);
+        for a in 0..9 {
+            for b in 0..9 {
+                for c in 0..9 {
+                    let nodes = [a, a, b, b, c, a, b, a];
+                    let bits = path(&parents, a) & path(&parents, b) & path(&parents, c);
+                    assert_eq!(shared(nodes.iter().copied(), join), Some(63 - bits.leading_zeros()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ignores_repeats_and_stops_at_root() {
+        let nodes = [7, 7, 7, 0].iter().copied().chain(std::iter::once_with(|| unreachable!()));
+        assert_eq!(shared(nodes, |a, b| {
+            assert_eq!((a, b), (7, 0));
+            0
+        }), Some(0));
     }
 
     #[test]

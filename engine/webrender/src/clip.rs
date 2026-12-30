@@ -948,13 +948,13 @@ impl ClipTreeBuilder {
         clip_leaf_id
     }
 
-    // Find the LCA for two given clip nodes
-    pub fn find_lowest_common_ancestor(
-        &self,
-        node1: ClipNodeId,
-        node2: ClipNodeId,
-    ) -> ClipNodeId {
-        self.tree.find_lowest_common_ancestor(node1, node2)
+    /// All clips common to a picture or a tile cache, in primitive order.
+    #[inline]
+    pub fn shared_clip_node(&self, leaves: impl Iterator<Item = ClipLeafId>) -> Option<ClipNodeId> {
+        let nodes = leaves.map(|id| self.get_leaf(id).node_id.0);
+        ancestors::shared(nodes, |a, b| {
+            self.tree.find_lowest_common_ancestor(ClipNodeId(a), ClipNodeId(b)).0
+        }).map(ClipNodeId)
     }
 }
 

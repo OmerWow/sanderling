@@ -757,21 +757,10 @@ impl<'a> SceneBuilder<'a> {
                 shared_clip_node_id = clip_tree_builder.get_parent(clip_node);
             }
         } else {
-            for cluster in &prim_list.clusters {
-                for prim_instance in &prim_instances[cluster.prim_range()] {
-                    let leaf = clip_tree_builder.get_leaf(prim_instance.clip_leaf_id);
-
-                    shared_clip_node_id = match shared_clip_node_id {
-                        Some(current) => {
-                            Some(clip_tree_builder.find_lowest_common_ancestor(
-                                current,
-                                leaf.node_id,
-                            ))
-                        }
-                        None => Some(leaf.node_id)
-                    };
-                }
-            }
+            let leaves = prim_list.clusters.iter()
+                .flat_map(|cluster| &prim_instances[cluster.prim_range()])
+                .map(|prim| prim.clip_leaf_id);
+            shared_clip_node_id = clip_tree_builder.shared_clip_node(leaves);
         }
 
         // SNAPTODO: Scene-build use of unsnapped clip rects to compare
