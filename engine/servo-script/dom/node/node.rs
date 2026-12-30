@@ -318,9 +318,9 @@ impl Node {
         new_child: &Node,
         before: Option<&Node>,
     ) {
-        assert!(new_child.parent_node.get_unrooted(cx.no_gc()).is_none());
-        assert!(new_child.prev_sibling.get_unrooted(cx.no_gc()).is_none());
-        assert!(new_child.next_sibling.get_unrooted(cx.no_gc()).is_none());
+        assert!(new_child.parent_node.get().is_none());
+        assert!(new_child.prev_sibling.get().is_none());
+        assert!(new_child.next_sibling.get().is_none());
 
         self.add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Children);
 
@@ -561,14 +561,8 @@ impl Node {
     /// Removes the given child from this node's list of children.
     ///
     /// Fails unless `child` is a child of this node.
-    fn remove_child(
-        &self,
-        cx: &mut JSContext,
-        child: &Node,
-        previous: Option<&Node>,
-        next: Option<&Node>,
-    ) {
-        assert!(child.parent_node.get_unrooted(cx.no_gc()).is_some_and(|p| &**p == self));
+    fn remove_child(&self, cx: &mut JSContext, child: &Node) {
+        assert!(child.parent_node.get().as_deref() == Some(self));
         self.owner_doc_unrooted(cx.no_gc())
             .invalidate_has_selectors_before_removal(cx.no_gc(), child);
 
@@ -577,18 +571,30 @@ impl Node {
         }
         self.add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Children);
 
-        // The removal steps just rooted both siblings for mutation records.
-        // No script runs between that snapshot and unlinking the child.
-        match previous {
-            None => self.first_child.set(next),
-            Some(prev) => prev.next_sibling.set(next),
+        let prev_sibling = child.GetPreviousSibling();
+        match prev_sibling {
+            None => {
+                self.first_child.set(child.next_sibling.get().as_deref());
+            },
+            Some(ref prev_sibling) => {
+                prev_sibling
+                    .next_sibling
+                    .set(child.next_sibling.get().as_deref());
+            },
         }
-        match next {
-            None => self.last_child.set(previous),
-            Some(next) => next.prev_sibling.set(previous),
+        let next_sibling = child.GetNextSibling();
+        match next_sibling {
+            None => {
+                self.last_child.set(child.prev_sibling.get().as_deref());
+            },
+            Some(ref next_sibling) => {
+                next_sibling
+                    .prev_sibling
+                    .set(child.prev_sibling.get().as_deref());
+            },
         }
 
-        let context = UnbindContext::new(self, next);
+        let context = UnbindContext::new(self, next_sibling.as_deref());
 
         child.prev_sibling.set(None);
         child.next_sibling.set(None);
@@ -3050,9 +3056,6 @@ impl Node {
         //
         // This is incredibly hot code, so in an effort to avoiding rooting every single
         // node in the `static_node_list`, this code only roots the entire list itself.
-        // Most connected insertions have at most one post-connection target.
-        // Keep its existing root until a second target needs the traced list.
-        let mut single: Option<DomRoot<Node>> = None;
         let mut static_node_list: Option<RootedTraceableBox<TraceableSmallVec<[Dom<Node>; 4]>>> =
             None;
 
@@ -3187,20 +3190,11 @@ impl Node {
                     custom_element_registry.add_scoped_document(shadow_root.owner_doc());
                 }
 
-                // Step 11.1. Only Element and its subtypes implement post-connection
-                // steps. Keep every element, since earlier callbacks may change
-                // its attributes before the delayed task runs.
-                if descendant.is::<Element>() {
-                    if let Some(list) = static_node_list.as_mut() {
-                        list.push(descendant.as_traced());
-                    } else if let Some(first) = single.take() {
-                        let list = static_node_list.get_or_insert_default();
-                        list.push(first.as_traced());
-                        list.push(descendant.as_traced());
-                    } else {
-                        single = Some(descendant);
-                    }
-                }
+                // Step 11.1 For each shadow-including inclusive descendant inclusiveDescendant of node,
+                //           in shadow-including tree order, append inclusiveDescendant to staticNodeList.
+                static_node_list
+                    .get_or_insert_default()
+                    .push(descendant.as_traced());
             }
         }
 
@@ -3235,13 +3229,7 @@ impl Node {
         // 2) post_connection_steps from Node::insert,
         // we use a delayed task that will run as soon as Node::insert removes its
         // script/layout blocker.
-        if let Some(single) = single {
-            parent_document.add_delayed_task(
-                task!(PostConnectionStep: |cx, single: DomRoot<Node>| {
-                    vtable_for(&single).post_connection_steps(cx);
-                }),
-            );
-        } else if let Some(static_node_list) = static_node_list {
+        if let Some(static_node_list) = static_node_list {
             parent_document.add_delayed_task(
                 task!(PostConnectionSteps: |cx, static_node_list: RootedTraceableBox<TraceableSmallVec<[Dom<Node>; 4]>>| {
                     // Step 12. For each node of staticNodeList, if node is connected, then run the
@@ -3413,12 +3401,7 @@ impl Node {
 
         // Step 7. Remove node from its parent's children.
         // Step 11-14. Run removing steps and enqueue disconnected custom element reactions for the subtree.
-        parent.remove_child(
-            cx,
-            node,
-            old_previous_sibling.as_deref(),
-            old_next_sibling.as_deref(),
-        );
+        parent.remove_child(cx, node);
 
         // Step 8. If node is assigned, then run assign slottables for node’s assigned slot.
         if let Some(slot) = node.assigned_slot() {
