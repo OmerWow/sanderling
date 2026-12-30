@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - compare J8 recompilation by stack position and function size
+name: Speedometer 3.1 - compare coverage on J8 recompilation and shared code
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -12,10 +12,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: depth
-            revision: f6ed9fa68085de8d014ae72546eb94290bd3956f
-          - label: size
-            revision: 7879bce232a3e8296157be5280b66c34128c941c
+          - label: later
+            revision: 253785e2b536992239059f67e4f7f85a327ca503
+          - label: shared
+            revision: 508a30c757a5381600a08c9974403e31e873ba56
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
