@@ -3950,7 +3950,16 @@ impl<'a> Script<'a> {
             // What comes next goes by it.
             self.has_tag(word, ValueTag::OBJECT, ask);
         }
-        let word = self.find_or(word, ask);
+        // Varied sites took the table path above. For a stable portable
+        // lookup, share the executor's miss path across sites instead of
+        // emitting the secondary table probe at each property access.
+        let word = if common.is_some() && self.inner.is_none() && !self.source.trusts(self.pc)
+            && matches!(self.source.hint(self.pc), Hint::Found { .. })
+        {
+            self.find_far(word, ask)
+        } else {
+            self.find_or(word, ask)
+        };
         self.b.ins().jump(found, &[BlockArg::Value(word)]);
         self.b.switch_to_block(found);
         out
