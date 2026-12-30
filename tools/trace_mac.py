@@ -77,6 +77,7 @@ def watch(browser, stop):
         previous = started = time.time()
         index = 0
         can_sample = True
+        busy = 0
         while not stop.is_set() and browser.poll() is None:
             start = time.time()
             data = {"t": start, "ps": processes(browser.pid)}
@@ -85,17 +86,22 @@ def watch(browser, stop):
             data["end"] = time.time()
             print(json.dumps(data), file=log, flush=True)
             # Later iterations can serve all their pages from the normal HTTP cache.
-            # A period with both processes nearly idle is visible independently of the URL.
+            # Check what the browser is doing while the content process stops using CPU.
+            # Reserve most samples for periods in which both processes are idle.
             current = data["ps"]
             if (last and len(current) >= 2 and last["ps"].keys() == current.keys() and
-                    start - started >= 50 and start - previous >= 7 and index < MAX_SAMPLES):
+                    start - started >= 10 and start - previous >= 7 and index < MAX_SAMPLES):
                 used = sum(values[2] - last["ps"][pid][2] for pid, values in current.items())
-                if used < .12 * (start - last["t"]):
+                content = sum(v[2] - last["ps"][p][2] for p, v in current.items() if p != browser.pid)
+                idle = used < .12 * (start - last["t"])
+                if idle or (content < .08 * (start - last["t"]) and busy < 4):
+                    if not idle:
+                        busy += 1
                     previous = start
                     index += 1
                     if can_sample:
                         can_sample = inspect_at(browser, index)
-                        print("Observed idle interval", index, round(used, 3), can_sample, flush=True)
+                        print("Observed", index, "idle" if idle else "busy", round(used, 3), can_sample, flush=True)
                     else:
                         # The signed app may decline profiling. Keep only public CPU statistics.
                         for pid in current:
