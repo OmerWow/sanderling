@@ -182,6 +182,7 @@ pub struct Shape<'scope> {
     side: GcSlot<'scope, ShapeSide<'scope>>,
     len: u32,
     bytes: u32,
+    /// A search count for shapes above LINEAR, or packed name tags for smaller ones.
     searches: IsoCell<u32>,
     /// See [`Shape::DIGITS`] and [`Shape::FIXED`].
     traits: u32,
@@ -324,8 +325,15 @@ impl<'scope> Shape<'scope> {
     fn build<'k>(mc: &Mutation<'scope>, root: usize, keys: impl Iterator<Item = (&'k str, Attrs)> + Clone) -> ShapeRef<'scope> {
         let n = |x: usize| u32::try_from(x).expect("a shape is smaller than 4 GiB");
         let (len, bytes) = keys.clone().fold((0, 0), |(l, b), (k, _)| (l + 1, b + k.len()));
-        let traits = keys.clone().fold(0, |all, (key, attrs)| all | Self::traits_of(key, attrs));
-        let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: n(len), bytes: n(bytes), searches: IsoCell::new(0), traits, root };
+        let mut tags = 0;
+        let mut traits = 0;
+        for (i, (key, attrs)) in keys.clone().enumerate() {
+            traits |= Self::traits_of(key, attrs);
+            if len <= LINEAR {
+                tags |= Self::tag(key) << (4 * i);
+            }
+        }
+        let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: n(len), bytes: n(bytes), searches: IsoCell::new(tags), traits, root };
         let fill = |t: &mut [core::mem::MaybeUninit<u8>]| {
             let (ends, rest) = t.split_at_mut(KEY_END * len);
             let (attrs, text) = rest.split_at_mut(len);
@@ -347,8 +355,9 @@ impl<'scope> Shape<'scope> {
         let end = n(bytes + key.len());
         // With one more, the store may be in more than one piece.
         let marks: &[IsoCell<u16>] = if len < INLINE + Store::WIDE { self.marks() } else { &[] };
+        let tags = if len < LINEAR { self.searches.get() | (Self::tag(key) << (4 * len)) } else { 0 };
         let traits = self.traits | Self::traits_of(key, attrs);
-        let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: n(len + 1), bytes: end, searches: IsoCell::new(0), traits, root: self.root() };
+        let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: n(len + 1), bytes: end, searches: IsoCell::new(tags), traits, root: self.root() };
         // SAFETY: see `table`.
         let ends = unsafe { core::slice::from_raw_parts(self.table(), KEY_END * len) };
         Self::alloc_marked(mc, s, marks, |t| {
@@ -459,19 +468,45 @@ impl<'scope> Shape<'scope> {
         ScopeLocal::get(s)
     }
 
+    // The index probe counter is unused on shapes with at most eight
+    // entries. Give each slot a four-bit tag in that word.
+    #[inline]
+    fn tag(key: &str) -> u32 {
+        let first = key.as_bytes().first().copied().unwrap_or(0);
+        ((key.len() as u32).wrapping_mul(11) ^ u32::from(first)) & 15
+    }
+
     pub fn find(&self, key: &str) -> Option<usize> {
-        if let Some(m) = self.side().and_then(|s| s.index.get()) {
-            return m.find(key, |i| self.key(i));
-        }
-        if self.len() > LINEAR
-            && let Some(side) = self.side()
-            && {
-                let n = self.searches.get();
-                self.searches.set(n.saturating_add(1));
-                n >= INDEX_AFTER
+        if self.len() <= LINEAR {
+            const _: () = assert!(LINEAR == 8);
+            if self.is_empty() {
+                return None;
             }
-        {
-            return side.index.get_or_init(|| Index::of(0..self.len(), |i| self.key(i))).find(key, |i| self.key(i));
+            // A zero lane marks a candidate. Check the full name to reject
+            // collisions and any extra candidates from borrowing across lanes.
+            const ONES: u32 = 0x1111_1111;
+            let diff = self.searches.get() ^ (Self::tag(key) * ONES);
+            let mut hits = diff.wrapping_sub(ONES) & !diff & (ONES << 3);
+            loop {
+                let slot = hits.trailing_zeros() as usize / 4;
+                if slot >= self.len() {
+                    return None;
+                }
+                if self.key(slot) == key {
+                    return Some(slot);
+                }
+                hits &= hits - 1;
+            }
+        }
+        if let Some(side) = self.side() {
+            if let Some(index) = side.index.get() {
+                return index.find(key, |i| self.key(i));
+            }
+            let n = self.searches.get();
+            self.searches.set(n.saturating_add(1));
+            if n >= INDEX_AFTER {
+                return side.index.get_or_init(|| Index::of(0..self.len(), |i| self.key(i))).find(key, |i| self.key(i));
+            }
         }
         self.keys().position(|(k, _)| k == key)
     }
@@ -1278,6 +1313,37 @@ mod tests {
     use super::{Attrs, Shape, ShapeBrand, ShapeKey};
     use crate::{Heap, Mutation};
     use core::num::NonZeroUsize;
+
+    #[test]
+    fn searches_agree_with_key_order_across_the_index_threshold() {
+        let keys = ["", "a0z", "a1z", "a2z", "\0", "7", "a\0z", "á", "𐐀", "a3z", "00", "z"];
+        Heap::new(NonZeroUsize::MIN, |mut heap| {
+            heap.scope(|m| {
+                // SAFETY: all handles and the mutation belong to this scope.
+                let mc = unsafe { Mutation::new(crate::rebrand_ref(&*m), 0) };
+                for offset in 0..keys.len() {
+                    let mut names = keys;
+                    names.rotate_left(offset);
+                    let mut path = Shape::empty(&mc);
+                    for n in 0..=keys.len() {
+                        let names = &names[..n];
+                        if let Some(&name) = names.last() {
+                            path = path.get().get().child(&mc, name, Attrs::PLAIN);
+                        }
+                        let built = Shape::build(&mc, 0, names.iter().map(|&k| (k, Attrs::PLAIN)));
+                        let copy = built.get().get().alone(&mc, n.checked_sub(1).map(|last| (last, Attrs(0))));
+                        for shape in [path, built, copy] {
+                            let object = shape.get().get();
+                            assert_eq!(object.digit_keys(), names.contains(&"7") || names.contains(&"00"));
+                            for name in keys.into_iter().chain(["a4z", "\0\0", "A", "a", "a𐐀z", "missing"]) {
+                                assert_eq!(object.find(name), names.iter().position(|&k| k == name));
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    }
 
     /// The shapes that adding three names gives, one after another.
     fn path<'scope>(mc: &Mutation<'scope>, root: &Shape<'scope>) -> [usize; 3] {
