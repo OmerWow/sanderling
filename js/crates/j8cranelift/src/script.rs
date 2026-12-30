@@ -1492,7 +1492,7 @@ impl<'a> Script<'a> {
         self.b.ins().return_(&[next, word]);
         self.b.switch_to_block(slow);
         let helper = self.helper(Helpers::LEAVE);
-        let call = self.b.ins().call_indirect(self.find, helper, &[self.ctx, pc, word]);
+        let call = self.b.ins().call_indirect(self.leave, helper, &[self.ctx, pc, pc]);
         let status = self.b.inst_results(call)[0];
         let status = self.b.ins().ireduce(I32, status);
         let word = self.of_context(I64, MachineCtx::CAME);
