@@ -1,0 +1,30 @@
+name: Speedometer 3.1 - verify latest public release inputs
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/speedometer-release-inputs.yml, tools/resolve_preview.py]
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools
+          persist-credentials: false
+      - name: Check latest release metadata and hash both packaged browsers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > release.json
+          python3 tools/resolve_preview.py v0.1.0-preview.24 792452c0bd7e59e5128514dc451c3b63c41b46cf
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-inputs
+          path: verified.json
+          if-no-files-found: error
+          retention-days: 14
