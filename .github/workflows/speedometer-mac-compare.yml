@@ -60,6 +60,9 @@ jobs:
             codesign --verify --strict "$name/Sanderling.app"
             diff -qr pr22/Sanderling.app/Contents/Resources/lists "$name/Sanderling.app/Contents/Resources/lists"
           done
+      - name: Record the desktop available to AppKit on this VM
+        run: |
+          swift -e 'import AppKit; print(NSScreen.screens.map { $0.visibleFrame })' | tee results/display.txt
       - name: Check mixed bitmap and SVG images, element geometry and screenshots
         timeout-minutes: 9
         run: python3 -u harness/tools/bench_mac.py check

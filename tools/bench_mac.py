@@ -5,12 +5,15 @@ import os
 from pathlib import Path
 import signal
 import statistics
+import struct
+import subprocess
 import sys
+import threading
 import time
 import traceback
 
-from bench_images import compare
-from bench_speedometer import REVISION, require, run
+from bench_images import Images, Server, compare
+from bench_speedometer import Browser, REVISION, require, run
 
 
 OUT = Path("results")
@@ -37,12 +40,64 @@ def binaries():
     return apps, digests
 
 
+def desktop(apps):
+    # AppKit can constrain the first new window differently while the desktop
+    # settles. Use disposable processes and a local fixture before pixel checks.
+    observations = []
+    with Server(("127.0.0.1", 0), Images) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            for order in (ORDER, ORDER[::-1]):
+                sizes = []
+                for k in order:
+                    with subprocess.Popen(
+                        [str(apps[k].resolve()), "--mcp", "--show"], stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE, encoding="utf8", text=True,
+                    ) as proc:
+                        try:
+                            browser = Browser(proc)
+                            browser.call("open", url=f"http://127.0.0.1:{server.server_port}/")
+                            time.sleep(1)
+                            size = browser.evaluate("[innerWidth,innerHeight,devicePixelRatio]")
+                            browser.viewport = size
+                            browser.check_focus()
+                            print("Unscored window", k, size, flush=True)
+                            sizes.append(tuple(size))
+                            observations.append([k, size])
+                            (OUT/"windows.json").write_text(json.dumps(observations))
+                        finally:
+                            proc.stdin.close()
+                            try:
+                                proc.wait(timeout=15)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                raise
+                    require(proc.returncode == 0, "Unclean desktop probe exit")
+                if len(set(sizes)) == 1:
+                    require(size[0]>=850 and size[1]>=650 and size[2]==1, "Small desktop")
+                    return size
+            raise RuntimeError("The Mac window size did not stabilize")
+        finally:
+            server.shutdown()
+
+
+def check(apps):
+    size = desktop(apps)
+    compare({k: apps[k] for k in REFS})
+    for k in REFS:
+        for stage in range(3):
+            data = (OUT/f"mixed/{k}/{stage}.jpg").read_bytes()
+            offset = data.index(b"\xff\xc0") + 5
+            height, width = struct.unpack_from(">HH", data, offset)
+            require([width, height, 1] == size, "Fixture viewport changed")
+
+
 def timeout(*_):
     raise TimeoutError("The browser did not finish the session in 20 minutes")
 
 
 def score(apps, digests):
-    viewport = None
+    viewport = json.loads((OUT/"windows.json").read_text())[-1][1]
     values = {k: [] for k in apps}
     records = []
     signal.signal(signal.SIGALRM, timeout)
@@ -57,7 +112,6 @@ def score(apps, digests):
                 info = json.loads((folder/"score.json").read_bytes())
                 require(info["revision"] == REVISION and info["sha256"] == digests[label],
                         "Unexpected source or executable")
-                viewport = viewport or info["viewport"]
                 require(viewport == info["viewport"], "Viewport changed across sessions")
                 record["score"] = info["score"]
                 record["viewport"] = viewport
@@ -88,7 +142,7 @@ if __name__ == "__main__":
             "Use a GitHub macOS runner")
     apps, digests = binaries()
     if sys.argv[1] == "check":
-        compare({k: apps[k] for k in REFS})
+        check(apps)
     elif sys.argv[1] == "score":
         score(apps, digests)
     else:
