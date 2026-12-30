@@ -1,6 +1,6 @@
 # Small helper calls in hot loops
 
-The baseline is [Preview 20](https://github.com/sanderlingbrowser/sanderling/tree/76fd4652ccf809b1a493f36cef3f4fadc21b1669). It already includes many changes from the earlier version of PR #9, including integer batching and the grid layout changes. The measurements here supersede the earlier results for that PR.
+[Preview 22](https://github.com/sanderlingbrowser/sanderling/tree/5cfb2b7cc941ca7771a5de727ad094906b933168) now includes the [Windows compiler profile](../packaging/profile/README.md) used in the earlier trials. The only engine change here is in [J8’s call scheduling and inlining](../js/crates/j8executor/src/machine.rs). The two Preview 22 builds use the same dependencies, Rust toolchain and profile.
 
 ## What changed
 
@@ -8,9 +8,37 @@ During startup J8 can defer compilation to save worker time. At a hot threshold,
 
 An eligible wrapper can record its own calls for one interval. For a first, page-local compilation, J8 can then inline a wrapper and its immediate helpers. Each helper can contribute at most 32 instructions and the whole job has a budget of 64 extra instructions. The existing checks on call targets and the interpreter fallback still apply. No extra checks run on each interpreter dispatch. The [regression test](../tests/j8-loop-helpers.js) changes targets after warmup and in the middle of a loop.
 
-The other change selects a [combined compiler profile](../packaging/profile/README.md) for x64 MSVC builds on Windows. Other targets keep the original record. The extra file is a build input. It adds no runtime dependency.
+## Preview 22 on Windows x64
 
-## Measurements on Windows x64
+Warmed pricing calls took **15.19% less time** than stock Preview 22. They were faster in all 40 paired tests. The effect on the full Speedometer 3.1 score was uncertain. The two VMs gave opposite signs for the difference against stock.
+
+| VM | Preview 14 | Stock Preview 22 | With inlining | vs Preview 14 | vs stock |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [EPYC 7763](https://github.com/sanderlingbrowser/sanderling/actions/runs/52717163888) | 4.685 | 5.109 | 5.139 | +10.46% | +2.22% |
+| [EPYC 9V74](https://github.com/sanderlingbrowser/sanderling/actions/runs/52728314889) | 6.172 | 6.619 | 6.585 | +6.55% | −0.35% |
+
+Scores are medians of four complete sessions per executable per VM. Each round also included the earlier Preview 21 build with the PR changes. Both VMs used the same binaries by SHA-256. The [second run](https://github.com/sanderlingbrowser/sanderling/blob/ef7bd2a3ba1badad9e19a90558e0b996117f48ed/tools/bench_windows.py) swapped the two Preview 22 builds in each round. Each session used a fresh process, a visible 850 × 650 CSS pixel viewport at scale 1 and the unmodified benchmark. The score check included all 18,560 actions.
+
+The paired changes below use geometric means of within-round ratios. Higher scores and lower times are better. The comparison with Preview 14 includes intervening releases. Only the stock Preview 22 column isolates the effect of inlining.
+
+| Measurement | vs Preview 14 | Wins | vs stock Preview 22 | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| Speedometer 3.1 | +8.49% | 8/8 | +0.92% | 5/8 |
+| Pricing load | −46.23% | 40/40 | −23.05% | 29/40 |
+| Cold pricing call | −7.43% | 34/40 | −2.98% | 22/40 |
+| Eight warmed calls | −22.49% | 40/40 | −15.19% | 40/40 |
+| Report load | −25.06% | 22/24 | −0.82% | 12/24 |
+| Aggregation | −23.85% | 24/24 | −1.53% | 15/24 |
+
+Stock pricing loads clustered in two bands. On the first VM, 10 of 20 stock loads took 456–490 ms. All 20 loads with inlining finished within 303 ms. On the second VM, seven stock loads and one modified load took at least 325 ms. The estimated savings against stock were 29.19% and 16.37% respectively.
+
+Report load times split evenly against stock. Against the Preview 21 build with the PR changes, aggregation took 4.00% longer across the two VMs. The results varied substantially across individual runs.
+
+All 384 separate page navigations returned their expected results. The [test job](https://github.com/sanderlingbrowser/sanderling/actions/runs/52717163888/job/163153589074) passed 42 enabled tests, with two ignored. Both Preview 22 builds matched on the JavaScript and DOM checks, 39 geometry and style observations and JPEG captures. JPEG compression can hide differences. LLVM reported some mismatched profile counters for both builds.
+
+## Historical comparison against Preview 20
+
+[Preview 20](https://github.com/sanderlingbrowser/sanderling/tree/76fd4652ccf809b1a493f36cef3f4fadc21b1669) already included integer batching and the grid layout changes. The Preview 20 and 21 trials below combined J8 inlining with the Windows profile that subsequently shipped in Preview 22.
 
 The [direct comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/52650492949) ran on one GitHub-hosted Windows Server 2022 VM with four logical processors, an AMD EPYC 7763 and Mesa software rendering. Previous PR means [e5b858e](https://github.com/sanderlingbrowser/sanderling/commit/e5b858e531eacdebbbcdaa0f8498678c46701aad), based on Preview 16. The [candidate binary](https://github.com/sanderlingbrowser/sanderling/commit/6429d44a7e5bc1bb98eea83dbba0522257b9944f) used the engine, lockfile and profile inputs in this change.
 
