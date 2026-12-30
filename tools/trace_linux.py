@@ -121,8 +121,9 @@ def run(profile):
     cmd = [str(app), "--mcp", "--show"]
     env = os.environ.copy()
     if profile:
-        cmd = ["gprofng", "collect", "app", "-a", "off", "-p", "hi",
-               "-F", "on", "-o", "sanderling.er"] + cmd
+        # Sample only our own launch and its descendants, in user space.
+        cmd = [env["PERF"], "record", "--clockid", "mono", "-e", "cpu-clock:u",
+               "-c", "1000003", "-o", "browser.perf", "--"] + cmd
     else:
         env["SANDERLING_SLOW_STEPS"] = str((out/"steps.jsonl").resolve())
     with tempfile.TemporaryDirectory() as folder:
@@ -142,7 +143,10 @@ def run(profile):
                     if not profile:
                         watch = threading.Thread(target=sample, args=(proc.pid, done), daemon=True)
                         watch.start()
+                    epoch_start = time.time_ns() - time.monotonic_ns()
                     rows, info = browser.measure(f"http://127.0.0.1:{server.server_port}/", out)
+                    epoch_end = time.time_ns() - time.monotonic_ns()
+                    (out/"offsets.json").write_text(json.dumps([epoch_start, epoch_end]))
                     timeline(browser, out)
                     require(info["viewport"] == [1280, 900, 1], "Unexpected viewport")
                     verify(rows, expected)
