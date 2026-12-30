@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - rotate the matched tag trials and extend the page checks on a second Windows VM
+name: Speedometer 3.1 - compare six-bit tags directly with PR 9 and its Preview 23 merge
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -10,14 +10,14 @@ permissions:
   actions: read
 
 concurrency:
-  group: speedometer-windows-rotate23
+  group: speedometer-windows-direct23
   cancel-in-progress: false
 
 jobs:
   compare:
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
-    timeout-minutes: 289
+    timeout-minutes: 292
     defaults:
       run:
         shell: pwsh
@@ -85,6 +85,14 @@ jobs:
             "PREVIEW$v=$($exes[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           }
 
+      - name: Retrieve the exact current PR executable on Preview 22
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52717163888
+          name: engine-inline22
+          path: engines/engine-inline22
+
       - name: Reuse the exact Preview 23 build with the PR changes
         uses: actions/download-artifact@v4
         with:
@@ -101,23 +109,23 @@ jobs:
           name: earlier-pr9
           path: engines/engine-checkpoint
 
-      - name: Get the two JIT builds
+      - name: Get the six-bit lookup build
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
           run-id: 52808902154
-          pattern: engine-*
-          path: engines
+          name: engine-byte23
+          path: engines/engine-byte23
 
       - name: Validate builds and use the same filter lists
         run: |
           $refs = @{
             inline23 = 'f4be6d136c8759e46077047a65c9ca80095279c8'
-            nibble23 = '99ae0a1a708a0544319ceecc15847a7179400605'
+            inline22 = '510ec90175383850c512cafdace9267038872c08'
             byte23 = '678376be9c309fb2e613e2182031933c812bcca8'
             checkpoint = 'e5b858e531eacdebbbcdaa0f8498678c46701aad'
           }
-          $metadata = foreach ($key in 'inline23','nibble23','byte23','checkpoint') {
+          $metadata = foreach ($key in 'inline22','inline23','byte23','checkpoint') {
             $base = Resolve-Path "engines/engine-$key"
             $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
             if ($info.revision -ne $refs[$key]) { throw "Wrong revision for $key" }
@@ -133,10 +141,10 @@ jobs:
             if ($metadata[$key].profile -ne '9A4DBD7A9E140D50B032D1BFB898FB775C8E96AED7FA9250C13485DF86940F00') { throw 'Different Windows archive' }
           }
           if ($metadata[3].sha256 -ne 'E0F046840F486819AC5623FAEC63829768B8A1C85F2DEE5567F5BD24DED67787') { throw 'Wrong earlier PR executable' }
-          if ($metadata[0].sha256 -ne '28796B19439F6184BC5020806D799977C37A11CB51044CCEA4CBCEA7627F925C') { throw 'Wrong Preview 23 PR executable' }
-          if ($metadata[1].sha256 -ne '1FBB3F51F756A4B89F5A901DBC0A328A678FE61135864EC9D0DB036010B451BC' -or $metadata[2].sha256 -ne 'C101CC5FAAEE91DDAE113EB925369BDFD1CD81D1043D4678AE26AA590D777C0C') { throw 'Wrong packed shape trial' }
+          if ($metadata[1].sha256 -ne '28796B19439F6184BC5020806D799977C37A11CB51044CCEA4CBCEA7627F925C') { throw 'Wrong Preview 23 PR executable' }
+          if ($metadata[0].sha256 -ne '4E2453BF3FF6F1B05EDFD7AAE9198D0A69F464E35FF79C67875F20CB86271C79' -or $metadata[2].sha256 -ne 'C101CC5FAAEE91DDAE113EB925369BDFD1CD81D1043D4678AE26AA590D777C0C') { throw 'Wrong packed shape trial' }
           if ($metadata[0].rust -ne $metadata[1].rust) { throw 'Preview toolchain changed' }
-          $metadata = $metadata[0..2]
+          $metadata = $metadata[1..2]
           foreach ($field in 'lock','rust') {
             if (@($metadata.$field | Sort-Object -Unique).Count -ne 1) { throw "Mismatched $field" }
           }
@@ -176,11 +184,11 @@ jobs:
         timeout-minutes: 175
         run: python -u harness/tools/bench_windows.py
 
-      - name: Check pricing, reports, app, layout, article and components across 576 fresh navigations
+      - name: Check pricing and reports in separate processes
         timeout-minutes: 90
         run: |
           $builds = @()
-          foreach ($entry in @('preview11','preview14','checkpoint','byte23','inline23','nibble23')) {
+          foreach ($entry in @('preview11','preview14','checkpoint','inline22','inline23','byte23')) {
             $source = if ($entry -like 'preview*') {
               [Environment]::GetEnvironmentVariable($entry.ToUpperInvariant())
             } else { "engines/engine-$entry/sanderling.exe" }
@@ -188,8 +196,8 @@ jobs:
             Copy-Item $source $alias
             $builds += $alias
           }
-          foreach ($page in 'pricing','reports','app','layout','article','components') {
-            $rounds = if ($page -eq 'pricing') { 40 } elseif ($page -eq 'reports') { 24 } else { 8 }
+          foreach ($page in 'pricing','reports') {
+            $rounds = if ($page -eq 'pricing') { 60 } else { 36 }
             python -u harness/tools/bench_engine.py @builds --rounds $rounds --page $page --output "results/$page.jsonl"
             if ($LASTEXITCODE) { throw "Failed $page checks" }
           }
@@ -198,7 +206,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: speedometer-windows-rotate23
+          name: speedometer-windows-direct23
           overwrite: true
           path: results/
           if-no-files-found: warn
