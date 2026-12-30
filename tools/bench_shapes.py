@@ -54,6 +54,20 @@ def check(label, url):
                 if value != expected:
                     raise ValueError(f"{label} {name} returned {value!r}")
             browser.call("open", url=url)
+            observed = json.loads(browser.evaluate(
+                (tests / "dom-notifications.js").read_text(encoding="utf-8-sig")
+            ))
+            print(label, observed, flush=True)
+            if (observed["calls"] != ["alone", "a", "b-yes"] or
+                    observed["order"][4:6] != ["+last", "+first"] or
+                    sorted(observed["order"][6:]) != ["-first", "-last"]):
+                raise ValueError(f"Unexpected notification sequence on {label}")
+            snapshot = Path("results") / f"{label}-notifications.json"
+            snapshot.write_text(json.dumps(observed), encoding="utf8")
+            if observed != json.loads(snapshot.with_name(
+                    f"{LABELS['A']}-notifications.json").read_bytes()):
+                raise ValueError("Different notification order")
+            browser.call("open", url=url)
             state = json.loads(browser.evaluate(
                 (tests / "dom-parser-roots.js").read_text(encoding="utf-8-sig")
             ))
