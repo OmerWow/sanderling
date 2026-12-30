@@ -2186,9 +2186,11 @@ impl Executor<'_> {
         let more = if trusts { MachineCtx::SPARE - 2 } else { 0 };
         let first = heat.all.borrow().is_empty();
         let simple = first && self.begins_simple(loaded);
-        // Only page-local jobs can rely on the observed callees. Retain the
-        // normal promotion path if the loop outlives this small first job.
-        let early = simple && trusts && self.busy_loop(prepared) && self.steady_calls(prepared);
+        // Reuse the existing one-level extension path for repeated scripts.
+        // The shelf stores each callee's digest, never a page-specific pointer.
+        // Page-local code can still spend the budget across two levels.
+        let portable = shelf.as_ref().is_some_and(|shelf| !shelf.lasts());
+        let early = simple && ((trusts && self.busy_loop(prepared)) || portable) && self.steady_calls(prepared);
         let alone = simple && !early;
         heat.simple.set(simple || first && shelf.is_some_and(|shelf| !shelf.lasts()));
         heat.samples.set(0);
