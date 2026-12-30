@@ -5995,21 +5995,7 @@ impl<'a> Script<'a> {
 
     /// Which method of a map or set the call `w` was always of, if that only looks something up.
     fn only_asks(&self, w: Insn) -> Option<Asks> {
-        self.source.asks(self.pc).filter(|&asks| {
-            // Reusable code cannot keep a function or shape from the page
-            // that made it. For an own-property query, ask_map checks the
-            // native at run time (both natives for a forwarded call) and
-            // uses the current context's property table.
-            // The other queries below inspect their argument or the
-            // current collection. Keep mutating operations on the old path.
-            let portable = !self.source.guesses()
-                && matches!(asks, Asks::HasOwn | Asks::HasOwnOf | Asks::HasOwnCalled | Asks::IsArray | Asks::MapGet | Asks::MapHas | Asks::SetHas);
-            w.a() >= asks.least()
-                && (asks != Asks::Push || w.a() == 1 && Layout::PLAIN_WRITES)
-                && !self.is_cold()
-                && (portable || self.source.trusts(self.pc))
-                && !self.merged.contains_key(&(self.which, self.pc))
-        })
+        self.source.asks(self.pc).filter(|&asks| w.a() >= asks.least() && (asks != Asks::Push || w.a() == 1 && Layout::PLAIN_WRITES) && !self.is_cold() && self.source.trusts(self.pc) && !self.merged.contains_key(&(self.which, self.pc)))
     }
 
     /// Does what the call `w` is for if `callee` is that method and the answer is there. Else control goes on at `other`. Nothing changes by it.
