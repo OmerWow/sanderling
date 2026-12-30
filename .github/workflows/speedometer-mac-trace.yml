@@ -1,0 +1,52 @@
+name: Speedometer 3.1 - trace macOS stalls in an unscored Preview 22 run
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths:
+      - .github/workflows/speedometer-mac-trace.yml
+      - tools/trace_mac.py
+permissions:
+  contents: read
+
+jobs:
+  trace:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: macos-15
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: harness
+          sparse-checkout: tools
+      - uses: actions/checkout@v4
+        with:
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          path: benchmark
+          persist-credentials: false
+      - name: Verify the signed Apple silicon package
+        shell: bash
+        run: |
+          set -eu
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir results
+          sysctl hw.memsize hw.ncpu machdep.cpu.brand_string | tee results/machine.txt
+          file=sanderling-0.1.0-preview.22-macos-arm64.dmg
+          curl -fsSL --retry 2 "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.22/$file" -o "$file"
+          echo "2877d5e071dd0e29f180da09a1c54fb88cd5219cf1ef52f496464122b8896e0a  $file" | shasum -a 256 -c -
+          hdiutil attach -nobrowse -readonly -mountpoint "$PWD/disk" "$file"
+          ditto "disk/Sanderling.app" "Sanderling.app"
+          hdiutil detach "$PWD/disk"
+          codesign --verify --strict Sanderling.app
+          echo "APP22=$PWD/Sanderling.app/Contents/MacOS/sanderling" >> "$GITHUB_ENV"
+      - name: Measure CPU use and collect event loop steps during the complete suite
+        timeout-minutes: 23
+        run: python3 -u harness/tools/trace_mac.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-trace22
+          path: results/
+          retention-days: 7
+          if-no-files-found: warn
