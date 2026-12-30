@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 5
+          fetch-depth: 32
           persist-credentials: false
       - name: Compare allocations, stack slots, offsets and inserted moves
         run: python3 -u tools/check_registers.py

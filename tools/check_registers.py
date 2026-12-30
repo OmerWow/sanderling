@@ -30,9 +30,11 @@ path = ion/"process.rs"
 start = "    pub fn try_to_allocate_bundle_to_reg"
 end = "    pub fn evict_bundle"
 bodies = []
+sources = []
 for i, rev in enumerate(policies):
     text = subprocess.check_output(["git", "show", rev+":"+str(path)], text=True)
     body = text[text.index(start):text.index(end)]
+    sources.append(body)
     bodies.append("    #[inline(never)]\n" + body.replace(start, "    fn trial_"+str(i)))
 dispatch = body.split('        trace!')[0] + """
         match self.ctx.which {
@@ -43,7 +45,10 @@ dispatch = body.split('        trace!')[0] + """
     }
 
 """
-change("process.rs", [(body, dispatch+"".join(bodies))])
+current = path.read_text()
+base = current[current.index(start):current.index(end)]
+assert base in sources
+change("process.rs", [(base, dispatch+"".join(bodies))])
 change("data_structures.rs", [
     ("pub struct Ctx {", "pub struct Ctx {\n    pub(crate) which: usize,\n    pub(crate) ns: u128,"),
     ("            pregs: Default::default(),", "            which: 0, ns: 0,\n            pregs: Default::default(),"),
@@ -53,6 +58,12 @@ change("mod.rs", [
         self.process_bundles()?;
         self.ctx.ns = start.elapsed().as_nanos();"""),
     ("pub fn run<F: Function>(", """extern crate std;
+
+fn move_fields((point, crate::Edit::Move {from, to}): &(crate::ProgPoint, crate::Edit))
+    -> (crate::ProgPoint, crate::Allocation, crate::Allocation)
+{
+    (*point, *from, *to)
+}
 
 pub fn run<F: Function>(
     func: &F,
@@ -76,7 +87,8 @@ pub fn run<F: Function>(
         let x = &a[0].output;
         for other in &a[1..] {
             let y = &other.output;
-            if !(x.edits == y.edits && x.allocs == y.allocs
+            if !(x.edits.iter().map(move_fields).eq(y.edits.iter().map(move_fields))
+                && x.allocs == y.allocs
                 && x.num_spillslots == y.num_spillslots
                 && x.inst_alloc_offsets == y.inst_alloc_offsets
                 && x.debug_locations == y.debug_locations) {
