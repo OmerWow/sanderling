@@ -3946,16 +3946,6 @@ impl<'a> Script<'a> {
         // Objects of many shapes and strings come here.
         self.b.switch_to_block(other);
         self.restore(before);
-        // Varied sites take the table path above. On a miss in otherwise
-        // stable portable code, let the usual interpreter exit run the
-        // operation, including any getter, before rejoining machine code.
-        if common.is_some() && self.inner.is_none() && !self.source.trusts(self.pc)
-            && matches!(self.source.hint(self.pc), Hint::Found { .. })
-        {
-            self.b.ins().jump(ask, &[]);
-            self.b.switch_to_block(found);
-            return out;
-        }
         if (self.inner.is_none() || self.frames) && self.is_plain_after() && !self.seen(x).plain && self.next_use(x).is_some() {
             // What comes next goes by it.
             self.has_tag(word, ValueTag::OBJECT, ask);
