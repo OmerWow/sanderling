@@ -34,9 +34,9 @@ The table gives medians. Percent changes use the geometric mean of ratios within
 
 The [profile-only comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/52641538965) gained 6.47% in Speedometer against stock Preview 20. In the [separate inlining experiment](https://github.com/sanderlingbrowser/sanderling/actions/runs/52642171861), the profile alone took 12.32% longer than the previous PR on warmed calls. Bounded inlining cut that time by 11.99%, with a −0.03% change in the score against the profile alone. Scheduling calls earlier without the inlining budget hurt pricing performance.
 
-## Replication on four Windows VMs
+## Replication on eight Windows VMs
 
-The same candidate beat the same Preview 14 executable in all 16 paired rounds. The geometric mean gain was 5.96%. Each row compares four complete Speedometer 3.1 sessions per build on one VM. The score columns show medians. Differences between hosts make absolute scores across rows unsuitable for comparing code changes.
+The Preview 20 candidate beat Preview 14 in all 32 paired rounds, with a geometric mean gain of 6.45%. The executable hashes matched across jobs for each respective build. Each row gives the median of four complete Speedometer 3.1 sessions per build on one VM. Compare scores within each row, since the VMs differ in speed.
 
 | Run | CPU | Preview 14 | Candidate | Paired gain |
 | --- | --- | ---: | ---: | ---: |
@@ -44,10 +44,30 @@ The same candidate beat the same Preview 14 executable in all 16 paired rounds. 
 | [Direct comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/52650492949) | EPYC 7763 | 4.712 | 4.994 | 6.02% |
 | [Code cache](https://github.com/sanderlingbrowser/sanderling/actions/runs/52651302914) | EPYC 9V74 | 6.191 | 6.543 | 5.83% |
 | [Compiler](https://github.com/sanderlingbrowser/sanderling/actions/runs/52658175095) | Xeon 8573C | 5.069 | 5.412 | 7.19% |
+| [DOM notifications](https://github.com/sanderlingbrowser/sanderling/actions/runs/52660470079) | EPYC 9V74 | 5.890 | 6.228 | 5.82% |
+| [Code placement](https://github.com/sanderlingbrowser/sanderling/actions/runs/52660985494) | EPYC 7763 | 4.741 | 5.146 | 8.82% |
+| [Property reads](https://github.com/sanderlingbrowser/sanderling/actions/runs/52668816343) | EPYC 9V45 | 8.456 | 9.055 | 7.23% |
+| [Preview 21 comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/52671126187) | Xeon 8573C | 5.107 | 5.444 | 5.97% |
 
-The candidate took 2.30% less time on warmed pricing calls than the previous PR, winning 76 of 100 pairs. All four VM estimates favored the candidate, by 1.14% to 3.91%. Report aggregation took 4.34% less time, winning 36 of 56 pairs. These estimates weight each VM equally after taking the geometric mean of its paired time ratios.
+Against the previous PR, warmed pricing calls took 1.60% less time overall and won 131 of 180 pairs. Estimates on individual VMs ranged from 3.91% faster to 1.38% slower. Report aggregation took 5.92% less time and won 76 of 104 pairs. Each VM has equal weight after taking the geometric mean of its paired time ratios.
 
-The last two runs also tested changes on top of the candidate. Entering cached code on the first call scored 1.66% lower, or 0.34% lower with reusable inlined helpers. Reusing Cranelift workspaces scored 1.01% lower, or 0.19% lower with single-pass register allocation for eligible functions. Each four-pair interval included zero. These variants remain on the benchmark branch.
+The experiments with code caching, compiler workspaces, DOM notifications, LLVM block placement and property reads remain on the benchmark branch. None showed a clear improvement over the candidate in four paired rounds.
+
+## Applying the change to Preview 21
+
+The [last job](https://github.com/sanderlingbrowser/sanderling/actions/runs/52671126187) also built [stock Preview 21](https://github.com/sanderlingbrowser/sanderling/tree/9e6176c0d6c8c09a734946796c67435bbfc6b403) and [Preview 21 with this change](https://github.com/sanderlingbrowser/sanderling/tree/5040dd9d34ac8da295c41ce9e57d9de72b2894d4). Both used the same toolchain and lockfile. The compiler reported some mismatched profile counters on both builds. All 192 pricing and report navigations returned the expected results. The two Preview 21 builds matched on the DOM fixture, 39 layout and style records and JPEG captures.
+
+| Measurement | Preview 14 | Preview 20 with change | Stock Preview 21 | Preview 21 with change | Paired change vs stock 21 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Speedometer 3.1 | 5.107 | 5.444 | 5.134 | 5.442 | +6.40% |
+| Pricing load, ms | 418.468 | 327.826 | 426.894 | 417.154 | −10.38% |
+| Warmed calls, ms | 56.550 | 45.880 | 54.520 | 46.510 | −14.89% |
+| Report load, ms | 180.379 | 112.395 | 178.972 | 116.947 | −16.21% |
+| Aggregation, ms | 45.840 | 36.590 | 38.360 | 36.870 | −3.34% |
+
+The modified Preview 21 won four of four Speedometer rounds against each of Preview 14 (+6.55%) and stock Preview 21 (+6.40%). Its score was close to that of the Preview 20 candidate (+0.55%, two wins). The paired changes use the individual rounds, so they can differ from ratios of the displayed medians.
+
+Warmed calls beat stock Preview 21 in all 20 pairs. Compared with the Preview 20 candidate, pricing loads took 19.46% longer and report loads took 8.92% longer. Both comparisons varied widely. The approximate 95% intervals were −4.53% to +49.48% and −12.81% to +36.07%, respectively. This run leaves the change in navigation time between the two candidates uncertain.
 
 ## Reproduction
 
