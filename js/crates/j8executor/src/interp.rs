@@ -1647,6 +1647,20 @@ pub(crate) type Handler = for<'c, 'p, 'scope, 'x, 'b> extern "rust-preserve-none
 pub(crate) type Handler =
     for<'c, 'p, 'scope, 'x, 'b> fn(&mut Core<'c, 'p, 'scope, 'x, 'b>, &mut State<'scope>, &ExecutionData, Insn, core::ptr::NonNull<Frame>, Window<'scope>, &[Insn], usize) -> Result<Flow<'scope>, Error>;
 
+/// Simple operations use the instruction index passed to the handler. Publish
+/// both offsets before any call, back edge, slow path, or return to the executor.
+/// The debugger passes an empty instruction slice and returns after each step.
+#[cfg(tail_calls)]
+macro_rules! publish_position {
+    ($f:ident, $at:ident, $next:expr) => {{
+        // SAFETY: the handler has the current frame from State::place, and
+        // nothing else accesses it until the handler hands it on.
+        let frame = unsafe { &mut *$f.as_ptr() };
+        frame.insn = $at;
+        frame.pc = $next;
+    }};
+}
+
 /// Jumps to the handler of the next instruction of the running frame `f`, unless there is none.
 #[cfg(tail_calls)]
 macro_rules! next_in {
@@ -1663,10 +1677,6 @@ macro_rules! next_in {
             debug_assert!($st.place() == ($f, $window), "the running frame");
             // SAFETY: `ExecutionData::new` makes one handler for each instruction of the code, and neither list ever changes its length.
             let h = unsafe { $prepared.handlers.get_unchecked(at) }.get().handler();
-            // SAFETY: it is the running frame, which nobody else looks at now.
-            let frame = unsafe { &mut *$f.as_ptr() };
-            frame.insn = at;
-            frame.pc = at + 1;
             $core.budget.tick -= 1;
             tail!(h($core, $st, $prepared, w, $f, $window, $insns, at));
         }
@@ -1734,8 +1744,10 @@ fn handler['c, 'p, 'scope, 'x, 'b, const OP: u16, const RECORD: bool](
     f: core::ptr::NonNull<Frame>,
     _: Window<'scope>,
     insns: &[Insn],
-    _at: usize,
+    at: usize,
 ) -> Result<Flow<'scope>, Error> {
+    #[cfg(tail_calls)]
+    publish_position!(f, at, at + 1);
     // SAFETY: a frame's code lives as long as the frame, or until a collection.
     let loaded: &Loaded = unsafe { f.as_ref().loaded.get() };
     let flow = core.exe.step_op::<OP, RECORD>(core.a, st, loaded, prepared, w, core.budget)?;
@@ -1758,6 +1770,9 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
     insns: &[Insn],
     at: usize,
 ) -> Result<Flow<'scope>, Error> {
+    if const { turns(OP) || OP == Op::JumpLoop.code() || OP == Op::LoopInc.code() } {
+        publish_position!(f, at, at + 1);
+    }
     if const { turns(OP) } {
         if core.exe.runs_on(core.budget) {
             // SAFETY: it is the running frame, which nobody else looks at before it is done.
@@ -1833,12 +1848,12 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
         if Executor::step_short::<OP>(core.a, at, &mut next, &window, prepared, w) {
             next_in!(core, st, prepared, f, window, insns, next);
             // At the end of the code or under the debugger, hand the destination back to the loop.
-            // SAFETY: step_short cannot change the frame or collect.
-            unsafe { f.as_mut() }.pc = next;
+            publish_position!(f, at, next);
             return Ok(Flow::Next);
         }
     }
     if const { Executor::is_light(Executor::op_of(OP)) } {
+        publish_position!(f, at, at + 1);
         tail!(light::<OP>(core, st, prepared, w, f, window, insns, at));
     }
     tail!(handler::<OP, false>(core, st, prepared, w, f, window, insns, at))
@@ -1929,7 +1944,9 @@ const fn unrecorded<const OP: u16>() -> Handler {
 threaded! {
 /// The first instruction of an entry of the function's machine code: runs that instead of the instruction.
 #[cfg_attr(not(tail_calls), expect(unused_variables, reason = "the loop checks the generation"))]
-pub(crate) fn into_machine['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 'x, 'b>, st: &mut State<'scope>, prepared: &ExecutionData, _: Insn, f: core::ptr::NonNull<Frame>, _: Window<'scope>, insns: &[Insn], _at: usize) -> Result<Flow<'scope>, Error> {
+pub(crate) fn into_machine['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 'x, 'b>, st: &mut State<'scope>, prepared: &ExecutionData, _: Insn, f: core::ptr::NonNull<Frame>, _: Window<'scope>, insns: &[Insn], at: usize) -> Result<Flow<'scope>, Error> {
+    #[cfg(tail_calls)]
+    publish_position!(f, at, at + 1);
     // SAFETY: as in `handler`.
     let loaded: &Loaded = unsafe { f.as_ref().loaded.get() };
     let flow = core.exe.run_machine(core.a, st, loaded, prepared, core.budget, &mut core.machine)?;
@@ -1943,7 +1960,7 @@ threaded! {
 /// An instruction that has not run since the function began to be watched: from now on it has.
 pub(crate) fn first_run['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 'x, 'b>, st: &mut State<'scope>, prepared: &ExecutionData, w: Insn, f: core::ptr::NonNull<Frame>, window: Window<'scope>, insns: &[Insn], at: usize) -> Result<Flow<'scope>, Error> {
     let own = HandlerIndex::of(w, prepared.records.get());
-    prepared.handlers[st.f().insn].set(own);
+    prepared.handlers[at].set(own);
     let handler = own.handler();
     #[cfg(tail_calls)]
     tail!(handler(core, st, prepared, w, f, window, insns, at));
@@ -1955,7 +1972,9 @@ pub(crate) fn first_run['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 
 threaded! {
 /// An instruction the interpreter does not run: an invalid code, or an operation only compiled code has.
 #[cold]
-fn unsupported['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 'x, 'b>, _: &mut State<'scope>, _: &ExecutionData, w: Insn, _: core::ptr::NonNull<Frame>, _: Window<'scope>, _: &[Insn], _at: usize) -> Result<Flow<'scope>, Error> {
+fn unsupported['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 'x, 'b>, _: &mut State<'scope>, _: &ExecutionData, w: Insn, _f: core::ptr::NonNull<Frame>, _: Window<'scope>, _: &[Insn], _at: usize) -> Result<Flow<'scope>, Error> {
+    #[cfg(tail_calls)]
+    publish_position!(_f, _at, _at + 1);
     Err(match w.op() {
         Some(op) => core.a.throw(ErrorKind::Syntax, &alloc::format!("{} is not supported by the interpreter", op.spec().mnemonic())),
         None => core.a.throw(ErrorKind::Syntax, "an invalid instruction"),
