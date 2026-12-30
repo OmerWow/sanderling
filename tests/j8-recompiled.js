@@ -28,6 +28,48 @@
         }
     }
 
+    function digits(row) {
+        return row.a * 1000 + row.b * 100 + row.c * 10 + row.d;
+    }
+
+    function checkLocations() {
+        const proto = { b: 7 };
+        const row = Object.create(proto);
+        row.a = 1;
+        row.b = 2;
+        row.c = 3;
+        row.d = 4;
+        let sum = 0;
+        for (let i = 0; i < 131072; ++i) sum += digits(row);
+        check(sum, 1234 * 131072);
+        delete row.b;
+        check(digits(row), 1734);
+        row.b = 8;
+        check(digits(row), 1834);
+        const other = { d: 1, c: 2, b: 3, a: 4 };
+        check(digits(other), 4321);
+        let calls = 0;
+        Object.defineProperty(row, "a", {
+            get() {
+                ++calls;
+                delete this.b;
+                this.c = 5;
+                return digits(other) - 4319;
+            }
+        });
+        check(digits(row), 2754);
+        check(calls, 1);
+        const log = [];
+        const proxy = new Proxy(other, {get(target, key) {
+            log.push(key);
+            return target[key];
+        }});
+        check(digits(proxy), 4321);
+        check(log.join(""), "abcd");
+        check(digits(other), 4321);
+    }
+    checkLocations();
+
     const reader = { scale: 2, read: makeReader(1) };
     window.checkTiers = function () {
         const base = { price: 3 };
