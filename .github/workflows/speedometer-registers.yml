@@ -1,0 +1,29 @@
+name: Speedometer preparation - compare the Ion register maps on identical compiler inputs
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths:
+      - .github/workflows/speedometer-registers.yml
+      - tools/check_registers.py
+      - tools/bench_codegen.rs
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Compare allocations, stack slots, offsets and inserted moves
+        run: python3 -u tools/check_registers.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: register-audit23
+          path: registers.csv
+          if-no-files-found: warn
+          retention-days: 7
