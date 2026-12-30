@@ -1,0 +1,96 @@
+name: Speedometer 3.1 - trace J8 compilation, adoption and activity on Linux
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/speedometer-jobs.yml, tools/trace_jit_jobs.py]
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 115
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            packaging/profile
+            metrics
+            pages
+            tests
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          path: benchmark
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: f4be6d136c8759e46077047a65c9ca80095279c8
+          path: source
+          persist-credentials: false
+      - name: Instrument only the unscored browser and build with the locked dependencies
+        working-directory: source
+        env:
+          CARGO_INCREMENTAL: "0"
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = f4be6d136c8759e46077047a65c9ca80095279c8
+          mkdir -p ../results ../engines/J
+          git rev-parse HEAD > ../results/revision.txt
+          rustc -vV > ../results/rust.txt
+          sha256sum Cargo.lock packaging/profile/often.profdata.xz > ../results/inputs.sha256
+          python3 ../harness/tools/trace_jit_jobs.py
+          git diff --check
+          git diff -- js > ../results/instrumentation.patch
+          python3 packaging/profile/build.py --profile preview --locked --bin sanderling
+          sha256sum -c ../results/inputs.sha256
+          git diff --exit-code -- Cargo.lock Cargo.toml src engine
+          install -m 755 target/preview/sanderling ../engines/J/sanderling
+      - name: Supply the original resources and graphics stack
+        run: |
+          set -euo pipefail
+          name="sanderling-0.1.0-preview.14-linux-x64.tar.xz"
+          url="https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.14/$name"
+          curl -fsSL --retry 2 "$url" -o "$name"
+          sha=0ced63f26719e7f333c3dd019ec94ac7f3b9c5beec50b6092640f7eb69d76df4
+          echo "$sha  $name" | tee results/releases.txt | sha256sum -c -
+          mkdir release14
+          tar -xJf "$name" -C release14
+          mapfile -t apps < <(find release14 -type f -name sanderling)
+          test "${#apps[@]}" = 1
+          assets=$(dirname "${apps[0]}")
+          cp -a "$assets/lists" engines/J/
+          if [[ -d "$assets/extensions" ]]; then cp -a "$assets/extensions" engines/J/; fi
+          sha256sum engines/*/sanderling | tee results/executables.txt
+          command -v xvfb-run
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y libegl1 libgl1 libgl1-mesa-dri \
+            libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
+            libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          dpkg-query -W libegl1 libgl1 libgl1-mesa-dri > results/graphics.txt
+      - name: Collect per-thread CPU and scheduler time across the original actions
+        timeout-minutes: 13
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SANDERLING_PAGE_ERRORS="$PWD/results/jobs.log"
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/trace_linux.py
+          gzip results/scheduler.jsonl
+          grep -c '^J8JOB .* request ' results/jobs.log
+          grep -c '^J8JOB .* compiled ' results/jobs.log
+          grep -c '^J8JOB .* adopt ' results/jobs.log
+          gzip results/jobs.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: speedometer-linux-jobs23
+          path: results/
+          retention-days: 7
+          if-no-files-found: warn
