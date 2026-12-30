@@ -28,13 +28,13 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use resvg::tiny_skia::{IntSize, PixmapMut, Transform};
 use resvg::usvg;
 use rustc_hash::FxHashMap;
-use servo_base::generic_channel::{GenericSharedMemory, use_ipc};
+use servo_base::generic_channel::{GenericReceiver, GenericSharedMemory, use_ipc};
 use servo_base::id::{PainterId, WebViewId};
 use uuid::Uuid;
 use webrender_api::units::{DeviceIntPoint, DeviceIntRect, DeviceIntSize};
 use webrender_api::{ImageDescriptor, ImageDescriptorFlags, ImageFormat, ImageKey};
 
-use crate::image_cache::{ReservedImageKeys, SUPPRESS_ABORT_IN_PANIC_HOOK};
+use crate::image_cache::SUPPRESS_ABORT_IN_PANIC_HOOK;
 
 /// Boxes larger than this in one direction are not drawn in full.
 const MAX_SIZE: i32 = 5000;
@@ -58,7 +58,6 @@ pub(crate) struct InlineSvgs {
     /// Keys that a page process has asked for in advance. Each time it asks for twice as many: most
     /// pages need few, and with thousands of drawings the waiting would add up.
     keys: Mutex<SpareKeys>,
-    reserved: ReservedImageKeys,
     webview_id: WebViewId,
     options: Arc<usvg::Options<'static>>,
     pictures: InlineSvgPictures,
@@ -99,9 +98,12 @@ fn read_picture(picture: Arc<Vec<u8>>, options: &usvg::Options) -> Option<usvg::
     (options.image_href_resolver.resolve_data)("text/plain", picture, options)
 }
 
+const FIRST_KEYS: usize = 4;
+
 #[derive(Default)]
 struct SpareKeys {
     keys: Vec<ImageKey>,
+    first: Option<GenericReceiver<Vec<ImageKey>>>,
     next_count: usize,
 }
 
@@ -123,13 +125,11 @@ impl InlineSvgs {
         webview_id: WebViewId,
         options: Arc<usvg::Options<'static>>,
         pictures: InlineSvgPictures,
-        reserved: ReservedImageKeys,
     ) -> Self {
         Self {
             svgs: Default::default(),
             paint_api: Mutex::new(paint_api),
             keys: Default::default(),
-            reserved,
             webview_id,
             options,
             pictures,
@@ -235,16 +235,32 @@ impl InlineSvgs {
         Some(image)
     }
 
+    /// Send the first request as soon as layout sees a new SVG. Only the first
+    /// visible drawing waits for the reply, after the rest of box construction.
+    pub(crate) fn prepare_keys(&self) {
+        if !use_ipc() {
+            return;
+        }
+        let mut spare = self.keys.lock();
+        if spare.next_count == 0 && spare.first.is_none() {
+            spare.first = self
+                .paint_api
+                .lock()
+                .request_image_keys(self.webview_id, FIRST_KEYS);
+        }
+    }
+
     fn new_key(&self) -> Option<ImageKey> {
         if use_ipc() {
             let mut spare = self.keys.lock();
-            if spare.keys.is_empty() {
-                // An earlier image request may have reserved keys already. Only
-                // the original blocking fallback has to wait for the painter.
-                if let Some(key) = self.reserved.take() {
-                    return Some(key);
+            if let Some(first) = spare.first.take() {
+                spare.keys = first.recv().unwrap_or_default();
+                if !spare.keys.is_empty() {
+                    spare.next_count = FIRST_KEYS * 2;
                 }
-                let count = spare.next_count.clamp(4, MAX_IMAGE_KEYS);
+            }
+            if spare.keys.is_empty() {
+                let count = spare.next_count.clamp(FIRST_KEYS, MAX_IMAGE_KEYS);
                 spare.next_count = count * 2;
                 spare.keys = self
                     .paint_api

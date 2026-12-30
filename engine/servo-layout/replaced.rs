@@ -312,6 +312,7 @@ impl ReplacedContents {
         // Script writes down what the element looks like now, and has layout look again if that
         // matters. Until then, the image stays as it is.
         if svg_data.source.is_none() {
+            context.image_resolver.image_cache.prepare_inline_svg_keys();
             context
                 .image_resolver
                 .queue_svg_element_for_serialization(node);

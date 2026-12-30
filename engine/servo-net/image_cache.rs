@@ -1056,57 +1056,30 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
             known_pictures.resolve(href, options)
         }));
 
-        let store = Arc::new_cyclic(|this| {
-            Mutex::new(ImageCacheStore {
-                pending_loads: AllPendingLoads::new(),
-                completed_loads: HashMap::new(),
-                vector_images: FxHashMap::default(),
-                rasterized_vector_images: FxHashMap::default(),
-                broken_image_icon_image: OnceCell::new(),
-                paint_api: paint_api.clone(),
-                pipeline_id,
-                webview_id,
-                key_cache: KeyCache::new(),
-                svg_rasterization_task_store: SvgRasterizationTaskStore::default(),
-                this: this.clone(),
-                thread_pool: self.thread_pool.clone(),
-            })
-        });
-        let reserved = ReservedImageKeys(Arc::downgrade(&store));
         Arc::new(ImageCacheImpl {
-            store,
+            store: Arc::new_cyclic(|this| {
+                Mutex::new(ImageCacheStore {
+                    pending_loads: AllPendingLoads::new(),
+                    completed_loads: HashMap::new(),
+                    vector_images: FxHashMap::default(),
+                    rasterized_vector_images: FxHashMap::default(),
+                    broken_image_icon_image: OnceCell::new(),
+                    paint_api: paint_api.clone(),
+                    pipeline_id,
+                    webview_id,
+                    key_cache: KeyCache::new(),
+                    svg_rasterization_task_store: SvgRasterizationTaskStore::default(),
+                    this: this.clone(),
+                    thread_pool: self.thread_pool.clone(),
+                })
+            }),
             svg_id_image_id_map: Arc::new(Mutex::new(FxHashMap::default())),
             broken_image_icon_data: self.broken_image_icon_data.clone(),
             thread_pool: self.thread_pool.clone(),
-            inline_svgs: InlineSvgs::new(
-                paint_api.clone(),
-                webview_id,
-                inline_options,
-                pictures,
-                reserved,
-            ),
+            inline_svgs: InlineSvgs::new(paint_api.clone(), webview_id, inline_options, pictures),
             usvg_options: opt,
             usvg_font_resolver: font_resolver.clone(),
         })
-    }
-}
-
-/// Keys allocated by Paint for this image cache, including inline drawings in the same webview.
-pub(crate) struct ReservedImageKeys(Weak<Mutex<ImageCacheStore>>);
-
-impl ReservedImageKeys {
-    /// Layout may already hold an SVG lock. Never wait for a decoder or start a fetch here.
-    pub(crate) fn take(&self) -> Option<WebRenderImageKey> {
-        let store = self.0.upgrade()?;
-        let mut store = store.try_lock()?;
-        let KeyCacheState::Ready(keys) = &mut store.key_cache.cache else {
-            return None;
-        };
-        // Keep half of a fresh batch for images currently being loaded.
-        if keys.len() <= IMAGE_KEYS_AT_ONCE / 2 {
-            return None;
-        }
-        keys.pop()
     }
 }
 
@@ -1641,6 +1614,10 @@ impl ImageCache for ImageCacheImpl {
         self.store.lock().clear();
         *self.svg_id_image_id_map.lock() = Default::default();
         self.inline_svgs.clear();
+    }
+
+    fn prepare_inline_svg_keys(&self) {
+        self.inline_svgs.prepare_keys();
     }
 
     fn update_inline_svgs(&self, sources: Vec<InlineSvgSource>) -> Vec<InlineSvgUpdate> {

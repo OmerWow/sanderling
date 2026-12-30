@@ -438,14 +438,21 @@ impl CrossProcessPaintApi {
         webview_id: WebViewId,
         count: usize,
     ) -> Vec<ImageKey> {
-        let Some((sender, receiver)) = generic_channel::channel() else {
-            return vec![];
-        };
+        self.request_image_keys(webview_id, count)
+            .and_then(|keys| keys.recv().ok())
+            .unwrap_or_default()
+    }
+
+    /// Start the request while the caller still has other layout work to do.
+    pub fn request_image_keys(
+        &self,
+        webview_id: WebViewId,
+        count: usize,
+    ) -> Option<GenericReceiver<Vec<ImageKey>>> {
+        let (sender, receiver) = generic_channel::channel()?;
         let message = PaintMessage::GenerateImageKeys(webview_id, count, sender);
-        if self.0.send(message).is_err() {
-            return vec![];
-        }
-        receiver.recv().unwrap_or_default()
+        self.0.send(message).ok()?;
+        Some(receiver)
     }
 
     /// Sends a message to `Paint` for creating new image keys.
