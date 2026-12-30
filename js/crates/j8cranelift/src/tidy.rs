@@ -5,7 +5,7 @@
 
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::{Block, BlockArg, BlockCall, Function, Inst, InstructionData, Opcode, Type, Value, ValueDef};
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::window::order;
 
@@ -59,18 +59,45 @@ fn flipped(func: &Function, v: Value) -> Option<(Value, i64)> {
     Some((func.dfg.resolve_aliases(a), bits))
 }
 
-pub fn tidy(func: &mut Function) {
+/// Facts only for a straight line of blocks with one way in. At a fork
+/// one successor can take the facts. The other starts with none.
+#[derive(Default)]
+struct Path {
+    fields: Vec<((Value, i32, Type), Value)>,
+}
+
+impl Path {
+    fn read(&mut self, func: &mut Function, inst: Inst) {
+        let InstructionData::Load { opcode: Opcode::Load, arg, offset, .. } = func.dfg.insts[inst] else { return };
+        let result = func.dfg.first_result(inst);
+        let key = (func.dfg.resolve_aliases(arg), i32::from(offset), func.dfg.value_type(result));
+        if let Some(&(_, earlier)) = self.fields.iter().rev().find(|&&(field, _)| field == key) {
+            func.dfg.clear_results(inst);
+            func.dfg.change_to_alias(result, earlier);
+            func.layout.remove_inst(inst);
+        } else if self.fields.len() < NEAR {
+            self.fields.push((key, result));
+        }
+    }
+}
+
+pub fn tidy(func: &mut Function, headers: &HashSet<Inst>) {
     let Some(entry) = func.layout.entry_block() else { return };
     let cfg = ControlFlowGraph::with_function(func);
     let mut after: HashMap<Block, Made> = HashMap::default();
+    let mut paths = HashMap::<Block, Path>::default();
     // The window's address at the end of the blocks. It is asked for so often that it is worth a register.
     let mut windows: HashMap<Block, Option<Value>> = HashMap::default();
     let mut count = 0;
     for block in order(&cfg, entry) {
+        let mut path = Path::default();
         let mut before = cfg.pred_iter(block);
         let mut made = match (before.next(), before.next()) {
             // Registers are better used for what is on the common way.
-            (Some(one), None) if func.layout.is_cold(block) == func.layout.is_cold(one.block) => after.get(&one.block).cloned().unwrap_or_default(),
+            (Some(one), None) if func.layout.is_cold(block) == func.layout.is_cold(one.block) => {
+                path = paths.remove(&one.block).unwrap_or_default();
+                after.get(&one.block).cloned().unwrap_or_default()
+            }
             _ => Made::default(),
         };
         let mut all = cfg.pred_iter(block).map(|from| windows.get(&from.block).copied().flatten());
@@ -81,6 +108,14 @@ pub fn tidy(func: &mut Function) {
             next = func.layout.next_inst(inst);
             count += 1;
             let opcode = func.dfg.insts[inst].opcode();
+            // Any store could alias a header. Calls may also run script or move objects.
+            if opcode.can_store() || opcode.is_call() || opcode.other_side_effects() || matches!(opcode, Opcode::AtomicLoad | Opcode::Fence | Opcode::SetPinnedReg) {
+                path.fields.clear();
+            }
+            if opcode == Opcode::Load && headers.contains(&inst) {
+                path.read(func, inst);
+                continue;
+            }
             if opcode.is_call() || opcode == Opcode::SetPinnedReg {
                 // Over a call all would have to be kept in memory.
                 made.clear();
@@ -109,6 +144,9 @@ pub fn tidy(func: &mut Function) {
                 func.layout.remove_inst(inst);
             }
             made.insert(key, (v, count));
+        }
+        if !path.fields.is_empty() {
+            paths.insert(block, path);
         }
         after.insert(block, made);
         windows.insert(block, window);

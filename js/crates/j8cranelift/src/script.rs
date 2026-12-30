@@ -1597,6 +1597,14 @@ impl<'a> Script<'a> {
         self.b.ins().load(ty, MemFlagsData::trusted(), base, i32::try_from(offset).expect("offsets are small"))
     }
 
+    /// Mark only reads of the object's own header. A typed array's backing
+    /// memory, for example, can be shared with another agent.
+    fn header(&mut self, ty: Type, base: Value, offset: usize) -> Value {
+        let v = self.load(ty, base, offset);
+        self.marks.headers.insert(self.b.func.dfg.value_def(v).unwrap_inst());
+        v
+    }
+
     /// A field of the `MachineCtx`.
     fn of_context(&mut self, ty: Type, offset: usize) -> Value {
         self.load(ty, self.ctx, offset)
@@ -3067,7 +3075,7 @@ impl<'a> Script<'a> {
 
     /// Whether the object's class has this bit; goes to `other` if not.
     fn class(&mut self, object: Value, bit: u8, other: Block) {
-        let class = self.load(I8, object, Layout::OBJECT_CLASS);
+        let class = self.header(I8, object, Layout::OBJECT_CLASS);
         let is = self.b.ins().band_imm_s(class, i64::from(bit));
         self.need(is, other);
     }
@@ -3078,7 +3086,7 @@ impl<'a> Script<'a> {
             return self.class(object, Layout::OBJECT_ARRAY_BIT, other);
         }
         // The flags are next to the class.
-        let both = self.load(I16, object, Layout::OBJECT_CLASS);
+        let both = self.header(I16, object, Layout::OBJECT_CLASS);
         let both = self.b.ins().band_imm_s(both, i64::from(u16::from_ne_bytes([Layout::OBJECT_ARRAY_BIT, Layout::ARRAY_FROZEN]).cast_signed()));
         let is = self.b.ins().icmp_imm_s(IntCC::Equal, both, i64::from(u16::from_ne_bytes([Layout::OBJECT_ARRAY_BIT, 0])));
         self.need(is, other);
@@ -3086,7 +3094,7 @@ impl<'a> Script<'a> {
 
     /// Goes to `list` if the object at the address `object` is a plain array.
     fn unless_list(&mut self, object: Value, list: Block) {
-        let class = self.load(I8, object, Layout::OBJECT_CLASS);
+        let class = self.header(I8, object, Layout::OBJECT_CLASS);
         let is = self.b.ins().band_imm_s(class, i64::from(Layout::OBJECT_ARRAY_BIT));
         let not = self.b.ins().icmp_imm_s(IntCC::Equal, is, 0);
         self.need(not, list);
@@ -3105,7 +3113,7 @@ impl<'a> Script<'a> {
             self.is_shaped(object, own, other);
         } else {
             self.prove(|s| {
-                let (shape, want) = (s.load(I64, object, Layout::OBJECT_SHAPE), s.bits(own as u64));
+                let (shape, want) = (s.header(I64, object, Layout::OBJECT_SHAPE), s.bits(own as u64));
                 s.b.ins().icmp(IntCC::Equal, shape, want)
             });
         }
@@ -3118,7 +3126,7 @@ impl<'a> Script<'a> {
 
     /// Goes to `other` if `object` does not have the shape `want`, one that the function keeps.
     fn is_shaped(&mut self, object: Value, want: usize, other: Block) {
-        let shape = self.load(I64, object, Layout::OBJECT_SHAPE);
+        let shape = self.header(I64, object, Layout::OBJECT_SHAPE);
         let want = self.bits(want as u64);
         let same = self.b.ins().icmp(IntCC::Equal, shape, want);
         self.need(same, other);
@@ -3139,7 +3147,7 @@ impl<'a> Script<'a> {
         if let Some(is) = is {
             self.need(is, other);
         }
-        let shape = self.load(I64, object, Layout::OBJECT_SHAPE);
+        let shape = self.header(I64, object, Layout::OBJECT_SHAPE);
         let mut kinds: Vec<(What, Block)> = Vec::new();
         for (i, case) in cases.iter().enumerate() {
             let block = match kinds.iter().find(|(what, _)| *what == case.what) {
@@ -3255,7 +3263,7 @@ impl<'a> Script<'a> {
     /// Where property `slot` of `holder` is, which has a shape by which `leaf` is known: see [`Shapes::leaf`].
     fn place_in(&mut self, holder: Value, slot: usize, leaf: bool, other: Block) -> Option<Value> {
         if let (Some(cell), true) = (slot.checked_sub(Layout::INLINE_PROPS), leaf) {
-            let store = self.load(I64, holder, Layout::OBJECT_STORE);
+            let store = self.header(I64, holder, Layout::OBJECT_STORE);
             let store = self.pointer(store);
             return Some(self.b.ins().iadd_imm_s(store, i64::try_from(Layout::STORE_CELLS + cell * Layout::CELL).ok()?));
         }
@@ -3287,14 +3295,14 @@ impl<'a> Script<'a> {
                 let store = match self.seen(x).store {
                     Some(store) => {
                         self.prove(|s| {
-                            let own = s.load(I64, object, Layout::OBJECT_STORE);
+                            let own = s.header(I64, object, Layout::OBJECT_STORE);
                             let own = s.pointer(own);
                             s.b.ins().icmp(IntCC::Equal, own, store)
                         });
                         store
                     }
                     None => {
-                        let store = self.load(I64, object, Layout::OBJECT_STORE);
+                        let store = self.header(I64, object, Layout::OBJECT_STORE);
                         let store = self.pointer(store);
                         let word = self.word(x);
                         self.seen.entry(word).or_default().store = Some(store);
@@ -3326,7 +3334,7 @@ impl<'a> Script<'a> {
             }
             None => Some(self.b.ins().bxor_imm_s(place, full)),
         };
-        let shape = self.load(I64, object, Layout::OBJECT_SHAPE);
+        let shape = self.header(I64, object, Layout::OBJECT_SHAPE);
         let want = self.load(I64, caches, at + CacheLayout::PROPERTY_SHAPE);
         if bare {
             let still = self.b.ins().icmp_imm_s(IntCC::Equal, want, CacheLayout::BARE);
@@ -3342,7 +3350,7 @@ impl<'a> Script<'a> {
             self.class(object, Layout::OBJECT_PLAIN_BIT, other);
         } else {
             self.prove(|s| {
-                let class = s.load(I8, object, Layout::OBJECT_CLASS);
+                let class = s.header(I8, object, Layout::OBJECT_CLASS);
                 s.b.ins().band_imm_s(class, i64::from(Layout::OBJECT_PLAIN_BIT))
             });
         }
@@ -3375,7 +3383,7 @@ impl<'a> Script<'a> {
         let mut holder = object;
         for level in 0..usize::from(above) {
             holder = self.reference(holder, Layout::OBJECT_PROTO, other);
-            let shape = self.load(I64, holder, Layout::OBJECT_SHAPE);
+            let shape = self.header(I64, holder, Layout::OBJECT_SHAPE);
             let want = self.load(I64, far, CacheLayout::FAR_CHAIN + level * 8);
             let same = self.b.ins().icmp(IntCC::Equal, shape, want);
             // One without properties has no shape, and the cache has a word for that.
@@ -3469,7 +3477,7 @@ impl<'a> Script<'a> {
             let place = self.load(I64, caches, at + CacheLayout::PROPERTY_SLOT);
             let same = self.b.ins().icmp_imm_s(IntCC::Equal, place, CacheLayout::place_of_accessor(slot, above).cast_signed());
             self.need(same, other);
-            let (shape, want) = (self.load(I64, object, Layout::OBJECT_SHAPE), self.load(I64, far, CacheLayout::FAR_ACCESSOR));
+            let (shape, want) = (self.header(I64, object, Layout::OBJECT_SHAPE), self.load(I64, far, CacheLayout::FAR_ACCESSOR));
             let same = self.b.ins().icmp(IntCC::Equal, shape, want);
             self.need(same, other);
             self.class(object, Layout::OBJECT_PLAIN_BIT, other);
@@ -3664,7 +3672,7 @@ impl<'a> Script<'a> {
             let kept = self.load(I64, far, CacheLayout::FAR_GIVEN);
             let same = self.b.ins().icmp_imm_s(IntCC::Equal, kept, CacheLayout::given(above, slot, gives).cast_signed());
             self.need(same, other);
-            let (shape, want) = (self.load(I64, object, Layout::OBJECT_SHAPE), self.load(I64, far, CacheLayout::FAR_ACCESSOR));
+            let (shape, want) = (self.header(I64, object, Layout::OBJECT_SHAPE), self.load(I64, far, CacheLayout::FAR_ACCESSOR));
             let same = self.b.ins().icmp(IntCC::Equal, shape, want);
             self.need(same, other);
             self.class(object, Layout::OBJECT_PLAIN_BIT, other);
@@ -3864,7 +3872,7 @@ impl<'a> Script<'a> {
         let shape = match known {
             Some((shape, _)) => {
                 self.prove(|s| {
-                    let handle = s.load(I64, object, Layout::OBJECT_SHAPE);
+                    let handle = s.header(I64, object, Layout::OBJECT_SHAPE);
                     let own = s.load(I64, handle, 0);
                     s.b.ins().icmp(IntCC::Equal, own, shape)
                 });
@@ -3885,7 +3893,7 @@ impl<'a> Script<'a> {
 
     /// Where the shape of `object` is; goes to `other` if it has none.
     fn shape_of(&mut self, object: Value, other: Block) -> Value {
-        let shape = self.load(I64, object, Layout::OBJECT_SHAPE);
+        let shape = self.header(I64, object, Layout::OBJECT_SHAPE);
         self.need(shape, other);
         self.load(I64, shape, 0)
     }
@@ -3984,7 +3992,7 @@ impl<'a> Script<'a> {
                 object
             }
         };
-        let shape = self.load(I64, object, Layout::OBJECT_SHAPE);
+        let shape = self.header(I64, object, Layout::OBJECT_SHAPE);
         let bare = if matches!(self.source.hint(self.pc), Hint::Found { bare: true, .. }) { self.more() } else { self.cold() };
         let shaped = self.more();
         let kind = self.b.append_block_param(shaped, I64);
@@ -3993,7 +4001,7 @@ impl<'a> Script<'a> {
         self.b.switch_to_block(bare);
         self.no_dict(object, other);
         self.class(object, Layout::OBJECT_PLAIN_BIT, other);
-        let proto = self.load(I64, object, Layout::OBJECT_PROTO);
+        let proto = self.header(I64, object, Layout::OBJECT_PROTO);
         let proto = self.pointer(proto);
         self.b.ins().jump(shaped, &[BlockArg::Value(proto)]);
         self.b.switch_to_block(shaped);
@@ -4037,7 +4045,7 @@ impl<'a> Script<'a> {
         let word = self.load(I64, cell, 0);
         self.b.ins().jump(done, &[BlockArg::Value(word)]);
         self.b.switch_to_block(store);
-        let cells = self.load(I64, object, Layout::OBJECT_STORE);
+        let cells = self.header(I64, object, Layout::OBJECT_STORE);
         let cells = self.pointer(cells);
         let cell = self.b.ins().iadd(cells, from);
         let word = self.load(I64, cell, 0);
@@ -4138,7 +4146,7 @@ impl<'a> Script<'a> {
         let object = self.b.ins().bxor_imm_s(word, (self::tag(ValueTag::OBJECT) << ValueBits::TAG_SHIFT).cast_signed());
         let is = self.is_address(object);
         self.need(is, other);
-        let shape = self.load(I64, object, Layout::OBJECT_SHAPE);
+        let shape = self.header(I64, object, Layout::OBJECT_SHAPE);
         // Without properties there is none, and the prototype stands for it.
         let bare = if matches!(self.source.hint(self.pc), Hint::Found { bare: true, .. }) { self.more() } else { self.cold() };
         let shaped = self.more();
@@ -4196,7 +4204,7 @@ impl<'a> Script<'a> {
 
     /// The address of the object's own property that [`Places::CELL`] was `at` for.
     fn own_place(&mut self, object: Value, at: Value) -> Value {
-        let store = self.load(I64, object, Layout::OBJECT_STORE);
+        let store = self.header(I64, object, Layout::OBJECT_STORE);
         let store = self.b.ins().ishl_imm_u(store, 16);
         let store = self.b.ins().ushr_imm_u(store, 16);
         let in_store = self.b.ins().band_imm_s(at, 1 << Places::IN_STORE);
@@ -4223,7 +4231,7 @@ impl<'a> Script<'a> {
         self.b.ins().brif(is_own, own, &[], if above { far } else { other }, &[]);
         if above {
             self.b.switch_to_block(far);
-            let proto = self.load(I64, object, Layout::OBJECT_PROTO);
+            let proto = self.header(I64, object, Layout::OBJECT_PROTO);
             let proto = self.pointer(proto);
             let want = self.load(I64, place, Places::WITH);
             let same = self.b.ins().icmp(IntCC::Equal, proto, want);
@@ -4477,7 +4485,7 @@ impl<'a> Script<'a> {
         self.b.switch_to_block(array);
         let object = self.b.ins().bxor_imm_s(word, (tag(ValueTag::OBJECT) << ValueBits::TAG_SHIFT).cast_signed());
         self.class(object, Layout::OBJECT_ARRAY_BIT, find);
-        let (elements, sparse) = (self.load(I32, object, Layout::ARRAY_LEN), self.load(I32, object, Layout::ARRAY_SPARSE_LEN));
+        let (elements, sparse) = (self.header(I32, object, Layout::ARRAY_LEN), self.header(I32, object, Layout::ARRAY_SPARSE_LEN));
         let longer = self.b.ins().umax(elements, sparse);
         self.b.ins().jump(done, &[BlockArg::Value(longer)]);
         self.b.switch_to_block(other);
@@ -4613,7 +4621,7 @@ impl<'a> Script<'a> {
         self.list(object, to, other);
         let (index, reach) = (i, self.cold());
         let beyond = if to == Use::Read { reach } else { other };
-        let length = self.load(I32, object, Layout::ARRAY_LEN);
+        let length = self.header(I32, object, Layout::ARRAY_LEN);
         // No array has as many elements as a number below zero is without its sign.
         let i = match self.b.func.dfg.value_def(i) {
             ValueDef::Result(inst, _)
@@ -4753,7 +4761,7 @@ impl<'a> Script<'a> {
         }
         let step = self.block();
         self.class(object, Layout::OBJECT_ARRAY_BIT, step);
-        let (elements, sparse) = (self.load(I32, object, Layout::ARRAY_LEN), self.load(I32, object, Layout::ARRAY_SPARSE_LEN));
+        let (elements, sparse) = (self.header(I32, object, Layout::ARRAY_LEN), self.header(I32, object, Layout::ARRAY_SPARSE_LEN));
         let length = self.b.ins().umax(elements, sparse);
         let length = self.b.ins().fcvt_from_uint(F64, length);
         let over = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, float, length);
@@ -4812,7 +4820,7 @@ impl<'a> Script<'a> {
         if let Some(is) = is {
             self.need(is, other);
         }
-        let class = self.load(I8, object, Layout::OBJECT_CLASS);
+        let class = self.header(I8, object, Layout::OBJECT_CLASS);
         let class = self.b.ins().band_imm_s(class, i64::from(Layout::OBJECT_ARRAY_BIT | Layout::OBJECT_SYMBOLS_BIT));
         let bare = self.b.ins().icmp_imm_s(IntCC::Equal, class, i64::from(Layout::OBJECT_ARRAY_BIT));
         self.need(bare, other);
@@ -4826,7 +4834,7 @@ impl<'a> Script<'a> {
         self.walks(proto, other);
         self.quiet(other);
         let least = i64::try_from(count).unwrap_or(i64::MAX);
-        let length = self.load(I32, object, Layout::ARRAY_LEN);
+        let length = self.header(I32, object, Layout::ARRAY_LEN);
         let enough = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, length, least);
         self.need(enough, other);
         let root = self.reference(object, Layout::ARRAY_ROOT, other);
@@ -5764,7 +5772,7 @@ impl<'a> Script<'a> {
         self.b.ins().brif(is, object, &[], other, &[]);
         self.b.switch_to_block(object);
         let address = self.b.ins().bxor_imm_s(word, (tag(ValueTag::OBJECT) << ValueBits::TAG_SHIFT).cast_signed());
-        let class = self.load(I8, address, Layout::OBJECT_CLASS);
+        let class = self.header(I8, address, Layout::OBJECT_CLASS);
         let callable = self.b.ins().band_imm_s(class, i64::from(Layout::OBJECT_CALLABLE_BIT));
         let [function, object] = [FUNCTION, OBJECT].map(|n| self.b.ins().iconst(I64, n));
         let one = self.b.ins().select(callable, function, object);
@@ -6044,7 +6052,7 @@ impl<'a> Script<'a> {
                 let is_own = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, cell, 0);
                 self.b.ins().brif(is_own, known, &[BlockArg::Value(is_own)], above, &[]);
                 self.b.switch_to_block(above);
-                let proto = self.load(I64, object, Layout::OBJECT_PROTO);
+                let proto = self.header(I64, object, Layout::OBJECT_PROTO);
                 let (proto, want) = (self.pointer(proto), self.load(I64, place, Places::WITH));
                 let same = self.b.ins().icmp(IntCC::Equal, proto, want);
                 self.need(same, slowly);
@@ -6458,7 +6466,7 @@ impl<'a> Script<'a> {
         let place = self.load(I64, caches, at + CacheLayout::PROPERTY_SLOT);
         let same = self.b.ins().icmp_imm_s(IntCC::Equal, place, CacheLayout::place_of_new(slot, depth, over).cast_signed());
         self.need(same, ask);
-        let shape = self.load(I64, object, Layout::OBJECT_SHAPE);
+        let shape = self.header(I64, object, Layout::OBJECT_SHAPE);
         let want = self.load(I64, caches, at + CacheLayout::PROPERTY_SHAPE);
         if bare {
             let still = self.b.ins().icmp_imm_s(IntCC::Equal, want, CacheLayout::BARE);
@@ -6498,7 +6506,7 @@ impl<'a> Script<'a> {
 
     /// Goes to `ask` if the object gets no more properties, or somebody wants to know if it does.
     fn is_open(&mut self, object: Value, ask: Block) {
-        let flags = self.load(I8, object, Layout::OBJECT_FLAGS);
+        let flags = self.header(I8, object, Layout::OBJECT_FLAGS);
         let closed = self.b.ins().band_imm_u(flags, i64::from(Layout::OBJECT_CLOSED));
         let open = self.b.ins().icmp_imm_s(IntCC::Equal, closed, 0);
         self.need(open, ask);
@@ -6506,7 +6514,7 @@ impl<'a> Script<'a> {
 
     /// Goes to `ask` if the object has a prototype.
     fn is_last(&mut self, object: Value, ask: Block) {
-        let above = self.load(I64, object, Layout::OBJECT_PROTO);
+        let above = self.header(I64, object, Layout::OBJECT_PROTO);
         let above = self.b.ins().ishl_imm_u(above, 16);
         let none = self.b.ins().icmp_imm_s(IntCC::Equal, above, 0);
         self.need(none, ask);
@@ -6516,7 +6524,7 @@ impl<'a> Script<'a> {
     fn store_with_room(&mut self, object: Value, cell: Value, ask: Block) -> Value {
         let (look, full, made) = (self.more(), self.cold(), self.more());
         let out = self.b.append_block_param(made, I64);
-        let store = self.load(I64, object, Layout::OBJECT_STORE);
+        let store = self.header(I64, object, Layout::OBJECT_STORE);
         let store = self.pointer(store);
         self.b.ins().brif(store, look, &[], full, &[]);
         self.b.switch_to_block(look);
@@ -7599,7 +7607,7 @@ impl<'a> Script<'a> {
                     self.need(is, ask);
                 }
                 self.class(object, Layout::OBJECT_ARRAY_BIT, ask);
-                let many = self.load(I32, object, Layout::ARRAY_LEN);
+                let many = self.header(I32, object, Layout::ARRAY_LEN);
                 let many = self.b.ins().fcvt_from_uint(F64, many);
                 self.store(names, self.window, (d + 1) * 8);
                 self.store(many, self.window, (d + 2) * 8);

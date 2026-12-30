@@ -440,7 +440,7 @@ impl Compiler {
         let counts = window::carry(&mut context.func, &marks.counts, &marks.reads);
         sink::sink(&mut context.func, &marks);
         whole::whole(&mut context.func, counts);
-        tidy::tidy(&mut context.func);
+        tidy::tidy(&mut context.func, &marks.headers);
         tidy::unload(&mut context.func);
         Some((Self::finish(isa, &mut context)?, entries))
     }
