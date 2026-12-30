@@ -3946,20 +3946,21 @@ impl<'a> Script<'a> {
         // Objects of many shapes and strings come here.
         self.b.switch_to_block(other);
         self.restore(before);
+        // Varied sites take the table path above. On a miss in otherwise
+        // stable portable code, let the usual interpreter exit run the
+        // operation, including any getter, before rejoining machine code.
+        if common.is_some() && self.inner.is_none() && !self.source.trusts(self.pc)
+            && matches!(self.source.hint(self.pc), Hint::Found { .. })
+        {
+            self.b.ins().jump(ask, &[]);
+            self.b.switch_to_block(found);
+            return out;
+        }
         if (self.inner.is_none() || self.frames) && self.is_plain_after() && !self.seen(x).plain && self.next_use(x).is_some() {
             // What comes next goes by it.
             self.has_tag(word, ValueTag::OBJECT, ask);
         }
-        // Varied sites took the table path above. For a stable portable
-        // lookup, share the executor's miss path across sites instead of
-        // emitting the secondary table probe at each property access.
-        let word = if common.is_some() && self.inner.is_none() && !self.source.trusts(self.pc)
-            && matches!(self.source.hint(self.pc), Hint::Found { .. })
-        {
-            self.find_far(word, ask)
-        } else {
-            self.find_or(word, ask)
-        };
+        let word = self.find_or(word, ask);
         self.b.ins().jump(found, &[BlockArg::Value(word)]);
         self.b.switch_to_block(found);
         out
