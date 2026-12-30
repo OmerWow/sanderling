@@ -64,6 +64,8 @@ pub enum Outcome {
     /// page with the second address.
     SaveLink(WebViewId, Url),
     SaveFile(WebViewId, Url, Url),
+    /// Closed, and the picture itself is to go into the clipboard. The addresses are as above.
+    CopyPicture(WebViewId, Url, Url),
     SavePage,
     /// Closed, and this item of an extension was chosen.
     Extension(ExtensionClick),
@@ -99,6 +101,9 @@ enum Action {
     /// Opens the link in a new window, which can be a private one.
     Window(bool),
     Save(Saved),
+    CopyPicture,
+    /// Puts the address of a video or sound into the clipboard.
+    CopyAddress(Saved),
     /// An item of an extension, by its index. A group opens and closes.
     Extension(usize),
     Group(usize),
@@ -117,24 +122,40 @@ enum Saved {
 }
 
 impl Saved {
-    /// What can be saved where a menu was opened.
-    fn all(info: &ContextMenuElementInformation) -> Vec<(Self, &'static str)> {
+    /// What can be saved or copied where a menu was opened.
+    fn all(info: &ContextMenuElementInformation) -> Vec<(Action, &'static str)> {
         let mut all = Vec::new();
-        // Those of videos that scripts put together lead nowhere.
-        let is_file = |url: &Option<Url>| {
+        let has_address = |url: &Option<Url>| {
             (url.as_ref()).is_some_and(|url| matches!(url.scheme(), "http" | "https" | "file"))
         };
-        if is_file(&info.link_url) {
-            all.push((Self::Link, "Save link as…"));
+        let is_stream = info.flags.contains(ContextMenuElementInformationFlags::Stream);
+        // Scripts can keep a whole file under such an address too.
+        let is_file = |url: &Option<Url>| {
+            let is_kept = url.as_ref().is_some_and(|url| matches!(url.scheme(), "blob" | "data"));
+            !is_stream && (has_address(url) || is_kept)
+        };
+        if has_address(&info.link_url) {
+            all.push((Action::Save(Self::Link), "Save link as…"));
         }
         if info.image_url.is_some() {
-            all.push((Self::Picture, "Save image as…"));
+            all.push((Action::Save(Self::Picture), "Save image as…"));
+            all.push((Action::CopyPicture, "Copy image"));
         }
+        let is_video = info.video_url.is_some();
         if is_file(&info.video_url) {
-            all.push((Self::Video, "Save video as…"));
+            all.push((Action::Save(Self::Video), "Save video as…"));
+        } else if is_stream && is_video {
+            // So that nobody looks for it.
+            all.push((Action::None, "Save video as… (a stream, not a file)"));
+        }
+        if !is_stream && has_address(&info.video_url) {
+            all.push((Action::CopyAddress(Self::Video), "Copy video link"));
         }
         if is_file(&info.audio_url) {
-            all.push((Self::Sound, "Save audio as…"));
+            all.push((Action::Save(Self::Sound), "Save audio as…"));
+        }
+        if !is_stream && has_address(&info.audio_url) {
+            all.push((Action::CopyAddress(Self::Sound), "Copy audio link"));
         }
         let has_text = info.selection.as_ref().is_some_and(|text| !text.is_empty())
             || (info.flags).intersects(
@@ -142,7 +163,7 @@ impl Saved {
                     | ContextMenuElementInformationFlags::Selection,
             );
         if all.is_empty() && !has_text && info.video_url.is_none() && info.audio_url.is_none() {
-            all.push((Self::Page, "Save page as…"));
+            all.push((Action::Save(Self::Page), "Save page as…"));
         }
         all
     }
@@ -525,6 +546,26 @@ impl Overlay {
                     return Outcome::SaveFile(self.page, url, page);
                 }
             }
+            (Some(Content::Menu { menu, .. }), Some(Action::CopyPicture)) => {
+                let info = menu.element_info().clone();
+                menu.dismiss();
+                if let Some(url) = info.image_url {
+                    let page = info.frame.map(|(_, url)| url).or(info.page_url);
+                    let page = page.unwrap_or_else(|| url.clone());
+                    return Outcome::CopyPicture(self.page, url, page);
+                }
+            }
+            (Some(Content::Menu { menu, .. }), Some(Action::CopyAddress(what))) => {
+                let info = menu.element_info().clone();
+                menu.dismiss();
+                let url = match what {
+                    Saved::Video => info.video_url,
+                    _ => info.audio_url,
+                };
+                if let Some(url) = url {
+                    return Outcome::Copy(url);
+                }
+            }
             (Some(Content::Menu { menu, .. }), Some(Action::Window(is_private))) => {
                 let link = menu.element_info().link_url.clone();
                 menu.dismiss();
@@ -774,34 +815,49 @@ fn option_row(option: &SelectElementOption, is_indented: bool) -> Row {
     }
 }
 
-/// Puts each item after the last one about the same thing, and the page after the ways to go.
+/// Puts each item after the last one about the same thing, and the page after the ways to go. The
+/// engine has nothing about videos and sounds, so these come first.
 fn add_saving(rows: &mut Vec<Row>, info: &ContextMenuElementInformation) {
-    for (what, label) in Saved::all(info) {
+    let mut media = 0;
+    for (action, label) in Saved::all(info) {
         let row = Row {
             label: label.into(),
-            action: Action::Save(what),
+            action,
             is_indented: false,
             sign: None,
         };
-        let neighbours: &[ContextMenuAction] = match what {
-            Saved::Link => &[ContextMenuAction::CopyLink, ContextMenuAction::OpenLinkInNewWebView],
-            Saved::Picture => {
+        let neighbours: &[ContextMenuAction] = match action {
+            Action::Save(Saved::Link) => &[
+                ContextMenuAction::CopyLink,
+                ContextMenuAction::OpenLinkInNewWebView,
+            ],
+            Action::Save(Saved::Picture) | Action::CopyPicture => {
                 &[ContextMenuAction::CopyImageLink, ContextMenuAction::OpenImageInNewView]
             }
-            Saved::Page => &[
+            Action::Save(Saved::Page) => &[
                 ContextMenuAction::GoBack,
                 ContextMenuAction::GoForward,
                 ContextMenuAction::Reload,
             ],
-            Saved::Video | Saved::Sound => &[],
+            _ => &[],
         };
         let is_neighbour = |row: &Row| match row.action {
             Action::Menu(action) => neighbours.contains(&action),
-            Action::Window(_) => what == Saved::Link,
+            Action::Window(_) => action == Action::Save(Saved::Link),
+            Action::Save(Saved::Picture) => action == Action::CopyPicture,
             _ => false,
         };
-        let place = rows.iter().rposition(is_neighbour);
-        rows.insert(place.map_or(rows.len(), |place| place + 1), row);
+        let place = match neighbours {
+            [] => {
+                media += 1;
+                media - 1
+            }
+            _ => (rows.iter().rposition(is_neighbour)).map_or(rows.len(), |place| place + 1),
+        };
+        rows.insert(place, row);
+    }
+    if media > 0 {
+        rows.insert(media, menu_row(&ContextMenuItem::Separator));
     }
 }
 
@@ -816,6 +872,8 @@ fn menu_row(item: &ContextMenuItem) -> Row {
             let label = match action {
                 ContextMenuAction::OpenLinkInNewWebView => "Open link in new tab",
                 ContextMenuAction::OpenImageInNewView => "Open image in new tab",
+                ContextMenuAction::CopyLink => "Copy link",
+                ContextMenuAction::CopyImageLink => "Copy image link",
                 _ => label,
             };
             let action = if *enabled {
@@ -1024,6 +1082,50 @@ mod tests {
         assert_eq!(wrap("a\n\nb"), ["a", "", "b"]);
         assert_eq!(wrap("abcdefghijklmnop"), ["abcdef", "ghijkl", "mnop"]);
         assert_eq!(wrap(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn saving_and_copying() {
+        let url = |text: &str| Some(Url::parse(text).unwrap());
+        let labels = |info: &ContextMenuElementInformation| {
+            let item = |action| ContextMenuItem::Item {
+                label: format!("{action:?}"),
+                action,
+                enabled: true,
+            };
+            let mut rows = Vec::new();
+            if info.image_url.is_some() {
+                rows.push(menu_row(&item(ContextMenuAction::OpenImageInNewView)));
+                rows.push(menu_row(&item(ContextMenuAction::CopyImageLink)));
+            }
+            rows.push(menu_row(&item(ContextMenuAction::Reload)));
+            add_saving(&mut rows, info);
+            rows.into_iter().map(|row| row.label).collect::<Vec<_>>()
+        };
+        let image = ContextMenuElementInformation {
+            image_url: url("https://a.test/a.png"),
+            ..Default::default()
+        };
+        let expected = [
+            "Open image in new tab",
+            "Copy image link",
+            "Save image as…",
+            "Copy image",
+            "Reload",
+        ];
+        assert_eq!(labels(&image), expected);
+        let mut video = ContextMenuElementInformation {
+            video_url: url("https://a.test/a.mp4"),
+            ..Default::default()
+        };
+        assert_eq!(labels(&video), ["Save video as…", "Copy video link", "", "Reload"]);
+        video.video_url = url("blob:https://a.test/1");
+        assert_eq!(labels(&video), ["Save video as…", "", "Reload"]);
+        video.flags = ContextMenuElementInformationFlags::Stream;
+        let expected = ["Save video as… (a stream, not a file)", "", "Reload"];
+        assert_eq!(labels(&video), expected);
+        let page = ContextMenuElementInformation::default();
+        assert_eq!(labels(&page), ["Reload", "Save page as…"]);
     }
 
     #[test]

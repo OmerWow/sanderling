@@ -2026,7 +2026,9 @@ impl ScriptThread {
         // slow down rAFs that don't change the DOM.
         //
         // TODO: Should either of these delays be reduced to also reduce update latency?
-        let animation_delay = if running_animations && !needs_rendering_update {
+        let animation_delay = if crate::dom::userscripts::is_agent_waiting() {
+            Duration::from_millis(2)
+        } else if running_animations && !needs_rendering_update {
             // 30 milliseconds (33 FPS) is used here as the rendering isn't changing
             // so it isn't a problem to slow down rAF callback calls. In addition, this allows
             // renderer-based ticks to arrive first.
@@ -2727,6 +2729,9 @@ impl ScriptThread {
             },
             ScriptThreadMessage::SetThrottled(pipeline_id, throttled) => {
                 self.handle_set_throttled_msg(pipeline_id, throttled)
+            },
+            ScriptThreadMessage::SetHidden(pipeline_id, is_hidden) => {
+                self.handle_set_hidden_msg(pipeline_id, is_hidden)
             },
             ScriptThreadMessage::PostMessage {
                 target: target_pipeline_id,
@@ -3870,6 +3875,21 @@ impl ScriptThread {
         warn!("SetThrottled sent to nonexistent pipeline");
     }
 
+    /// Added for Sanderling: the tab of a page is now hidden, or shown.
+    fn handle_set_hidden_msg(&self, pipeline_id: PipelineId, is_hidden: bool) {
+        let document = self.documents.borrow().find_document(pipeline_id);
+        if let Some(document) = document {
+            document.set_tab_hidden(is_hidden);
+        } else if let Some(load) = self
+            .incomplete_loads
+            .borrow_mut()
+            .iter_mut()
+            .find(|load| load.pipeline_id == pipeline_id)
+        {
+            load.is_hidden = is_hidden;
+        }
+    }
+
     /// Handles activity change message
     fn handle_set_document_activity_msg(
         &self,
@@ -4874,6 +4894,14 @@ impl ScriptThread {
         //   navigation start time set to navigationParams's response's timing
         //   info's start time.
         document.set_navigation_start(incomplete.navigation_start);
+        // Sanderling: a frame is made here before the constellation can say whether it is hidden.
+        let is_parent_hidden = incomplete
+            .parent_info
+            .and_then(|parent| self.documents.borrow().find_document(parent))
+            .is_some_and(|parent| parent.is_tab_hidden());
+        if incomplete.is_hidden || is_parent_hidden {
+            document.start_in_hidden_tab();
+        }
         document.set_parent_place(incomplete.load_data.parent_place);
         document.set_scroll_to(incomplete.load_data.scroll_to);
 

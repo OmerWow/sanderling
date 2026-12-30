@@ -113,7 +113,9 @@ pub use webrender_api::units::{
     DeviceIntPoint, DeviceIntRect, DeviceIntSize, DevicePixel, DevicePoint, DeviceVector2D,
 };
 
-pub use crate::clipboard_delegate::{ClipboardDelegate, ClipboardFilesRequest, StringRequest};
+pub use crate::clipboard_delegate::{
+    ClipboardDelegate, ClipboardFilesRequest, ClipboardWriteRequest, StringRequest,
+};
 #[cfg(feature = "gamepad")]
 pub use crate::gamepad_delegate::{
     GamepadDelegate, GamepadHapticEffectRequest, GamepadHapticEffectRequestType,

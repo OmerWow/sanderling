@@ -3390,6 +3390,11 @@ impl HTMLMediaElement {
         ServoUrl::parse(&self.current_src.borrow()).ok()
     }
 
+    /// Sanderling: whether there is no file behind this, but a script or a camera.
+    pub(crate) fn is_stream(&self) -> bool {
+        self.media_source.get().is_some() || self.src_object.borrow().is_some()
+    }
+
     /// By default the audio is rendered through the audio sink automatically
     /// selected by the servo-media Player instance. However, in some cases, like
     /// the WebAudio MediaElementAudioSourceNode, we need to set a custom audio

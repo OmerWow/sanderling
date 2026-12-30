@@ -334,7 +334,8 @@ impl CachedResource {
     }
 
     pub(crate) fn may_be_saved(&self) -> bool {
-        self.is_done() && !self.is_for_one_use
+        // What was cut off or stopped is not whole.
+        self.is_done() && !self.is_for_one_use && !self.aborted.load(Ordering::Acquire)
     }
 
     /// Whether this was fetched early for just this request, which may use it even if it is out of

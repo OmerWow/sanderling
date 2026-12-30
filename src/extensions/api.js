@@ -13,6 +13,8 @@
   delete globalThis.__sanderlingStyle;
   delete globalThis.__sanderlingCollect;
   delete globalThis.__sanderlingFrame;
+  delete globalThis.__sanderlingBusy;
+  delete globalThis.__sanderlingShown;
 
   // A script of the user's can only exchange messages with the extension, if that.
   const isUserScript = extension.context === "user";
@@ -1001,6 +1003,22 @@
       },
       ...eventsOf("permissions", ["onAdded", "onRemoved"]),
     };
+    // Without the permission to read the clipboard, the user is asked, as in Chrome.
+    if (globalThis.Clipboard) {
+      const { readText } = Clipboard.prototype;
+      Clipboard.prototype.readText = {
+        async readText() {
+          try {
+            return await readText.call(this);
+          } catch (error) {
+            if (error?.name !== "NotAllowedError") throw error;
+            const { value } = await send("call", { api: "clipboard.askToRead", args: [] });
+            if (!value) throw error;
+            return readText.call(this);
+          }
+        },
+      }.readText;
+    }
     const gained = (added) => {
       for (const name of added?.permissions ?? []) permissions.add(name);
       addOptionalApis();
