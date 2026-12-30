@@ -16,6 +16,7 @@ from bench_windows import LABELS
 
 
 CASES = [
+    ("j8-header-paths.js", "paths ok"),
     ("j8-builtin-queries.js", "queries ok"),
     ("j8-loop-helpers.js", "helpers ok"),
     ("j8-call-windows.js", "windows ok"),
