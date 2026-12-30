@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - build stack and size based J8 scheduling for Windows
+name: Speedometer 3.1 - build the three Preview 24 Windows variants
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -9,7 +9,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: speedometer-windows-schedule23-build
+  group: speedometer-windows-schedule24-build
   cancel-in-progress: false
 
 jobs:
@@ -18,10 +18,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: depth23
-            revision: f6ed9fa68085de8d014ae72546eb94290bd3956f
-          - label: size23
-            revision: 7879bce232a3e8296157be5280b66c34128c941c
+          - label: inline24
+            revision: 71d1bd33a7a7e851b04455241156617773f892ce
+          - label: depth24
+            revision: 25ef581bca5b00436a11fe0af87cca13be165e2c
+          - label: size24
+            revision: c249297b8d637d314845118122cd288f456b7b40
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 210
@@ -45,11 +47,14 @@ jobs:
         shell: pwsh
         run: |
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a hosted VM' }
+          if ((git rev-parse HEAD) -ne '${{ matrix.revision }}') { throw 'Wrong revision' }
           $archive = 'packaging/profile/windows.profdata.xz'
           python packaging/profile/build.py --profile preview --locked --bin sanderling
           if ($LASTEXITCODE) { throw 'Profile build failed' }
           python -c "from pathlib import Path; import lzma,sys; assert Path('target/profile/often.profdata').read_bytes() == lzma.decompress(Path(sys.argv[1]).read_bytes())" $archive
           if ($LASTEXITCODE) { throw 'Wrong compiler record selected' }
+          git diff --exit-code -- Cargo.lock Cargo.toml js src engine
+          if ($LASTEXITCODE) { throw 'Changed build inputs' }
           $exe = 'target/preview/sanderling.exe'
           New-Item -ItemType Directory -Path binary | Out-Null
           Copy-Item $exe binary/

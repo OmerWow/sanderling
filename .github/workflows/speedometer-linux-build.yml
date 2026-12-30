@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - compare coverage on J8 recompilation and shared code
+name: Speedometer 3.1 - build the three Preview 24 Linux variants
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -12,10 +12,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: later
-            revision: 253785e2b536992239059f67e4f7f85a327ca503
-          - label: shared
-            revision: 508a30c757a5381600a08c9974403e31e873ba56
+          - label: inline24
+            revision: 71d1bd33a7a7e851b04455241156617773f892ce
+          - label: depth24
+            revision: 25ef581bca5b00436a11fe0af87cca13be165e2c
+          - label: size24
+            revision: c249297b8d637d314845118122cd288f456b7b40
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -62,12 +64,12 @@ jobs:
           df -h /
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-${{ matrix.label }}23
+          name: linux-${{ matrix.label }}
           path: |
             output/*.txt
             output/*.sha256
             output/sanderling
-          retention-days: 3
+          retention-days: 5
           if-no-files-found: error
       - name: Run the J8 compiler, framework and executor tests
         run: |
