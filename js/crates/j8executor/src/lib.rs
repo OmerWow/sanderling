@@ -2696,7 +2696,7 @@ impl Executor<'_> {
                 core.budget.tick -= 1;
                 let Some(h) = prepared.handlers.get(at).map(|h| h.get().handler()) else { unreachable!("one handler per instruction") };
                 let (f, window) = st.place();
-                match h(&mut core, st, prepared, w, f, window, given, at)? {
+                match h(&mut core, st, prepared, w, f, window, given)? {
                     Flow::Next if core.a.mc.generation() == generation => {}
                     Flow::Next | Flow::Frame | Flow::Turn => break,
                     Flow::Pause => return Ok(None),
