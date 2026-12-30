@@ -55,13 +55,14 @@ impl Compiler {
 """
 src.write_text(text,encoding="utf8")
 target=Path("audit-target")
-subprocess.run(["cargo","build","--manifest-path","js/Cargo.toml","--target-dir",str(target),"--release",
-                "-p","j8","-p","j8framework","--lib","--features","j8/cranelift,j8framework/whole,hashbrown/default-hasher"],check=True)
-p=target/"release"
-subprocess.run(["rustc","--edition=2024","-C","target-feature=+crt-static","-O","-L","dependency="+str(p/"deps"),
-                "--extern","j8="+str(p/"libj8.rlib"),"tools/bench_codegen.rs","-o","compiler-check.exe"],check=True)
+# Let Cargo link the diagnostic as an ordinary binary, with the same
+# features as the library, without compiling workspace dev-dependencies.
+with Path("js/Cargo.toml").open("a",encoding="utf8") as manifest:
+    manifest.write('\n[[bin]]\nname = "compiler-check"\npath = "../tools/bench_codegen.rs"\n')
+subprocess.run(["cargo","build","--manifest-path","js/Cargo.toml","--target-dir",str(target.resolve()),"--release",
+                "-p","j8","-p","j8framework","--bin","compiler-check","--features","j8/cranelift,j8framework/whole,hashbrown/default-hasher"],check=True)
 with open("codegen.csv","w",encoding="utf8") as f:
-    subprocess.run([str(Path("compiler-check.exe").resolve())],stdout=f,check=True)
+    subprocess.run([str((target/"release/compiler-check.exe").resolve())],stdout=f,check=True)
 rows=[s for s in Path("codegen.csv").read_text().splitlines() if s.startswith("compile,")]
 assert len(rows) >= 6 and len(rows) % 6 == 0
 print(len(rows)//6,"jobs checked")
