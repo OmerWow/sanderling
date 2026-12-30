@@ -16,6 +16,7 @@ from bench_windows import LABELS
 
 
 CASES = [
+    ("j8-shape-transitions.js", "transitions ok"),
     ("j8-secondary-lookup.js", "secondary ok"),
     ("j8-header-paths.js", "paths ok"),
     ("j8-builtin-queries.js", "queries ok"),
