@@ -1928,28 +1928,6 @@ impl Executor<'_> {
         self.machine_threshold.0 >= LEAST && !self.lasts(loaded)
     }
 
-    /// Reusable code checks a cache for each named read. Once several sites have
-    /// settled, one short page-local job can use guarded shapes instead. Look
-    /// only at the first version of a small function on a page.
-    fn ready_for_shapes(&self, loaded: &Loaded, prepared: &ExecutionData) -> bool {
-        if prepared.handlers.len() > 192 || prepared.heat.all.borrow().len() != 1 ||
-            !TRUSTS.load(core::sync::atomic::Ordering::Relaxed) ||
-            !self.shelf_of(loaded).is_some_and(|shelf| !shelf.lasts())
-        {
-            return false;
-        }
-        let mut count = 0;
-        for (w, &i) in loaded.bytecode().insns.iter().zip(prepared.feedback.iter()) {
-            if matches!(w.op(), Some(Op::GetNamed | Op::CallNamed)) && prepared.ics.get(i as usize).is_some_and(ic::Ic::steady_read) {
-                count += 1;
-                if count == 3 {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
     /// The execution has used up what it was granted, some thousand instructions: looks which functions run now. Those with simple machine code that are
     /// seen again and again get better one.
     #[cold]
@@ -1968,8 +1946,7 @@ impl Executor<'_> {
                 self.take_up(loaded, prepared);
             } else if heat.simple.get() && matches!(*heat.stage.borrow(), Stage::Made) {
                 heat.samples.set(heat.samples.get() + 1);
-                let specialize = heat.samples.get() == SEEN / 4 && self.ready_for_shapes(loaded, prepared);
-                if heat.samples.get() < SEEN && !specialize {
+                if heat.samples.get() < SEEN {
                     continue;
                 }
                 heat.simple.set(false);

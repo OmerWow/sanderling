@@ -3316,24 +3316,27 @@ impl<'a> Script<'a> {
         }
         let caches = self.caches();
         let place = self.load(I64, caches, at + CacheLayout::PROPERTY_SLOT);
-        // Whatever is in the cache then, there is a shape.
         let full = CacheLayout::place(slot.unwrap_or(0), above, text).cast_signed();
-        let index = match slot {
-            Some(_) => {
-                let same = self.b.ins().icmp_imm_s(IntCC::Equal, place, full);
-                self.need(same, other);
-                None
-            }
-            None => Some(self.b.ins().bxor_imm_s(place, full)),
-        };
+        let difference = self.b.ins().bxor_imm_s(place, full);
         let shape = self.load(I64, object, Layout::OBJECT_SHAPE);
         let want = self.load(I64, caches, at + CacheLayout::PROPERTY_SHAPE);
+        let index = slot.is_none().then_some(difference);
         if bare {
+            let unchanged = self.b.ins().icmp_imm_s(IntCC::Equal, difference, 0);
+            self.need(unchanged, other);
             let still = self.b.ins().icmp_imm_s(IntCC::Equal, want, CacheLayout::BARE);
             self.need(still, other);
             let none = self.b.ins().icmp_imm_s(IntCC::Equal, shape, 0);
             self.need(none, other);
             self.no_dict(object, other);
+        } else if slot.is_some() {
+            // The slot, depth and flags must all match, as must every bit of
+            // the shape. Keep one exit for both comparisons. Neither word
+            // is used as an address until after this test.
+            let changed = self.b.ins().bxor(shape, want);
+            let either = self.b.ins().bor(changed, difference);
+            let same = self.b.ins().icmp_imm_s(IntCC::Equal, either, 0);
+            self.need(same, other);
         } else {
             let same = self.b.ins().icmp(IntCC::Equal, shape, want);
             self.need(same, other);
