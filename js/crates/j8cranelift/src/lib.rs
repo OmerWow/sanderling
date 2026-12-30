@@ -404,6 +404,9 @@ fn convention(isa: &OwnedTargetIsa) -> CallConv {
 #[derive(Default)]
 struct Compiler {
     frontend: FunctionBuilderContext,
+    // A worker handles many scripts before it goes idle. Cranelift can
+    // reuse the IR tables and register allocator storage across jobs.
+    script_context: Option<Box<Context>>,
 }
 
 impl Compiler {
@@ -429,7 +432,8 @@ impl Compiler {
 
     /// The machine code of a function of JavaScript, and the instructions it can be entered at.
     fn script(&mut self, isa: &OwnedTargetIsa, job: &MachineJob) -> Option<(Vec<u8>, Box<[u32]>)> {
-        let mut context = Context::new();
+        // Only successful jobs put a cleared context back.
+        let mut context = self.script_context.take().unwrap_or_else(|| Box::new(Context::new()));
         let entries = script::Script::new(&mut context.func, &mut self.frontend, job, convention(isa), isa.frontend_config()).and_then(script::Script::run);
         let Some((entries, marks)) = entries else {
             // It may have been left in the middle of a function.
@@ -442,7 +446,13 @@ impl Compiler {
         whole::whole(&mut context.func, counts);
         tidy::tidy(&mut context.func);
         tidy::unload(&mut context.func);
-        Some((Self::finish(isa, &mut context)?, entries))
+        let bytes = Self::finish(isa, &mut context)?;
+        // Do not retain scratch space for a function bigger than a batch.
+        if bytes.len() <= Batch::FULL {
+            context.clear();
+            self.script_context = Some(context);
+        }
+        Some((bytes, entries))
     }
 
     fn finish(isa: &OwnedTargetIsa, context: &mut Context) -> Option<Vec<u8>> {
