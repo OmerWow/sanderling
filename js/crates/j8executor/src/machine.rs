@@ -2005,7 +2005,11 @@ impl Executor<'_> {
                 self.take_up(loaded, prepared);
             } else if heat.simple.get() && matches!(*heat.stage.borrow(), Stage::Made) {
                 heat.samples.set(heat.samples.get() + credit);
-                if heat.samples.get() < SEEN {
+                // A longer body costs more to recompile. Require another
+                // interval for each 128 instructions, capped so a busy
+                // large function still makes progress.
+                let intervals = 1 + (prepared.handlers.len() / 128).min(3) as u32;
+                if heat.samples.get() < SEEN * intervals {
                     continue;
                 }
                 heat.simple.set(false);
