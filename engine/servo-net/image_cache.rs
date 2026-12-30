@@ -1616,10 +1616,6 @@ impl ImageCache for ImageCacheImpl {
         self.inline_svgs.clear();
     }
 
-    fn prepare_inline_svg_keys(&self) {
-        self.inline_svgs.prepare_keys();
-    }
-
     fn update_inline_svgs(&self, sources: Vec<InlineSvgSource>) -> Vec<InlineSvgUpdate> {
         self.inline_svgs.update(sources)
     }

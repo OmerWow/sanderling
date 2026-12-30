@@ -37,7 +37,7 @@ def validate(source):
             if round_id in group:
                 raise ValueError(f"Repeated round for {label}")
             group[round_id] = (score, position)
-    if set(trials) != {"main", "switch", "native", "pgo", "clip", "transition", "launch"}:
+    if set(trials) != {"main", "switch", "native", "pgo", "clip", "transition", "launch", "images"}:
         raise ValueError("Missing or unexpected run")
     if len(set(runs.values())) != len(trials) or len(set(binaries.values())) != len(binaries):
         raise ValueError("Wrong number of comparisons or duplicate executables")

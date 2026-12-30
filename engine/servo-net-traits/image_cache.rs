@@ -298,9 +298,6 @@ pub trait ImageCache: Sync + Send {
     /// Clear the image cache.
     fn clear(&self);
 
-    /// Ask for the first batch of inline image keys during box construction.
-    fn prepare_inline_svg_keys(&self);
-
     /// Sanderling: takes new contents of inline `<svg>` elements, and draws those that the page
     /// shows already. The answers are in the same order.
     fn update_inline_svgs(&self, sources: Vec<InlineSvgSource>) -> Vec<InlineSvgUpdate>;
