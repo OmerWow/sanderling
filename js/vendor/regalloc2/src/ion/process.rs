@@ -196,7 +196,12 @@ impl<'a, F: Function> Env<'a, F> {
                     // conflicts list.
                     let conflict_bundle = self.ctx.ranges[*preg_range].bundle;
                     trace!("   -> conflict bundle {:?}", conflict_bundle);
-                    if self.ctx.conflict_set.insert(conflict_bundle) {
+                    // The first conflict can stay in the output vector. Only
+                    // hash subsequent bundles that differ from the first one.
+                    if conflicts.is_empty()
+                        || (conflicts[0] != conflict_bundle
+                            && self.ctx.conflict_set.insert(conflict_bundle))
+                    {
                         conflicts.push(conflict_bundle);
                         max_conflict_weight = core::cmp::max(
                             max_conflict_weight,
