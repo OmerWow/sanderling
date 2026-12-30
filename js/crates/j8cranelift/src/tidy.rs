@@ -70,12 +70,7 @@ pub fn tidy(func: &mut Function) {
         let mut before = cfg.pred_iter(block);
         let mut made = match (before.next(), before.next()) {
             // Registers are better used for what is on the common way.
-            (Some(one), None) if func.layout.is_cold(block) == func.layout.is_cold(one.block) => {
-                // A guard often has one hot continuation and a cold exit. Only
-                // successors of the same temperature can inherit this table.
-                let shared = cfg.succ_iter(one.block).any(|to| to != block && func.layout.is_cold(to) == func.layout.is_cold(block));
-                if shared { after.get(&one.block).cloned() } else { after.remove(&one.block) }.unwrap_or_default()
-            }
+            (Some(one), None) if func.layout.is_cold(block) == func.layout.is_cold(one.block) => after.get(&one.block).cloned().unwrap_or_default(),
             _ => Made::default(),
         };
         let mut all = cfg.pred_iter(block).map(|from| windows.get(&from.block).copied().flatten());
