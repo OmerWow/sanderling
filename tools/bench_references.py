@@ -1,0 +1,171 @@
+"""Measure the GitHub image's preinstalled reference browsers alongside Sanderling.
+
+Use the same pinned source, visible viewport, start button, focus checks and full
+result verification for every browser. No WebDriver dependency is installed.
+"""
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+from bench_speedometer import Browser, Page, REVISION, Server, export, require, verify
+from bench_windows import ORDERS
+
+
+class Reference(Browser):
+    def __init__(self, base, name):
+        self.base = base
+        session = self.send("POST", "/session", {"capabilities": {"alwaysMatch": {"browserName": name}}})
+        self.base += "/session/" + session["sessionId"]
+        self.version = session["capabilities"]["browserVersion"]
+        self.name = name
+
+    def send(self, method, path, data=None):
+        request = urllib.request.Request(self.base + path, method=method,
+            data=json.dumps(data).encode("utf8") if data is not None else None,
+            headers={"Content-Type": "application/json; charset=utf-8"})
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                return json.load(response)["value"]
+        except urllib.error.HTTPError as err:
+            raise RuntimeError(path + " " + err.read(1200).decode("utf8", errors="replace")) from err
+
+    def evaluate(self, script):
+        if not script.startswith("document.querySelector("):
+            script = "return (" + script + ");"
+        return self.send("POST", "/execute/sync", {"script": script, "args": []})
+
+    def call(self, name, **args):
+        if name == "open":
+            return self.send("POST", "/url", {"url": args["url"]})
+        if name == "screenshot":
+            return {"data": self.send("GET", "/screenshot")}
+        raise ValueError(name)
+
+    def size(self):
+        self.call("open", url="about:blank")
+        # The hosted desktop can be 1024 x 728. Ask for a standard popup
+        # on this blank page when the full tab strip would obscure content.
+        metrics = "[innerWidth,innerHeight,outerWidth,outerHeight,screen.availWidth,screen.availHeight]"
+        w,h,ow,oh,sw,sh = self.evaluate(metrics)
+        self.popup = sh < 650 + (oh - h)
+        if self.popup:
+            parent = self.send("GET", "/window")
+            self.evaluate("!!window.open('about:blank','_blank','popup,width=850,height=650,left=10,top=0')")
+            time.sleep(1)
+            other, = [h for h in self.send("GET","/window/handles") if h != parent]
+            self.send("POST","/window",{"handle":other})
+        for _ in range(5):
+            time.sleep(.4)
+            w,h,ow,oh,sw,sh = self.evaluate(metrics)
+            print(self.name,self.version,"popup",self.popup,"dimensions",w,h,ow,oh,sw,sh,flush=True)
+            if (w,h)==(850,650):
+                break
+            self.send("POST","/window/rect",{"x":8,"y":0,"width":ow+850-w,"height":oh+650-h})
+        require(self.evaluate("[innerWidth,innerHeight,devicePixelRatio]")==[850,650,1],"Viewport did not settle")
+        self.viewport=[850,650,1]
+        self.check_focus()
+
+
+@contextlib.contextmanager
+def session(name, out):
+    location, binary = {"chrome": ("CHROMEWEBDRIVER","chromedriver.exe"),
+                        "firefox": ("GECKOWEBDRIVER","geckodriver.exe")}[name]
+    driver = Path(os.environ[location]) / binary
+    require(driver.is_file(), str(driver))
+    with socket.socket() as free:
+        free.bind(("127.0.0.1",0))
+        port = free.getsockname()[1]
+    base = f"http://127.0.0.1:{port}"
+    args = [driver, f"--port={port}"]
+    with (out/"driver.log").open("wb") as log, subprocess.Popen(args,stdout=log,stderr=log) as proc:
+        try:
+            for _ in range(100):
+                require(proc.poll() is None,"Driver exited")
+                try:
+                    with urllib.request.urlopen(base+"/status",timeout=2) as response:
+                        if json.load(response)["value"]["ready"]:
+                            break
+                except OSError:
+                    pass
+                time.sleep(.1)
+            else:
+                raise TimeoutError("Driver did not start")
+            browser = Reference(base, name)
+            try:
+                browser.size()
+                yield browser
+            finally:
+                browser.send("DELETE","")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=30)
+
+
+def reference(name,out):
+    out.mkdir()
+    with tempfile.TemporaryDirectory() as temp:
+        root=Path(temp)
+        expected=export(Path("benchmark"),root)
+        with Server(("127.0.0.1",0), lambda *args: Page(*args,directory=root)) as server:
+            threading.Thread(target=server.serve_forever,daemon=True).start()
+            try:
+                with session(name,out) as browser:
+                    rows,info=browser.measure(f"http://127.0.0.1:{server.server_port}/",out,compact=True)
+                    info.update(reference=name,version=browser.version,popup=browser.popup)
+            finally:
+                server.shutdown()
+    score=verify(rows,expected)
+    require(abs(float(info["display"])-score)<.055,"Display mismatch")
+    info.update(revision=REVISION,score=score)
+    (out/"screen.jpg").rename(out/"screen.png")
+    (out/"score.json").write_text(json.dumps(info,indent=2),encoding="utf8")
+    # Local driver logs can include temporary paths and connection details.
+    (out/"driver.log").unlink()
+
+
+if __name__=="__main__":
+    if sys.platform!="win32" or os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted":
+        sys.exit("Run only on a disposable Windows runner.")
+    base=Path("results")
+    browsers={"B":"chrome","C":"firefox"}
+    paths={"P":Path(os.environ["PREVIEW14"]),"A":Path("engines/engine-inlined/sanderling.exe")}
+    hashes={k:hashlib.sha256(p.read_bytes()).hexdigest() for k,p in paths.items()}
+    require(hashes["P"]=="b7cdde0c0620241cae42b003c1e332098d83806e7519216de7b7c16dd5482b80","Preview 14 differs")
+    require(hashes["A"]=="9f8bfa213e3ea38c617713ca99b9297e8cc2b2d366e5c836eb9c4afa37ebef0b","PR differs")
+    versions={}
+    for name in browsers.values():
+        # Fail early if a driver cannot open a visible window of the right size.
+        with session(name,base) as browser:
+            versions[name]=browser.version
+        (base/"driver.log").unlink()
+    scores={k:[] for k in "PABC"}
+    for i,order in enumerate(ORDERS,1):
+        for k in order:
+            print("Round",i,k,flush=True)
+            out=base/f"round-{i}-{k}"
+            if k in browsers:
+                reference(browsers[k],out)
+            else:
+                subprocess.run([sys.executable,"-u",Path(__file__).with_name("bench_speedometer.py"),
+                                "--compact",paths[k],"benchmark",out],check=True)
+            info=json.loads((out/"score.json").read_bytes())
+            require(info["viewport"]==[850,650,1] and info["revision"]==REVISION,"Invalid measurement")
+            if k in paths:
+                require(info["sha256"]==hashes[k],"Binary mismatch")
+            else:
+                require(info["version"]==versions[browsers[k]],"Reference version changed")
+            scores[k].append(info["score"])
+            print(k,info["score"],flush=True)
+    print("Medians",{k:statistics.median(v) for k,v in scores.items()})
