@@ -342,13 +342,18 @@ impl Workers {
 
 /// Code for this machine, or none if Cranelift has none for it: of WebAssembly, or of JavaScript (`script`).
 fn isa(script: bool) -> Option<&'static OwnedTargetIsa> {
-    static ISAS: [OnceLock<Option<OwnedTargetIsa>>; 2] = [const { OnceLock::new() }; 2];
+    with_allocator(script, false)
+}
+
+fn with_allocator(script: bool, quick: bool) -> Option<&'static OwnedTargetIsa> {
+    static ISAS: [OnceLock<Option<OwnedTargetIsa>>; 3] = [const { OnceLock::new() }; 3];
     // The code of scripts is as fast without the optimizer, which takes a third of the time: `Script` knows better what need not be done twice.
     let level = if script { "none" } else { "speed" };
-    ISAS[usize::from(script)].get_or_init(|| {
+    ISAS[if quick { 2 } else { usize::from(script) }].get_or_init(|| {
         let mut flags = settings::builder();
         for (name, value) in [
             ("opt_level", level),
+            ("regalloc_algorithm", if quick { "single_pass" } else { "backtracking" }),
             ("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" }),
             // Windows gives a thread its stack page by page.
             ("enable_probestack", "true"),
@@ -435,7 +440,7 @@ impl Compiler {
         // Only successful jobs put a cleared context back.
         let mut context = self.script_context.take().unwrap_or_else(|| Box::new(Context::new()));
         let entries = script::Script::new(&mut context.func, &mut self.frontend, job, convention(isa), isa.frontend_config()).and_then(script::Script::run);
-        let Some((entries, marks)) = entries else {
+        let Some((entries, marks, loops)) = entries else {
             // It may have been left in the middle of a function.
             self.frontend = FunctionBuilderContext::new();
             return None;
@@ -446,7 +451,11 @@ impl Compiler {
         whole::whole(&mut context.func, counts);
         tidy::tidy(&mut context.func);
         tidy::unload(&mut context.func);
-        let bytes = Self::finish(isa, &mut context)?;
+        // Keep the usual register allocation on loop bodies, inlined
+        // code, repeat visits and all later compilations.
+        let first = !job.again && job.shelf.is_none() && !loops && job.callees.is_empty();
+        let target = if first { with_allocator(true, true).unwrap_or(isa) } else { isa };
+        let bytes = Self::finish(target, &mut context)?;
         // Do not retain scratch space for a function bigger than a batch.
         if bytes.len() <= Batch::FULL {
             context.clear();
