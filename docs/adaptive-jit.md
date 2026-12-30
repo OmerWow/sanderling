@@ -34,6 +34,21 @@ The table gives medians. Percent changes use the geometric mean of ratios within
 
 The [profile-only comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/52641538965) gained 6.47% in Speedometer against stock Preview 20. In the [separate inlining experiment](https://github.com/sanderlingbrowser/sanderling/actions/runs/52642171861), the profile alone took 12.32% longer than the previous PR on warmed calls. Bounded inlining cut that time by 11.99%, with a −0.03% change in the score against the profile alone. Scheduling calls earlier without the inlining budget hurt pricing performance.
 
+## Replication on four Windows VMs
+
+The same candidate beat the same Preview 14 executable in all 16 paired rounds. The geometric mean gain was 5.96%. Each row compares four complete Speedometer 3.1 sessions per build on one VM. The score columns show medians. Differences between hosts make absolute scores across rows unsuitable for comparing code changes.
+
+| Run | CPU | Preview 14 | Candidate | Paired gain |
+| --- | --- | ---: | ---: | ---: |
+| [Inlining](https://github.com/sanderlingbrowser/sanderling/actions/runs/52642171861) | Xeon 8573C | 4.946 | 5.206 | 4.80% |
+| [Direct comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/52650492949) | EPYC 7763 | 4.712 | 4.994 | 6.02% |
+| [Code cache](https://github.com/sanderlingbrowser/sanderling/actions/runs/52651302914) | EPYC 9V74 | 6.191 | 6.543 | 5.83% |
+| [Compiler](https://github.com/sanderlingbrowser/sanderling/actions/runs/52658175095) | Xeon 8573C | 5.069 | 5.412 | 7.19% |
+
+The candidate took 2.30% less time on warmed pricing calls than the previous PR, winning 76 of 100 pairs. All four VM estimates favored the candidate, by 1.14% to 3.91%. Report aggregation took 4.34% less time, winning 36 of 56 pairs. These estimates weight each VM equally after taking the geometric mean of its paired time ratios.
+
+The last two runs also tested changes on top of the candidate. Entering cached code on the first call scored 1.66% lower, or 0.34% lower with reusable inlined helpers. Reusing Cranelift workspaces scored 1.01% lower, or 0.19% lower with single-pass register allocation for eligible functions. Each four-pair interval included zero. These variants remain on the benchmark branch.
+
 ## Reproduction
 
 Use the [comparison workflow](https://github.com/sanderlingbrowser/sanderling/blob/fdca7abec1260a4b1c5d538a4440a1d0a0391dee/.github/workflows/speedometer-windows.yml) for build identifiers, binary hashes, software graphics and ordering. The browser builds used the preview profile. The [Speedometer driver](../tools/bench_speedometer.py) runs [Speedometer 3.1](https://github.com/WebKit/Speedometer/tree/1386415be8fef2f6b6bbdbe1828872471c5d802a) in a visible 850 × 650 CSS pixel window at scale 1 with a fresh profile. Each build runs once in each position. Each of the 16 sessions includes all 10 iterations, 20 suites and 580 actions.
