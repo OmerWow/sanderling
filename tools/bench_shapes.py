@@ -16,6 +16,7 @@ from bench_windows import LABELS
 
 
 CASES = [
+    ("j8-weighted-calls.js", "frames ok"),
     ("j8-packed-tags.js", "packed ok"),
     ("j8-return-values.js", "returns ok"),
     ("j8-shape-transitions.js", "transitions ok"),
@@ -35,8 +36,7 @@ CASES = [
 ]
 
 
-def check(label, url):
-    build = Path("engines") / ("engine-" + label) / "sanderling.exe"
+def check(label, build, reference, url):
     log = Path("results") / (label + "-checks.log")
     tests = Path(__file__).resolve().parents[1] / "tests"
     with log.open("wb") as err, subprocess.Popen(
@@ -82,8 +82,8 @@ def check(label, url):
                 file = Path("results") / f"{label}-fragment.{ext}"
                 file.write_bytes(data)
                 print(file, hashlib.sha256(data).hexdigest(), flush=True)
-                if label != LABELS["A"]:
-                    stock = file.with_name(f"{LABELS['A']}-fragment.{ext}")
+                if label != reference:
+                    stock = file.with_name(f"{reference}-fragment.{ext}")
                     if stock.read_bytes() != data:
                         raise ValueError(f"{file} differs from {stock}")
         finally:
@@ -100,9 +100,9 @@ def check(label, url):
             print(label, line, flush=True)
 
 
-if __name__ == "__main__":
-    if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or sys.platform != "win32":
-        sys.exit("Run these checks in the Windows benchmark workflow.")
+def verify_apps(builds):
+    if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        sys.exit("Run these checks on the hosted VM.")
     with HTTPServer(("127.0.0.1", 0), Page) as server:
         server.pages = {"/": b"<!doctype html><title>Property checks</title><body></body>"}
         script = Path(__file__).resolve().parents[1] / "tests" / "j8-recompiled.js"
@@ -114,7 +114,17 @@ if __name__ == "__main__":
             server.pages[f"/tiers{visit}"] = page
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            for key in "ABC":
-                check(LABELS[key], f"http://127.0.0.1:{server.server_port}/")
+            for label, build in builds.items():
+                check(label, build, next(iter(builds)), f"http://127.0.0.1:{server.server_port}/")
         finally:
             server.shutdown()
+
+
+if __name__ == "__main__":
+    if sys.platform == "linux" and sys.argv[1:] in (["--tiers"], ["--tags"]):
+        keys = "RJDS" if sys.argv[1] == "--tiers" else "RJT"
+        verify_apps({k: Path("engines")/k/"sanderling" for k in keys})
+    elif sys.platform == "win32":
+        verify_apps({LABELS[k]: Path("engines")/("engine-" + LABELS[k])/"sanderling.exe" for k in "ABC"})
+    else:
+        sys.exit("Unsupported test configuration.")

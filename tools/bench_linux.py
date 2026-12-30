@@ -1,4 +1,4 @@
-"""Run three Linux executables in all six orders on a single VM."""
+"""Compare Linux executables on a single VM with balanced run orders."""
 import hashlib
 import json
 import os
@@ -12,20 +12,19 @@ import sys
 from bench_speedometer import REVISION, require, run
 
 
-ORDERS = ("PRJ", "JRP", "RJP", "PJR", "JPR", "RPJ")
-NAMES = {"P": "Preview 14", "R": "Preview 23", "J": "PR on Preview 23"}
-
-
 def timeout(*_):
     raise TimeoutError("Single session exceeded 20 minutes")
 
 
-def compare(tags=False):
-    names = dict(NAMES)
-    orders = ORDERS
-    if tags:
-        names = {"P": "Preview 14", "T": "Six-bit tags", "J": "PR on Preview 23"}
-        orders = tuple(s.replace("R", "T") for s in ORDERS)
+def compare(tiers=False):
+    names = {"R": "Preview 23", "J": "PR on Preview 23"}
+    if tiers:
+        names.update({"D": "Stack depth", "S": "Depth and size"})
+        # Two balanced rotations. Each binary starts twice in each position.
+        orders = ("RJSD", "JDRS", "DSJR", "SRDJ", "RSJD", "SDRJ", "DJSR", "JRDS")
+    else:
+        names["T"] = "Six-bit tags"
+        orders = ("RTJ", "JTR", "TJR", "RJT", "JRT", "TRJ")
     require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
             and sys.platform == "linux" and platform.machine() == "x86_64", "Expected hosted Linux")
     signal.signal(signal.SIGALRM, timeout)
@@ -38,8 +37,16 @@ def compare(tags=False):
     hashes = {k: hashlib.sha256(p.read_bytes()).hexdigest() for k,p in executables.items()}
     require(len(set(hashes.values())) == len(names), "Duplicate executable")
     require(hashes["J"] == (out/"builds.sha256").read_text().split()[0], "Wrong PR executable")
-    if tags:
+    require(hashes["R"] == "bd904f75ba31c6380b5aa270880f0f6297a175bd2b7da692442d82d80c74d3d2",
+            "Expected the published Preview 23 Linux x64 executable")
+    if not tiers:
         require(hashes["T"] == (out/"tags.sha256").read_text().split()[0], "Wrong tag build")
+    if tiers:
+        for k in "DS":
+            require(hashes[k] == (out/f"{k}.sha256").read_text().split()[0], "Wrong tier executable")
+        for four in (orders[:4], orders[4:]):
+            require(all(set(column) == set(names) for column in zip(*four)), "Unbalanced starting positions")
+            require(len({row[i:i+2] for row in four for i in range(3)}) == 12, "Unbalanced adjacencies")
     scores = {k: [] for k in names}
     lines = ["## Speedometer 3.1 on Linux x64", "",
              "| Round | Order | " + " | ".join(names.values()) + " |",
@@ -63,7 +70,7 @@ def compare(tags=False):
             scores[k].append(info["score"])
         lines.append(f"| {i} | {order} | " + " | ".join(f"{scores[k][-1]:.5f}" for k in names) + " |")
     lines += ["", "| Comparison | Paired change | Wins |", "| --- | ---: | ---: |"]
-    pairs = ("TP", "JP", "TJ") if tags else ("RP", "JP", "JR")
+    pairs = ("JR", "DR", "SR", "DJ", "SJ", "SD") if tiers else ("JR", "TR", "TJ")
     for a,b in pairs:
         ratios = [x/y for x,y in zip(scores[a], scores[b], strict=True)]
         change = statistics.geometric_mean(ratios) - 1
@@ -76,4 +83,5 @@ def compare(tags=False):
 
 
 if __name__ == "__main__":
-    compare(tags=sys.argv[1:] == ["--tags"])
+    require(sys.argv[1:] in (["--tags"], ["--tiers"]), "Specify --tags or --tiers")
+    compare(tiers=sys.argv[1:] == ["--tiers"])

@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - Linux property tags against Preview 14 and the PR with separate page checks
+name: Speedometer 3.1 - Linux property tags against Preview 23 and the PR with separate page checks
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -46,7 +46,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          mkdir -p results engines/{P,T,J}
+          mkdir -p results engines/{R,T,J}
           test "$(cat tags/revision.txt)" = 678376be9c309fb2e613e2182031933c812bcca8
           cmp tags/rust.txt archive/rust.txt
           cmp tags/inputs.sha256 archive/inputs.sha256
@@ -60,18 +60,18 @@ jobs:
           test "$(cat archive/revision.txt)" = f4be6d136c8759e46077047a65c9ca80095279c8
           cp archive/*.txt archive/*.sha256 results/
           install -m 755 archive/sanderling engines/J/sanderling
-          name="sanderling-0.1.0-preview.14-linux-x64.tar.xz"
-          url="https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.14/$name"
+          name="sanderling-0.1.0-preview.23-linux-x64.tar.xz"
+          url="https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.23/$name"
           curl -fsSL --retry 2 "$url" -o "$name"
-          sha=0ced63f26719e7f333c3dd019ec94ac7f3b9c5beec50b6092640f7eb69d76df4
+          sha=b831ac8ac729dc33ca4bc262b1357966063c007e712cec78adff83367d2c86cd
           echo "$sha  $name" | tee results/releases.txt | sha256sum -c -
-          mkdir release14
-          tar -xJf "$name" -C release14
-          mapfile -t apps < <(find release14 -type f -name sanderling)
+          mkdir release23
+          tar -xJf "$name" -C release23
+          mapfile -t apps < <(find release23 -type f -name sanderling)
           test "${#apps[@]}" = 1
-          install -m 755 "${apps[0]}" engines/P/sanderling
+          install -m 755 "${apps[0]}" engines/R/sanderling
           assets=$(dirname "${apps[0]}")
-          for slot in P T J; do
+          for slot in R T J; do
             cp -a "$assets/lists" "engines/$slot/"
             if [[ -d "$assets/extensions" ]]; then cp -a "$assets/extensions" "engines/$slot/"; fi
           done
@@ -82,6 +82,9 @@ jobs:
             libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
             libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
           dpkg-query -W libegl1 libgl1 libgl1-mesa-dri > results/graphics.txt
+      - name: Check JS, DOM and repeated calls to hot functions on all three builds
+        timeout-minutes: 10
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_shapes.py --tags
       - name: Compare bitmap and inline SVG geometry, hit targets and complete frames
         timeout-minutes: 8
         run: |
@@ -90,7 +93,7 @@ jobs:
           sys.path.insert(0, "harness/tools")
           from pathlib import Path
           from bench_images import compare
-          compare({k: Path("engines")/k/"sanderling" for k in ("J","T")})
+          compare({k: Path("engines")/k/"sanderling" for k in ("R","J","T")})
           PY
       - name: Run the full benchmark with a fresh visible browser for every session
         timeout-minutes: 146
@@ -100,17 +103,17 @@ jobs:
         timeout-minutes: 60
         run: |
           set -euo pipefail
-          for label in P T J; do cp "engines/$label/sanderling" "engines/$label/$label"; done
+          for label in R T J; do cp "engines/$label/sanderling" "engines/$label/$label"; done
           for page in pricing reports; do
-            rounds=60
-            if [[ "$page" == reports ]]; then rounds=36; fi
+            rounds=40
+            if [[ "$page" == reports ]]; then rounds=24; fi
             xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_engine.py \
-              engines/P/P engines/J/J engines/T/T --rounds "$rounds" --page "$page" --output "results/$page.jsonl"
+              engines/R/R engines/J/J engines/T/T --rounds "$rounds" --page "$page" --output "results/$page.jsonl"
           done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: speedometer-linux-tags23
+          name: speedometer-linux-stock23
           path: results/
           retention-days: 7
           if-no-files-found: warn
