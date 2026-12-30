@@ -2098,8 +2098,8 @@ impl Executor<'_> {
         }
         if matches!(*heat.stage.borrow(), Stage::New) {
             let machine = self.shelf_of(loaded).and_then(|shelf| shelf.find(loaded.bytecode(), loaded.nature()));
-            /// So often a function runs before it gets the machine code that was kept, for what better one is to go by.
-            const LEARN: u32 = 16;
+            // A hit has already passed the bytecode and calling convention checks.
+            // It needs neither compiler time nor a turn in the startup queue.
             let found = machine.is_some();
             if found {
                 let made = Arc::new(OnceBox::default());
@@ -2108,11 +2108,12 @@ impl Executor<'_> {
             } else {
                 heat.stage.replace(Stage::Interpreted);
             }
-            if found && self.machine_threshold.0 > LEARN && !self.lasts(loaded) && self.debug.is_none() {
-                prepared.watch();
+            if found && self.machine_threshold.0 > 16 && !self.lasts(loaded) && self.debug.is_none() {
+                // Record calls during fallback for a future page-specific job.
+                // Install the portable entry points on the first invocation,
+                // just as for an extension with machine code on disk.
                 prepared.record_calls(loaded.bytecode());
                 heat.simple.set(true);
-                return heat.count.set(self.machine_threshold.0 - LEARN);
             }
             if !found && self.machine_threshold.0 > 1 {
                 if self.wasm_tier.is_some() && self.debug.is_none() {
