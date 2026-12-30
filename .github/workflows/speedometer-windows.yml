@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - check the six Windows runs against the saved session scores
+name: Speedometer 3.1 - verify the Windows sessions and packaged release results
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -6,6 +6,8 @@ on:
       - .github/workflows/speedometer-windows.yml
       - docs/speedometer-22.*
       - tools/review_speedometer.py
+      - docs/platforms-22.*
+      - tools/review_platforms.py
 
 permissions:
   contents: read
@@ -27,3 +29,8 @@ jobs:
         run: |
           python tools/review_speedometer.py | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY
           if ($LASTEXITCODE) { throw 'Inconsistent session data' }
+      - name: Check the paired scores on Linux and macOS
+        shell: pwsh
+        run: |
+          python tools/review_platforms.py | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          if ($LASTEXITCODE) { throw 'Inconsistent package data' }
