@@ -1,125 +1,56 @@
-name: Speedometer 3.1 - check J8 property names on the six-bit Windows build
+name: Speedometer 3.1 - verify the published scores and page measurements
 on:
   push:
     branches: [bench/speedometer-windows]
-    paths: [.github/workflows/speedometer-windows.yml, tests/agent.rs, tests/j8-packed-tags.js]
+    paths:
+      - .github/workflows/speedometer-windows.yml
+      - docs/speedometer-22.*
+      - docs/speedometer-23*
+      - tools/review_linux.py
+      - tools/review_pages.py
+      - tools/review_speedometer.py
+      - docs/platforms-22.*
+      - tools/review_platforms.py
+      - tools/review_mac.py
+      - docs/speedometer-22-mac.csv
 
 permissions:
   contents: read
-  actions: read
-
-concurrency:
-  group: speedometer-windows-agent23
-  cancel-in-progress: false
 
 jobs:
-  agent:
+  review:
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
-    timeout-minutes: 18
-    defaults:
-      run:
-        shell: pwsh
-    env:
-      PYTHONUTF8: "1"
-      GALLIUM_DRIVER: llvmpipe
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
-          persist-credentials: false
           sparse-checkout: |
-            tests
-            src/browser/devtools
-            .cargo
-      - name: Link the integration tests with Cargo on the runner
+            docs
+            tools
+          persist-credentials: false
+      - name: Verify digests, rotations and session scores and report the paired comparisons
+        shell: pwsh
         run: |
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a hosted VM' }
-          New-Item -ItemType Directory -Path checks | Out-Null
-          Copy-Item Cargo.lock checks/
-          $json = (Select-String -Path Cargo.toml -Pattern '^serde_json = ').Line
-          if (!$json) { throw 'Missing existing dependency' }
-          @"
-          [workspace]
-          [package]
-          name = "agent-check"
-          edition = "2024"
-          version = "0.0.0"
-          [dependencies]
-          $json
-          [[test]]
-          name = "agent"
-          path = "../tests/agent.rs"
-          "@ | Set-Content checks/Cargo.toml
-          $env:CARGO_BIN_EXE_sanderling = '.\sanderling.exe'
-          $messages = cargo test --manifest-path checks/Cargo.toml --test agent --release --no-run --message-format=json-render-diagnostics
-          if ($LASTEXITCODE) { throw 'Could not compile agent tests' }
-          $exe = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'agent' } | ForEach-Object { $_.executable })
-          if ($exe.Count -ne 1) { throw 'Missing test binary' }
-          Copy-Item -LiteralPath $exe[0] -Destination checks/agent-check.exe
-          Get-FileHash checks/agent-check.exe,tests/agent.rs
-      - name: Verify and unpack the two Windows releases
+          python tools/review_speedometer.py | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY
+          if ($LASTEXITCODE) { throw 'Inconsistent session data' }
+      - name: Check the paired scores on Linux and macOS
+        shell: pwsh
         run: |
-          $releaseHashes = @{
-            '14' = 'b7c63f7c0d251925de935a260dc41cde781fce772ae52c54481f6bf30e86607a'
-            '11' = '330f67bc097210db320a039f742668b07927fc137a29861b066e4bf2401a78b4'
-          }
-          foreach ($v in @('14')) {
-            $name = "sanderling-0.1.0-preview.$v-windows-x64"
-            $url = "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.$v/$name.zip"
-            Invoke-WebRequest -Uri $url -OutFile "$name.zip" -MaximumRetryCount 2
-            if ((Get-FileHash "$name.zip").Hash -ne $releaseHashes[$v]) { throw "Bad checksum for $name" }
-            Expand-Archive -LiteralPath "$name.zip" -DestinationPath "preview$v"
-            $exes = @(Get-ChildItem -Path "preview$v" -Recurse -Filter sanderling.exe -File)
-            if ($exes.Count -ne 1) { throw "Unexpected executable count for $name" }
-            "PREVIEW$v=$($exes[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          }
-
-      - name: Reuse the six-bit J8 Windows build
-        uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 52808902154
-          name: engine-byte23
-          path: engines/engine-byte23
-
-      - name: Verify the candidate and use the same resources as the speed tests
+          python tools/review_platforms.py | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          if ($LASTEXITCODE) { throw 'Inconsistent package data' }
+      - name: Verify all Mac session scores in the reanalysis
+        shell: pwsh
         run: |
-          $base = Resolve-Path engines/engine-byte23
-          if ((Get-FileHash "$base/sanderling.exe").Hash -ne 'c101cc5faaee91ddae113eb925369bdfd1cd81d1043d4678ae26aa590d777c0c') { throw 'Different browser' }
-          $source = Split-Path $env:PREVIEW14
-          Copy-Item "$source/lists" -Destination $base -Recurse
-          if (Test-Path "$source/extensions") { Copy-Item "$source/extensions" -Destination $base -Recurse }
-      - name: Configure graphics for all browsers on the disposable VM
+          python tools/review_mac.py | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          if ($LASTEXITCODE) { throw 'Inconsistent Mac comparison data' }
+      - name: Check the Linux results against Preview 14
+        shell: pwsh
         run: |
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected disposable VM' }
-          $url = 'https://github.com/pal1000/mesa-dist-win/releases/download/25.3.1/mesa3d-25.3.1-release-msvc.7z'
-          Invoke-WebRequest -Uri $url -OutFile mesa.7z -MaximumRetryCount 2
-          if ((Get-FileHash mesa.7z).Hash -ne 'f9b13c94fc80e2ceeca8325441d0ea3859af4ad36182993e1fa96fe9740edf80') {
-            throw 'Mesa checksum failed'
-          }
-          7z x -y "-o$env:RUNNER_TEMP\mesa" mesa.7z 'x64/*' | Out-Null
-          if ($LASTEXITCODE) { throw 'Mesa extraction failed' }
-          $mesa = "$env:RUNNER_TEMP\mesa\x64"
-          $loader = Get-ChildItem "$env:ProgramFiles\Google\Chrome\Application\*\vulkan-1.dll" | Select-Object -First 1
-          if (!$loader) { throw 'Vulkan loader missing' }
-          $drivers = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
-          New-Item -Path $drivers -Force | Out-Null
-          New-ItemProperty -Path $drivers -Name "$mesa\lvp_icd.x86_64.json" -Value 0 -PropertyType DWord -Force | Out-Null
-          $binaries = @(Get-ChildItem 'engines/engine-*/sanderling.exe' | ForEach-Object { $_.FullName })
-          if ($binaries.Count -ne 1) { throw 'Missing executable' }
-          foreach ($exe in $binaries) {
-            Copy-Item -LiteralPath "$mesa\opengl32.dll","$mesa\libgallium_wgl.dll",$loader.FullName -Destination (Split-Path $exe)
-          }
-
-      - name: Run the actual Rust integration tests with the exact binaries
-        timeout-minutes: 8
+          python tools/review_linux.py | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          if ($LASTEXITCODE) { throw 'Inconsistent Linux comparison data' }
+      - name: Recompute independent page timings for Preview 23
+        shell: pwsh
         run: |
-          $agent = Resolve-Path checks/agent-check.exe
-          foreach ($entry in 'byte23') {
-            Push-Location "engines/engine-$entry"
-            try {
-              $lines = & $agent --test-threads 1 --exact devtools_layout_reports javascript_property_and_call_feedback small_loop_calls_follow_changed_targets property_name_collisions_preserve_slots_and_order branches_calls_and_exception_continuations host_strings_keep_their_contents cold_calls_and_numeric_conversions element_upgrades_and_slot_assignment
-              $lines
-              if ($LASTEXITCODE -or !($lines -match 'test result: ok\. 8 passed')) { throw "Expected eight passing tests for $entry" }
-            } finally { Pop-Location }
-          }
+          python tools/review_pages.py | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          if ($LASTEXITCODE) { throw 'Inconsistent navigation data' }

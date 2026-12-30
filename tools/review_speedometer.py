@@ -1,4 +1,4 @@
-"""Recalculate the paired Speedometer results in the Preview 22 benchmark report."""
+"""Recalculate the paired Speedometer results for each Windows report."""
 
 import csv
 import math
@@ -6,8 +6,29 @@ from pathlib import Path
 import statistics
 
 
-def validate(source):
-    trials, binaries, runs, slots = {}, {}, {}, {}
+# Each entry gives the three source builds in slot order A, B, C.
+SCHEDULES = {
+    22: {
+        "main": ("inline21", "stock22", "inline22"),
+        "switch": ("inline21", "stock22", "inline22"),
+        "native": ("inline22", "saved22", "direct22"),
+        "pgo": ("inline22", "sparse22", "complete22"),
+        "clip": ("inline22", "ordered22", "grouped22"),
+        "transition": ("inline22", "single22", "tiny22"),
+        "launch": ("inline22", "prepared22", "transfer22"),
+        "images": ("inline22", "shared22", "ahead22"),
+    },
+    23: {
+        "main": ("inline22", "stock23", "inline23"),
+        "packed": ("inline23", "nibble23", "byte23"),
+        "rotate": ("inline23", "nibble23", "byte23"),
+        "direct": ("inline22", "inline23", "byte23"),
+    },
+}
+
+
+def validate(source, schedule, binaries):
+    trials, runs = {}, {}
     orders = ("PACB", "ABPC", "BCAP", "CPBA")
     with source.open(encoding="utf8", newline="") as data:
         for row in csv.DictReader(data):
@@ -31,19 +52,23 @@ def validate(source):
             if round_id not in range(1, 5) or position not in range(1, 5):
                 raise ValueError("Round and position must be between 1 and 4")
             order = ("PABC", "ACPB", "CBAP", "BPCA") if name == "switch" else orders
+            if name == "rotate":
+                order = ("PCBA", "CAPB", "ABCP", "BPAC")
             slot = row["slot"]
-            if slot != order[round_id - 1][position - 1] or slots.setdefault((name, slot), label) != label:
+            if name not in schedule or slot != order[round_id - 1][position - 1]:
+                raise ValueError(f"Unexpected rotation for {label} in {name}")
+            if label != ("preview14", *schedule[name])["PABC".index(slot)]:
                 raise ValueError(f"Unexpected rotation for {label} in {name}")
             if round_id in group:
                 raise ValueError(f"Repeated round for {label}")
             group[round_id] = (score, position)
-    if set(trials) != {"main", "switch", "native", "pgo", "clip", "transition", "launch", "images"}:
+    if trials.keys() != schedule.keys():
         raise ValueError("Missing or unexpected run")
     if len(set(runs.values())) != len(trials) or len(set(binaries.values())) != len(binaries):
         raise ValueError("Wrong number of comparisons or duplicate executables")
     expected = {1, 2, 3, 4}
     for name, groups in trials.items():
-        if len(groups) != 4 or not {"preview14", "inline22"}.issubset(groups):
+        if set(groups) != {"preview14", *schedule[name]}:
             raise ValueError(f"Missing baseline in {name}")
         for rounds in groups.values():
             if rounds.keys() != expected or {v[1] for v in rounds.values()} != expected:
@@ -54,23 +79,37 @@ def validate(source):
     return trials
 
 
-def report(trials):
+def report(version, trials):
     def compare(name, test, base, groups):
         ratios = [trial[test][i][0] / trial[base][i][0] for trial in groups for i in range(1, 5)]
         wins = sum(value > 1 for value in ratios)
         delta = statistics.geometric_mean(ratios) - 1
         print(f"| {name} | {test} | {base} | {delta:+.2%} | {wins}/{len(ratios)} |")
 
+    candidate = f"inline{version}"
+    stock = f"stock{version}"
+    print(f"\n## Preview {version} on Windows\n")
     print("| Run | Build | Reference | Score change | Wins |")
     print("| --- | --- | --- | ---: | ---: |")
-    compare("Pooled", "inline22", "preview14", trials.values())
-    compare("Pooled", "inline22", "stock22", [trials["main"], trials["switch"]])
+    compare("Pooled", candidate, "preview14", trials.values())
+    compare("Stock controls", candidate, stock, [trial for trial in trials.values() if stock in trial])
+    if version == 23:
+        for tag in ("nibble23", "byte23"):
+            tagged = [v for v in trials.values() if tag in v]
+            compare("All tag trials", tag, candidate, tagged)
+            compare("All tag trials", tag, "preview14", tagged)
+        compare("PR control", "byte23", "inline22", [trials["direct"]])
     for name, trial in trials.items():
-        compare(name, "inline22", "preview14", [trial])
+        compare(name, candidate, "preview14", [trial])
         for label in trial:
-            if label not in {"preview14", "inline22"}:
-                compare(name, label, "inline22", [trial])
+            if label not in {"preview14", candidate}:
+                compare(name, label, candidate, [trial])
+                if version >= 23:
+                    compare(name, label, "preview14", [trial])
 
 
 if __name__ == "__main__":
-    report(validate(Path(__file__).resolve().parents[1] / "docs" / "speedometer-22.csv"))
+    root = Path(__file__).resolve().parents[1] / "docs"
+    digests = {}
+    for version, schedule in SCHEDULES.items():
+        report(version, validate(root / f"speedometer-{version}.csv", schedule, digests))
