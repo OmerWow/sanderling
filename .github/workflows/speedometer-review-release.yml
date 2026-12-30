@@ -1,0 +1,29 @@
+name: Speedometer 3.1 - verify the release comparisons
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths:
+      - .github/workflows/speedometer-review-release.yml
+      - tools/review_release.py
+      - docs/release-23.md
+      - docs/windows-*23*
+      - docs/linux-*23*
+permissions:
+  contents: read
+
+jobs:
+  review:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            docs
+            tools
+          persist-credentials: false
+      - name: Recompute per-round scores and check every paired page comparison
+        run: |
+          set -euo pipefail
+          python3 tools/review_release.py | tee "$GITHUB_STEP_SUMMARY"
