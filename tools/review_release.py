@@ -52,7 +52,8 @@ def compare(lhs, rhs, *, times=False):
     else:
         samples = changes
     n = len(samples)
-    critical = {4: 3.182446, 6: 2.570582, 8: 2.364624, 12: 2.200985, 20: 2.093024}[n]
+    critical = {4: 3.182446, 6: 2.570582, 8: 2.364624, 12: 2.200985,
+                18: 2.109816, 20: 2.093024, 30: 2.04523}[n]
     mean = statistics.mean(samples)
     radius = statistics.stdev(samples) * critical / math.sqrt(n)
     wins = sum((d < 0 if times else d > 0) for d in changes)
@@ -63,6 +64,22 @@ def compare(lhs, rhs, *, times=False):
 def check(stem, run, keys, rounds):
     windows = stem.startswith("windows")
     hashes = WINDOWS if windows else LINUX
+    labels = LABELS
+    page_counts = (("pricing", 40), ("reports", 24))
+    if stem == "windows-tier23":
+        hashes = {
+            "R": WINDOWS["R"],
+            "A": WINDOWS["B"],
+            "B": "009747e8e7f8f918b65e7ae9553e7cfa1c97063330332966da3263ff02e12248",
+            "C": "5ba550c80fdd7a58931a8a30701940e170d6e27f267f8a22ada44d34102a33d5",
+        }
+        labels = {**LABELS, "A": "PR 9 on 23", "B": "Depth", "C": "Depth and size"}
+        page_counts = (("pricing", 60), ("reports", 36))
+        names = dict(zip(keys, ("preview23", "inline23", "depth23", "size23"), strict=True))
+    elif windows:
+        names = dict(zip(keys, ("preview23", "inline22", "inline23", "byte23"), strict=True))
+    else:
+        names = {k: k for k in keys}
     viewport = (850, 650, 1) if windows else (1280, 900, 1)
     rows = read_rows(stem, run)
     size = len(keys)
@@ -96,10 +113,9 @@ def check(stem, run, keys, rounds):
                 require(neighbors.count((a, b)) == rounds // size, "Unbalanced running order")
 
     nav = read_rows(stem + "-pages", run)
-    names = dict(zip(keys, ("preview23", "inline22", "inline23", "byte23"), strict=True)) if windows else {k: k for k in keys}
-    require(len(nav) == size * 64, "Missing navigations")
+    require(len(nav) == size * sum(n for _, n in page_counts), "Missing navigations")
     timings = {}
-    for page, n in (("pricing", 40), ("reports", 24)):
+    for page, n in page_counts:
         previous = []
         for i in range(n):
             group = [x for x in nav if x["page"] == page and int(x["round"]) == i]
@@ -126,7 +142,7 @@ def check(stem, run, keys, rounds):
     print("| Comparison | Score | 95% | Wins | First two | Last eight |")
     print("| --- | ---: | ---: | ---: | ---: | ---: |")
     for base, candidate in combinations(keys, 2):
-        pair = LABELS[candidate] + " vs " + LABELS[base]
+        pair = labels[candidate] + " vs " + labels[base]
         parts = [compare(v[candidate], v[base])[0] for v in (early, late)]
         print(verify(pair, *compare(scores[candidate], scores[base]), *parts))
         for name, group in timings.items():
@@ -138,3 +154,4 @@ if __name__ == "__main__":
     check("linux-release23", 52842931817, "RJT", 6)
     check("linux-tier23", 52846272446, "RJDS", 8)
     check("linux-cold23", 52847937717, "RJLH", 8)
+    check("windows-tier23", 52859928071, "RABC", 4)

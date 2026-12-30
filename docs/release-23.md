@@ -1,6 +1,8 @@
 # J8 on the published Preview 23 binaries
 
-The most promising change on Linux was to delay some recompilations. The [depth and size build](https://github.com/sanderlingbrowser/sanderling/tree/7879bce232a3e8296157be5280b66c34128c941c) scored **+2.61%** against the released browser and **+2.17%** against the same PR build without this change. Its median of 7.925 leaves a 3.79× gap to 30 on this VM. The sample covers eight rounds on one host. The results are exploratory and the intervals do not adjust for multiple trials.
+These runs used Preview 23. [Preview 24](https://github.com/sanderlingbrowser/sanderling/releases/tag/v0.1.0-preview.24) shipped during the final Windows comparison and has its own baseline.
+
+The most promising change on Linux was to delay some recompilations. The [depth and size build](https://github.com/sanderlingbrowser/sanderling/tree/7879bce232a3e8296157be5280b66c34128c941c) scored **+2.61%** against the released browser and **+2.17%** against the same PR build without this change. Its median of 7.925 leaves a 3.79× gap to 30 on this VM. That sample covers eight rounds on one Linux host. On Windows the corresponding changes were +1.29% against the release and +2.39% against the PR control. Both Windows intervals include a slowdown. The results are exploratory and the intervals do not adjust for multiple trials.
 
 ## Comparisons with the release
 
@@ -8,9 +10,12 @@ Each row uses the [official Preview 23 package](https://github.com/sanderlingbro
 
 | VM | Candidate | Release median | Candidate median | Paired change | Approx. 95% interval | Wins |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| [Windows](windows-release23.md) | Published PR on 22 | 6.351 | 6.368 | +0.04% | −4.85% to +5.18% | 2/4 |
-| Windows | PR on 23 | 6.351 | 6.192 | −2.50% | −5.94% to +1.08% | 1/4 |
-| Windows | Six-bit tags | 6.351 | 6.111 | −2.99% | −7.12% to +1.32% | 0/4 |
+| [Windows 1](windows-release23.md) | Published PR on 22 | 6.351 | 6.368 | +0.04% | −4.85% to +5.18% | 2/4 |
+| Windows 1 | PR on 23 | 6.351 | 6.192 | −2.50% | −5.94% to +1.08% | 1/4 |
+| Windows 1 | Six-bit tags | 6.351 | 6.111 | −2.99% | −7.12% to +1.32% | 0/4 |
+| [Windows 2](windows-tier23.md) | PR on 23 | 6.471 | 6.328 | −1.08% | −4.07% to +2.00% | 1/4 |
+| Windows 2 | Depth | 6.471 | 6.419 | −0.04% | −5.19% to +5.38% | 2/4 |
+| Windows 2 | Depth and size | 6.471 | 6.535 | +1.29% | −4.01% to +6.87% | 3/4 |
 | [Linux 1](linux-release23.md) | PR on 23 | 7.800 | 7.802 | +0.78% | −0.87% to +2.45% | 4/6 |
 | Linux 1 | Six-bit tags | 7.800 | 7.813 | +0.19% | −2.26% to +2.70% | 4/6 |
 | [Linux 2](linux-tier23.md) | Depth | 7.776 | 7.851 | +1.61% | +0.07% to +3.16% | 6/8 |
@@ -28,7 +33,9 @@ Each change is the geometric mean of the score ratios within rounds. The two med
 
 ## Page results
 
-In the depth and size comparison, warmed pricing calls took **12.37% less time** than Preview 23. Relative to the original PR on 23 the change was +0.99% (−3.58% to +5.78%). Pricing loads were 2.87% shorter than Preview 23, with an interval from −5.69% to +0.04%. Cold calls took 4.99% longer (−0.49% to +10.77%). That uncertainty warrants checking other hosts before merging. Report loads took 4.30% less time than the PR control (−8.32% to −0.11%).
+In the Linux depth and size comparison, warmed pricing calls took **12.37% less time** than Preview 23. Relative to the original PR on 23 the change was +0.99% (−3.58% to +5.78%). Pricing loads were 2.87% shorter than Preview 23, with an interval from −5.69% to +0.04%. Cold calls took 4.99% longer (−0.49% to +10.77%). That uncertainty warrants checking other hosts before merging. Report loads took 4.30% less time than the PR control (−8.32% to −0.11%).
+
+On the second Windows VM the depth and size build took 15.85% less time to load pricing (−21.83% to −9.40%) and 12.76% less time for warmed calls (−14.19% to −11.32%) than the release. The warmed calls were faster in all 60 pairs. Against the PR control, the estimates for pricing loads and warmed calls were both −0.01%. Report aggregation took 3.49% less time than the release and 1.67% less than the PR control (−4.09% to +0.81% against the control). No page comparison isolated a clear scheduling gain against the PR control on this Windows VM.
 
 The published Windows PR took 30.48% less time to load pricing, 12.52% less time for warmed calls and 4.93% less time for aggregation than Preview 23. These numbers describe the existing PR. The experimental scheduling change has its own comparisons.
 
@@ -48,8 +55,10 @@ The [instrumented J8 run](https://github.com/sanderlingbrowser/sanderling/action
 
 These two diagnostic jobs started before the baseline change. They used the Preview 23 PR engine with the prior resource bundle. No diagnostic session counts toward any comparison.
 
+A [separate Linux profile](https://github.com/sanderlingbrowser/sanderling/actions/runs/52861372590) used the Preview 23 resources and targeted the script process after navigation. The 1,160 action intervals contained 59,245 user CPU samples. Of the 26,414 samples on machine code workers, 9,167 (34.71%) were in register allocation. The script thread had 30,776 samples, including 6,699 in J8 executor functions. These are CPU samples on overlapping threads. They cannot predict the end-to-end gain from reducing compiler work.
+
 ## Verification
 
-All 98 scored sessions ran all 20 suites, ten iterations and 580 actions per session in the [unmodified Speedometer 3.1 release](https://github.com/WebKit/Speedometer/tree/1386415be8fef2f6b6bbdbe1828872471c5d802a). The harness checked the raw durations, each geometric mean and the displayed result. All 960 independent page navigations returned their expected values. The four new J8 builds passed 41 enabled Rust tests apiece, with two ignored per build. The [tier job](https://github.com/sanderlingbrowser/sanderling/actions/runs/52842501296) and [cold block job](https://github.com/sanderlingbrowser/sanderling/actions/runs/52845204343) used the same profile and locked browser dependencies.
+All 114 scored sessions ran all 20 suites, ten iterations and 580 actions per session in the [unmodified Speedometer 3.1 release](https://github.com/WebKit/Speedometer/tree/1386415be8fef2f6b6bbdbe1828872471c5d802a). The harness checked the raw durations, each geometric mean and the displayed result. All 1,344 independent page navigations returned their expected values. The four new Linux J8 builds and [two Windows tier builds](https://github.com/sanderlingbrowser/sanderling/actions/runs/52854602568) passed 41 enabled Rust tests apiece, with two ignored per build. The [tier job](https://github.com/sanderlingbrowser/sanderling/actions/runs/52842501296) and [cold block job](https://github.com/sanderlingbrowser/sanderling/actions/runs/52845204343) used the same profile and locked browser dependencies.
 
 Run `python tools/review_release.py` to check the detailed tables, rotations, binary identities and paired page measurements against the CSVs. The tier job’s original win-count format used a fixed denominator of six. The detailed table reports the counts from all eight recorded rounds. Later jobs derive the denominator directly from the data.
