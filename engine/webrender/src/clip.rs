@@ -92,8 +92,6 @@
 //! [segment.rs]: ../segment/index.html
 //!
 
-mod ancestors;
-
 use api::{BorderRadius, ClipMode, ImageMask, ClipId, ClipChainId};
 use api::{FillRule, ImageKey, ImageRendering};
 use api::units::*;
@@ -261,7 +259,6 @@ impl ClipTree {
                 Some(node_index) => node_index,
                 None => {
                     let node_index = ClipNodeId(nodes.len() as u32);
-                    debug_assert!(id.0 < node_index.0);
                     nodes[id.0 as usize].children.insert(key, node_index);
                     nodes.push(ClipTreeNode {
                         handle: key.handle,
@@ -397,15 +394,49 @@ impl ClipTree {
         }
     }
 
-    /// Nodes are appended after their parent by add_impl. Their indices
-    /// therefore decrease strictly on every path toward the root.
-    #[inline]
+    /// Find the lowest common ancestor of two clip tree nodes. This is useful
+    /// to identify shared clips between primitives attached to different clip-leaves.
     pub fn find_lowest_common_ancestor(
         &self,
-        node1: ClipNodeId,
-        node2: ClipNodeId,
+        mut node1: ClipNodeId,
+        mut node2: ClipNodeId,
     ) -> ClipNodeId {
-        ClipNodeId(ancestors::intersect(node1.0, node2.0, |i| self.nodes[i as usize].parent.0))
+        // TODO(gw): Consider caching / storing the depth in the node?
+        fn get_node_depth(
+            id: ClipNodeId,
+            nodes: &[ClipTreeNode],
+        ) -> usize {
+            let mut depth = 0;
+            let mut current = id;
+
+            while current != ClipNodeId::NONE {
+                let node = &nodes[current.0 as usize];
+                depth += 1;
+                current = node.parent;
+            }
+
+            depth
+        }
+
+        let mut depth1 = get_node_depth(node1, &self.nodes);
+        let mut depth2 = get_node_depth(node2, &self.nodes);
+
+        while depth1 > depth2 {
+            node1 = self.nodes[node1.0 as usize].parent;
+            depth1 -= 1;
+        }
+
+        while depth2 > depth1 {
+            node2 = self.nodes[node2.0 as usize].parent;
+            depth2 -= 1;
+        }
+
+        while node1 != node2 {
+            node1 = self.nodes[node1.0 as usize].parent;
+            node2 = self.nodes[node2.0 as usize].parent;
+        }
+
+        node1
     }
 }
 
@@ -948,13 +979,13 @@ impl ClipTreeBuilder {
         clip_leaf_id
     }
 
-    /// All clips common to a picture or a tile cache, in primitive order.
-    #[inline]
-    pub fn shared_clip_node(&self, leaves: impl Iterator<Item = ClipLeafId>) -> Option<ClipNodeId> {
-        let nodes = leaves.map(|id| self.get_leaf(id).node_id.0);
-        ancestors::shared(nodes, |a, b| {
-            self.tree.find_lowest_common_ancestor(ClipNodeId(a), ClipNodeId(b)).0
-        }).map(ClipNodeId)
+    // Find the LCA for two given clip nodes
+    pub fn find_lowest_common_ancestor(
+        &self,
+        node1: ClipNodeId,
+        node2: ClipNodeId,
+    ) -> ClipNodeId {
+        self.tree.find_lowest_common_ancestor(node1, node2)
     }
 }
 
