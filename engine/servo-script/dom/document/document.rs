@@ -2351,6 +2351,8 @@ impl Document {
 
     /// <https://html.spec.whatwg.org/multipage/#run-the-animation-frame-callbacks>
     pub(crate) fn run_the_animation_frame_callbacks(&self, cx: &mut CurrentRealm) {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let _scope = servo_base::sample_native::phase(1, js::classify_sample);
         self.running_animation_callbacks.set(true);
         let timing = self.global().performance(cx).Now();
 
