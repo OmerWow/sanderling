@@ -1,0 +1,41 @@
+name: Speedometer 3.1 preparation - time packed property lookups in unscored J8 jobs
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/speedometer-tags.yml, tools/bench_tags.py, tools/bench_tags.rs]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tags:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 7
+          persist-credentials: false
+      - name: Check lookup results, collisions and costs across all three sources
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path results | Out-Null
+          [ordered]@{
+            image = $env:ImageVersion
+            cpu = @((Get-CimInstance Win32_Processor).Name)
+            rust = (rustc --version)
+          } | ConvertTo-Json | Tee-Object -FilePath results/host.json
+          python -u tools/bench_tags.py
+          if ($LASTEXITCODE) { throw 'Property checks failed' }
+          git diff --exit-code -- js/crates/j8framework/src/storage/shape.rs
+          if ($LASTEXITCODE) { throw 'Source changed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: speedometer-windows-tags23
+          path: results/
+          if-no-files-found: error
+          retention-days: 7
