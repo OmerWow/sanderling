@@ -1,0 +1,92 @@
+name: Speedometer 3.1 - compare the official Preview 14 and 22 packages on macOS and Linux
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths:
+      - .github/workflows/speedometer-platforms.yml
+      - tools/bench_pair.py
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 55
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: harness
+          sparse-checkout: tools
+      - name: Get the unmodified Speedometer release
+        uses: actions/checkout@v4
+        with:
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          path: benchmark
+          persist-credentials: false
+      - name: Verify both packages and record the display
+        shell: bash
+        run: |
+          set -eu
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir results
+          python3 -c 'import tarfile; assert hasattr(tarfile, "data_filter")'
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            suffix=macos-arm64.dmg
+            first=ff9bda1b1040510e2adac20c9794950a90fdc2b56bfb84e68cade6e71ccd687e
+            second=2877d5e071dd0e29f180da09a1c54fb88cd5219cf1ef52f496464122b8896e0a
+            system_profiler SPDisplaysDataType | tee results/display.txt
+          else
+            suffix=linux-x64.tar.xz
+            first=0ced63f26719e7f333c3dd019ec94ac7f3b9c5beec50b6092640f7eb69d76df4
+            second=01fc2e5249109c9030a9a5f47bd98d0532252d3f5722b90c9a75474a0ae32eef
+            command -v xvfb-run
+          fi
+          for v in 14 22; do
+            file="sanderling-0.1.0-preview.$v-$suffix"
+            sha="$first"
+            if [[ "$v" == 22 ]]; then sha="$second"; fi
+            curl -fsSL --retry 2 "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.$v/$file" -o "$file"
+            echo "$sha  $file" | shasum -a 256 -c -
+            echo "$sha  $file" >> results/releases.txt
+            mkdir "p$v"
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              hdiutil attach -nobrowse -readonly -mountpoint "$PWD/disk$v" "$file"
+              ditto "disk$v/Sanderling.app" "p$v/Sanderling.app"
+              hdiutil detach "$PWD/disk$v"
+              codesign --verify --strict "p$v/Sanderling.app"
+              exe="$PWD/p$v/Sanderling.app/Contents/MacOS/sanderling"
+            else
+              tar -xJf "$file" -C "p$v"
+              exe=$(find "$PWD/p$v" -type f -name sanderling -print -quit)
+            fi
+            test -x "$exe"
+            echo "APP$v=$exe" >> "$GITHUB_ENV"
+          done
+      - name: Run four sessions in a visible window on one desktop
+        timeout-minutes: 48
+        shell: bash
+        run: |
+          set -eu
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            python3 -u harness/tools/bench_pair.py "$APP14" "$APP22"
+          else
+            xvfb-run -a -s '-screen 0 1440x1000x24' bash -ec '
+              xdpyinfo | head -n 32 > results/display.txt
+              python3 -u harness/tools/bench_pair.py "$APP14" "$APP22"'
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: speedometer-packages-${{ matrix.system }}
+          path: results/
+          retention-days: 7
+          if-no-files-found: warn
