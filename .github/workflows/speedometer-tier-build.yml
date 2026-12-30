@@ -1,0 +1,74 @@
+name: Speedometer 3.1 - build stack and size based J8 scheduling for Windows
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/speedometer-tier-build.yml]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: speedometer-windows-schedule23-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: depth23
+            revision: f6ed9fa68085de8d014ae72546eb94290bd3956f
+          - label: size23
+            revision: 7879bce232a3e8296157be5280b66c34128c941c
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: windows-2022
+    timeout-minutes: 210
+    env:
+      CARGO_INCREMENTAL: 0
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
+          restore-keys: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
+      - name: Check the Windows archive and build with the preview settings
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a hosted VM' }
+          $archive = 'packaging/profile/windows.profdata.xz'
+          python packaging/profile/build.py --profile preview --locked --bin sanderling
+          if ($LASTEXITCODE) { throw 'Profile build failed' }
+          python -c "from pathlib import Path; import lzma,sys; assert Path('target/profile/often.profdata').read_bytes() == lzma.decompress(Path(sys.argv[1]).read_bytes())" $archive
+          if ($LASTEXITCODE) { throw 'Wrong compiler record selected' }
+          $exe = 'target/preview/sanderling.exe'
+          New-Item -ItemType Directory -Path binary | Out-Null
+          Copy-Item $exe binary/
+          [ordered]@{
+            revision = (git rev-parse HEAD)
+            profile = (Get-FileHash $archive).Hash
+            lock = (Get-FileHash Cargo.lock).Hash
+            sha256 = (Get-FileHash $exe).Hash
+            rust = (rustc --version)
+          } | ConvertTo-Json | Tee-Object -FilePath binary/build.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-${{ matrix.label }}
+          path: binary/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+      - name: Check the J8 framework, compiler and executor
+        shell: pwsh
+        run: |
+          cargo test --manifest-path js/crates/j8framework/Cargo.toml --release -p j8framework -p j8compiler -p j8executor --features j8framework/whole,hashbrown/default-hasher --lib
+          if ($LASTEXITCODE) { throw 'J8 checks failed' }
