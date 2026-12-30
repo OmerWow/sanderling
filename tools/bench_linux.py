@@ -18,7 +18,7 @@ def timeout(*_):
 
 def compare(mode):
     tiers = mode != '--tags'
-    names = {"R": "Preview 23", "J": "PR on Preview 23"}
+    names = {"R": "Preview 24", "J": "PR on Preview 24"}
     if tiers:
         extra = {"D": "Stack depth", "S": "Depth and size"} if mode == "--tiers" else {
             "L": "Later compile", "H": "Also shared code",
@@ -43,8 +43,8 @@ def compare(mode):
     hashes = {k: hashlib.sha256(p.read_bytes()).hexdigest() for k,p in executables.items()}
     require(len(set(hashes.values())) == len(names), "Duplicate executable")
     require(hashes["J"] == (out/"builds.sha256").read_text().split()[0], "Wrong PR executable")
-    require(hashes["R"] == "bd904f75ba31c6380b5aa270880f0f6297a175bd2b7da692442d82d80c74d3d2",
-            "Expected the published Preview 23 Linux x64 executable")
+    require(hashes["R"] == "0075eba9ff85c0012e62ac9beb8681572b3117753a62925dc4ef1168f08da332",
+            "Expected the published Preview 24 Linux x64 executable")
     if not tiers:
         require(hashes["T"] == (out/"tags.sha256").read_text().split()[0], "Wrong tag build")
     if tiers:
@@ -56,7 +56,7 @@ def compare(mode):
     scores = {k: [] for k in names}
     lines = ["## Speedometer 3.1 on Linux x64", "",
              "| Round | Order | " + " | ".join(names.values()) + " |",
-             "| ---: | --- | ---: | ---: | ---: |"]
+             "| ---: | --- |" + " ---: |" * len(names)]
     for i, order in enumerate(orders, 1):
         for k in order:
             folder = out/f"round-{i}-{k}"
