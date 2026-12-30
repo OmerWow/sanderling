@@ -16,6 +16,7 @@ from bench_windows import LABELS
 
 
 CASES = [
+    ("j8-packed-tags.js", "packed ok"),
     ("j8-return-values.js", "returns ok"),
     ("j8-shape-transitions.js", "transitions ok"),
     ("j8-secondary-lookup.js", "secondary ok"),
