@@ -1,0 +1,60 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Mixed image keys</title>
+<style>
+  html { background: #15304c }
+  body { margin: 16px; width: 800px }
+  main { display: flex; flex-wrap: wrap; width: 800px }
+  img, svg { margin: 3px; width: 34px; height: 34px; display: block }
+</style>
+<main></main>
+<script>
+const main = document.querySelector("main");
+const colors = ["#195a70", "#ef8540", "#90e1ba", "#dab3ff"];
+function raster(n) {
+    const img = document.createElement("img");
+    img.id = "bitmap" + n;
+    img.src = "/tile" + n + ".png";
+    return img;
+}
+function icon(n) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 34 34");
+    svg.id = "icon" + n;
+    const shape = document.createElementNS(svg.namespaceURI, "rect");
+    shape.setAttribute("x", "1");
+    shape.setAttribute("y", "1");
+    shape.setAttribute("width", "32");
+    shape.setAttribute("height", "32");
+    shape.setAttribute("rx", String(n % 10));
+    shape.setAttribute("fill", colors[n % colors.length]);
+    svg.appendChild(shape);
+    return svg;
+}
+for (let n = 0; n < 8; ++n) main.appendChild(raster(n));
+function change(stage) {
+    if (stage === 0) {
+        for (let n = 0; n < 96; ++n) main.appendChild(icon(n));
+    } else if (stage === 1) {
+        main.querySelectorAll("svg").forEach((item, n) => {
+            if (n % 4 === 3) item.remove();
+            else item.firstChild.setAttribute("fill", colors[(n + 1) % 4]);
+        });
+        for (let n = 8; n < 88; ++n) main.appendChild(raster(n));
+    } else if (stage === 2) {
+        main.querySelectorAll("img").forEach((item, n) => {
+            if (n % 2) item.remove();
+        });
+        for (let n = 96; n < 224; ++n) main.appendChild(icon(n));
+    }
+    return main.childElementCount;
+}
+function geometry() {
+    return JSON.stringify(Array.from(main.children, item => {
+        const r = item.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.x + 17, r.y + 17);
+        return [item.id, r.x, r.y, r.width, r.height, item.contains(hit),
+                item.firstChild ? item.firstChild.getAttribute("fill") : item.naturalWidth];
+    }));
+}
+</script>
