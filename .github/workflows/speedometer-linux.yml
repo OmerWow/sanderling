@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - Linux Preview 14, Preview 23 and the PR in all six orders
+name: Speedometer 3.1 - Linux property tags against Preview 14 and the PR with separate page checks
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -11,7 +11,7 @@ jobs:
   linux:
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 164
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,6 +19,9 @@ jobs:
           sparse-checkout: |
             tools
             packaging/profile
+            metrics
+            pages
+            tests
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
@@ -32,38 +35,43 @@ jobs:
           run-id: 52821884974
           name: linux-inline23
           path: archive
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52830272726
+          name: linux-byte23
+          path: tags
       - name: Verify all inputs and supply the same lists to each executable
         shell: bash
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          mkdir -p results engines/{P,R,J}
+          mkdir -p results engines/{P,T,J}
+          test "$(cat tags/revision.txt)" = 678376be9c309fb2e613e2182031933c812bcca8
+          cmp tags/rust.txt archive/rust.txt
+          cmp tags/inputs.sha256 archive/inputs.sha256
+          echo 'fc5f1ae400b591d4bb86db3fb5b1d5209d1f1e42fc08197cc14116048585f62d  tags/sanderling' | sha256sum -c -
+          cp tags/builds.sha256 results/tags.sha256
+          cp tags/revision.txt results/tag-revision.txt
+          install -m 755 tags/sanderling engines/T/sanderling
           (cd archive && sha256sum -c builds.sha256)
           echo '1b9ae5bc080047e227d0e4db5e06a40067706e55e687ee732f6ebe78bc1fddde  archive/sanderling' | sha256sum -c -
           (cd harness && sha256sum -c ../archive/inputs.sha256)
           test "$(cat archive/revision.txt)" = f4be6d136c8759e46077047a65c9ca80095279c8
           cp archive/*.txt archive/*.sha256 results/
           install -m 755 archive/sanderling engines/J/sanderling
-          for v in 14 23; do
-            name="sanderling-0.1.0-preview.$v-linux-x64.tar.xz"
-            url="https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.$v/$name"
-            curl -fsSL --retry 2 "$url" -o "$name"
-            if [[ "$v" = 14 ]]; then
-              sha=0ced63f26719e7f333c3dd019ec94ac7f3b9c5beec50b6092640f7eb69d76df4
-              slot=P
-            else
-              sha=b831ac8ac729dc33ca4bc262b1357966063c007e712cec78adff83367d2c86cd
-              slot=R
-            fi
-            echo "$sha  $name" | tee -a results/releases.txt | sha256sum -c -
-            mkdir "release$v"
-            tar -xJf "$name" -C "release$v"
-            mapfile -t apps < <(find "release$v" -type f -name sanderling)
-            test "${#apps[@]}" = 1
-            install -m 755 "${apps[0]}" "engines/$slot/sanderling"
-            if [[ "$v" = 14 ]]; then assets=$(dirname "${apps[0]}"); fi
-          done
-          for slot in P R J; do
+          name="sanderling-0.1.0-preview.14-linux-x64.tar.xz"
+          url="https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.14/$name"
+          curl -fsSL --retry 2 "$url" -o "$name"
+          sha=0ced63f26719e7f333c3dd019ec94ac7f3b9c5beec50b6092640f7eb69d76df4
+          echo "$sha  $name" | tee results/releases.txt | sha256sum -c -
+          mkdir release14
+          tar -xJf "$name" -C release14
+          mapfile -t apps < <(find release14 -type f -name sanderling)
+          test "${#apps[@]}" = 1
+          install -m 755 "${apps[0]}" engines/P/sanderling
+          assets=$(dirname "${apps[0]}")
+          for slot in P T J; do
             cp -a "$assets/lists" "engines/$slot/"
             if [[ -d "$assets/extensions" ]]; then cp -a "$assets/extensions" "engines/$slot/"; fi
           done
@@ -74,13 +82,35 @@ jobs:
             libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
             libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
           dpkg-query -W libegl1 libgl1 libgl1-mesa-dri > results/graphics.txt
+      - name: Compare bitmap and inline SVG geometry, hit targets and complete frames
+        timeout-minutes: 8
+        run: |
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u - <<'PY'
+          import sys
+          sys.path.insert(0, "harness/tools")
+          from pathlib import Path
+          from bench_images import compare
+          compare({k: Path("engines")/k/"sanderling" for k in ("J","T")})
+          PY
       - name: Run the full benchmark with a fresh visible browser for every session
         timeout-minutes: 146
-        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_linux.py
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_linux.py --tags
+      - name: Check cold pricing, warmed calls and reports in fresh processes
+        shell: bash
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          for label in P T J; do cp "engines/$label/sanderling" "engines/$label/$label"; done
+          for page in pricing reports; do
+            rounds=60
+            if [[ "$page" == reports ]]; then rounds=36; fi
+            xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_engine.py \
+              engines/P/P engines/J/J engines/T/T --rounds "$rounds" --page "$page" --output "results/$page.jsonl"
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: speedometer-linux-23
+          name: speedometer-linux-tags23
           path: results/
           retention-days: 7
           if-no-files-found: warn

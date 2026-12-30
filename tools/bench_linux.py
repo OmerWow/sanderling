@@ -1,4 +1,4 @@
-"""Compare a local Preview 23 build with the two published Linux executables."""
+"""Run three Linux executables in all six orders on a single VM."""
 import hashlib
 import json
 import os
@@ -20,7 +20,12 @@ def timeout(*_):
     raise TimeoutError("Single session exceeded 20 minutes")
 
 
-def compare():
+def compare(tags=False):
+    names = dict(NAMES)
+    orders = ORDERS
+    if tags:
+        names = {"P": "Preview 14", "T": "Six-bit tags", "J": "PR on Preview 23"}
+        orders = tuple(s.replace("R", "T") for s in ORDERS)
     require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
             and sys.platform == "linux" and platform.machine() == "x86_64", "Expected hosted Linux")
     signal.signal(signal.SIGALRM, timeout)
@@ -29,18 +34,20 @@ def compare():
     host = dict(cpu=cpus, processes=os.cpu_count(), image=os.environ.get("ImageVersion"),
                 arch=platform.machine(), system=sys.platform)
     (out / "host.json").write_text(json.dumps(host, indent=2))
-    executables = {k: Path("engines") / k / "sanderling" for k in NAMES}
+    executables = {k: Path("engines") / k / "sanderling" for k in names}
     hashes = {k: hashlib.sha256(p.read_bytes()).hexdigest() for k,p in executables.items()}
-    require(len(set(hashes.values())) == len(NAMES), "Duplicate executable")
+    require(len(set(hashes.values())) == len(names), "Duplicate executable")
     require(hashes["J"] == (out/"builds.sha256").read_text().split()[0], "Wrong PR executable")
-    scores = {k: [] for k in NAMES}
+    if tags:
+        require(hashes["T"] == (out/"tags.sha256").read_text().split()[0], "Wrong tag build")
+    scores = {k: [] for k in names}
     lines = ["## Speedometer 3.1 on Linux x64", "",
-             "| Round | Order | Preview 14 | Preview 23 | PR on Preview 23 |",
+             "| Round | Order | " + " | ".join(names.values()) + " |",
              "| ---: | --- | ---: | ---: | ---: |"]
-    for i, order in enumerate(ORDERS, 1):
+    for i, order in enumerate(orders, 1):
         for k in order:
             folder = out/f"round-{i}-{k}"
-            print(folder, NAMES[k], flush=True)
+            print(folder, names[k], flush=True)
             try:
                 signal.alarm(1200)
                 run(executables[k], Path("benchmark"), folder)
@@ -54,9 +61,10 @@ def compare():
             require(info["viewport"] == [1280, 900, 1], "Unexpected window")
             require(info["sha256"] == hashes[k] and info["revision"] == REVISION, "Inputs changed")
             scores[k].append(info["score"])
-        lines.append(f"| {i} | {order} | " + " | ".join(f"{scores[k][-1]:.5f}" for k in NAMES) + " |")
+        lines.append(f"| {i} | {order} | " + " | ".join(f"{scores[k][-1]:.5f}" for k in names) + " |")
     lines += ["", "| Comparison | Paired change | Wins |", "| --- | ---: | ---: |"]
-    for a,b in ("RP", "JP", "JR"):
+    pairs = ("TP", "JP", "TJ") if tags else ("RP", "JP", "JR")
+    for a,b in pairs:
         ratios = [x/y for x,y in zip(scores[a], scores[b], strict=True)]
         change = statistics.geometric_mean(ratios) - 1
         lines.append(f"| {a} vs {b} | {change:+.2%} | {sum(x>1 for x in ratios)}/6 |")
@@ -68,4 +76,4 @@ def compare():
 
 
 if __name__ == "__main__":
-    compare()
+    compare(tags=sys.argv[1:] == ["--tags"])
