@@ -3950,30 +3950,7 @@ impl<'a> Script<'a> {
             // What comes next goes by it.
             self.has_tag(word, ValueTag::OBJECT, ask);
         }
-        let w = self.source.code.insns[self.pc];
-        let name = if w.op() == Some(Op::CallNamed) { w.d() } else { w.b() };
-        // Reusable code has no fixed addresses. Keep its first probe here and
-        // share the lookup for other shapes across the compiled functions.
-        let word = if self.inner.is_none() && common.is_some() && !self.raw
-            && !self.source.trusts(self.pc) && matches!(self.source.hint(self.pc), Hint::Found { .. })
-            && matches!(w.op(), Some(Op::GetNamed | Op::CallNamed))
-            && !Self::is_length(self.source, usize::from(name))
-            && self.source.shared_name(self.pc).is_none()
-            && let Ok(pc) = u16::try_from(self.pc)
-        {
-            let helper = self.helper(Helpers::FIND_CACHED);
-            let at = self.b.ins().iadd_imm_s(self.prepared, (u64::from(pc) << Helpers::PC_SHIFT).cast_signed());
-            // Let register allocation choose what survives the probe. This
-            // helper cannot call JavaScript or move the register window.
-            let call = self.b.ins().call_indirect(self.answer, helper, &[self.ctx, at, word]);
-            self.reads(call);
-            let word = self.b.inst_results(call)[0];
-            let there = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, ValueBits::UNINIT.cast_signed());
-            self.need(there, ask);
-            word
-        } else {
-            self.find_or(word, ask)
-        };
+        let word = self.find_or(word, ask);
         self.b.ins().jump(found, &[BlockArg::Value(word)]);
         self.b.switch_to_block(found);
         out
