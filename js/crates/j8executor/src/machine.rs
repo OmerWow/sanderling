@@ -2234,11 +2234,11 @@ impl Executor<'_> {
         }
         heat.unrun.set(source.unrun.len());
         // Some hot functions keep returning to the interpreter for short
-        // branches they missed during warmup. On a later compilation, let
-        // the normal generator cover those instructions too. Keep the
+        // branches they missed during warmup. For a script loaded again,
+        // let the normal generator cover those instructions. Keep the
         // original observation count for detecting changes in coverage.
         let limit = (source.code.insns.len() / 4).clamp(8, 64);
-        if heat.is_made() && source.unrun.len() <= limit && self.shelf_of(loaded).is_some_and(|s| !s.lasts()) {
+        if source.unrun.len() <= limit && self.shelf_of(loaded).is_some_and(|s| !s.lasts()) {
             source.unrun = Box::default();
         }
         heat.missed.borrow_mut().new = false;
