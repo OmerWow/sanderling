@@ -3056,6 +3056,9 @@ impl Node {
         //
         // This is incredibly hot code, so in an effort to avoiding rooting every single
         // node in the `static_node_list`, this code only roots the entire list itself.
+        // Most connected insertions have at most one post-connection target.
+        // Keep its existing root until a second target needs the traced list.
+        let mut single: Option<DomRoot<Node>> = None;
         let mut static_node_list: Option<RootedTraceableBox<TraceableSmallVec<[Dom<Node>; 4]>>> =
             None;
 
@@ -3190,11 +3193,20 @@ impl Node {
                     custom_element_registry.add_scoped_document(shadow_root.owner_doc());
                 }
 
-                // Step 11.1 For each shadow-including inclusive descendant inclusiveDescendant of node,
-                //           in shadow-including tree order, append inclusiveDescendant to staticNodeList.
-                static_node_list
-                    .get_or_insert_default()
-                    .push(descendant.as_traced());
+                // Step 11.1. Only Element and its subtypes implement post-connection
+                // steps. Keep every element, since earlier callbacks may change
+                // its attributes before the delayed task runs.
+                if descendant.is::<Element>() {
+                    if let Some(list) = static_node_list.as_mut() {
+                        list.push(descendant.as_traced());
+                    } else if let Some(first) = single.take() {
+                        let list = static_node_list.get_or_insert_default();
+                        list.push(first.as_traced());
+                        list.push(descendant.as_traced());
+                    } else {
+                        single = Some(descendant);
+                    }
+                }
             }
         }
 
@@ -3229,7 +3241,13 @@ impl Node {
         // 2) post_connection_steps from Node::insert,
         // we use a delayed task that will run as soon as Node::insert removes its
         // script/layout blocker.
-        if let Some(static_node_list) = static_node_list {
+        if let Some(single) = single {
+            parent_document.add_delayed_task(
+                task!(PostConnectionStep: |cx, single: DomRoot<Node>| {
+                    vtable_for(&single).post_connection_steps(cx);
+                }),
+            );
+        } else if let Some(static_node_list) = static_node_list {
             parent_document.add_delayed_task(
                 task!(PostConnectionSteps: |cx, static_node_list: RootedTraceableBox<TraceableSmallVec<[Dom<Node>; 4]>>| {
                     // Step 12. For each node of staticNodeList, if node is connected, then run the
