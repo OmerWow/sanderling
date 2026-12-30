@@ -40,12 +40,13 @@ def check(label, url):
     ) as proc:
         try:
             browser = Browser(proc)
-            for name, expected in (("line_clamp", "lines ready"), ("root_container", "container ready")):
-                browser.call("open", url=url + name)
-                value = browser.evaluate("document.title")
-                print(label, name, value, flush=True)
-                if value != expected:
-                    raise ValueError(f"{label} {name} returned {value!r}")
+            if label in ("inline21", "query21"):
+                for name, expected in (("line_clamp", "lines ready"), ("root_container", "container ready")):
+                    browser.call("open", url=url + name)
+                    value = browser.evaluate("document.title")
+                    print(label, name, value, flush=True)
+                    if value != expected:
+                        raise ValueError(f"{label} {name} returned {value!r}")
             for visit in range(6):
                 browser.call("open", url=url + "tiers" + str(visit))
                 if browser.evaluate("document.title") != "tiers ok":
@@ -77,8 +78,8 @@ def check(label, url):
                 file = Path("results") / f"{label}-fragment.{ext}"
                 file.write_bytes(data)
                 print(file, hashlib.sha256(data).hexdigest(), flush=True)
-                if label != LABELS["A"]:
-                    stock = file.with_name(f"{LABELS['A']}-fragment.{ext}")
+                if label == LABELS["C"]:
+                    stock = file.with_name(f"{LABELS['B']}-fragment.{ext}")
                     if stock.read_bytes() != data:
                         raise ValueError(f"{file} differs from {stock}")
         finally:

@@ -1,4 +1,4 @@
-name: Speedometer 3.1 Preview 21 guarded builtin queries
+name: Speedometer 3.1 Preview 21 builtin replication with reversed order
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -9,98 +9,11 @@ permissions:
   actions: read
 
 concurrency:
-  group: speedometer-windows-queries21
+  group: speedometer-windows-confirm21
   cancel-in-progress: false
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: own21
-            revision: dbfd47d4dbab9d3339779b47a654d70607808776
-          - label: query21
-            revision: f9595b89e417bb2df76973f0f4f2027482562f09
-    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
-    runs-on: windows-2022
-    timeout-minutes: 210
-    env:
-      CARGO_INCREMENTAL: 0
-      LIBCLANG_PATH: C:\Program Files\LLVM\bin
-      PYTHONUTF8: "1"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.revision }}
-          persist-credentials: false
-      - uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            target
-          key: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
-          restore-keys: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
-      - name: Check the Windows archive and build with the preview settings
-        shell: pwsh
-        run: |
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a hosted VM' }
-          $archive = 'packaging/profile/windows.profdata.xz'
-          python packaging/profile/build.py --profile preview --locked --bin sanderling
-          if ($LASTEXITCODE) { throw 'Profile build failed' }
-          python -c "from pathlib import Path; import lzma,sys; assert Path('target/profile/often.profdata').read_bytes() == lzma.decompress(Path(sys.argv[1]).read_bytes())" $archive
-          if ($LASTEXITCODE) { throw 'Wrong compiler record selected' }
-          $exe = 'target/preview/sanderling.exe'
-          New-Item -ItemType Directory -Path binary | Out-Null
-          Copy-Item $exe binary/
-          [ordered]@{
-            revision = (git rev-parse HEAD)
-            profile = (Get-FileHash $archive).Hash
-            lock = (Get-FileHash Cargo.lock).Hash
-            sha256 = (Get-FileHash $exe).Hash
-            rust = (rustc --version)
-          } | ConvertTo-Json | Tee-Object -FilePath binary/build.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: engine-${{ matrix.label }}
-          path: binary/
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 2
-
-  unit:
-    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
-    runs-on: windows-2022
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Test the J8 executor, framework and compiler
-        shell: pwsh
-        run: |
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a hosted VM' }
-          cargo test --manifest-path js/crates/j8framework/Cargo.toml --release -p j8framework -p j8compiler -p j8executor --features j8framework/whole,hashbrown/default-hasher --lib
-          if ($LASTEXITCODE) { throw 'J8 checks failed' }
-          # The workspace root also builds mlirtarget as a dev dependency.
-          # It rejects Windows. The executor already depends on all four
-          # crates this integration test uses. Run the unchanged files there.
-          $dest = "js/crates/j8executor/tests"
-          New-Item -ItemType Directory -Force -Path $dest | Out-Null
-          foreach ($ext in 'rs','mjs','txt') {
-            $file = "late_names.$ext"
-            Copy-Item "js/tests/$file" "$dest/$file"
-            if ((Get-FileHash "js/tests/$file").Hash -ne (Get-FileHash "$dest/$file").Hash) { throw 'Test file changed' }
-          }
-          cargo test --manifest-path js/crates/j8framework/Cargo.toml --release -p j8framework -p j8executor --features j8framework/whole,hashbrown/default-hasher --test late_names
-          if ($LASTEXITCODE) { throw 'Preview 21 late name checks failed' }
-
-      - name: Check selection of builtins with page-specific assumptions disabled
-        run: python -u tools/bench_queries.py
-
   compare:
-    needs: [unit, build]
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 210
@@ -171,13 +84,13 @@ jobs:
             "PREVIEW$v=$($exes[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           }
 
-      - name: Reuse the exact Preview 21 build with the PR changes
+      - name: Reuse the exact Preview 20 loop candidate
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52671126187
-          name: engine-inline21
-          path: engines/engine-inline21
+          run-id: 52638182973
+          name: engine-inlined
+          path: engines/engine-inlined
 
       - name: Reuse PR 9 for pricing and report checks
         uses: actions/download-artifact@v4
@@ -187,21 +100,31 @@ jobs:
           name: engine-checkpoint
           path: engines/engine-checkpoint
 
-      - name: Get the two JIT builds
+      - name: Reuse the verified Preview 21 build with the PR changes
         uses: actions/download-artifact@v4
         with:
-          pattern: engine-*
-          path: engines
+          github-token: ${{ github.token }}
+          run-id: 52671126187
+          name: engine-inline21
+          path: engines/engine-inline21
+
+      - name: Reuse the identical build with guarded builtin queries
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52674102454
+          name: engine-query21
+          path: engines/engine-query21
 
       - name: Validate builds and use the same filter lists
         run: |
           $refs = @{
+            inlined = '6429d44a7e5bc1bb98eea83dbba0522257b9944f'
             inline21 = '5040dd9d34ac8da295c41ce9e57d9de72b2894d4'
-            own21 = 'dbfd47d4dbab9d3339779b47a654d70607808776'
             query21 = 'f9595b89e417bb2df76973f0f4f2027482562f09'
             checkpoint = 'e5b858e531eacdebbbcdaa0f8498678c46701aad'
           }
-          $metadata = foreach ($key in 'inline21','own21','query21','checkpoint') {
+          $metadata = foreach ($key in 'inlined','inline21','query21','checkpoint') {
             $base = Resolve-Path "engines/engine-$key"
             $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
             if ($info.revision -ne $refs[$key]) { throw "Wrong revision for $key" }
@@ -213,6 +136,9 @@ jobs:
             $info
           }
           if ($metadata[3].profile -ne '5D1F39039891EED60E5808F94E8C748A3FA11EB7AE25F6C620C2D86178A6DA63') { throw 'Wrong baseline record' }
+          if ($metadata[1].sha256 -ne 'A86CA4846720AF511F480FBF127FF29DA3189F47DF2A6421BACCCC6108819AAD') { throw 'Preview 21 control changed' }
+          if ($metadata[2].sha256 -ne 'BAD8D0D58229742E45039122E1B08AB7D9BB3603E6F49E8CD7E0477DA7CD1E31') { throw 'Query binary changed' }
+          if ($metadata[0].sha256 -ne '9F8BFA213E3EA38C617713CA99B9297E8CC2B2D366E5C836EB9C4AFA37EBEF0B') { throw 'PR binary changed' }
           foreach ($key in 0,1,2) {
             if ($metadata[$key].profile -ne '9A4DBD7A9E140D50B032D1BFB898FB775C8E96AED7FA9250C13485DF86940F00') { throw 'Different Windows archive' }
           }
@@ -244,7 +170,7 @@ jobs:
             Copy-Item -LiteralPath "$mesa\opengl32.dll","$mesa\libgallium_wgl.dll",$loader.FullName -Destination (Split-Path $exe)
           }
 
-      - name: Check slot changes, shadowing, re-entrant getters, DOM state, layout, screenshots and JS behavior
+      - name: Check Preview 21 layout fixtures, repeated scripts, JS, DOM and screenshots
         timeout-minutes: 8
         run: python -u harness/tools/bench_shapes.py
 
@@ -256,7 +182,7 @@ jobs:
         timeout-minutes: 50
         run: |
           $builds = @()
-          foreach ($entry in @('preview11','preview14','checkpoint','inline21','own21','query21')) {
+          foreach ($entry in @('preview11','preview14','checkpoint','inlined','inline21','query21')) {
             $source = if ($entry -like 'preview*') {
               [Environment]::GetEnvironmentVariable($entry.ToUpperInvariant())
             } else { "engines/engine-$entry/sanderling.exe" }
@@ -274,7 +200,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: speedometer-windows-queries21
+          name: speedometer-windows-confirm21
           overwrite: true
           path: results/
           if-no-files-found: warn
