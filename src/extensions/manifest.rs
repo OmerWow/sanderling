@@ -373,6 +373,34 @@ impl Extension {
         has(&self.permissions) || has(&self.granted().access.permissions)
     }
 
+    /// Whether it has the permission that a function or event of `chrome` needs now. The user or the
+    /// extension itself can take one back at any time.
+    ///
+    /// `api` is its name without `chrome.`, and may have more after it. Those that need none, or
+    /// not always the same, are for everyone here.
+    pub(super) fn may_call(&self, api: &str) -> bool {
+        if api.starts_with("system.display.") {
+            return self.has_permission("system.display");
+        }
+        let (namespace, name) = api.split_once('.').unwrap_or((api, ""));
+        match namespace {
+            "alarms" | "bookmarks" | "contextMenus" | "cookies" | "downloads" | "fontSettings"
+            | "idle" | "notifications" | "offscreen" | "proxy" | "sidePanel" | "userScripts"
+            | "webNavigation" | "webRequest" => self.has_permission(namespace),
+            "declarativeNetRequest" => {
+                self.has_permission(namespace)
+                    || self.has_permission("declarativeNetRequestWithHostAccess")
+            }
+            // Older ones have these as functions of `chrome.tabs`, which need no permission.
+            "scripting" if self.manifest_version == 2 => {
+                matches!(name, "executeScript" | "insertCSS" | "removeCSS")
+                    || self.has_permission(namespace)
+            }
+            "scripting" => self.has_permission(namespace),
+            _ => true,
+        }
+    }
+
     /// Whether it has the permission, or can get it.
     pub(super) fn can_have_permission(&self, name: &str) -> bool {
         self.has_permission(name) || self.optional.permissions.iter().any(|it| it == name)

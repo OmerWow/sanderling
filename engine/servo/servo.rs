@@ -546,6 +546,20 @@ impl ServoInner {
                 self.site_data_manager
                     .handle_cookie_response(operation_id, CookieOperationResponse::Done);
             },
+            NetToEmbedderMsg::ClearStorageForOrigin(url, is_private) => {
+                // The origin is derived here from the net-authenticated response URL, never from a
+                // value the page supplied. Clear-Site-Data "storage" is scoped per origin, so a
+                // sibling subdomain's storage is left alone (unlike cookies, which are domain-wide).
+                // Only the store of the window the response belongs to (private or normal) is
+                // cleared, so a private sign-out never wipes normal-window data or vice versa.
+                let serialization = url.origin().ascii_serialization().into_owned();
+                if serialization != "null" {
+                    self.site_data_manager.forget_storage(
+                        &net_traits::sites::Sites::Origins(vec![serialization]),
+                        is_private,
+                    );
+                }
+            },
         }
     }
 

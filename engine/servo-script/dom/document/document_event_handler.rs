@@ -555,8 +555,13 @@ impl DocumentEventHandler {
             .dom_manipulation_task_source()
             .queue_unconditionally(task!(notify_webdriver_input_event_completed: move || {
                 let window = trusted_window.root();
-                window.send_to_embedder(
-                    EmbedderMsg::InputEventsHandled(window.webview_id(), input_event_outcomes));
+                if embedder_traits::IS_AUTOMATED.load(std::sync::atomic::Ordering::Relaxed) {
+                    window.send_to_constellation(
+                        ScriptToConstellationMessage::InputEventsHandled(input_event_outcomes));
+                } else {
+                    window.send_to_embedder(
+                        EmbedderMsg::InputEventsHandled(window.webview_id(), input_event_outcomes));
+                }
             }));
     }
 

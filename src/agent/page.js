@@ -660,18 +660,20 @@
   function selectAll({ ref }) {
     const element = find(ref);
     if (!element) return GONE;
+    let hasMoved = false;
     let focused = document.activeElement;
     while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
     if (!focused || focused === document.body) {
       element.focus();
       focused = element;
+      hasMoved = true;
     }
     if (typeof focused.select === "function" && "value" in focused) {
       focused.select();
-      return { holds: focused.value.length > 0 };
+      return { hasMoved, holds: focused.value.length > 0 };
     }
     getSelection().selectAllChildren(focused);
-    return { holds: squeeze(focused.innerText).length > 0 };
+    return { hasMoved, holds: squeeze(focused.innerText).length > 0 };
   }
 
   function holds({ ref }) {

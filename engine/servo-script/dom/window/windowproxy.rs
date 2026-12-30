@@ -2078,15 +2078,18 @@ impl WindowOrDissimilarOriginWindow {
         cx: &mut CurrentRealm,
         id: HandleId,
     ) -> Option<DomRoot<WindowProxy>> {
-        // TODO: We cannot yet enumerate cross-origin child navigable target names.
-        let Self::Window(window) = &self else {
-            return None;
-        };
-
         let name = jsid_to_string(cx, id)?;
         if name.is_empty() {
             return None;
         }
+        // Changed for Sanderling: the frames of a page in another process are found as well, as far
+        // as they are in this one. The two frames of reCAPTCHA find each other this way.
+        let Self::Window(window) = &self else {
+            return (0..self.iframe_count())
+                .filter_map(|index| self.window_proxy_for_child_navigable_at_index(index))
+                .find(|window_proxy| window_proxy.get_name() == name);
+        };
+
         window
             .Document()
             .iframes()

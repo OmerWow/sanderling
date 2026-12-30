@@ -245,6 +245,7 @@ fn create_http_states(
         )),
         override_manager,
         embedder_proxy: embedder_proxy.clone(),
+        is_private: false,
     };
 
     let override_manager = CertificateErrorOverrideManager::new();
@@ -262,6 +263,7 @@ fn create_http_states(
         )),
         override_manager,
         embedder_proxy,
+        is_private: true,
     };
 
     let http_state = Arc::new(http_state);
