@@ -1,4 +1,4 @@
-name: Speedometer 3.1 Preview 20 DOM connection and sibling reuse
+name: Speedometer 3.1 Preview 20 LLVM code layout
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -9,7 +9,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: speedometer-windows-notify20
+  group: speedometer-windows-layout20
   cancel-in-progress: false
 
 jobs:
@@ -18,10 +18,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: notify
-            revision: a432a509c773529fac24ae570d888e53950ce4f4
-          - label: sibling
-            revision: 0aebd66bf7a5df40f76da315e031820b8ad9ea8a
+          - label: tsp
+            revision: 261ab77e93fb59d38970d48ccc59e8fc2e9f4861
+          - label: split
+            revision: f8736b58f2292658631ce2c83dd63100933e6a3d
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 210
@@ -45,6 +45,8 @@ jobs:
         shell: pwsh
         run: |
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a hosted VM' }
+          rustc -vV
+          rustc -Cllvm-args=--help-hidden | Select-String -Pattern 'enable-ext-tsp-block-placement|hot-cold-split'
           $archive = 'packaging/profile/windows.profdata.xz'
           python packaging/profile/build.py --profile preview --locked --bin sanderling
           if ($LASTEXITCODE) { throw 'Profile build failed' }
@@ -57,6 +59,8 @@ jobs:
             revision = (git rev-parse HEAD)
             profile = (Get-FileHash $archive).Hash
             lock = (Get-FileHash Cargo.lock).Hash
+            bytes = (Get-Item $exe).Length
+            wrapper = (Get-FileHash packaging/profile/wrapper.rs).Hash
             sha256 = (Get-FileHash $exe).Hash
             rust = (rustc --version)
           } | ConvertTo-Json | Tee-Object -FilePath binary/build.json
@@ -156,7 +160,7 @@ jobs:
           name: engine-checkpoint
           path: engines/engine-checkpoint
 
-      - name: Get the two DOM builds
+      - name: Get the two native layout builds
         uses: actions/download-artifact@v4
         with:
           pattern: engine-*
@@ -166,11 +170,11 @@ jobs:
         run: |
           $refs = @{
             inlined = '6429d44a7e5bc1bb98eea83dbba0522257b9944f'
-            notify = 'a432a509c773529fac24ae570d888e53950ce4f4'
-            sibling = '0aebd66bf7a5df40f76da315e031820b8ad9ea8a'
+            tsp = '261ab77e93fb59d38970d48ccc59e8fc2e9f4861'
+            split = 'f8736b58f2292658631ce2c83dd63100933e6a3d'
             checkpoint = 'e5b858e531eacdebbbcdaa0f8498678c46701aad'
           }
-          $metadata = foreach ($key in 'inlined','notify','sibling','checkpoint') {
+          $metadata = foreach ($key in 'inlined','tsp','split','checkpoint') {
             $base = Resolve-Path "engines/engine-$key"
             $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
             if ($info.revision -ne $refs[$key]) { throw "Wrong revision for $key" }
@@ -213,7 +217,7 @@ jobs:
             Copy-Item -LiteralPath "$mesa\opengl32.dll","$mesa\libgallium_wgl.dll",$loader.FullName -Destination (Split-Path $exe)
           }
 
-      - name: Check insertion callbacks, sibling changes, DOM state, layout, screenshots and JS behavior
+      - name: Check cached scripts, DOM state, layout, screenshots and JS behavior
         timeout-minutes: 8
         run: python -u harness/tools/bench_shapes.py
 
@@ -225,7 +229,7 @@ jobs:
         timeout-minutes: 50
         run: |
           $builds = @()
-          foreach ($entry in @('preview11','preview14','checkpoint','inlined','notify','sibling')) {
+          foreach ($entry in @('preview11','preview14','checkpoint','inlined','tsp','split')) {
             $source = if ($entry -like 'preview*') {
               [Environment]::GetEnvironmentVariable($entry.ToUpperInvariant())
             } else { "engines/engine-$entry/sanderling.exe" }
@@ -243,7 +247,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: speedometer-windows-notify20
+          name: speedometer-windows-layout20
           overwrite: true
           path: results/
           if-no-files-found: warn
