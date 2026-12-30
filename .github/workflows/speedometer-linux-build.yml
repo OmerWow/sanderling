@@ -1,0 +1,69 @@
+name: Speedometer 3.1 - build the PR on Preview 23 for Linux x64
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/speedometer-linux-build.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_PREVIEW_STRIP: none
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f4be6d136c8759e46077047a65c9ca80095279c8
+          persist-credentials: false
+      - name: Record the host tools available for diagnostics
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = f4be6d136c8759e46077047a65c9ca80095279c8
+          df -h /
+          rustc -vV
+          command -v xvfb-run
+          command -v llvm-strip || command -v strip
+          if command -v perf >/dev/null; then
+            perf version || true
+            perf stat -e cpu-clock:u -- true || true
+          fi
+          cat /proc/sys/kernel/perf_event_paranoid || true
+      - name: Build the locked Linux browser using the shared preview compiler record
+        run: |
+          set -euo pipefail
+          mkdir output
+          git rev-parse HEAD > output/revision.txt
+          rustc -vV > output/rust.txt
+          sha256sum Cargo.lock packaging/profile/often.profdata.xz > output/inputs.sha256
+          python3 packaging/profile/build.py --profile preview --locked --bin sanderling
+          sha256sum -c output/inputs.sha256
+          git diff --exit-code -- Cargo.lock Cargo.toml js src engine
+          cmp target/profile/often.profdata <(xz -dc packaging/profile/often.profdata.xz)
+          # Keep the symbols outside the timed binary for separate profiles.
+          cp target/preview/sanderling output/sanderling.debug
+          if command -v llvm-strip >/dev/null; then
+            llvm-strip --strip-all -o output/sanderling target/preview/sanderling
+          else
+            strip --strip-all -o output/sanderling target/preview/sanderling
+          fi
+          cd output
+          objcopy --dump-section .text=code.debug sanderling.debug ../target/unstripped-copy
+          objcopy --dump-section .text=code.stripped sanderling ../target/stripped-copy
+          cmp code.debug code.stripped
+          sha256sum sanderling sanderling.debug | tee builds.sha256
+          sha256sum code.debug
+          df -h /
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-inline23
+          path: |
+            output/*.txt
+            output/*.sha256
+            output/sanderling
+            output/sanderling.debug
+          retention-days: 3
+          if-no-files-found: error
