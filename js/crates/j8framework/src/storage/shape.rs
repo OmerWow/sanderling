@@ -122,6 +122,50 @@ paragc::brand!(pub ShapeBrand = for<'heap, 'scope> Shape<'scope>);
 /// With the shape that it leads to, if that is still there, and the key of it.
 type Transition<'scope> = (SmallStr, Attrs, Weak<'scope, ShapeBrand>, ShapeKey);
 
+/// A chain of objects with the same property order needs one weak edge at
+/// each step. Only a fork needs a separately allocated hash table.
+enum Transitions<'scope> {
+    Empty,
+    One(Transition<'scope>),
+    Many(hashbrown::HashTable<Transition<'scope>>),
+}
+
+impl<'scope> Transitions<'scope> {
+    fn known(&self, key: &str, attrs: Attrs) -> Option<ShapeKey> {
+        let entry = match self {
+            Self::Empty => return None,
+            Self::One(entry) => {
+                if entry.1 != attrs || *entry.0 != *key {
+                    return None;
+                }
+                entry
+            }
+            Self::Many(ts) => ts.find(transition_hash(key, attrs), |(k, a, ..)| *a == attrs && **k == *key)?,
+        };
+        (!entry.2.is_cleared()).then_some(entry.3)
+    }
+
+    /// Called only on the first branch. Move the weak reference, leaving
+    /// its identity and lifetime unchanged.
+    #[cold]
+    fn branch(&mut self) {
+        let mut table = hashbrown::HashTable::with_capacity(2);
+        if let Self::One(entry) = core::mem::replace(self, Self::Empty) {
+            table.insert_unique(transition_hash(&entry.0, entry.1), entry, |(k, a, ..)| transition_hash(k, *a));
+        }
+        *self = Self::Many(table);
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(ts) => ts.capacity(),
+        }
+    }
+}
+
 /// Where to look for a transition. Objects that start empty can go on with thousands of keys.
 fn transition_hash(key: &str, attrs: Attrs) -> u64 {
     BuildHasherDefault::<FxHasher>::default().hash_one((key, attrs.0))
@@ -164,7 +208,7 @@ impl Index {
 }
 
 pub struct ShapeSide<'scope> {
-    transitions: AtomicRefCell<hashbrown::HashTable<Transition<'scope>>>,
+    transitions: AtomicRefCell<Transitions<'scope>>,
     index: OnceBox<Index>,
     /// The prototype that the shape is the root for. Whoever has an object of a shape that comes from it has that too: nobody else is to keep it.
     proto: OnceBox<Weak<'scope, crate::ObjectBrand>>,
@@ -454,7 +498,7 @@ impl<'scope> Shape<'scope> {
         if let Some(s) = self.side() {
             return s;
         }
-        let s = mc.alloc(ShapeSide { transitions: AtomicRefCell::new(hashbrown::HashTable::new()), index: OnceBox::default(), proto: OnceBox::default() });
+        let s = mc.alloc(ShapeSide { transitions: AtomicRefCell::new(Transitions::Empty), index: OnceBox::default(), proto: OnceBox::default() });
         self.side.set(mc.gc_scope(), Some(s));
         ScopeLocal::get(s)
     }
@@ -560,8 +604,7 @@ impl<'scope> Shape<'scope> {
             }
             let (key, attrs) = (self.key(at.len()), self.attrs(at.len()));
             let ts = at.side()?.transitions.borrow();
-            let next = ts.find(transition_hash(key, attrs), |(k, a, ..)| *a == attrs && **k == *key)?;
-            (!next.2.is_cleared()).then_some(next.3)
+            ts.known(key, attrs)
         })
     }
 
@@ -604,7 +647,23 @@ impl<'scope> Shape<'scope> {
     const OPEN: Attrs = Attrs(u8::MAX - 3);
 
     fn next(&self, mc: &Mutation<'scope>, key: &str, attrs: Attrs, make: impl FnOnce() -> ShapeRef<'scope>) -> ShapeRef<'scope> {
-        let mut ts = self.side_or_new(mc).transitions.borrow_mut();
+        let mut edges = self.side_or_new(mc).transitions.borrow_mut();
+        if !matches!(*edges, Transitions::Many(_)) {
+            if let Transitions::One((name, a, weak, _)) = &*edges
+                && *a == attrs && **name == *key
+                && let Some(child) = mc.upgrade(weak)
+            {
+                return child.get().handle(mc);
+            }
+            if matches!(&*edges, Transitions::One((_, _, weak, _)) if !weak.is_cleared()) {
+                edges.branch();
+            } else {
+                let child = make();
+                *edges = Transitions::One((SmallStr::from(key), attrs, mc.weak::<ShapeBrand>(child.get()), ShapeKey::from(child)));
+                return child;
+            }
+        }
+        let Transitions::Many(ts) = &mut *edges else { unreachable!() };
         let hash = transition_hash(key, attrs);
         if let Ok(found) = ts.find_entry(hash, |(k, a, ..)| *a == attrs && **k == *key) {
             if let Some(child) = mc.upgrade(&found.get().2) {
@@ -1309,6 +1368,53 @@ mod tests {
                 assert_eq!(path(&mc, mc.fetch(&root).get()), ids);
             });
             drop(kept);
+        });
+    }
+
+    #[test]
+    fn transition_names_and_attributes_survive_branching() {
+        Heap::new(NonZeroUsize::MIN, |mut heap| {
+            heap.scope(|m| {
+                // SAFETY: as in shapes_kept_with_those_before_are_found_again.
+                let mc = unsafe { Mutation::new(crate::rebrand_ref(&*m), 0) };
+                for key in ["", "a\0b", "é", "🦆", "12345", "123456", "a name that exceeds the inline capacity"] {
+                    let root = Shape::empty(&mc);
+                    let base = root.get().get();
+                    let first = base.child(&mc, key, Attrs(0));
+                    assert_eq!(first.id(), base.child(&mc, key, Attrs(0)).id());
+                    let second = base.child(&mc, key, Attrs(1));
+                    let third = base.child(&mc, "other", Attrs(0));
+                    assert_ne!(first.id(), second.id());
+                    assert_ne!(third.id(), first.id());
+                    assert_eq!(first.id(), base.child(&mc, key, Attrs(0)).id());
+                    assert_eq!(second.id(), base.child(&mc, key, Attrs(1)).id());
+                    assert_eq!(first.get().get().key(0), key);
+                    let end = first.get().get().child(&mc, "end", Attrs(0));
+                    assert_eq!(end.get().get().before().map(|k| k.id()).collect::<alloc::vec::Vec<_>>(), [root.id(), first.id()]);
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn one_dead_transition_can_be_replaced_without_a_table() {
+        Heap::new(NonZeroUsize::MIN, |mut heap| {
+            let parent = heap.scope(|m| {
+                // SAFETY: as in shapes_kept_with_those_before_are_found_again.
+                let mc = unsafe { Mutation::new(crate::rebrand_ref(&*m), 0) };
+                let parent = Shape::empty(&mc);
+                parent.get().get().child(&mc, "old", Attrs(0));
+                mc.stash::<ShapeBrand>(parent.get())
+            });
+            heap.collect();
+            heap.scope(|m| {
+                // SAFETY: as above.
+                let mc = unsafe { Mutation::new(crate::rebrand_ref(&*m), 1) };
+                let base = mc.fetch(&parent).get();
+                let next = base.child(&mc, "new", Attrs(0));
+                assert_eq!(base.side().unwrap().transitions.borrow().capacity(), 1);
+                assert_eq!(next.id(), base.child(&mc, "new", Attrs(0)).id());
+            });
         });
     }
 
