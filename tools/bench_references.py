@@ -4,6 +4,8 @@ Use the same pinned source, visible viewport, start button, focus checks and ful
 result verification for every browser. No WebDriver dependency is installed.
 """
 import contextlib
+import ctypes
+import struct
 import hashlib
 import json
 import os
@@ -22,10 +24,41 @@ from bench_speedometer import Browser, Page, REVISION, Server, export, require, 
 from bench_windows import ORDERS
 
 
+def fit_desktop():
+    """Use a supported desktop mode on the ephemeral VM without saving settings."""
+    require(sys.platform == "win32" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
+            "Use the hosted Windows runner")
+    user = ctypes.WinDLL("user32")
+    choices = []
+    for i in range(1024):
+        # DEVMODEW, including dmSize. Retain the driver's own mode data.
+        mode = ctypes.create_string_buffer(220)
+        struct.pack_into("<H", mode, 68, len(mode))
+        if not user.EnumDisplaySettingsW(None, i, mode):
+            break
+        bits, w, h = struct.unpack_from("<III", mode, 168)
+        if bits == 32 and w >= 1024 and h >= 900:
+            choices.append((w*h, w, h, mode))
+    if user.GetSystemMetrics(1) < 900:
+        for _, w, h, mode in sorted(choices, key=lambda x:x[0]):
+            # CDS_TEST, then switch for this session only.
+            if user.ChangeDisplaySettingsW(mode, 2) == 0 and user.ChangeDisplaySettingsW(mode, 0) == 0:
+                time.sleep(2)
+                break
+    size = [user.GetSystemMetrics(i) for i in (0, 1)]
+    print("Reference desktop", size, flush=True)
+    (Path("results") / "display.json").write_text(json.dumps(size), encoding="utf8")
+    return size
+
+
 class Reference(Browser):
     def __init__(self, base, name):
         self.base = base
-        session = self.send("POST", "/session", {"capabilities": {"alwaysMatch": {"browserName": name}}})
+        options = {"browserName": name}
+        if name == "chrome" and desktop[1] < 900:
+            # A single native window leaves room for the viewport on the smallest image.
+            options["goog:chromeOptions"] = {"args": ["--app=about:blank"]}
+        session = self.send("POST", "/session", {"capabilities": {"alwaysMatch": options}})
         self.base += "/session/" + session["sessionId"]
         self.version = session["capabilities"]["browserVersion"]
         self.name = name
@@ -64,6 +97,7 @@ class Reference(Browser):
             self.evaluate("!!window.open('about:blank','_blank','popup,width=850,height=650,left=10,top=0')")
             time.sleep(1)
             other, = [h for h in self.send("GET","/window/handles") if h != parent]
+            self.send("DELETE", "/window")
             self.send("POST","/window",{"handle":other})
         for _ in range(5):
             time.sleep(.4)
@@ -73,6 +107,8 @@ class Reference(Browser):
                 break
             self.send("POST","/window/rect",{"x":8,"y":0,"width":ow+850-w,"height":oh+650-h})
         require(self.evaluate("[innerWidth,innerHeight,devicePixelRatio]")==[850,650,1],"Viewport did not settle")
+        w,h,ow,oh,sw,sh = self.evaluate(metrics)
+        require(oh <= sh + 12 and ow <= sw, "Reference window too large for the desktop")
         self.viewport=[850,650,1]
         self.check_focus()
 
@@ -122,8 +158,14 @@ def reference(name,out):
             threading.Thread(target=server.serve_forever,daemon=True).start()
             try:
                 with session(name,out) as browser:
-                    rows,info=browser.measure(f"http://127.0.0.1:{server.server_port}/",out,compact=True)
-                    info.update(reference=name,version=browser.version,popup=browser.popup)
+                    try:
+                        rows,info=browser.measure(f"http://127.0.0.1:{server.server_port}/",out,compact=True)
+                    except ValueError:
+                        print("Failed viewport check", browser.evaluate(
+                            "[document.visibilityState,document.hasFocus(),innerWidth,innerHeight,location.hash]"))
+                        raise
+                    info.update(reference=name,version=browser.version,popup=browser.popup,
+                                app_window=name=="chrome" and desktop[1]<900)
             finally:
                 server.shutdown()
     score=verify(rows,expected)
@@ -144,6 +186,7 @@ if __name__=="__main__":
     hashes={k:hashlib.sha256(p.read_bytes()).hexdigest() for k,p in paths.items()}
     require(hashes["P"]=="b7cdde0c0620241cae42b003c1e332098d83806e7519216de7b7c16dd5482b80","Preview 14 differs")
     require(hashes["A"]=="9f8bfa213e3ea38c617713ca99b9297e8cc2b2d366e5c836eb9c4afa37ebef0b","PR differs")
+    desktop=fit_desktop()
     versions={}
     for name in browsers.values():
         # Fail early if a driver cannot open a visible window of the right size.
