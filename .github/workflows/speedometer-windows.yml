@@ -1,4 +1,4 @@
-name: Speedometer 3.1 Preview 20 Windows profile verification
+name: Speedometer 3.1 Preview 20 loop feedback and bounded inlining
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -9,7 +9,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: speedometer-windows-preview20
+  group: speedometer-windows-loop20
   cancel-in-progress: false
 
 jobs:
@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 0711f0ef91856da8d5c72e8c3e7bd034bc067a22
+          ref: 6429d44a7e5bc1bb98eea83dbba0522257b9944f
           persist-credentials: false
       - name: Test the J8 executor, framework and compiler
         shell: pwsh
@@ -79,7 +79,7 @@ jobs:
       - name: Get the verified Sanderling benchmark harness
         uses: actions/checkout@v4
         with:
-          ref: d69d22a852993f54aae1d5c79438255262df4f64
+          ref: 8825fe2822e424071753b9713403892639f6b7b1
           path: harness
           sparse-checkout: |
             tools
@@ -113,30 +113,39 @@ jobs:
             "PREVIEW$v=$($exes[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           }
 
-      - name: Reuse the packaged Preview 19 binary
-        uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 52625224055
-          name: engine-packaged
-          path: engines/engine-packaged
-
-      - name: Get the two Windows profile builds
+      - name: Reuse the profiled Preview 20 binary
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
           run-id: 52636248810
+          name: engine-windows20
+          path: engines/engine-windows20
+
+      - name: Reuse PR 9 for pricing and report checks
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52475598307
+          name: engine-checkpoint
+          path: engines/engine-checkpoint
+
+      - name: Get the two JIT builds
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52638182973
           pattern: engine-*
           path: engines
 
       - name: Validate builds and use the same filter lists
         run: |
           $refs = @{
-            stock20 = '76fd4652ccf809b1a493f36cef3f4fadc21b1669'
             windows20 = '0711f0ef91856da8d5c72e8c3e7bd034bc067a22'
-            packaged = '0279217a47623f76e10db5c67feba442310cf203'
+            feedback = '5a82c7b0940013e5ba2ee71d9f972e0146d42993'
+            inlined = '6429d44a7e5bc1bb98eea83dbba0522257b9944f'
+            checkpoint = 'e5b858e531eacdebbbcdaa0f8498678c46701aad'
           }
-          $metadata = foreach ($key in 'stock20','windows20','packaged') {
+          $metadata = foreach ($key in 'windows20','feedback','inlined','checkpoint') {
             $base = Resolve-Path "engines/engine-$key"
             $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
             if ($info.revision -ne $refs[$key]) { throw "Wrong revision for $key" }
@@ -147,10 +156,11 @@ jobs:
             if (Test-Path "$source/extensions") { Copy-Item "$source/extensions" -Destination $base -Recurse }
             $info
           }
-          if ($metadata[0].profile -ne '5D1F39039891EED60E5808F94E8C748A3FA11EB7AE25F6C620C2D86178A6DA63') { throw 'Wrong baseline record' }
-          foreach ($key in 1,2) {
+          if ($metadata[3].profile -ne '5D1F39039891EED60E5808F94E8C748A3FA11EB7AE25F6C620C2D86178A6DA63') { throw 'Wrong baseline record' }
+          foreach ($key in 0,1,2) {
             if ($metadata[$key].profile -ne '9A4DBD7A9E140D50B032D1BFB898FB775C8E96AED7FA9250C13485DF86940F00') { throw 'Different Windows archive' }
           }
+          $metadata = $metadata[0..2]
           foreach ($field in 'lock','rust') {
             if (@($metadata.$field | Sort-Object -Unique).Count -ne 1) { throw "Mismatched $field" }
           }
@@ -173,7 +183,7 @@ jobs:
           New-Item -Path $drivers -Force | Out-Null
           New-ItemProperty -Path $drivers -Name "$mesa\lvp_icd.x86_64.json" -Value 0 -PropertyType DWord -Force | Out-Null
           $binaries = @($env:PREVIEW11,$env:PREVIEW14) + @(Get-ChildItem 'engines/engine-*/sanderling.exe' | ForEach-Object { $_.FullName })
-          if ($binaries.Count -ne 5) { throw 'Missing executable' }
+          if ($binaries.Count -ne 6) { throw 'Missing executable' }
           foreach ($exe in $binaries) {
             Copy-Item -LiteralPath "$mesa\opengl32.dll","$mesa\libgallium_wgl.dll",$loader.FullName -Destination (Split-Path $exe)
           }
@@ -187,10 +197,10 @@ jobs:
         run: python -u harness/tools/bench_windows.py
 
       - name: Check pricing and reports in separate processes
-        timeout-minutes: 20
+        timeout-minutes: 50
         run: |
           $builds = @()
-          foreach ($entry in @('preview11','preview14','stock20','windows20','packaged')) {
+          foreach ($entry in @('preview11','preview14','checkpoint','windows20','feedback','inlined')) {
             $source = if ($entry -like 'preview*') {
               [Environment]::GetEnvironmentVariable($entry.ToUpperInvariant())
             } else { "engines/engine-$entry/sanderling.exe" }
@@ -199,7 +209,8 @@ jobs:
             $builds += $alias
           }
           foreach ($page in 'pricing','reports') {
-            python -u harness/tools/bench_engine.py @builds --rounds 8 --page $page --output "results/$page.jsonl"
+            $rounds = if ($page -eq 'pricing') { 20 } else { 12 }
+            python -u harness/tools/bench_engine.py @builds --rounds $rounds --page $page --output "results/$page.jsonl"
             if ($LASTEXITCODE) { throw "Failed $page checks" }
           }
 
@@ -207,7 +218,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: speedometer-windows-preview20
+          name: speedometer-windows-loop20
           overwrite: true
           path: results/
           if-no-files-found: warn
