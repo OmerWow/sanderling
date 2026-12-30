@@ -3,10 +3,13 @@
 from http.server import HTTPServer
 from pathlib import Path
 import base64
+import heapq
+import json
 import os
 import subprocess
 import sys
 import threading
+import time
 
 from bench_jit import Page
 from bench_speedometer import Browser
@@ -79,11 +82,74 @@ document.title = 'mail ready';
 </script>"""
 
 
-def collect(server, exe):
+def minutes(start, end):
+    """Check the JS itinerary against a shortest path using an independent priority queue."""
+    queue = [(0, start)]
+    visited = set()
+    while queue:
+        elapsed, i = heapq.heappop(queue)
+        if i in visited:
+            continue
+        if i == end:
+            return elapsed
+        visited.add(i)
+        for j in (i - 1, i + 1, i - 32, i + 32, i - 128, i + 128):
+            if j in visited or j < 0 or j >= 768:
+                continue
+            if abs(j - i) == 1:
+                if j // 32 != i // 32:
+                    continue
+                duration = 2 + max(i, j) % 3
+            elif abs(j - i) == 32:
+                duration = 1 + max(i, j) % 5
+            elif max(i, j) % 7 == 0:
+                duration = 5
+            else:
+                continue
+            heapq.heappush(queue, (elapsed + duration, j))
+    raise ValueError("No connection")
+
+
+def plan_routes(browser):
+    for i in range(16):
+        a, b = (i * 43) % 768, 767 - (i * 69) % 768
+        found = browser.evaluate(f"plan({a},{b})")
+        expected = minutes(a, b)
+        if found != expected:
+            raise ValueError((a, b, found, expected))
+    print("Verified 16 connections", flush=True)
+
+
+def search_journal(browser):
+    # Each topic occurs in 250 notes, 50 per region. Wait for a rendered
+    # result after every edit to exercise both the page and the browser.
+    topics = "wind caves dunes coast sediment springs shrubs streams".split()
+    for i in range(24):
+        topic = topics[i // 3]
+        region = ("", " West", " North")[i % 3]
+        query = topic + region
+        if browser.evaluate(f"searchNotes({i}, {json.dumps(query)})") != query:
+            raise ValueError(query)
+        for _ in range(150):
+            step, count, shown = browser.evaluate("progress()")
+            if step == i or step == -2:
+                break
+            time.sleep(0.02)
+        expected = 50 if region else 250
+        if (step, count, shown) != (i, expected, min(expected, 72)):
+            raise ValueError((query, step, count, shown))
+    print("Verified 24 journal searches", flush=True)
+
+
+def collect(server, exe, group):
     # The repository profile recorder needs to write counters at exit. Scope
     # single-process mode only to this VM's recorder and its local fixtures.
-    raw = Path("raw").resolve()
-    raw.mkdir(exist_ok=True)
+    visits = {
+        "navigation": ("article", "mail", "app", "mail", "article"),
+        "interaction": ("rail", "journal", "rail", "journal"),
+    }
+    raw = Path("raw", group).resolve()
+    raw.mkdir(parents=True)
     env = dict(os.environ, SANDERLING_PROCESSES="0", LLVM_PROFILE_FILE=str(raw/"browser-%p-%m.profraw"))
     with open("record.log", "wb") as err, subprocess.Popen(
         [str(exe.resolve()), "--mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -91,15 +157,19 @@ def collect(server, exe):
     ) as proc:
         try:
             browser = Browser(proc)
-            for page in ("article", "mail", "app", "mail", "article"):
+            for page in visits[group]:
                 browser.call("open", url=f"http://127.0.0.1:{server.server_port}/{page}")
                 title = browser.evaluate("document.title")
                 if title != page + " ready":
-                    raise ValueError((page, title))
+                    raise ValueError((page, title, browser.evaluate("window.lastError || null")))
                 if page == "mail":
                     for i in range(15):
                         if browser.evaluate(f"edit({i})") is not True:
                             raise ValueError(("mail", i))
+                elif page == "rail":
+                    plan_routes(browser)
+                elif page == "journal":
+                    search_journal(browser)
                 pic = base64.b64decode(browser.call("screenshot")["data"], validate=True)
                 if len(pic) < 5000 or not pic.startswith(b"\xff\xd8"):
                     raise ValueError(page)
@@ -124,8 +194,11 @@ if __name__ == "__main__":
         pages = Path(__file__).resolve().parents[1] / "pages"
         server.pages = {"/"+k: (pages/(k+".html")).read_bytes() for k in ("app", "article")}
         server.pages["/mail"] = MAIL
+        for name in ("rail", "journal"):
+            fixture = Path(__file__).parent / "training" / (name + ".html")
+            server.pages["/" + name] = fixture.read_bytes()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            collect(server, Path(sys.argv[1]))
+            collect(server, Path(sys.argv[1]), sys.argv[2])
         finally:
             server.shutdown()

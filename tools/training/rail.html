@@ -1,0 +1,114 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Planning</title>
+<style>
+  body { color: #20383c; margin: 1em; font: 15px system-ui; }
+  section { display: grid; grid-template-columns: minmax(300px, 2fr) minmax(14em, 1fr); gap: 1em; }
+  svg { width: 100%; background: #eef4f6 }
+  circle { fill: #789ba8; }
+  circle.stop { fill: #0e7774 }
+  circle.end { fill: #d45318 }
+  polyline { fill: none; stroke: #08504f; stroke-width: 2 }
+  header { display: flex; gap: 1em; align-items: baseline; margin-bottom: 1em }
+  li { display: flex; justify-content: space-between; padding: .3em }
+  li:nth-child(odd) { background: #e5f2eb }
+  button { font: inherit; background: inherit; color: inherit; border: none; }
+  ol { padding: 0; margin: 0; }
+</style>
+<header><h2>Rail connections</h2><output></output></header>
+<section><svg viewBox="0 0 640 480"></svg><ol></ol></section>
+<script>
+window.addEventListener('error', event => {
+    window.lastError = event.message + ' at line ' + event.lineno;
+});
+</script>
+<script>
+const columns = 32, size = 768;
+const svg = document.querySelector('svg'), details = document.querySelector('ol');
+function draw(type) {
+    const node = document.createElementNS(svg.namespaceURI, type);
+    svg.appendChild(node);
+    return node;
+}
+class Station {
+    constructor(id) {
+        this.id = id;
+        this.name = String.fromCharCode(65 + Math.floor(id / columns)) + (1 + id % columns);
+        this.x = 10 + 20 * (id % columns);
+        this.y = 10 + 20 * Math.floor(id / columns);
+        this.tracks = new Map();
+        this.pin = draw('circle');
+        this.pin.setAttribute('cx', this.x);
+        this.pin.setAttribute('cy', this.y);
+        this.pin.setAttribute('r', 3);
+    }
+    link(other, minutes) {
+        this.tracks.set(other, minutes);
+        other.tracks.set(this, minutes);
+    }
+}
+const stops = Array.from({length: size}, (_, i) => new Station(i));
+for (const s of stops) {
+    if (s.x > 10) s.link(stops[s.id - 1], 2 + s.id % 3);
+    if (s.y > 10) s.link(stops[s.id - columns], 1 + s.id % 5);
+    if (s.id >= 4 * columns && s.id % 7 === 0) s.link(stops[s.id - 4 * columns], 5);
+}
+const line = draw('polyline');
+const best = new Int32Array(size), prev = new Int32Array(size);
+function route(a, b) {
+    best.fill(100000);
+    prev.fill(-1);
+    best[a] = 0;
+    const active = new Set([stops[a]]);
+    while (active.size) {
+        let next = null;
+        for (const s of active)
+            if (next === null || best[s.id] < best[next.id]) next = s;
+        if (next.id === b) break;
+        active.delete(next);
+        for (const [s, cost] of next.tracks) {
+            const t = best[next.id] + cost;
+            if (t < best[s.id]) {
+                best[s.id] = t;
+                prev[s.id] = next.id;
+                active.add(s);
+            }
+        }
+    }
+    const path = [];
+    for (let i = b; i >= 0; i = prev[i]) path.push(stops[i]);
+    return path.reverse();
+}
+let path = [];
+function plan(a, b) {
+    for (const s of path) {
+        s.pin.removeAttribute('class');
+        s.pin.setAttribute('r', 3);
+    }
+    path = route(a, b);
+    line.setAttribute('points', path.map(s => s.x + ',' + s.y).join(' '));
+    const list = document.createDocumentFragment();
+    for (const s of path) {
+        const end = s.id === a || s.id === b;
+        s.pin.setAttribute('class', end ? 'end' : 'stop');
+        s.pin.setAttribute('r', end ? 7 : 5);
+        const row = document.createElement('li');
+        const button = document.createElement('button');
+        button.textContent = s.name;
+        button.addEventListener('click', () => plan(s.id, b));
+        const eta = document.createElement('span');
+        eta.textContent = best[s.id] + ' min';
+        row.append(button, eta);
+        list.appendChild(row);
+    }
+    details.replaceChildren(list);
+    document.querySelector('output').textContent = stops[a].name + ' to ' + stops[b].name;
+    const last = details.lastElementChild;
+    if (!last || last.getBoundingClientRect().height <= 0 || path[0].id !== a ||
+        details.children.length !== path.length || last.firstElementChild.textContent !== stops[b].name ||
+        last.lastElementChild.textContent !== best[b] + ' min') throw Error('Invalid itinerary');
+    return best[b];
+}
+plan(0, size - 1);
+document.title = 'rail ready';
+</script>

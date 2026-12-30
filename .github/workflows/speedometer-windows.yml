@@ -1,4 +1,4 @@
-name: Speedometer 3.1 preparation - build the Preview 22 recorder for independent workloads
+name: Speedometer 3.1 preparation - isolate independent navigation and interaction training
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -9,55 +9,172 @@ permissions:
   actions: read
 
 concurrency:
-  group: windows-profile-build22
+  group: windows-profile-training22
   cancel-in-progress: false
 
 jobs:
-  build:
-    strategy:
-      matrix:
-        include:
-          - label: recorder22
-            revision: e1de3a4ff8606faebd056083de5b9434bb12655f
+  train:
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
-    timeout-minutes: 210
-    env:
-      CARGO_INCREMENTAL: 0
-      LIBCLANG_PATH: C:\Program Files\LLVM\bin
-      PYTHONUTF8: "1"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.revision }}
-          persist-credentials: false
-      - uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry
-          key: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
-          restore-keys: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
-      - name: Build the PR 9 Preview 22 profile recorder
+    timeout-minutes: 35
+    defaults:
+      run:
         shell: pwsh
+    env:
+      PYTHONUTF8: "1"
+      GALLIUM_DRIVER: llvmpipe
+    steps:
+      - name: Check the interactive desktop and record host details
         run: |
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a hosted VM' }
-          $env:PROFILE_RECORD = (New-Item -ItemType Directory -Path raw).FullName
-          python packaging/profile/build.py --profile preview --target x86_64-pc-windows-msvc --locked --bin sanderling
-          if ($LASTEXITCODE) { throw 'Profile build failed' }
-          $exe = 'target/x86_64-pc-windows-msvc/preview/sanderling.exe'
-          New-Item -ItemType Directory -Path binary | Out-Null
-          Copy-Item $exe binary/
-          [ordered]@{
-            revision = (git rev-parse HEAD)
-            profile = (Get-FileHash packaging/profile/often.profdata.xz).Hash
-            lock = (Get-FileHash Cargo.lock).Hash
-            sha256 = (Get-FileHash $exe).Hash
-            rust = (rustc --version)
-          } | ConvertTo-Json | Tee-Object -FilePath binary/build.json
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Use a GitHub-hosted runner' }
+          New-Item -ItemType Directory -Path results | Out-Null
+          Add-Type -AssemblyName System.Windows.Forms
+          $area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+          $hostInfo = [ordered]@{
+            image = $env:ImageVersion
+            os = (Get-CimInstance Win32_OperatingSystem).Caption
+            cpu = @((Get-CimInstance Win32_Processor).Name)
+            logicalProcessors = [Environment]::ProcessorCount
+            video = @((Get-CimInstance Win32_VideoController).Name)
+            ramBytes = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+            interactive = [Environment]::UserInteractive
+            desktop = "$($area.Width)x$($area.Height)"
+            python = (python --version)
+          }
+          $hostInfo | ConvertTo-Json | Tee-Object -FilePath results/host.json
+          if (!$hostInfo.interactive -or $area.Width -lt 850 -or $area.Height -lt 650) {
+            throw 'Runner lacks an interactive desktop large enough for Speedometer'
+          }
+          python -c "import tarfile; assert hasattr(tarfile, 'data_filter')"
+
+      - name: Get the local training pages and pinned toolchain
+        uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            pages
+            packaging/profile
+          persist-credentials: false
+
+      - name: Verify and unpack the filter lists from Preview 14
+        run: |
+          $releaseHashes = @{
+            '14' = 'b7c63f7c0d251925de935a260dc41cde781fce772ae52c54481f6bf30e86607a'
+          }
+          foreach ($v in @('14')) {
+            $name = "sanderling-0.1.0-preview.$v-windows-x64"
+            $url = "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.$v/$name.zip"
+            Invoke-WebRequest -Uri $url -OutFile "$name.zip" -MaximumRetryCount 2
+            if ((Get-FileHash "$name.zip").Hash -ne $releaseHashes[$v]) { throw "Bad checksum for $name" }
+            Expand-Archive -LiteralPath "$name.zip" -DestinationPath "preview$v"
+            $exes = @(Get-ChildItem -Path "preview$v" -Recurse -Filter sanderling.exe -File)
+            if ($exes.Count -ne 1) { throw "Unexpected executable count for $name" }
+            "PREVIEW$v=$($exes[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52734799960
+          name: engine-recorder22
+          path: engines/engine-recorder
+
+      - name: Verify the instrumented binary
+        run: |
+          $base = Resolve-Path 'engines/engine-recorder'
+          $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
+          if ($info.revision -ne 'e1de3a4ff8606faebd056083de5b9434bb12655f') { throw "Unexpected source revision" }
+          if ((Get-FileHash "$base/sanderling.exe").Hash -ne $info.sha256) { throw 'Unexpected executable' }
+          if ((Get-FileHash 'harness/Cargo.lock').Hash -ne $info.lock) { throw 'Different lockfile' }
+          if ((Get-FileHash 'harness/packaging/profile/often.profdata.xz').Hash -ne $info.profile) { throw 'Different shared profile' }
+          Copy-Item "$base/build.json" "results/trace.json"
+          $source = Split-Path $env:PREVIEW14
+          Copy-Item "$source/lists" -Destination $base -Recurse
+          if (Test-Path "$source/extensions") { Copy-Item "$source/extensions" -Destination $base -Recurse }
+
+      # Same software graphics drivers as Sanderling's existing Windows job.
+      - name: Configure graphics for training on the disposable VM
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected disposable VM' }
+          $url = 'https://github.com/pal1000/mesa-dist-win/releases/download/25.3.1/mesa3d-25.3.1-release-msvc.7z'
+          Invoke-WebRequest -Uri $url -OutFile mesa.7z -MaximumRetryCount 2
+          if ((Get-FileHash mesa.7z).Hash -ne 'f9b13c94fc80e2ceeca8325441d0ea3859af4ad36182993e1fa96fe9740edf80') {
+            throw 'Mesa checksum failed'
+          }
+          7z x -y "-o$env:RUNNER_TEMP\mesa" mesa.7z 'x64/*' | Out-Null
+          if ($LASTEXITCODE) { throw 'Mesa extraction failed' }
+          $mesa = "$env:RUNNER_TEMP\mesa\x64"
+          $loader = Get-ChildItem "$env:ProgramFiles\Google\Chrome\Application\*\vulkan-1.dll" | Select-Object -First 1
+          if (!$loader) { throw 'Vulkan loader missing' }
+          $drivers = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
+          New-Item -Path $drivers -Force | Out-Null
+          New-ItemProperty -Path $drivers -Name "$mesa\lvp_icd.x86_64.json" -Value 0 -PropertyType DWord -Force | Out-Null
+          $binaries = @(Get-ChildItem 'engines/engine-*/sanderling.exe' | ForEach-Object { $_.FullName })
+          if ($binaries.Count -ne 1) { throw 'Missing executable' }
+          foreach ($exe in $binaries) {
+            Copy-Item -LiteralPath "$mesa\opengl32.dll","$mesa\libgallium_wgl.dll",$loader.FullName -Destination (Split-Path $exe)
+          }
+
+      - name: Record the two sets of independent pages in separate processes
+        timeout-minutes: 12
+        run: |
+          foreach ($group in 'navigation','interaction') {
+            python -u harness/tools/record_profile.py engines/engine-recorder/sanderling.exe $group
+            if ($LASTEXITCODE) {
+              if (Test-Path record.log) { Get-Content record.log -Tail 12 }
+              throw "Recording failed for $group"
+            }
+          }
+
+      - name: Merge counters with the project toolchain
+        run: |
+          Push-Location harness
+          $root = rustc --print sysroot
+          if ($LASTEXITCODE) { throw 'Expected the pinned nightly' }
+          $prof = Join-Path $root 'lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-profdata.exe'
+          if (!(Test-Path $prof)) {
+            rustup component add llvm-tools-preview
+            if ($LASTEXITCODE) { throw 'Could not get llvm-profdata' }
+          }
+          $version = rustc --version
+          Pop-Location
+          $info = Get-Content results/trace.json -Raw | ConvertFrom-Json
+          if ($version -ne $info.rust) { throw 'Toolchain mismatch' }
+          python -c "import lzma; from pathlib import Path; p=Path('harness/packaging/profile'); [Path(k+'.profdata').write_bytes(lzma.decompress((p/(k+'.profdata.xz')).read_bytes())) for k in ['often','windows']]"
+          if ($LASTEXITCODE) { throw 'Cannot open the reference profiles' }
+          foreach ($group in 'navigation','interaction') {
+            $files = @(Get-ChildItem "raw/$group" -Filter 'browser-*.profraw' -File | ForEach-Object { $_.FullName })
+            if (!$files.Count) { throw "No $group counters" }
+            & $prof merge -o "$group.profdata" @files
+            if ($LASTEXITCODE) { throw 'Profile merge failed' }
+            & $prof merge --sparse -o "results/$group.profdata" "$group.profdata"
+            if ($LASTEXITCODE) { throw 'Could not extract active counters' }
+            & $prof show "results/$group.profdata" | Tee-Object "results/$group.txt"
+            if ($LASTEXITCODE) { throw 'Invalid training data' }
+          }
+
+          # Generate the sparse file from the full one. All nonzero counters have
+          # exactly the same weight, and no training input enters the merge twice.
+          & $prof merge -o complete.profdata often.profdata navigation.profdata interaction.profdata
+          if ($LASTEXITCODE) { throw 'Full merge failed' }
+          & $prof merge --sparse -o sparse.profdata complete.profdata
+          if ($LASTEXITCODE) { throw 'Sparse merge failed' }
+          foreach ($name in 'windows','sparse','complete') {
+            & $prof show "$name.profdata" | Tee-Object "results/$name.txt"
+            if ($LASTEXITCODE) { throw "Unreadable $name" }
+          }
+          & $prof overlap windows.profdata sparse.profdata | Tee-Object 'results/overlap.txt'
+          if ($LASTEXITCODE) { throw 'Could not compare the two Windows profiles' }
+          & $prof overlap complete.profdata sparse.profdata | Tee-Object 'results/equivalence.txt'
+          if ($LASTEXITCODE) { throw 'Could not compare the two variants' }
+          python -c "from pathlib import Path; import lzma; [Path(f'results/{k}.profdata.xz').write_bytes(lzma.compress(Path(k+'.profdata').read_bytes())) for k in ['complete','sparse']]"
+          if ($LASTEXITCODE) { throw 'Could not compress the profiles' }
+          Get-FileHash results/*.profdata.xz | Format-List
+          Get-FileHash harness/pages/app.html,harness/pages/article.html,harness/tools/record_profile.py,harness/tools/training/*.html | Format-List
       - uses: actions/upload-artifact@v4
         with:
-          name: engine-${{ matrix.label }}
-          path: binary/
+          name: profile-record22
+          path: results/
           if-no-files-found: error
-          overwrite: true
-          retention-days: 2
+          retention-days: 7

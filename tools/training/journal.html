@@ -1,0 +1,114 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Indexing</title>
+<style>
+  body { margin: 1.2rem; font: 15px system-ui; color: #282a38 }
+  header { display: flex; align-items: center; gap: 1rem; margin-bottom: 1rem }
+  input { flex: 1; padding: .5em; font: inherit }
+  article { flex: 1 1 16rem; border-top: 1px solid #c6cdd7; padding-bottom: 1em }
+  h3 { color: #2d537a }
+  small { letter-spacing: .06em }
+  main { display: flex; flex-wrap: wrap; gap: 1rem }
+  mark { background: #fff0b5 }
+  p { margin: .25em 0 }
+</style>
+<header>
+  <h2>Field journal</h2><input aria-label="Search notes" type="search"><output></output>
+</header>
+<main></main>
+<template><article><h3></h3><small></small><p></p></article></template>
+<script>
+window.addEventListener('error', event => {
+    window.lastError = event.message + ' at line ' + event.lineno;
+});
+</script>
+<script>
+const topics = ['dunes', 'springs', 'grasses', 'trails', 'sediment', 'wildflowers',
+                'streams', 'caves', 'coast', 'wind', 'shrubs', 'marsh'];
+const regions = ['West', 'South', 'North', 'East', 'Central'];
+const input = document.querySelector('input');
+const template = document.querySelector('template');
+const main = document.querySelector('main');
+const statusNode = document.querySelector('output');
+const index = new Map();
+const notes = JSON.parse(JSON.stringify(Array.from({length: 1500}, (_, i) => ({
+    id: i,
+    region: regions[i % regions.length],
+    body: 'Notes from the ' + regions[i % regions.length] + ' survey of ' +
+        topics[i % topics.length] + ' near ' + topics[(i * 7 + 5) % topics.length] +
+        '. See field record ' + (i + 1) + '.'
+}))));
+for (const note of notes) {
+    for (const word of new Set(note.body.toLowerCase().match(/[a-z]+/g))) {
+        if (!index.has(word)) index.set(word, []);
+        index.get(word).push(note);
+    }
+}
+function renderCard(note, re, card) {
+    if (!card) {
+        card = template.content.firstElementChild.cloneNode(true);
+        card.dataset.key = note.id;
+        card.querySelector('h3').textContent = 'Station ' + (1 + note.id);
+        card.querySelector('small').textContent = note.region.toUpperCase();
+    }
+    const text = card.querySelector('p');
+    const parts = note.body.split(re);
+    text.replaceChildren();
+    for (const [i, word] of parts.entries()) {
+        if (i % 2) {
+            const mark = document.createElement('mark');
+            mark.textContent = word;
+            text.appendChild(mark);
+        } else text.appendChild(document.createTextNode(word));
+    }
+    return card;
+}
+let cards = new Map();
+function display() {
+    const words = input.value.toLowerCase().match(/[a-z]+/g) || [];
+    const matches = (index.get(words[0]) || []).filter(
+        note => words.every(w => note.body.toLowerCase().includes(w)));
+    const next = new Map();
+    const re = new RegExp('(' + words.join('|') + ')', 'ig');
+    for (const note of matches.slice(0, 72)) {
+        next.set(note.id, renderCard(note, re, cards.get(note.id)));
+    }
+    for (const [id, old] of cards)
+        if (!next.has(id)) old.remove();
+    let pos = main.firstChild;
+    for (const node of next.values()) {
+        if (pos !== node) main.insertBefore(node, pos);
+        pos = node.nextSibling;
+    }
+    cards = next;
+    statusNode.textContent = String(matches.length);
+    return matches.length;
+}
+let complete = -1;
+input.addEventListener('input', () => {
+    const step = Number(input.dataset.step);
+    Promise.resolve().then(() => {
+        display();
+        requestAnimationFrame(() => {
+            const nodes = main.querySelectorAll('article');
+            const hits = main.querySelectorAll('mark');
+            const right = nodes.length === cards.size && hits.length >= nodes.length &&
+                nodes.length > 0 && main.offsetHeight > 0 &&
+                Array.from(nodes).every(el => cards.get(Number(el.dataset.key)) === el);
+            complete = right ? step : -2;
+        });
+    });
+});
+function searchNotes(step, query) {
+    input.value = query;
+    input.dataset.step = step;
+    input.dispatchEvent(new Event('input', {bubbles:true}));
+    return input.value;
+}
+function progress() {
+    return [complete, Number(statusNode.textContent), main.childElementCount];
+}
+input.value = 'wind';
+display();
+document.title = 'journal ready';
+</script>
