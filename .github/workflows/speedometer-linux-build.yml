@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - build six-bit property tags for the Linux comparison
+name: Speedometer 3.1 - compare J8 recompilation by stack position and function size
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -8,6 +8,14 @@ permissions:
 jobs:
   build:
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: depth
+            revision: f6ed9fa68085de8d014ae72546eb94290bd3956f
+          - label: size
+            revision: 7879bce232a3e8296157be5280b66c34128c941c
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -16,13 +24,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 678376be9c309fb2e613e2182031933c812bcca8
+          ref: ${{ matrix.revision }}
           persist-credentials: false
       - name: Verify the source revision and Linux toolchain
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$(git rev-parse HEAD)" = 678376be9c309fb2e613e2182031933c812bcca8
+          test "$(git rev-parse HEAD)" = ${{ matrix.revision }}
           df -h /
           rustc -vV
           command -v xvfb-run
@@ -54,10 +62,13 @@ jobs:
           df -h /
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-byte23
+          name: linux-${{ matrix.label }}23
           path: |
             output/*.txt
             output/*.sha256
             output/sanderling
           retention-days: 3
           if-no-files-found: error
+      - name: Run the J8 compiler, framework and executor tests
+        run: |
+          cargo test --manifest-path js/crates/j8framework/Cargo.toml --release -p j8framework -p j8compiler -p j8executor --features j8framework/whole,hashbrown/default-hasher --lib
