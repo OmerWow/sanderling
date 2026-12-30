@@ -639,8 +639,13 @@ impl Tabs {
     /// Puts a tab as close to a place as it can be. See `allowed_place`.
     fn add(&self, index: usize, tab: Tab, activate: bool) -> TabId {
         let index = self.allowed_place(tab.is_pinned, index);
-        if let Some(webview) = &tab.webview {
-            // It starts out on top of the others.
+        let is_first = self.count() == 0;
+        if let Some(webview) = &tab.webview
+            && !activate
+            && !is_first
+        {
+            // It starts out on top of the others. One that is chosen now is not hidden before, as
+            // the page would hear of it.
             webview.hide();
         }
         let mut tab = tab;
@@ -648,7 +653,6 @@ impl Tabs {
         self.last_id.set(self.last_id.get() + 1);
         let id = TabId(self.last_id.get());
         tab.id = id;
-        let is_first = self.count() == 0;
         self.tabs.borrow_mut().insert(index, tab);
         if index <= self.active.get() && !is_first {
             self.active.set(self.active.get() + 1);
@@ -2189,7 +2193,7 @@ impl Tabs {
             self.new_icons
                 .borrow_mut()
                 .retain(|(_, webview)| webview.id() != page);
-            webview.hide();
+            // It is not hidden meanwhile, because its timers would slow down.
         }
         self.link.take();
         let active = self.active.get();

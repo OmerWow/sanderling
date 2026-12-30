@@ -1771,6 +1771,19 @@ impl DocumentEventHandler {
         hit_test_result: &HitTestResult,
         input_event: &ConstellationInputEvent,
     ) {
+        // Sanderling: with Shift the user gets the menu on sites that keep it from them, or have one
+        // of their own, as in Firefox.
+        if input_event
+            .active_keyboard_modifiers
+            .contains(Modifiers::SHIFT)
+        {
+            self.window
+                .Document()
+                .embedder_controls()
+                .show_context_menu(cx, hit_test_result);
+            return;
+        }
+
         // <https://w3c.github.io/pointerevents/#contextmenu>
         let menu_event = PointerEvent::new(
             cx,

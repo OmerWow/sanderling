@@ -22,9 +22,12 @@ use super::protocol::SCHEME;
 /// Manifest keys that do something Sanderling cannot do yet.
 const UNSUPPORTED_KEYS: [&str; 3] = ["devtools_page", "externally_connectable", "omnibox"];
 
+/// The user can also give this one to an extension that does not have it in its manifest. As in
+/// Chrome, any page of an extension can ask to read the clipboard.
+pub(super) const CLIPBOARD_READ: &str = "clipboardRead";
+
 /// Permissions for functions that Sanderling does not have yet.
-const UNSUPPORTED_PERMISSIONS: [&str; 6] = [
-    "clipboardRead",
+const UNSUPPORTED_PERMISSIONS: [&str; 5] = [
     "debugger",
     "desktopCapture",
     "history",
@@ -352,7 +355,6 @@ impl Extension {
     /// What it needs that Sanderling does not have yet, in words for the user.
     pub fn missing_parts(&self) -> String {
         let parts = self.unsupported.iter().map(|name| match name.as_str() {
-            "clipboardRead" => "reading what you copy",
             "debugger" => "controlling pages as a developer tool",
             "desktopCapture" => "recording the screen",
             "devtools_page" => "developer tools",
@@ -389,7 +391,7 @@ impl Extension {
         // A new version may have it in the manifest, or not ask for it any more.
         access
             .permissions
-            .retain(|name| self.optional.permissions.contains(name));
+            .retain(|name| self.optional.permissions.contains(name) || name == CLIPBOARD_READ);
         access
             .origins
             .retain(|origin| are_covered(origin, &self.optional.origins));
