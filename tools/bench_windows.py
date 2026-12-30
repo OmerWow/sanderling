@@ -1,4 +1,4 @@
-"""Compare the engine builds and Preview 14 on a single GitHub-hosted VM."""
+"""Compare the engine builds and Preview 23 on a single GitHub-hosted VM."""
 
 import hashlib
 import json
@@ -13,8 +13,8 @@ from bench_speedometer import REVISION
 
 # Each build occupies each position once. Each ordered pair of neighbors
 # occurs once across the four rounds.
-ORDERS = ("PACB", "ABPC", "BCAP", "CPBA")
-LABELS = {"P": "Preview 14", "A": "inline22", "B": "inline23", "C": "byte23"}
+ORDERS = ("RACB", "ABRC", "BCAR", "CRBA")
+LABELS = {"R": "Preview 23", "A": "inline22", "B": "inline23", "C": "byte23"}
 
 
 def compare():
@@ -22,7 +22,7 @@ def compare():
         sys.exit("Use the GitHub-hosted Windows workflow.")
     out = Path("results")
     harness = Path(__file__).with_name("bench_speedometer.py")
-    builds = {"P": Path(os.environ["PREVIEW14"])}
+    builds = {"R": Path(os.environ["PREVIEW23"])}
     for key in "ABC":
         builds[key] = Path("engines") / ("engine-" + LABELS[key]) / "sanderling.exe"
     scores = {key: [] for key in builds}
@@ -54,7 +54,7 @@ def compare():
         lines.append(f"| {key} · {LABELS[key]} | {statistics.median(group):.3f} |")
     lines.extend(["", "Changes use the geometric mean of within-round score ratios.",
                   "", "| Comparison | Change | Wins |", "|---|---:|---:|"])
-    for trial, base in ("AP", "BP", "CP", "BA", "CB", "CA"):
+    for trial, base in ("AR", "BR", "CR", "BA", "CB", "CA"):
         ratios = [t / b for t, b in zip(scores[trial], scores[base], strict=True)]
         change = statistics.geometric_mean(ratios) - 1
         wins = sum(r > 1 for r in ratios)

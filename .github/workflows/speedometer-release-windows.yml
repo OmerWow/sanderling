@@ -1,0 +1,205 @@
+name: Speedometer 3.1 - J8 builds against published Preview 23 on Windows
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/speedometer-release-windows.yml, tools/bench_windows.py]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: speedometer-windows-stock23
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: windows-2022
+    timeout-minutes: 292
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONUTF8: "1"
+      GALLIUM_DRIVER: llvmpipe
+    steps:
+      - name: Check the interactive desktop and record host details
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Use a GitHub-hosted runner' }
+          New-Item -ItemType Directory -Path results | Out-Null
+          Add-Type -AssemblyName System.Windows.Forms
+          $area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+          $hostInfo = [ordered]@{
+            image = $env:ImageVersion
+            os = (Get-CimInstance Win32_OperatingSystem).Caption
+            cpu = @((Get-CimInstance Win32_Processor).Name)
+            logicalProcessors = [Environment]::ProcessorCount
+            video = @((Get-CimInstance Win32_VideoController).Name)
+            ramBytes = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+            interactive = [Environment]::UserInteractive
+            desktop = "$($area.Width)x$($area.Height)"
+            python = (python --version)
+          }
+          $hostInfo | ConvertTo-Json | Tee-Object -FilePath results/host.json
+          if (!$hostInfo.interactive -or $area.Width -lt 850 -or $area.Height -lt 650) {
+            throw 'Runner lacks an interactive desktop large enough for Speedometer'
+          }
+          python -c "import tarfile; assert hasattr(tarfile, 'data_filter')"
+
+      - name: Get the verified Sanderling benchmark harness
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: harness
+          sparse-checkout: |
+            tools
+            metrics
+            tests
+            pages
+          persist-credentials: false
+
+      - name: Get the unmodified Speedometer release
+        uses: actions/checkout@v4
+        with:
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          path: benchmark
+          persist-credentials: false
+
+      - name: Verify and unpack the official Preview 23 Windows release
+        run: |
+          $releaseHashes = @{
+            '23' = 'df53ca1ddc68b747caa8f96e5ce9f00ec0fb7a02c4c276e98fc814f57f93ccb2'
+          }
+          foreach ($v in @('23')) {
+            $name = "sanderling-0.1.0-preview.$v-windows-x64"
+            $url = "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.$v/$name.zip"
+            Invoke-WebRequest -Uri $url -OutFile "$name.zip" -MaximumRetryCount 2
+            if ((Get-FileHash "$name.zip").Hash -ne $releaseHashes[$v]) { throw "Bad checksum for $name" }
+            Expand-Archive -LiteralPath "$name.zip" -DestinationPath "preview$v"
+            $exes = @(Get-ChildItem -Path "preview$v" -Recurse -Filter sanderling.exe -File)
+            if ($exes.Count -ne 1) { throw "Unexpected executable count for $name" }
+            "PREVIEW$v=$($exes[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - name: Retrieve the exact current PR executable on Preview 22
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52717163888
+          name: engine-inline22
+          path: engines/engine-inline22
+
+      - name: Reuse the exact Preview 23 build with the PR changes
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52806430213
+          name: engine-inline23
+          path: engines/engine-inline23
+
+      - name: Get the six-bit lookup build
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52808902154
+          name: engine-byte23
+          path: engines/engine-byte23
+
+      - name: Validate builds and use the same filter lists
+        run: |
+          $refs = @{
+            inline23 = 'f4be6d136c8759e46077047a65c9ca80095279c8'
+            inline22 = '510ec90175383850c512cafdace9267038872c08'
+            byte23 = '678376be9c309fb2e613e2182031933c812bcca8'
+          }
+          $metadata = foreach ($key in 'inline22','inline23','byte23') {
+            $base = Resolve-Path "engines/engine-$key"
+            $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
+            if ($info.revision -ne $refs[$key]) { throw "Wrong revision for $key" }
+            if ((Get-FileHash "$base/sanderling.exe").Hash -ne $info.sha256) { throw "Wrong binary for $key" }
+            Copy-Item "$base/build.json" "results/$key.json"
+            $source = Split-Path $env:PREVIEW23
+            Copy-Item "$source/lists" -Destination $base -Recurse
+            if (Test-Path "$source/extensions") { Copy-Item "$source/extensions" -Destination $base -Recurse }
+            $info
+          }
+          foreach ($key in 0,1,2) {
+            if ($metadata[$key].profile -ne '9A4DBD7A9E140D50B032D1BFB898FB775C8E96AED7FA9250C13485DF86940F00') { throw 'Different Windows archive' }
+          }
+          if ($metadata[1].sha256 -ne '28796B19439F6184BC5020806D799977C37A11CB51044CCEA4CBCEA7627F925C') { throw 'Wrong Preview 23 PR executable' }
+          if ($metadata[0].sha256 -ne '4E2453BF3FF6F1B05EDFD7AAE9198D0A69F464E35FF79C67875F20CB86271C79' -or $metadata[2].sha256 -ne 'C101CC5FAAEE91DDAE113EB925369BDFD1CD81D1043D4678AE26AA590D777C0C') { throw 'Wrong packed shape trial' }
+          if ($metadata[0].rust -ne $metadata[1].rust) { throw 'Preview toolchain changed' }
+          $metadata = $metadata[1..2]
+          foreach ($field in 'lock','rust') {
+            if (@($metadata.$field | Sort-Object -Unique).Count -ne 1) { throw "Mismatched $field" }
+          }
+
+      # Same software graphics drivers as Sanderling's existing Windows job.
+      - name: Configure graphics for all browsers on the disposable VM
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected disposable VM' }
+          $url = 'https://github.com/pal1000/mesa-dist-win/releases/download/25.3.1/mesa3d-25.3.1-release-msvc.7z'
+          Invoke-WebRequest -Uri $url -OutFile mesa.7z -MaximumRetryCount 2
+          if ((Get-FileHash mesa.7z).Hash -ne 'f9b13c94fc80e2ceeca8325441d0ea3859af4ad36182993e1fa96fe9740edf80') {
+            throw 'Mesa checksum failed'
+          }
+          7z x -y "-o$env:RUNNER_TEMP\mesa" mesa.7z 'x64/*' | Out-Null
+          if ($LASTEXITCODE) { throw 'Mesa extraction failed' }
+          $mesa = "$env:RUNNER_TEMP\mesa\x64"
+          $loader = Get-ChildItem "$env:ProgramFiles\Google\Chrome\Application\*\vulkan-1.dll" | Select-Object -First 1
+          if (!$loader) { throw 'Vulkan loader missing' }
+          $drivers = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
+          New-Item -Path $drivers -Force | Out-Null
+          New-ItemProperty -Path $drivers -Name "$mesa\lvp_icd.x86_64.json" -Value 0 -PropertyType DWord -Force | Out-Null
+          $binaries = @($env:PREVIEW23) + @(Get-ChildItem 'engines/engine-*/sanderling.exe' | ForEach-Object { $_.FullName })
+          if ($binaries.Count -ne 4) { throw 'Missing executable' }
+          foreach ($exe in $binaries) {
+            Copy-Item -LiteralPath "$mesa\opengl32.dll","$mesa\libgallium_wgl.dll",$loader.FullName -Destination (Split-Path $exe)
+          }
+
+      - name: Record the hash of the release executable
+        run: |
+          (Get-FileHash -Algorithm SHA256 $env:PREVIEW23).Hash | Set-Content results/release.sha256 -Encoding ascii
+
+      - name: Compare 508 SVG and bitmap boxes, hit targets, image centers and full window pixels
+        timeout-minutes: 8
+        run: python -u harness/tools/bench_images.py
+
+      - name: Check aliases, reentrant getters, DOM state, layout, screenshots and JS behavior
+        timeout-minutes: 8
+        run: python -u harness/tools/bench_shapes.py
+
+      - name: Measure Speedometer 3.1 in four balanced rounds
+        timeout-minutes: 175
+        run: python -u harness/tools/bench_windows.py
+
+      - name: Check pricing and reports in separate processes
+        timeout-minutes: 90
+        run: |
+          $builds = @()
+          foreach ($entry in @('preview23','inline22','inline23','byte23')) {
+            $source = if ($entry -like 'preview*') {
+              [Environment]::GetEnvironmentVariable($entry.ToUpperInvariant())
+            } else { "engines/engine-$entry/sanderling.exe" }
+            $alias = Join-Path (Split-Path $source) "$entry.exe"
+            Copy-Item $source $alias
+            $builds += $alias
+          }
+          foreach ($page in 'pricing','reports') {
+            $rounds = if ($page -eq 'pricing') { 40 } else { 24 }
+            python -u harness/tools/bench_engine.py @builds --rounds $rounds --page $page --output "results/$page.jsonl"
+            if ($LASTEXITCODE) { throw "Failed $page checks" }
+          }
+
+      - name: Save raw results and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: speedometer-windows-stock23
+          overwrite: true
+          path: results/
+          if-no-files-found: warn
+          retention-days: 7
