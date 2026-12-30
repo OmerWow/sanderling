@@ -1,16 +1,15 @@
-name: Speedometer 3.1 - J8 builds against published Preview 23 on Windows
+name: Speedometer 3.1 - J8 tier scheduling against published Preview 23 on Windows
 on:
   push:
     branches: [bench/speedometer-windows]
     paths: [.github/workflows/speedometer-release-windows.yml, tools/bench_windows.py]
-  workflow_dispatch:
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: speedometer-windows-stock23
+  group: speedometer-windows-tier23
   cancel-in-progress: false
 
 jobs:
@@ -84,14 +83,6 @@ jobs:
             "PREVIEW$v=$($exes[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           }
 
-      - name: Retrieve the exact current PR executable on Preview 22
-        uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 52717163888
-          name: engine-inline22
-          path: engines/engine-inline22
-
       - name: Reuse the exact Preview 23 build with the PR changes
         uses: actions/download-artifact@v4
         with:
@@ -100,22 +91,30 @@ jobs:
           name: engine-inline23
           path: engines/engine-inline23
 
-      - name: Get the six-bit lookup build
+      - name: Get the checked depth23 build
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52808902154
-          name: engine-byte23
-          path: engines/engine-byte23
+          run-id: 52854602568
+          name: engine-depth23
+          path: engines/engine-depth23
+
+      - name: Get the checked size23 build
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52854602568
+          name: engine-size23
+          path: engines/engine-size23
 
       - name: Validate builds and use the same filter lists
         run: |
           $refs = @{
             inline23 = 'f4be6d136c8759e46077047a65c9ca80095279c8'
-            inline22 = '510ec90175383850c512cafdace9267038872c08'
-            byte23 = '678376be9c309fb2e613e2182031933c812bcca8'
+            depth23 = 'f6ed9fa68085de8d014ae72546eb94290bd3956f'
+            size23 = '7879bce232a3e8296157be5280b66c34128c941c'
           }
-          $metadata = foreach ($key in 'inline22','inline23','byte23') {
+          $metadata = foreach ($key in 'inline23','depth23','size23') {
             $base = Resolve-Path "engines/engine-$key"
             $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
             if ($info.revision -ne $refs[$key]) { throw "Wrong revision for $key" }
@@ -129,10 +128,8 @@ jobs:
           foreach ($key in 0,1,2) {
             if ($metadata[$key].profile -ne '9A4DBD7A9E140D50B032D1BFB898FB775C8E96AED7FA9250C13485DF86940F00') { throw 'Different Windows archive' }
           }
-          if ($metadata[1].sha256 -ne '28796B19439F6184BC5020806D799977C37A11CB51044CCEA4CBCEA7627F925C') { throw 'Wrong Preview 23 PR executable' }
-          if ($metadata[0].sha256 -ne '4E2453BF3FF6F1B05EDFD7AAE9198D0A69F464E35FF79C67875F20CB86271C79' -or $metadata[2].sha256 -ne 'C101CC5FAAEE91DDAE113EB925369BDFD1CD81D1043D4678AE26AA590D777C0C') { throw 'Wrong packed shape trial' }
-          if ($metadata[0].rust -ne $metadata[1].rust) { throw 'Preview toolchain changed' }
-          $metadata = $metadata[1..2]
+          if ($metadata[0].sha256 -ne '28796B19439F6184BC5020806D799977C37A11CB51044CCEA4CBCEA7627F925C') { throw 'Wrong Preview 23 PR executable' }
+          if ($metadata[1].sha256 -ne '009747E8E7F8F918B65E7AE9553E7CFA1C97063330332966DA3263FF02E12248' -or $metadata[2].sha256 -ne '5BA550C80FDD7A58931A8A30701940E170D6E27F267F8A22ADA44D34102A33D5') { throw 'Wrong tier binary' }
           foreach ($field in 'lock','rust') {
             if (@($metadata.$field | Sort-Object -Unique).Count -ne 1) { throw "Mismatched $field" }
           }
@@ -180,7 +177,7 @@ jobs:
         timeout-minutes: 90
         run: |
           $builds = @()
-          foreach ($entry in @('preview23','inline22','inline23','byte23')) {
+          foreach ($entry in @('preview23','inline23','depth23','size23')) {
             $source = if ($entry -like 'preview*') {
               [Environment]::GetEnvironmentVariable($entry.ToUpperInvariant())
             } else { "engines/engine-$entry/sanderling.exe" }
@@ -189,7 +186,7 @@ jobs:
             $builds += $alias
           }
           foreach ($page in 'pricing','reports') {
-            $rounds = if ($page -eq 'pricing') { 40 } else { 24 }
+            $rounds = if ($page -eq 'pricing') { 60 } else { 36 }
             python -u harness/tools/bench_engine.py @builds --rounds $rounds --page $page --output "results/$page.jsonl"
             if ($LASTEXITCODE) { throw "Failed $page checks" }
           }
@@ -198,7 +195,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: speedometer-windows-stock23
+          name: speedometer-windows-tier23
           overwrite: true
           path: results/
           if-no-files-found: warn

@@ -14,7 +14,7 @@ from bench_speedometer import REVISION
 # Each build occupies each position once. Each ordered pair of neighbors
 # occurs once across the four rounds.
 ORDERS = ("RACB", "ABRC", "BCAR", "CRBA")
-LABELS = {"R": "Preview 23", "A": "inline22", "B": "inline23", "C": "byte23"}
+LABELS = {"R": "Preview 23", "A": "inline23", "B": "depth23", "C": "size23"}
 
 
 def compare():
