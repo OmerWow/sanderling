@@ -37,8 +37,9 @@ mod tag_bench {
                     let shape = h.get().get();
                     let mut probes = probes.to_vec();
                     let mut items = probes.clone();
+                    let width = items.len();
                     for i in 0..128 {
-                        items.rotate_left(i % probes.len());
+                        items.rotate_left(i % width);
                         probes.extend_from_slice(&items);
                     }
                     let mut total = 0;
