@@ -278,10 +278,7 @@ impl MachineCtx {
         }
         let f = st.f_mut();
         // SAFETY: a frame's code lives until a collection, after which the generation is another.
-        let prepared = unsafe { f.loaded.get() }.prepared();
-        let Some(next) = prepared.heat.entry(f.pc) else { return false };
-        // Keep the data and its entry together until launch or a direct call consumes them.
-        self.prepared = prepared;
+        let Some(next) = unsafe { f.loaded.get() }.prepared().heat.entry(f.pc) else { return false };
         f.insn = f.pc;
         f.pc += 1;
         self.next = Some(next);
@@ -461,10 +458,9 @@ impl MachineCtx {
             self.top = regs.add(st.regs.len()).cast();
             self.known = InContext::NONE;
             let window = regs.add((*self.frame).base).cast();
-            // run_machine and turn both record the data when selecting the entry.
-            debug_assert!(core::ptr::eq(self.prepared, self.running().1));
+            let prepared = self.running().1;
             // It is left from the executor's functions only, which bring the execution up to date.
-            (launcher.launch)(self, window, number, self.prepared, enter);
+            (launcher.launch)(self, window, number, prepared, enter);
         }
     }
 }
@@ -489,9 +485,9 @@ pub struct Helpers {
     find_in: Answer,
     /// The import that an [`Op::LoadModule`] is for, or [`ValueBits::UNINIT`].
     import: Import,
-    /// Returns what is in a register: given the instruction, twice. Gives [`MachineCtx::NEXT`] if that is to machine code, and then
+    /// Returns the value supplied with the instruction number. Gives [`MachineCtx::NEXT`] if that is to machine code, and then
     /// what is returned is at [`MachineCtx::CAME`].
-    leave: Leave,
+    leave: Find,
     /// The global variable that an [`Op::LoadGlobal`] or [`Op::CallGlobal`] is for, or [`ValueBits::UNINIT`] if it takes more to find.
     global: Import,
     /// As `global` for the instruction of a merged function, whose data is given too.
@@ -2414,8 +2410,7 @@ impl Executor<'_> {
                 return status as usize;
             }
             ctx.next = None;
-            debug_assert!(core::ptr::eq(ctx.prepared, ctx.running().1));
-            ctx.number = number;
+            (ctx.number, ctx.prepared) = (number, ctx.running().1);
             enter.0.get()
         }
     }
@@ -3255,14 +3250,14 @@ impl Executor<'_> {
     /// # Safety
     /// As for [`Self::for_machine`].
     #[inline]
-    unsafe fn return_known(ctx: &mut MachineCtx, from: usize) -> Option<()> {
+    unsafe fn return_known(ctx: &mut MachineCtx, word: u64) -> Option<()> {
         if ctx.frame == ctx.floor {
             return None;
         }
         // SAFETY: the caller's. The running frame's registers are there, and below that frame is the caller's, whose the result's register is.
         unsafe {
             let (st, f) = (ctx.state(), *ctx.frame);
-            let mut v = st.regs[f.base + from];
+            let mut v = j8framework::Value::from_bits(word);
             if f.construct {
                 let (loaded, _) = ctx.running();
                 match v.as_object() {
@@ -3288,7 +3283,7 @@ impl Executor<'_> {
     /// # Safety
     /// As for [`Self::for_machine`].
     #[inline(never)]
-    unsafe fn return_slowly(ctx: *mut MachineCtx, pc: u32, from: u32) -> usize {
+    unsafe fn return_slowly(ctx: *mut MachineCtx, pc: u32, word: u64) -> usize {
         // SAFETY: the caller's.
         unsafe {
             let here = &mut *ctx;
@@ -3297,14 +3292,14 @@ impl Executor<'_> {
             // What a native function called.
             if here.frame.cast_const() == here.bottom && !f.construct {
                 let st = here.state();
-                let v = st.regs[f.base + from as usize];
+                let v = j8framework::Value::from_bits(word);
                 let flow = st.returned(v);
                 here.left = Some(Ok(core::mem::transmute::<Flow<'_>, Flow<'static>>(flow)));
                 return MachineCtx::LEAVE as usize;
             }
             // The caller does not wait in machine code, but may have some.
             let st = here.state();
-            if !f.construct && st.return_short(st.regs[f.base + from as usize]) {
+            if !f.construct && st.return_short(j8framework::Value::from_bits(word)) {
                 if !here.turn(&*here.exe.cast::<Executor<'_>>(), &*here.a.cast::<Scope<'_, '_>>(), st, &mut *here.budget.cast::<Budget<'_>>()) {
                     here.left = Some(Ok(Flow::Turn));
                 }
@@ -3317,13 +3312,13 @@ impl Executor<'_> {
 
     native! {
         /// See [`Helpers::leave`].
-        fn machine_return[](ctx: *mut MachineCtx, pc: u32, _: u32) -> usize {
+        fn machine_return[](ctx: *mut MachineCtx, pc: u32, word: u64) -> u64 {
             // SAFETY: the machine code's.
             unsafe {
-                let from = (*ctx).running().0.bytecode().insns[pc as usize].a().into();
-                match Self::return_known(&mut *ctx, from as usize) {
-                    Some(()) => MachineCtx::NEXT as usize,
-                    None => Self::return_slowly(ctx, pc, from),
+                // The same live value that a direct machine return gives the caller.
+                match Self::return_known(&mut *ctx, word) {
+                    Some(()) => u64::from(MachineCtx::NEXT),
+                    None => Self::return_slowly(ctx, pc, word) as u64,
                 }
             }
         }
