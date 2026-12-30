@@ -69,6 +69,7 @@ fn main() {
             && var_os("PROFILE_USE").is_some()
         {
             args.push("-Cllvm-args=-enable-ext-tsp-block-placement".into());
+            args.push("-Cllvm-args=-hot-cold-split".into());
         }
         for (from, flag) in [
             ("PROFILE_RECORD", "-Cprofile-generate="),
@@ -101,7 +102,7 @@ fn main() {
             if let Some(place) = var_os("PROFILE_USE") {
                 let record =
                     fs::read(&place).unwrap_or_else(|e| panic!("{}: {e}", place.display()));
-                println!("record: {:016x} ext-tsp", sum(record));
+                println!("record: {:016x} ext-tsp split", sum(record));
             } else if var_os("PROFILE_RECORD").is_some() {
                 println!("record: made");
             }
