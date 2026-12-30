@@ -63,6 +63,8 @@ Across eight Windows VMs all 1,536 application navigations returned the expected
 
 The [Linux and macOS comparisons](platforms-22.md) used the published Preview 14 and Preview 22 packages. Their scores are separate from the Windows data. Run `python tools/review_platforms.py` to check those session means and order.
 
+The [Mac comparison with PR 9](speedometer-22-mac.md) rechecks eight completed sessions that the job rejected after comparing the benchmark and fixture window heights. Both window sizes were stable within their own tests. The queued wake experiment gained 7.21% overall. However, 11 of 12 TodoMVC suites took longer. It affects the visible automation window only.
+
 ## Reproducing the arithmetic
 
 Run `python tools/review_speedometer.py` from the repository root. The [session CSV](speedometer-22.csv) retains each of the 1,280 iteration scores, executable digests, round positions and GitHub run IDs. The script verifies rotations and session means before computing paired changes. A CSV records the scored output only. The individual jobs also uploaded raw action times with limited retention.

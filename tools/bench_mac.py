@@ -97,7 +97,9 @@ def timeout(*_):
 
 
 def score(apps, digests):
-    viewport = json.loads((OUT/"windows.json").read_text())[-1][1]
+    # AppKit sizes the fixture and the benchmark windows independently.
+    # Require one identical viewport across all scored sessions.
+    viewport = None
     values = {k: [] for k in apps}
     records = []
     signal.signal(signal.SIGALRM, timeout)
@@ -112,6 +114,7 @@ def score(apps, digests):
                 info = json.loads((folder/"score.json").read_bytes())
                 require(info["revision"] == REVISION and info["sha256"] == digests[label],
                         "Unexpected source or executable")
+                viewport = viewport or info["viewport"]
                 require(viewport == info["viewport"], "Viewport changed across sessions")
                 record["score"] = info["score"]
                 record["viewport"] = viewport

@@ -1,17 +1,44 @@
-name: Speedometer 3.1 - compare Preview 14 against the PR, wake handling and SVG keys on one Mac
+name: Speedometer 3.1 - audit the Mac viewport mismatch and all eight original sessions
 on:
   push:
     branches: [bench/speedometer-windows]
-    paths:
-      - .github/workflows/speedometer-mac-compare.yml
-      - tools/bench_mac.py
+    paths: [.github/workflows/speedometer-mac-compare.yml]
+  workflow_dispatch:
 permissions:
   contents: read
   actions: read
 
 jobs:
+  review:
+    if: github.event_name == 'push' && github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools
+            docs
+      - uses: actions/checkout@v4
+        with:
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          path: upstream
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52796037370
+          name: mac-paired22
+          path: recorded
+      - name: Check both viewports, failure messages and all 4640 actions from the original VM
+        run: |
+          set -euo pipefail
+          python3 tools/review_mac.py --raw recorded upstream | tee -a "$GITHUB_STEP_SUMMARY"
+
   compare:
-    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: macos-15
     timeout-minutes: 185
     steps:

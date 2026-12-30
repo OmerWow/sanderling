@@ -8,6 +8,8 @@ on:
       - tools/review_speedometer.py
       - docs/platforms-22.*
       - tools/review_platforms.py
+      - tools/review_mac.py
+      - docs/speedometer-22-mac.csv
 
 permissions:
   contents: read
@@ -34,3 +36,8 @@ jobs:
         run: |
           python tools/review_platforms.py | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
           if ($LASTEXITCODE) { throw 'Inconsistent package data' }
+      - name: Verify all Mac session scores in the reanalysis
+        shell: pwsh
+        run: |
+          python tools/review_mac.py | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          if ($LASTEXITCODE) { throw 'Inconsistent Mac comparison data' }
