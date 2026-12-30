@@ -16,6 +16,7 @@ from bench_windows import LABELS
 
 
 CASES = [
+    ("j8-secondary-lookup.js", "secondary ok"),
     ("j8-header-paths.js", "paths ok"),
     ("j8-builtin-queries.js", "queries ok"),
     ("j8-loop-helpers.js", "helpers ok"),
@@ -78,8 +79,8 @@ def check(label, url):
                 file = Path("results") / f"{label}-fragment.{ext}"
                 file.write_bytes(data)
                 print(file, hashlib.sha256(data).hexdigest(), flush=True)
-                if label == LABELS["C"]:
-                    stock = file.with_name(f"{LABELS['B']}-fragment.{ext}")
+                if label != LABELS["A"]:
+                    stock = file.with_name(f"{LABELS['A']}-fragment.{ext}")
                     if stock.read_bytes() != data:
                         raise ValueError(f"{file} differs from {stock}")
         finally:
