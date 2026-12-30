@@ -1,0 +1,75 @@
+name: Speedometer 3.1 - compare Preview 14 against the PR, wake handling and SVG keys on one Mac
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths:
+      - .github/workflows/speedometer-mac-compare.yml
+      - tools/bench_mac.py
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compare:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: macos-15
+    timeout-minutes: 185
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: harness
+          sparse-checkout: |
+            tools
+            tests
+            packaging/profile
+      - name: Get the pinned release without working tree edits
+        uses: actions/checkout@v4
+        with:
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          path: benchmark
+          persist-credentials: false
+      - name: Get all three builds from the same job
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52781592493
+          name: mac-browsers22
+          path: archive
+      - name: Verify apps, recorded inputs and the official Preview 14 package
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir results
+          cp archive/*.txt archive/*.sha256 results/
+          (cd harness && shasum -a 256 -c ../archive/inputs.sha256)
+          df -h /
+          sysctl hw.memsize hw.ncpu machdep.cpu.brand_string | tee results/machine.txt
+          file=sanderling-0.1.0-preview.14-macos-arm64.dmg
+          curl -fsSL --retry 2 "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.14/$file" -o "$file"
+          echo "ff9bda1b1040510e2adac20c9794950a90fdc2b56bfb84e68cade6e71ccd687e  $file" | shasum -a 256 -c -
+          mkdir preview14
+          hdiutil attach -nobrowse -readonly -mountpoint "$PWD/disk" "$file"
+          ditto "disk/Sanderling.app" "preview14/Sanderling.app"
+          hdiutil detach "$PWD/disk"
+          codesign --verify --strict preview14/Sanderling.app
+          for name in pr22 wake22 svg22; do
+            ditto -x -k "archive/$name.zip" "$name"
+            codesign --verify --strict "$name/Sanderling.app"
+            diff -qr pr22/Sanderling.app/Contents/Resources/lists "$name/Sanderling.app/Contents/Resources/lists"
+          done
+      - name: Check mixed bitmap and SVG images, element geometry and screenshots
+        timeout-minutes: 9
+        run: python3 -u harness/tools/bench_mac.py check
+      - name: Run all four browsers twice in opposite orders
+        timeout-minutes: 169
+        run: python3 -u harness/tools/bench_mac.py score
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-paired22
+          path: results/
+          retention-days: 7
+          if-no-files-found: warn
