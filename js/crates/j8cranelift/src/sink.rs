@@ -34,8 +34,6 @@ pub struct Marks {
     pub counts: HashMap<Block, Rc<[i32]>>,
     /// The calls that write to no register.
     pub reads: HashSet<Inst>,
-    /// Loads of fields in an object header, with the same trusted memory flags.
-    pub headers: HashSet<Inst>,
 }
 
 /// What a register has.
