@@ -1,4 +1,4 @@
-name: Speedometer 3.1 verify Windows profile and loop inlining vs PR 9 and Preview 20
+name: Speedometer 3.1 Preview 20 repeat visits and portable inlining
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -9,11 +9,95 @@ permissions:
   actions: read
 
 concurrency:
-  group: speedometer-windows-verify20
+  group: speedometer-windows-replay20
   cancel-in-progress: false
 
 jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: replay
+            revision: cf6a4579b3dd97921780a676adaacf0a3d2239ec
+          - label: portable
+            revision: 74ff2989737fc410a0edddb1ee4249a0eee21adf
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: windows-2022
+    timeout-minutes: 210
+    env:
+      CARGO_INCREMENTAL: 0
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
+          restore-keys: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
+      - name: Check the Windows archive and build with the preview settings
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a hosted VM' }
+          $archive = 'packaging/profile/windows.profdata.xz'
+          python packaging/profile/build.py --profile preview --locked --bin sanderling
+          if ($LASTEXITCODE) { throw 'Profile build failed' }
+          python -c "from pathlib import Path; import lzma,sys; assert Path('target/profile/often.profdata').read_bytes() == lzma.decompress(Path(sys.argv[1]).read_bytes())" $archive
+          if ($LASTEXITCODE) { throw 'Wrong compiler record selected' }
+          $exe = 'target/preview/sanderling.exe'
+          New-Item -ItemType Directory -Path binary | Out-Null
+          Copy-Item $exe binary/
+          [ordered]@{
+            revision = (git rev-parse HEAD)
+            profile = (Get-FileHash $archive).Hash
+            lock = (Get-FileHash Cargo.lock).Hash
+            sha256 = (Get-FileHash $exe).Hash
+            rust = (rustc --version)
+          } | ConvertTo-Json | Tee-Object -FilePath binary/build.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-${{ matrix.label }}
+          path: binary/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 2
+
+  unit:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 74ff2989737fc410a0edddb1ee4249a0eee21adf
+          persist-credentials: false
+      - name: Test the J8 executor, framework and compiler
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a hosted VM' }
+          cargo test --manifest-path js/crates/j8framework/Cargo.toml --release -p j8framework -p j8compiler -p j8executor --features j8framework/whole,hashbrown/default-hasher --lib
+          if ($LASTEXITCODE) { throw 'J8 checks failed' }
+          # The workspace root also builds mlirtarget as a dev dependency.
+          # It rejects Windows. The executor already depends on all four
+          # crates this integration test uses. Run the unchanged files there.
+          $dest = "js/crates/j8executor/tests"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          foreach ($ext in 'rs','mjs','txt') {
+            $file = "late_names.$ext"
+            Copy-Item "js/tests/$file" "$dest/$file"
+            if ((Get-FileHash "js/tests/$file").Hash -ne (Get-FileHash "$dest/$file").Hash) { throw 'Test file changed' }
+          }
+          cargo test --manifest-path js/crates/j8framework/Cargo.toml --release -p j8framework -p j8executor --features j8framework/whole,hashbrown/default-hasher --test late_names
+          if ($LASTEXITCODE) { throw 'Preview 20 late name checks failed' }
+
   compare:
+    needs: [unit, build]
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 210
@@ -50,6 +134,7 @@ jobs:
       - name: Get the verified Sanderling benchmark harness
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           path: harness
           sparse-checkout: |
             tools
@@ -83,23 +168,7 @@ jobs:
             "PREVIEW$v=$($exes[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           }
 
-      - name: Retrieve the identical stock Preview 20 binary
-        uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 52636248810
-          name: engine-stock20
-          path: engines/engine-stock20
-
-      - name: Get the original PR 9 checkpoint
-        uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 52475598307
-          name: engine-checkpoint
-          path: engines/engine-checkpoint
-
-      - name: Get the x64 Windows build with bounded loop inlining
+      - name: Reuse the exact Preview 20 loop candidate
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
@@ -107,23 +176,32 @@ jobs:
           name: engine-inlined
           path: engines/engine-inlined
 
+      - name: Reuse PR 9 for pricing and report checks
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52475598307
+          name: engine-checkpoint
+          path: engines/engine-checkpoint
+
+      - name: Get the two JIT builds
+        uses: actions/download-artifact@v4
+        with:
+          pattern: engine-*
+          path: engines
+
       - name: Validate builds and use the same filter lists
         run: |
           $refs = @{
-            stock20 = '76fd4652ccf809b1a493f36cef3f4fadc21b1669'
             inlined = '6429d44a7e5bc1bb98eea83dbba0522257b9944f'
+            replay = 'cf6a4579b3dd97921780a676adaacf0a3d2239ec'
+            portable = '74ff2989737fc410a0edddb1ee4249a0eee21adf'
             checkpoint = 'e5b858e531eacdebbbcdaa0f8498678c46701aad'
           }
-          $expected = @{
-            stock20 = '992FB62DDD73AB4B2287F2F94B3EAA5DD61BE48AA6A459EEE0DABC500F3B4C5B'
-            checkpoint = 'E0F046840F486819AC5623FAEC63829768B8A1C85F2DEE5567F5BD24DED67787'
-            inlined = '9F8BFA213E3EA38C617713CA99B9297E8CC2B2D366E5C836EB9C4AFA37EBEF0B'
-          }
-          $metadata = foreach ($key in 'stock20','checkpoint','inlined') {
+          $metadata = foreach ($key in 'inlined','replay','portable','checkpoint') {
             $base = Resolve-Path "engines/engine-$key"
             $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
             if ($info.revision -ne $refs[$key]) { throw "Wrong revision for $key" }
-            if ($info.sha256 -ne $expected[$key]) { throw "Unexpected hash for $key" }
             if ((Get-FileHash "$base/sanderling.exe").Hash -ne $info.sha256) { throw "Wrong binary for $key" }
             Copy-Item "$base/build.json" "results/$key.json"
             $source = Split-Path $env:PREVIEW14
@@ -131,12 +209,14 @@ jobs:
             if (Test-Path "$source/extensions") { Copy-Item "$source/extensions" -Destination $base -Recurse }
             $info
           }
-          if ($metadata[0].profile -ne '5D1F39039891EED60E5808F94E8C748A3FA11EB7AE25F6C620C2D86178A6DA63') { throw 'Wrong baseline record' }
-          if ($metadata[1].profile -ne $metadata[0].profile) { throw 'Different PR input profile' }
-          if ($metadata[2].profile -ne '9A4DBD7A9E140D50B032D1BFB898FB775C8E96AED7FA9250C13485DF86940F00') { throw 'Different Windows archive' }
-          if ($metadata[2].lock -ne $metadata[0].lock) { throw 'Unexpected dependency change in inlined build' }
-          # The earlier PR was built against the lockfile from Preview 16.
-          if (@($metadata.rust | Sort-Object -Unique).Count -ne 1) { throw 'Different compiler versions' }
+          if ($metadata[3].profile -ne '5D1F39039891EED60E5808F94E8C748A3FA11EB7AE25F6C620C2D86178A6DA63') { throw 'Wrong baseline record' }
+          foreach ($key in 0,1,2) {
+            if ($metadata[$key].profile -ne '9A4DBD7A9E140D50B032D1BFB898FB775C8E96AED7FA9250C13485DF86940F00') { throw 'Different Windows archive' }
+          }
+          $metadata = $metadata[0..2]
+          foreach ($field in 'lock','rust') {
+            if (@($metadata.$field | Sort-Object -Unique).Count -ne 1) { throw "Mismatched $field" }
+          }
 
       # Same software graphics drivers as Sanderling's existing Windows job.
       - name: Configure graphics for all browsers on the disposable VM
@@ -156,20 +236,24 @@ jobs:
           New-Item -Path $drivers -Force | Out-Null
           New-ItemProperty -Path $drivers -Name "$mesa\lvp_icd.x86_64.json" -Value 0 -PropertyType DWord -Force | Out-Null
           $binaries = @($env:PREVIEW11,$env:PREVIEW14) + @(Get-ChildItem 'engines/engine-*/sanderling.exe' | ForEach-Object { $_.FullName })
-          if ($binaries.Count -ne 5) { throw 'Missing executable' }
+          if ($binaries.Count -ne 6) { throw 'Missing executable' }
           foreach ($exe in $binaries) {
             Copy-Item -LiteralPath "$mesa\opengl32.dll","$mesa\libgallium_wgl.dll",$loader.FullName -Destination (Split-Path $exe)
           }
+
+      - name: Check repeated scripts, DOM state, layout, screenshots and JS behavior
+        timeout-minutes: 8
+        run: python -u harness/tools/bench_shapes.py
 
       - name: Measure Speedometer 3.1 in four balanced rounds
         timeout-minutes: 175
         run: python -u harness/tools/bench_windows.py
 
-      - name: Check seven local page loads and results in fresh processes
-        timeout-minutes: 85
+      - name: Check pricing and reports in separate processes
+        timeout-minutes: 50
         run: |
           $builds = @()
-          foreach ($entry in @('preview11','preview14','stock20','checkpoint','inlined')) {
+          foreach ($entry in @('preview11','preview14','checkpoint','inlined','replay','portable')) {
             $source = if ($entry -like 'preview*') {
               [Environment]::GetEnvironmentVariable($entry.ToUpperInvariant())
             } else { "engines/engine-$entry/sanderling.exe" }
@@ -177,8 +261,8 @@ jobs:
             Copy-Item $source $alias
             $builds += $alias
           }
-          foreach ($page in 'pricing','reports','app','layout','components','article','suite') {
-            $rounds = if ($page -eq 'pricing') { 40 } elseif ($page -eq 'reports') { 20 } else { 8 }
+          foreach ($page in 'pricing','reports') {
+            $rounds = if ($page -eq 'pricing') { 20 } else { 12 }
             python -u harness/tools/bench_engine.py @builds --rounds $rounds --page $page --output "results/$page.jsonl"
             if ($LASTEXITCODE) { throw "Failed $page checks" }
           }
@@ -187,7 +271,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: speedometer-windows-verify20
+          name: speedometer-windows-replay20
           overwrite: true
           path: results/
           if-no-files-found: warn

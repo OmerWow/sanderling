@@ -39,8 +39,8 @@ def check(label, url):
     ) as proc:
         try:
             browser = Browser(proc)
-            for visit in range(4):
-                browser.call("open", url=url + "tiers")
+            for visit in range(6):
+                browser.call("open", url=url + "tiers" + str(visit))
                 if browser.evaluate("document.title") != "tiers ok":
                     raise ValueError(f"{label} failed on script load {visit}")
                 for attempt in range(3):
@@ -94,8 +94,10 @@ if __name__ == "__main__":
     with HTTPServer(("127.0.0.1", 0), Page) as server:
         server.pages = {"/": b"<!doctype html><title>Property checks</title><body></body>"}
         script = Path(__file__).resolve().parents[1] / "tests" / "j8-recompiled.js"
-        server.pages["/tiers"] = (b"<!doctype html><meta charset=utf-8><title>Loading</title><body><script>"
-                                  + script.read_bytes() + b"</script>")
+        page = (b"<!doctype html><meta charset=utf-8><title>Loading</title><body><script>"
+                + script.read_bytes() + b"</script>")
+        for visit in range(6):
+            server.pages[f"/tiers{visit}"] = page
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             for key in "ABC":

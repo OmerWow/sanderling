@@ -66,5 +66,34 @@
         check(reader.read({ price: numbers[1] }), NaN);
         return "tiers ok";
     };
+    // The executable script stays identical across loads. The very first
+    // invocation must use this realm's closure and watch for a replaced
+    // target, even when an earlier visit ran the other branch thousands of times.
+    const visit = Number(location.pathname.slice(-1));
+    const plus = i => i + visit;
+    const minus = i => i - visit;
+    let transform = visit & 1 ? minus : plus;
+    function accumulate(count) {
+        let result = 0;
+        for (let i = 0; i < count; ++i) result += transform(i);
+        return result;
+    }
+    const offset = visit & 1 ? -visit : visit;
+    for (let i = 0; i < 64; ++i)
+        check(accumulate(2048), 2096128 + 2048 * offset);
+    transform = visit & 1 ? plus : minus;
+    check(accumulate(4), 6 - 4 * offset);
+    let calls = 0;
+    const error = {};
+    transform = i => {
+        ++calls;
+        if (i === 2) throw error;
+        return i;
+    };
+    let thrown;
+    try { accumulate(8); } catch (ex) { thrown = ex; }
+    check(thrown, error);
+    check(calls, 3);
+
     document.title = window.checkTiers();
 }());
