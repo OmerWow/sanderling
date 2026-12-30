@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - compare packed shape tags with Preview 14 and PR 9 on Preview 23
+name: Speedometer 3.1 - rotate the matched tag trials and extend the page checks on a second Windows VM
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -10,14 +10,14 @@ permissions:
   actions: read
 
 concurrency:
-  group: speedometer-windows-packed23
+  group: speedometer-windows-rotate23
   cancel-in-progress: false
 
 jobs:
   compare:
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
-    timeout-minutes: 210
+    timeout-minutes: 289
     defaults:
       run:
         shell: pwsh
@@ -176,11 +176,11 @@ jobs:
         timeout-minutes: 175
         run: python -u harness/tools/bench_windows.py
 
-      - name: Check pricing and reports in separate processes
-        timeout-minutes: 50
+      - name: Check pricing, reports, app, layout, article and components across 576 fresh navigations
+        timeout-minutes: 90
         run: |
           $builds = @()
-          foreach ($entry in @('preview11','preview14','checkpoint','inline23','nibble23','byte23')) {
+          foreach ($entry in @('preview11','preview14','checkpoint','byte23','inline23','nibble23')) {
             $source = if ($entry -like 'preview*') {
               [Environment]::GetEnvironmentVariable($entry.ToUpperInvariant())
             } else { "engines/engine-$entry/sanderling.exe" }
@@ -188,8 +188,8 @@ jobs:
             Copy-Item $source $alias
             $builds += $alias
           }
-          foreach ($page in 'pricing','reports') {
-            $rounds = if ($page -eq 'pricing') { 20 } else { 12 }
+          foreach ($page in 'pricing','reports','app','layout','article','components') {
+            $rounds = if ($page -eq 'pricing') { 40 } elseif ($page -eq 'reports') { 24 } else { 8 }
             python -u harness/tools/bench_engine.py @builds --rounds $rounds --page $page --output "results/$page.jsonl"
             if ($LASTEXITCODE) { throw "Failed $page checks" }
           }
@@ -198,7 +198,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: speedometer-windows-packed23
+          name: speedometer-windows-rotate23
           overwrite: true
           path: results/
           if-no-files-found: warn
