@@ -13,7 +13,8 @@ from bench_speedometer import REVISION
 
 # Each build occupies each position once. Each ordered pair of neighbors
 # occurs once across the four rounds.
-ORDERS = ("PACB", "ABPC", "BCAP", "CPBA")
+# Exchange B and C within each round of the first Preview 22 run.
+ORDERS = ("PABC", "ACPB", "CBAP", "BPCA")
 LABELS = {"P": "Preview 14", "A": "inline21", "B": "stock22", "C": "inline22"}
 
 

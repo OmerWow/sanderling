@@ -1,4 +1,4 @@
-name: Speedometer 3.1 Preview 22 with and without guarded J8 loop inlining
+name: Speedometer 3.1 Preview 22 with the two J8 builds swapping slots
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -9,95 +9,11 @@ permissions:
   actions: read
 
 concurrency:
-  group: speedometer-windows-main22
+  group: speedometer-windows-switch22
   cancel-in-progress: false
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: stock22
-            revision: 5cfb2b7cc941ca7771a5de727ad094906b933168
-          - label: inline22
-            revision: 510ec90175383850c512cafdace9267038872c08
-    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
-    runs-on: windows-2022
-    timeout-minutes: 210
-    env:
-      CARGO_INCREMENTAL: 0
-      LIBCLANG_PATH: C:\Program Files\LLVM\bin
-      PYTHONUTF8: "1"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.revision }}
-          persist-credentials: false
-      - uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            target
-          key: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
-          restore-keys: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
-      - name: Check the Windows archive and build with the preview settings
-        shell: pwsh
-        run: |
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a hosted VM' }
-          $archive = 'packaging/profile/windows.profdata.xz'
-          python packaging/profile/build.py --profile preview --locked --bin sanderling
-          if ($LASTEXITCODE) { throw 'Profile build failed' }
-          python -c "from pathlib import Path; import lzma,sys; assert Path('target/profile/often.profdata').read_bytes() == lzma.decompress(Path(sys.argv[1]).read_bytes())" $archive
-          if ($LASTEXITCODE) { throw 'Wrong compiler record selected' }
-          $exe = 'target/preview/sanderling.exe'
-          New-Item -ItemType Directory -Path binary | Out-Null
-          Copy-Item $exe binary/
-          [ordered]@{
-            revision = (git rev-parse HEAD)
-            profile = (Get-FileHash $archive).Hash
-            lock = (Get-FileHash Cargo.lock).Hash
-            sha256 = (Get-FileHash $exe).Hash
-            rust = (rustc --version)
-          } | ConvertTo-Json | Tee-Object -FilePath binary/build.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: engine-${{ matrix.label }}
-          path: binary/
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 2
-
-  unit:
-    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
-    runs-on: windows-2022
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Test the J8 executor, framework and compiler
-        shell: pwsh
-        run: |
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a hosted VM' }
-          cargo test --manifest-path js/crates/j8framework/Cargo.toml --release -p j8framework -p j8compiler -p j8executor --features j8framework/whole,hashbrown/default-hasher --lib
-          if ($LASTEXITCODE) { throw 'J8 checks failed' }
-          # The workspace root also builds mlirtarget as a dev dependency.
-          # It rejects Windows. The executor already depends on all four
-          # crates this integration test uses. Run the unchanged files there.
-          $dest = "js/crates/j8executor/tests"
-          New-Item -ItemType Directory -Force -Path $dest | Out-Null
-          foreach ($ext in 'rs','mjs','txt') {
-            $file = "late_names.$ext"
-            Copy-Item "js/tests/$file" "$dest/$file"
-            if ((Get-FileHash "js/tests/$file").Hash -ne (Get-FileHash "$dest/$file").Hash) { throw 'Test file changed' }
-          }
-          cargo test --manifest-path js/crates/j8framework/Cargo.toml --release -p j8framework -p j8executor --features j8framework/whole,hashbrown/default-hasher --test late_names
-          if ($LASTEXITCODE) { throw 'Preview 22 late name checks failed' }
-
   compare:
-    needs: [unit, build]
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 210
@@ -187,6 +103,8 @@ jobs:
       - name: Get the two JIT builds
         uses: actions/download-artifact@v4
         with:
+          github-token: ${{ github.token }}
+          run-id: 52717163888
           pattern: engine-*
           path: engines
 
@@ -216,6 +134,8 @@ jobs:
           if ($metadata[3].sha256 -ne 'E0F046840F486819AC5623FAEC63829768B8A1C85F2DEE5567F5BD24DED67787') { throw 'Wrong earlier PR executable' }
           if ($metadata[0].sha256 -ne 'A86CA4846720AF511F480FBF127FF29DA3189F47DF2A6421BACCCC6108819AAD') { throw 'Wrong Preview 21 PR executable' }
           if ($metadata[0].rust -ne $metadata[1].rust) { throw 'Preview toolchain changed' }
+          if ($metadata[1].sha256 -ne 'A99C2C9193B2F127EB30A2886DD38F37D5E75A9F9033589B8E1806B1853F4809') { throw 'Stock executable differs from the original run' }
+          if ($metadata[2].sha256 -ne '4E2453BF3FF6F1B05EDFD7AAE9198D0A69F464E35FF79C67875F20CB86271C79') { throw 'Candidate executable differs from the original run' }
           # Preview 22 added a macOS dependency. Compare the lockfiles within that release.
           $metadata = $metadata[1..2]
           foreach ($field in 'lock','rust') {
@@ -275,7 +195,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: speedometer-windows-main22
+          name: speedometer-windows-switch22
           overwrite: true
           path: results/
           if-no-files-found: warn
