@@ -596,6 +596,10 @@ pub(crate) struct Document {
     #[no_trace]
     #[conditional_malloc_size_of]
     policy_container: DomRefCell<StdArc<PolicyContainer>>,
+    /// Whether the document's agent cluster is origin-keyed, requested with the
+    /// `Origin-Agent-Cluster: ?1` response header. When set, `document.domain` must not relax the
+    /// origin. <https://html.spec.whatwg.org/multipage/#origin-keyed-agent-clusters>
+    origin_keyed: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#map-of-preloaded-resources>
     #[no_trace]
     preloaded_resources: DomRefCell<PreloadedResources>,
@@ -2402,6 +2406,11 @@ impl Document {
     pub(crate) fn set_policy_container(&self, policy_container: StdArc<PolicyContainer>) {
         *self.policy_container.borrow_mut() = policy_container;
         self.update_upgrade_insecure_navigations_set();
+    }
+
+    /// Marks the document's agent cluster as origin-keyed (from `Origin-Agent-Cluster: ?1`).
+    pub(crate) fn set_origin_keyed(&self, origin_keyed: bool) {
+        self.origin_keyed.set(origin_keyed);
     }
 
     pub(crate) fn set_csp_list(&self, csp_list: Option<CspList>) {
@@ -4930,6 +4939,7 @@ impl Document {
             referrer,
             target_element: MutNullableDom::new(None),
             policy_container: DomRefCell::new(StdArc::new(PolicyContainer::default())),
+            origin_keyed: Cell::new(false),
             preloaded_resources: Default::default(),
             ignore_destructive_writes_counter: Default::default(),
             ignore_opens_during_unload_counter: Default::default(),
@@ -6758,7 +6768,11 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             };
 
         // Step 6. If the surrounding agent's agent cluster's is origin-keyed is true, then return.
-        // TODO
+        // The document asked for an origin-keyed agent cluster with `Origin-Agent-Cluster: ?1`, so
+        // document.domain must not relax the origin and a cross-subdomain DOM access stays blocked.
+        if self.origin_keyed.get() {
+            return Ok(());
+        }
 
         // Step 7. Set this's origin's domain to the result of parsing the given value.
         self.origin().set_domain(host);

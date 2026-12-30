@@ -2294,6 +2294,11 @@ where
                     sequence,
                 );
             },
+            ScriptToConstellationMessage::InputEventsHandled(outcomes) => {
+                self.constellation_to_embedder_proxy.send(
+                    ConstellationToEmbedderMsg::InputEventsHandled(webview_id, outcomes),
+                );
+            },
             ScriptToConstellationMessage::RefuseFocusOfFrame(refused, keeps_focus) => {
                 self.handle_refuse_focus_of_frame(source_pipeline_id, refused, keeps_focus);
             },

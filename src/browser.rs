@@ -131,7 +131,7 @@ use crate::text_field::{Motion, TextField};
 use crate::text_size::TextSize;
 use crate::updates::{self, Updates};
 use crate::usage::Usage;
-use crate::window::{Window, first_size};
+use crate::window::{Window, first_size, is_small};
 
 /// How long a loaded page is left alone before its memory is measured.
 const SETTLE: Duration = Duration::from_secs(2);
@@ -525,7 +525,9 @@ impl Browser {
         });
 
         // Wayland does not say which one is the main one, and keeps windows from being too large.
+        // A measurement is as large on every screen.
         let screen = (event_loop.primary_monitor())
+            .filter(|_| !options.is_hidden())
             .map(|screen| screen.size().to_logical(screen.scale_factor()));
         let mut attributes = winit::window::Window::default_attributes()
             .with_title(NAME)
@@ -544,7 +546,13 @@ impl Browser {
                 attributes = attributes.with_position(position);
             }
         }
-        let is_maximized = (start.from.as_ref()).map_or(settings.is_maximized, |from| from.is_maximized);
+        let is_maximized = match &start.from {
+            Some(from) => from.is_maximized,
+            None => {
+                let is_first_size = settings.window_size.is_none();
+                settings.is_maximized || (is_first_size && screen.is_some_and(is_small))
+            }
+        };
         // The system's frame should not show for a moment, so Windows shows the window only once it
         // has ours.
         let has_own_frame = !options.is_hidden() && !settings.system_frame;
@@ -1028,6 +1036,13 @@ impl Browser {
                 downloads.clear();
                 self.close_popup();
             }
+        }
+    }
+
+    /// For a page that was opened from outside of this process, where the click was.
+    fn allow_one_download(&self, page: Option<&servo::WebView>) {
+        if let (Some(downloads), Some(page)) = (&self.downloads, page) {
+            downloads.allow_one(page.id());
         }
     }
 
@@ -2932,6 +2947,7 @@ impl App {
                     if let Some(start) = self.current().map(|window| window.start(url, None)) {
                         self.open_window(event_loop, start);
                         if let Some(window) = self.windows.last() {
+                            window.allow_one_download(window.tabs.page().as_ref());
                             window.come_to_front(event_loop);
                         }
                     }
@@ -2954,7 +2970,8 @@ impl App {
     fn open_link(&mut self, event_loop: &ActiveEventLoop, url: Option<Url>) {
         if let Some(window) = self.current() {
             window.tabs.note_use();
-            window.tabs.open(url, true);
+            let page = window.tabs.open(url, true);
+            window.allow_one_download(page.as_ref());
             window.come_to_front(event_loop);
         }
     }
@@ -3490,9 +3507,11 @@ pub fn proxies(
     follows_system: bool,
     allow: impl Fn(&str) + Send + Sync + 'static,
 ) -> Proxies {
+    let all = std::env::var("all_proxy").or_else(|_| std::env::var("ALL_PROXY"));
     let variables = Rules::from_variables(
         &preferences.network_http_proxy_uri,
         &preferences.network_https_proxy_uri,
+        &all.unwrap_or_default(),
         &preferences.network_http_no_proxy,
     );
     Proxies::new(variables, follows_system, allow)

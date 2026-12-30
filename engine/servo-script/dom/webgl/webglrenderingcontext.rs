@@ -152,6 +152,19 @@ pub(crate) struct UnpackLayout {
     pub(crate) skip_images: u32,
 }
 
+/// Where a block of pixels lies in the memory it is uploaded from, in bytes.
+#[derive(Clone, Copy, Default)]
+struct UnpackSource {
+    start: usize,
+    row_bytes: usize,
+    /// From one row to the next.
+    stride: usize,
+    /// From one image to the next.
+    image: usize,
+    /// Behind the last byte that is read.
+    end: usize,
+}
+
 #[derive(Clone, Copy, Debug, JSTraceable, MallocSizeOf)]
 pub(crate) enum VertexAttrib {
     Float(f32, f32, f32, f32),
@@ -394,6 +407,88 @@ impl WebGLRenderingContext {
         self.texture_unpack_layout.set(layout);
     }
 
+    /// Where a `width` x `height` x `depth` block of `cpp`-byte pixels lies in memory under the
+    /// unpack layout and alignment; `None` depth is a 2D upload. `None` if the layout does not
+    /// allow such a block.
+    fn unpack_source(
+        &self,
+        width: u32,
+        height: u32,
+        depth: Option<u32>,
+        cpp: u32,
+    ) -> Option<UnpackSource> {
+        let mut layout = self.texture_unpack_layout.get();
+        if depth.is_none() {
+            layout.image_height = 0;
+            layout.skip_images = 0;
+        }
+        // <https://registry.khronos.org/webgl/specs/latest/2.0/#PIXEL_STORE_PARAM_CONSTRAINTS>
+        let row_pixels = if layout.row_length > 0 {
+            layout.row_length
+        } else {
+            width
+        };
+        let image_rows = if layout.image_height > 0 {
+            layout.image_height
+        } else {
+            height
+        };
+        if layout.skip_pixels.checked_add(width)? > row_pixels ||
+            (depth.is_some() && layout.skip_rows.checked_add(height)? > image_rows)
+        {
+            return None;
+        }
+        let depth = depth.unwrap_or(1);
+        if width == 0 || height == 0 || depth == 0 {
+            return Some(UnpackSource::default());
+        }
+
+        // The layout values are bounded only by `i32::MAX`, so the offsets can overflow.
+        let cpp = cpp as usize;
+        let alignment = self.texture_unpacking_alignment.get() as usize;
+        let row_bytes = (width as usize).checked_mul(cpp)?;
+        let stride = (row_pixels as usize)
+            .checked_mul(cpp)?
+            .checked_next_multiple_of(alignment)?;
+        let image = stride.checked_mul(image_rows as usize)?;
+        let start = (layout.skip_images as usize)
+            .checked_mul(image)?
+            .checked_add((layout.skip_rows as usize).checked_mul(stride)?)?
+            .checked_add((layout.skip_pixels as usize).checked_mul(cpp)?)?;
+        // The last row needs no padding.
+        let end = start
+            .checked_add((depth as usize - 1).checked_mul(image)?)?
+            .checked_add((height as usize - 1).checked_mul(stride)?)?
+            .checked_add(row_bytes)?;
+        Some(UnpackSource {
+            start,
+            row_bytes,
+            stride,
+            image,
+            end,
+        })
+    }
+
+    /// Whether `available` bytes hold a `width` x `height` x `depth` block of `cpp`-byte pixels
+    /// under the unpack layout; `None` depth is a 2D upload.
+    /// Generates `INVALID_OPERATION` when they do not.
+    pub(crate) fn validate_unpack_size(
+        &self,
+        available: usize,
+        width: u32,
+        height: u32,
+        depth: Option<u32>,
+        cpp: u32,
+    ) -> bool {
+        let fits = self
+            .unpack_source(width, height, depth, cpp)
+            .is_some_and(|source| source.end <= available);
+        if !fits {
+            self.webgl_error(InvalidOperation);
+        }
+        fits
+    }
+
     /// Copies a `width` x `height` x `depth` block of `cpp`-byte pixels out of `data` under the
     /// unpack layout, as rows padded to the unpack alignment; `None` depth is a 2D upload.
     /// Generates `INVALID_OPERATION` when the block does not fit.
@@ -413,70 +508,25 @@ impl WebGLRenderingContext {
         if layout == UnpackLayout::default() {
             return Ok(Cow::Borrowed(data));
         }
-        // <https://registry.khronos.org/webgl/specs/latest/2.0/#PIXEL_STORE_PARAM_CONSTRAINTS>
-        let data_store_width = if layout.row_length > 0 {
-            layout.row_length
-        } else {
-            width
-        };
-        let data_store_height = if layout.image_height > 0 {
-            layout.image_height
-        } else {
-            height
-        };
-        if layout.skip_pixels + width > data_store_width ||
-            (depth.is_some() && layout.skip_rows + height > data_store_height)
-        {
+        let Some(source) = self
+            .unpack_source(width, height, depth, cpp)
+            .filter(|source| source.end <= data.len())
+        else {
             self.webgl_error(InvalidOperation);
             return Err(());
-        }
-        let depth = depth.unwrap_or(1);
-        if width == 0 || height == 0 || depth == 0 {
+        };
+        if source.end == 0 {
             return Ok(Cow::Borrowed(&[]));
         }
 
+        let (height, depth) = (height as usize, depth.unwrap_or(1) as usize);
+        let row_bytes = source.row_bytes;
         let alignment = self.texture_unpacking_alignment.get() as usize;
-        let align = |bytes: usize| bytes.div_ceil(alignment).checked_mul(alignment);
-        let (width, height, depth, cpp) = (
-            width as usize,
-            height as usize,
-            depth as usize,
-            cpp as usize,
-        );
-        let row_pixels = if layout.row_length > 0 {
-            layout.row_length as usize
-        } else {
-            width
-        };
-        let image_rows = if layout.image_height > 0 {
-            layout.image_height as usize
-        } else {
-            height
-        };
-        let row_bytes = width * cpp;
-        // The layout values are bounded only by `i32::MAX`, so the source offsets can overflow.
-        let source = (|| {
-            let src_stride = align(row_pixels.checked_mul(cpp)?)?;
-            let src_image = src_stride.checked_mul(image_rows)?;
-            let start = (layout.skip_images as usize)
-                .checked_mul(src_image)?
-                .checked_add((layout.skip_rows as usize).checked_mul(src_stride)?)?
-                .checked_add((layout.skip_pixels as usize).checked_mul(cpp)?)?;
-            let required = start
-                .checked_add((depth - 1).checked_mul(src_image)?)?
-                .checked_add((height - 1).checked_mul(src_stride)?)?
-                .checked_add(row_bytes)?;
-            (required <= data.len()).then_some((src_stride, src_image, start, align(row_bytes)?))
-        })();
-        let Some((src_stride, src_image, start, dst_stride)) = source else {
-            self.webgl_error(InvalidOperation);
-            return Err(());
-        };
-
+        let dst_stride = row_bytes.next_multiple_of(alignment);
         let mut block = vec![0; dst_stride * height * depth];
         for image in 0..depth {
             for row in 0..height {
-                let src = start + image * src_image + row * src_stride;
+                let src = source.start + image * source.image + row * source.stride;
                 let dst = (image * height + row) * dst_stride;
                 block[dst..dst + row_bytes].copy_from_slice(&data[src..src + row_bytes]);
             }

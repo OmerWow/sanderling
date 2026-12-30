@@ -39,4 +39,11 @@ pub enum NetToEmbedderMsg {
     EmbedderCookieOperationResponseWithCookies(CookieOperationId, Vec<Cookie<'static>>),
     /// Response to an asynchronous request from SiteDataManager.
     EmbedderCookieOperationResponse(CookieOperationId),
+    /// Sanderling: a response asked, via `Clear-Site-Data: "storage"`, to clear the storage
+    /// (localStorage, sessionStorage, IndexedDB, Cache Storage) of its own origin. The URL is the
+    /// net-authenticated response URL, so the embedder derives the origin from it and the page can
+    /// never name another origin's data. Scoped per origin, so a sibling subdomain is untouched.
+    /// The bool is whether the response belongs to a private (incognito) window, so only that
+    /// window's store is cleared and a private sign-out never wipes normal-window data.
+    ClearStorageForOrigin(ServoUrl, bool),
 }
