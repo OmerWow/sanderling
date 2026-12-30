@@ -93,7 +93,9 @@ impl Range {
         self.ancestor_for_effectively_contained()
             .traverse_preorder(ShadowIncluding::No)
             .find(|child| {
-                child.is_formattable(cx) && self.is_effectively_contained_node(cx.no_gc(), child)
+                // Sanderling: In this order, as finding out what is visible is slow, and few nodes
+                // of an editor are in the range.
+                self.is_effectively_contained_node(cx.no_gc(), child) && child.is_formattable(cx)
             })
     }
 
@@ -314,6 +316,10 @@ impl Range {
         context_object: &Document,
         overrides: Vec<RecordedStateOfCommand>,
     ) {
+        // Sanderling: The rest only matters for overrides, and typed text mostly has none.
+        if overrides.is_empty() {
+            return;
+        }
         // Step 1. Let node be the first formattable node effectively contained in the active range,
         // or null if there is none.
         let mut first_formattable_contained_node = self.first_formattable_contained_node(cx);
@@ -368,8 +374,7 @@ impl Range {
                                     context_object.value_override(&CommandName::FontSize);
                                 // Sanderling: Without an override, only the node counts. All text got
                                 // a `<font>`, whose size was wrong too.
-                                if (value_override.is_some() &&
-                                    value_override != optional_string) ||
+                                if (value_override.is_some() && value_override != optional_string) ||
                                     (value_override.is_none() &&
                                         optional_string.is_some() &&
                                         !CommandName::FontSize.are_loosely_equivalent_values(

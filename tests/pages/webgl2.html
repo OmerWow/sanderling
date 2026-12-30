@@ -376,8 +376,25 @@ function runLater() {
     });
 }
 
+/** Some pages take a browser without this for one that is too old. */
+function runTranslated() {
+    const debug = gl.getExtension("WEBGL_debug_shaders");
+    if (!debug) return failed.push("no WEBGL_debug_shaders");
+    const compiled = (source) => {
+        const shader = gl.createShader(gl.FRAGMENT_SHADER);
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        return debug.getTranslatedShaderSource(shader);
+    };
+    check("a translated shader", () => compiled("void main() { gl_FragColor = vec4(1); }").includes("main"));
+    check("a shader with an error", () => compiled("void main() { nonsense }") === "");
+    check("a shader without a source", () =>
+        debug.getTranslatedShaderSource(gl.createShader(gl.VERTEX_SHADER)) === "");
+}
+
 run();
 if (gl) runLater();
+if (gl) runTranslated();
 failures = failed.join("\n");
 document.title = failures || "all right";
 </script>

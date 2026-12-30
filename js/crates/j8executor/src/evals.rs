@@ -14,6 +14,7 @@ struct Key {
     /// The script that asked. An embedder may want to know it.
     by: Option<u32>,
     hidden: bool,
+    function: bool,
 }
 
 #[derive(Default)]
@@ -33,8 +34,8 @@ impl Executor<'_> {
     /// Where to keep the script with this text, if it may run a second time. One with a tagged template may not: each evaluation of the text has a template
     /// object of its own.
     fn eval_key<'scope>(&self, a: &Scope<'scope, '_>, src: &str, kind: CodeKind, hidden: bool) -> Option<Key> {
-        let plain = kind == CodeKind::Eval && src.len() <= Evals::LONGEST && !src.contains('`') && self.debug.is_none() && !a.profiler.is_enabled();
-        plain.then(|| Key { generation: a.mc.generation(), global: a.context.global.as_ptr().expose_provenance(), by: self.running_script(), hidden })
+        let plain = matches!(kind, CodeKind::Eval | CodeKind::Function) && src.len() <= Evals::LONGEST && !src.contains('`') && self.debug.is_none() && !a.profiler.is_enabled();
+        plain.then(|| Key { generation: a.mc.generation(), global: a.context.global.as_ptr().expose_provenance(), by: self.running_script(), hidden, function: kind == CodeKind::Function })
     }
 
     /// The script that this text was compiled to since the last collection, for the same realm and caller.

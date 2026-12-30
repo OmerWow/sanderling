@@ -7,11 +7,13 @@ impl<'scope> Scope<'scope, '_> {
         match superclass.kind() {
             ValueKind::Uninit => Ok((Some(self.context.object_proto), self.context.function_proto)),
             ValueKind::Null => Ok((None, self.context.function_proto)),
-            ValueKind::Object(s) if self.is_constructor(superclass) => match self.get_named(superclass, "prototype")?.kind() {
-                ValueKind::Object(p) => Ok((Some(p), s)),
-                ValueKind::Null => Ok((None, s)),
+            ValueKind::Object(s) if self.is_constructor(superclass) => match self.get_named(superclass, "prototype")? {
+                p if p == Value::Null => Ok((None, s)),
                 p => {
-                    let what = self.describe(p.into());
+                    if let Some(p) = self.as_any_object(p) {
+                        return Ok((Some(p), s));
+                    }
+                    let what = self.describe(p);
                     Err(self.throw(ErrorKind::Type, &alloc::format!("Class extends value does not have valid prototype property {what}")))
                 }
             },
@@ -22,7 +24,8 @@ impl<'scope> Scope<'scope, '_> {
         }
     }
 
-    fn super_proto(&mut self, home: Value<'scope>) -> Result<Option<JsObject<'scope>>, Error> {
+    /// What `super` stands for, if `home` is the home object.
+    pub fn super_proto(&mut self, home: Value<'scope>) -> Result<Option<JsObject<'scope>>, Error> {
         match home.as_object() {
             Some(h) => self.get_prototype_of(h),
             None => Ok(None),
@@ -39,25 +42,23 @@ impl<'scope> Scope<'scope, '_> {
         })
     }
 
-    pub fn super_get(&mut self, home: Value<'scope>, key: Value<'scope>, receiver: Value<'scope>) -> Result<Value<'scope>, Error> {
-        let proto = self.super_proto(home)?;
+    pub fn super_get(&mut self, base: Option<JsObject<'scope>>, key: Value<'scope>, receiver: Value<'scope>) -> Result<Value<'scope>, Error> {
         let k = self.to_property_key(key)?;
-        let base = self.super_base(proto, &k)?;
+        let base = self.super_base(base, &k)?;
         match k {
             PropertyKey::String(s) => self.get_key(base.into(), Key::Str(&s), receiver),
             PropertyKey::Symbol(s) => self.get_key(base.into(), Key::Sym(s), receiver),
         }
     }
 
-    pub fn super_set(&mut self, home: Value<'scope>, key: Value<'scope>, value: Value<'scope>, receiver: Value<'scope>) -> Result<(), Error> {
-        let proto = self.super_proto(home)?;
+    pub fn super_set(&mut self, base: Option<JsObject<'scope>>, key: Value<'scope>, value: Value<'scope>, receiver: Value<'scope>, strict: bool) -> Result<(), Error> {
         let k = self.to_property_key(key)?;
-        let base = self.super_base(proto, &k)?;
+        let base = self.super_base(base, &k)?;
         let done = match k {
             PropertyKey::String(s) => self.set_key(base.into(), Key::Str(&s), value, receiver)?,
             PropertyKey::Symbol(s) => self.set_key(base.into(), Key::Sym(s), value, receiver)?,
         };
-        if done {
+        if done || !strict {
             return Ok(());
         }
         let what = self.describe(key);

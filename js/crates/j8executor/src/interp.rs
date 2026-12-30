@@ -168,11 +168,11 @@ impl Executor<'_> {
             Op::JumpIfNotGtImm => branch(st, !Self::compare(a, CompareOp::Gt, st.regs[x], Self::imm(w))?),
             Op::JumpIfNotGeImm => branch(st, !Self::compare(a, CompareOp::Ge, st.regs[x], Self::imm(w))?),
             Op::JumpTable => {
+                #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss, reason = "a case index")]
                 if let Some(n) = st.regs[x].as_number()
-                    && n.fract() == 0.0
+                    && n as i64 as f64 == n
                 {
-                    #[expect(clippy::cast_possible_truncation, reason = "a case index")]
-                    let case = n as i64 - i64::from(w.d().cast_signed());
+                    let case = (n as i64).saturating_sub(i64::from(w.d().cast_signed()));
                     let Some(Constant::JumpTable(cases)) = loaded.bytecode().constants.get(k) else { unreachable!("a jump table") };
                     if let Some(&o) = usize::try_from(case).ok().and_then(|i| cases.get(i))
                         && o != u32::MAX
@@ -187,7 +187,7 @@ impl Executor<'_> {
                     return Ok(st.returned(v));
                 }
                 // The check belongs to [[Construct]], after the body: no handler of this frame catches it.
-                let v = match Self::constructed(a, st, loaded, st.regs[x]) {
+                let v = match self.constructed(a, st, loaded, st.regs[x]) {
                     Ok(v) => v,
                     Err(e) => {
                         st.pop_frame();
@@ -208,6 +208,10 @@ impl Executor<'_> {
                 let made = self.create_closure(a, loaded, k, env).into();
                 prepared.image(f.insn).note(a, made, env);
                 st.regs[d] = made;
+            }
+            Op::NewClosureFar => {
+                let env = st.regs[d].as_context();
+                st.regs[d] = self.create_closure(a, loaded, w.imm32() as usize, env).into();
             }
             Op::NewObject | Op::NewObjectEmpty | Op::NewArray | Op::NewArrayEmpty => {
                 let made = match op {
@@ -314,7 +318,8 @@ impl Executor<'_> {
                     Some(lookups::Found::Value(v)) => v,
                     _ => {
                         let key = a.string(name).into();
-                        let v = a.super_get(st.regs[x], key, st.regs[d])?;
+                        let base = a.super_proto(st.regs[x])?;
+                        let v = a.super_get(base, key, st.regs[d])?;
                         if let (Some(above), None) = (above, known) {
                             let ic = ic::Ic::default();
                             ic.fill_get(a.mc, above, name);
@@ -400,7 +405,7 @@ impl Executor<'_> {
             }
             Op::LoadLookup | Op::LoadLookupTypeof => {
                 let name = Self::name_at(loaded, k);
-                st.regs[d] = self.lookup_load(a, st.regs[x].as_context(), name, op == Op::LoadLookupTypeof)?;
+                st.regs[d] = self.lookup_load(a, st.regs[x].as_context(), name, op == Op::LoadLookupTypeof, loaded.strict)?;
             }
             Op::StoreLookupStrict | Op::StoreLookupSloppy => {
                 let name = Self::name_at(loaded, k);
@@ -487,7 +492,9 @@ impl Executor<'_> {
             }
             Op::CheckSuperCalled => {
                 if matches!(st.regs[d].kind(), ValueKind::Uninit) {
-                    return Err(a.throw(ErrorKind::Reference, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"));
+                    const MESSAGE: &str = "Must call super constructor in derived class before accessing 'this' or returning from derived constructor";
+                    let returns = loaded.bytecode().insns.get(f.insn + 1).is_some_and(|w| w.op() == Some(Op::Return));
+                    return Err(if returns { self.refuse(a, st, ErrorKind::Reference, MESSAGE) } else { a.throw(ErrorKind::Reference, MESSAGE) });
                 }
             }
             Op::CheckSuperNotCalled => {
@@ -536,7 +543,13 @@ impl Executor<'_> {
             }
             Op::ToName => {
                 let v = st.regs[x];
-                st.regs[d] = if matches!(v.kind(), ValueKind::Symbol(_)) { v } else { a.property_key(v)?.into() };
+                // Register 0 has the function itself: it stands for none.
+                st.regs[d] = match v.kind() {
+                    ValueKind::Symbol(_) => v,
+                    ValueKind::Number(_) | ValueKind::String(_) if y != 0 => v,
+                    _ if y != 0 && st.regs[y].is_nullish() => return Err(a.no_properties(st.regs[y], v)),
+                    _ => a.to_property_key(v)?.into(),
+                };
             }
             Op::ToObject => st.regs[d] = a.to_object(st.regs[x])?.into(),
             // ---- branches on JS values ----
@@ -725,7 +738,7 @@ impl Executor<'_> {
                 if rt == Runtime::LoadLookupSlotForCall {
                     let name = alloc::string::String::from(&**a.to_string(args.first().copied().unwrap_or_default())?);
                     let env = args.get(1).and_then(|c| c.as_context());
-                    let (callee, receiver) = self.lookup_for_call(a, env, &name)?;
+                    let (callee, receiver) = self.lookup_for_call(a, env, &name, loaded.strict)?;
                     st.regs[win] = callee;
                     st.regs[win + 1] = receiver;
                 } else {
@@ -1944,7 +1957,7 @@ macro_rules! operations {
             Mov LoadInt LoadConst LoadUndefined LoadNull LoadTrue LoadFalse LoadHole Add Sub Mul Div Mod Exp And Or Xor Shl Sar Shr AddImm AndImm
             OrImm XorImm ShlImm SarImm ShrImm Neg Not Seq Sne LooseEq Slt Sle Sgt Sge Jump JumpLong JumpLoop LoopInc JumpIfEq JumpIfNe JumpIfLt
             JumpIfLe JumpIfGt JumpIfGe JumpIfEqImm JumpIfNeImm JumpIfLtImm JumpIfLeImm JumpIfGtImm JumpIfGeImm JumpIfNotLt JumpIfNotLe JumpIfNotGt
-            JumpIfNotGe JumpIfNotLtImm JumpIfNotLeImm JumpIfNotGtImm JumpIfNotGeImm JumpTable Return Debugger Unreachable Abort NewClosure NewObject
+            JumpIfNotGe JumpIfNotLtImm JumpIfNotLeImm JumpIfNotGtImm JumpIfNotGeImm JumpTable Return Debugger Unreachable Abort NewClosure NewClosureFar NewObject
             NewObjectEmpty NewArray NewArrayEmpty NewRegExp GetTemplateObject NewMappedArguments NewUnmappedArguments NewRestParameter GetNamed
             SetNamed SetNamedSloppy DefineNamed GetNamedSuper GetKeyed SetKeyed SetKeyedSloppy DefineKeyed DefineInLiteral SetInArrayLiteral
             DefineInLiteralNamed DefineKeyedNamed DeleteStrict DeleteSloppy In InstanceOf LoadGlobal LoadGlobalTypeof StoreGlobal StoreGlobalSloppy

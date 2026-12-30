@@ -32,12 +32,12 @@ mod interrupt;
 mod jit;
 mod lookups;
 mod machine;
-mod policy;
 mod meter;
 mod module;
 mod naming;
 pub use module::ModuleHooks;
 mod source;
+mod tails;
 mod twins;
 mod wasm;
 use module::EVAL_FILE;
@@ -162,7 +162,9 @@ impl ExecutionData {
     fn new(code: &Arc<j8bytecode::Code>) -> Self {
         let (mut properties, mut globals, mut types, mut loops, mut kinds, mut imports, mut images) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
         let mut calls = 0u32;
-        let (mut keeps_args, mut asks_target, mut forwards_args) = (false, false, false);
+        let (mut asks_target, mut forwards_args) = (false, false);
+        // It may look at its own property `arguments`, see `told_of`.
+        let mut keeps_args = code.constants.iter().any(|c| matches!(c, Constant::String(name) if **name == *"arguments"));
         let next = |count: &mut u32| {
             let i = *count;
             *count += 1;
@@ -1177,6 +1179,10 @@ pub struct Executor<'p> {
     /// What ran outside the budget of the running execution (machine code, the executions native functions start) and
     /// is still to be charged to it.
     owed: Cell<usize>,
+    /// See [`Executor::refuse`].
+    refused: Cell<Option<(ErrorKind, &'static str)>>,
+    /// See [`Executor::drop_done`]. Not in `State`, which is moved for each value of a generator.
+    looked: Cell<tails::Looked>,
     /// Set by an embedder whose objects refer to others from memory of its own, which the heap is not told about when it is written. A collection of
     /// the young objects only would miss those that old objects refer to that way, so every collection is a full one.
     pub unseen_writes: Cell<bool>,
@@ -1221,7 +1227,6 @@ pub struct Executor<'p> {
     wasm_tier: Option<Box<dyn Tier + Send>>,
     /// The calls and back edges after which `wasm_tier` compiles a function of JavaScript.
     machine_threshold: machine::Threshold,
-    jit_policy: policy::Policy,
     /// How many times more a function has to get hot before any is compiled (see `Tier::patience`).
     patience: Cell<u32>,
     callees: machine::Callees,
@@ -1306,7 +1311,6 @@ impl Executor<'_> {
     pub fn with_wasm_tier(mut self, tier: impl Tier + Send + 'static) -> Self {
         self.machine_threshold = machine::Threshold(tier.threshold().max(1));
         self.patience = Cell::new(tier.patience());
-        self.jit_policy = policy::Policy::from_env();
         self.wasm_tier = Some(Box::new(tier));
         self
     }
@@ -1659,7 +1663,7 @@ impl Executor<'_> {
         let params = usize::from(own.params);
         let registers = usize::from(own.registers).max(2 + params);
         let room = st.regs.capacity() >= base + registers && st.frames.len() < st.frames.capacity();
-        if loaded.class_constructor || own.keeps_args || !room || st.level() + 1 >= STACK_LIMIT || a.profiler.is_enabled() || !self.stays_cold(own) {
+        if loaded.class_constructor || own.keeps_args || !room || Self::at_the_end(st) || a.profiler.is_enabled() || !self.stays_cold(own) {
             return false;
         }
         if let Some(calls) = prepared.calls.get() {
@@ -1778,7 +1782,7 @@ impl Executor<'_> {
                 let list = match n.forward {
                     j8framework::Forward::Apply => match rest.next().unwrap_or_default().kind() {
                         ValueKind::Undefined | ValueKind::Null => Vec::new(),
-                        list => a.list_from_array_like(Value::from(list))?,
+                        list => a.at_home_of(o, |a| a.list_from_array_like(Value::from(list)))?,
                     },
                     _ => rest.collect(),
                 };
@@ -1815,7 +1819,8 @@ impl Executor<'_> {
     }
 
     fn construct_closure<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, f: j8framework::ClosureFn, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
-        let proto = a.proto_from_ctor(new_target, a.context.object_proto)?;
+        let own = o.own(a.mc, "prototype").and_then(Value::as_object);
+        let proto = a.proto_from_ctor(new_target, own.unwrap_or(a.context.object_proto))?;
         let this: Value<'scope> = ObjectData { proto: Some(proto), ..ObjectData::default() }.alloc(a.mc).into();
         let outer = core::mem::replace(&mut a.new_target, new_target);
         let r = f(a, o, this, args);
@@ -1898,7 +1903,10 @@ impl Executor<'_> {
             }
             _ => a.get_named(new_target, "prototype")?,
         };
-        let proto = proto.as_object().unwrap_or(a.context.object_proto);
+        let proto = match proto.as_object() {
+            Some(proto) => proto,
+            None => a.fallback_proto(new_target, a.context.object_proto)?,
+        };
         Ok(ObjectData::ordinary(a.mc, Some(proto), size))
     }
 
@@ -1910,7 +1918,7 @@ impl Executor<'_> {
     }
 
     /// What a constructing frame returns for `v`: an object, or the constructed `this`.
-    fn constructed<'scope>(a: &Scope<'scope, '_>, st: &State<'scope>, loaded: &Loaded, v: Value<'scope>) -> Result<Value<'scope>, Error> {
+    fn constructed<'scope>(&self, a: &Scope<'scope, '_>, st: &State<'scope>, loaded: &Loaded, v: Value<'scope>) -> Result<Value<'scope>, Error> {
         let f = st.f();
         if let Some(o) = v.as_object().filter(|_| f.construct && loaded.derived) {
             loaded.note_instance(o);
@@ -1919,7 +1927,7 @@ impl Executor<'_> {
             return Ok(v);
         }
         if loaded.derived {
-            return Err(a.throw(ErrorKind::Type, "Derived constructors may only return object or undefined"));
+            return Err(self.refuse(a, st, ErrorKind::Type, "Derived constructors may only return object or undefined"));
         }
         let this = f.constructed(&st.side, &st.regs);
         if let Some(o) = this.as_object() {
@@ -2242,29 +2250,30 @@ impl Executor<'_> {
         Ok(a.to_boolean(blocked))
     }
 
-    fn lookup_load<'scope>(&self, a: &mut Scope<'scope, '_>, env: Option<JsEnv<'scope>>, name: &str, inside_typeof: bool) -> Result<Value<'scope>, Error> {
+    fn lookup_load<'scope>(&self, a: &mut Scope<'scope, '_>, env: Option<JsEnv<'scope>>, name: &str, inside_typeof: bool, strict: bool) -> Result<Value<'scope>, Error> {
         let found = self.lookup(a, env, name)?;
-        Self::load_found(a, found, name, inside_typeof)
+        Self::load_found(a, found, name, inside_typeof, strict)
     }
 
-    fn load_found<'scope>(a: &mut Scope<'scope, '_>, found: Found<'scope>, name: &str, inside_typeof: bool) -> Result<Value<'scope>, Error> {
+    fn load_found<'scope>(a: &mut Scope<'scope, '_>, found: Found<'scope>, name: &str, inside_typeof: bool, strict: bool) -> Result<Value<'scope>, Error> {
         match found {
             Found::Slot(c, i, _) => {
                 let v = c.load(i);
                 if matches!(v.kind(), ValueKind::Uninit) { Err(Self::uninitialized(a, name)) } else { Ok(v) }
             }
             Found::Import(binding) => a.binding_value(binding, name),
-            Found::Object(o) | Found::With(o) => a.get_named(Value::Object(o), name),
+            Found::With(o) => Self::load_from_object(a, o, name, strict),
+            Found::Object(o) => a.get_named(Value::Object(o), name),
             Found::Nothing if name == "this" => Ok(Value::Object(a.context.global_this())),
             Found::Nothing if inside_typeof => Ok(Value::Undefined),
             Found::Nothing => Err(a.throw(ErrorKind::Reference, &alloc::format!("{name} is not defined"))),
         }
     }
 
-    fn lookup_for_call<'scope>(&self, a: &mut Scope<'scope, '_>, env: Option<JsEnv<'scope>>, name: &str) -> Result<(Value<'scope>, Value<'scope>), Error> {
+    fn lookup_for_call<'scope>(&self, a: &mut Scope<'scope, '_>, env: Option<JsEnv<'scope>>, name: &str, strict: bool) -> Result<(Value<'scope>, Value<'scope>), Error> {
         match self.lookup(a, env, name)? {
-            Found::With(o) => Ok((a.get_named(Value::Object(o), name)?, Value::Object(o))),
-            found => Ok((Self::load_found(a, found, name, false)?, Value::Undefined)),
+            Found::With(o) => Ok((Self::load_from_object(a, o, name, strict)?, Value::Object(o))),
+            found => Ok((Self::load_found(a, found, name, false, strict)?, Value::Undefined)),
         }
     }
 
@@ -2285,10 +2294,62 @@ impl Executor<'_> {
                 }
             }
             Found::Import(_) => Err(a.throw(ErrorKind::Type, "Assignment to constant variable.")),
-            Found::Object(o) | Found::With(o) => a.put_named(Value::Object(o), name, v, strict),
-            Found::Nothing if strict => Err(a.throw(ErrorKind::Reference, &alloc::format!("{name} is not defined"))),
-            Found::Nothing => a.put_named(Value::Object(a.context.global), name, v, false),
+            Found::With(o) => Self::store_to_object(a, o, name, v, strict),
+            Found::Object(o) => a.put_named(Value::Object(o), name, v, strict),
+            Found::Nothing => Self::store_nowhere(a, name, v, strict),
         }
+    }
+
+    /// Where `name` is: an object that has it, the context with a variable of that name, or null if it is nowhere.
+    fn resolve_reference<'scope>(&self, a: &mut Scope<'scope, '_>, env: Option<JsEnv<'scope>>, name: &str) -> Result<Value<'scope>, Error> {
+        Ok(match self.lookup(a, env, name)? {
+            Found::Slot(c, ..) => Value::context(c),
+            // Those of a module are looked for again from here.
+            Found::Import(_) => env.map_or(Value::Null, Value::context),
+            Found::Object(o) | Found::With(o) => o.into(),
+            Found::Nothing => Value::Null,
+        })
+    }
+
+    /// The value of `name` in `base`, which [`Self::resolve_reference`] gave.
+    fn load_reference<'scope>(&self, a: &mut Scope<'scope, '_>, base: Value<'scope>, name: &str, strict: bool) -> Result<Value<'scope>, Error> {
+        match (base.as_object(), base.as_context()) {
+            (Some(o), _) => Self::load_from_object(a, o, name, strict),
+            (_, env @ Some(_)) => self.lookup_load(a, env, name, false, strict),
+            _ => Self::load_found(a, Found::Nothing, name, false, strict),
+        }
+    }
+
+    fn store_reference<'scope>(&self, a: &mut Scope<'scope, '_>, base: Value<'scope>, name: &str, v: Value<'scope>, strict: bool) -> Result<(), Error> {
+        match (base.as_object(), base.as_context()) {
+            (Some(o), _) => Self::store_to_object(a, o, name, v, strict),
+            (_, env @ Some(_)) => self.lookup_store(a, env, name, v, strict),
+            // The name was nowhere, but it may have become a global variable since.
+            _ => self.lookup_store(a, None, name, v, strict),
+        }
+    }
+
+    /// The value of a variable that is a property of `o`. It was there a moment ago.
+    fn load_from_object<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, name: &str, strict: bool) -> Result<Value<'scope>, Error> {
+        if a.has_property(o.into(), name)? {
+            return a.get_named(o.into(), name);
+        }
+        if strict { Err(Self::undefined_name(a, name)) } else { Ok(Value::Undefined) }
+    }
+
+    fn store_to_object<'scope>(a: &mut Scope<'scope, '_>, o: JsObject<'scope>, name: &str, v: Value<'scope>, strict: bool) -> Result<(), Error> {
+        if !a.has_property(o.into(), name)? && strict {
+            return Err(Self::undefined_name(a, name));
+        }
+        a.put_named(o.into(), name, v, strict)
+    }
+
+    fn store_nowhere<'scope>(a: &mut Scope<'scope, '_>, name: &str, v: Value<'scope>, strict: bool) -> Result<(), Error> {
+        if strict { Err(Self::undefined_name(a, name)) } else { a.put_named(Value::Object(a.context.global), name, v, false) }
+    }
+
+    fn undefined_name(a: &Scope<'_, '_>, name: &str) -> Error {
+        a.throw(ErrorKind::Reference, &alloc::format!("{name} is not defined"))
     }
 
     fn declaration_context<'scope>(&self, env: Option<JsEnv<'scope>>) -> Option<JsEnv<'scope>> {
@@ -2486,9 +2547,7 @@ impl Executor<'_> {
 
     /// Remembers that the running script made `main` by `eval` or `Function`, for an embedder that asks where an import is from.
     fn remember_origin(&self, main: FuncId) {
-        if self.module_hooks.get().import.is_some()
-            && let Some(running) = self.running_script()
-        {
+        if let Some(running) = self.running_script() {
             let origin = self.origin(running);
             self.origins.borrow_mut().insert(main.0 - CodeUnit::MAIN, origin);
         }
@@ -2608,6 +2667,9 @@ impl Executor<'_> {
             if self.halts(a, budget) == Halt::Pause {
                 return Ok(None);
             }
+            if Self::at_the_end(st) && self.tier.is_none() {
+                self.drop_done(st);
+            }
             // A collection may move the code: everything below is reloaded after one.
             if self.tier.is_some() && st.f().pc == 0 && self.tier_enter(a, st, budget)? {
                 continue;
@@ -2662,7 +2724,7 @@ impl Executor<'_> {
         if self.owed.get() != 0 || budget.tick <= 0 {
             self.top_up(a, st, budget);
         }
-        budget.tick > 0 && !budget.interrupted && self.tier.is_none() && self.debug.is_none()
+        budget.tick > 0 && !budget.interrupted && self.tier.is_none() && self.debug.is_none() && !Self::at_the_end(st)
     }
 
     /// Charges what is owed, and takes the next steps if there are none and nobody wants the execution to stop: the machine code of all functions that wait
@@ -3196,7 +3258,7 @@ impl Executor<'_> {
         let callee = f.closure(&st.regs);
         let outer = callee.as_object().and_then(|o| o.closure()).and_then(|c| c.env);
         let map = if strict { None } else { self.arguments_map(env, outer, args.len()) };
-        let o = a.arguments_object(map, &args, (!strict).then_some(callee), Self::throw_type_error);
+        let o = a.arguments_object(map, &args, (!strict).then_some(callee));
         Ok(o.into())
     }
 
@@ -3215,10 +3277,6 @@ impl Executor<'_> {
             }
         }
         slots.iter().any(Option::is_some).then_some(j8framework::ArgumentsMap { env, slots })
-    }
-
-    fn throw_type_error<'scope>(a: &mut Scope<'scope, '_>, _: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        Err(a.throw(ErrorKind::Type, "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"))
     }
 
     fn define_class<'scope>(a: &mut Scope<'scope, '_>, b: &j8bytecode::ClassBoilerplate, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -3285,7 +3343,7 @@ impl Executor<'_> {
                 if src.is_nullish() {
                     return Err(a.throw(ErrorKind::Type, "Cannot destructure 'undefined' or 'null'"));
                 }
-                let exclude = args.iter().skip(1).filter(|k| !matches!(k.kind(), ValueKind::Symbol(_))).map(|&k| a.property_key(k)).collect::<Result<Vec<_>, _>>()?;
+                let exclude = args.iter().skip(1).map(|&k| a.to_property_key(k)).collect::<Result<Vec<_>, _>>()?;
                 let ob = a.object();
                 a.copy_data(ob, src, &exclude)?;
                 Ok(ob.into())
@@ -3398,6 +3456,19 @@ impl Executor<'_> {
                 self.declare_eval(a, arg(2).as_context(), &name, Some(arg(1)))?;
                 Ok(Value::Undefined)
             }
+            Runtime::ResolveReference => {
+                let name = text(a, arg(0))?;
+                self.resolve_reference(a, arg(1).as_context(), &name)
+            }
+            Runtime::LoadReference => {
+                let name = text(a, arg(1))?;
+                self.load_reference(a, arg(0), &name, arg(2) == Value::Bool(true))
+            }
+            Runtime::StoreReference => {
+                let name = text(a, arg(1))?;
+                self.store_reference(a, arg(0), &name, arg(2), arg(3) == Value::Bool(true))?;
+                Ok(Value::Undefined)
+            }
             Runtime::ThrowConstAssignError => Err(a.throw(ErrorKind::Type, "Assignment to constant variable.")),
             Runtime::DefineClass => {
                 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a constant pool index")]
@@ -3405,19 +3476,38 @@ impl Executor<'_> {
                 let Some(Constant::Class(b)) = loaded.bytecode().constants.get(k) else { unreachable!("a class boilerplate") };
                 Self::define_class(a, b, args)
             }
+            Runtime::SetFunctionName => {
+                if let Some(f) = arg(0).as_object() {
+                    a.set_function_name(f, arg(1), None)?;
+                }
+                Ok(Value::Undefined)
+            }
+            Runtime::CreateAutoAccessor => {
+                let name = text(a, arg(2))?;
+                Ok(a.auto_accessor(arg(0), arg(1) == Value::Bool(true), &name).into())
+            }
             Runtime::CreatePrivateNameSymbol | Runtime::CreatePrivateBrandSymbol => {
                 let desc = text(a, arg(0))?;
                 Ok(Value::Symbol(a.private_name(&desc)))
             }
             // The array is for the class alone, whose code takes one of these out.
             Runtime::CreatePrivateAccessors => Ok(a.array_from_slice(&[arg(0), arg(1)]).into()),
-            Runtime::LoadFromSuper | Runtime::LoadKeyedFromSuper => a.super_get(arg(1), arg(2), arg(0)),
+            Runtime::LoadFromSuper | Runtime::LoadKeyedFromSuper => {
+                let base = a.super_proto(arg(1))?;
+                a.super_get(base, arg(2), arg(0))
+            }
+            Runtime::LoadFromSuperBase => a.super_get(arg(1).as_object(), arg(2), arg(0)),
+            Runtime::SuperBase => Ok(a.super_proto(arg(0))?.map_or(Value::Null, Value::Object)),
             Runtime::StoreToSuper | Runtime::StoreKeyedToSuper => {
-                a.super_set(arg(1), arg(2), arg(3), arg(0))?;
+                a.super_set(arg(1).as_object(), arg(2), arg(3), arg(0), arg(4) == Value::Bool(true))?;
                 Ok(arg(3))
             }
             Runtime::ThrowUnsupportedSuperError => Err(a.throw(ErrorKind::Reference, "Unsupported reference to 'super'")),
             Runtime::ThrowStaticPrototypeError => Err(a.throw(ErrorKind::Type, "Classes may not have a static property named 'prototype'")),
+            Runtime::ThrowReferenceError => {
+                let m = text(a, arg(0))?;
+                Err(a.throw(ErrorKind::Reference, &m))
+            }
             Runtime::ThrowTypeError => {
                 let m = text(a, arg(0))?;
                 Err(a.throw(ErrorKind::Type, &m))
@@ -3488,18 +3578,30 @@ impl Executor<'_> {
                 Ok(self.function_object(a, closure).into())
             }
             Runtime::DynamicImportCall => {
+                let phase = match arg(2).as_number() {
+                    Some(0.0) => j8framework::ImportPhase::Source,
+                    Some(1.0) => j8framework::ImportPhase::Defer,
+                    _ => j8framework::ImportPhase::Evaluation,
+                };
                 if let Some(hook) = self.module_hooks.get().import {
-                    return hook(a, self.origin(loaded.base), arg(1), arg(3));
+                    return hook(a, self.origin(loaded.base), arg(1), arg(3), phase);
                 }
-                let referrer = self.referrer(a, loaded.base);
-                self.dynamic_import(a, &referrer, arg(1))
+                let referrer = self.referrer(self.origin(loaded.base));
+                self.dynamic_import(a, &referrer, arg(1), arg(3), phase)
             }
             Runtime::DefineAccessorPropertyUnchecked => {
                 if let Some(o) = arg(0).as_object() {
+                    let named = arg(4).as_number() == Some(1.0);
                     if let Some(g) = arg(2).as_object() {
+                        if named {
+                            a.set_function_name(g, arg(1), Some("get"))?;
+                        }
                         a.define_accessor_keyed(o, arg(1), g, false, true)?;
                     }
                     if let Some(s) = arg(3).as_object() {
+                        if named {
+                            a.set_function_name(s, arg(1), Some("set"))?;
+                        }
                         a.define_accessor_keyed(o, arg(1), s, true, true)?;
                     }
                 }
@@ -3661,21 +3763,22 @@ impl Executor<'_> {
         use j8framework::{CoroutineState as S, Settlement, Waiting as W};
         let level = self.deeper(a)?;
         a.check_stack()?;
-        let (state, waiting, async_generator) = Self::coroutine_mut(a, co, |c| (c.state, core::mem::replace(&mut c.waiting, W::Nothing), c.requests.is_some()));
-        let (mut mode, mut rethrow) = (mode, false);
-        match waiting {
-            W::Yield(_) if mode == Resume::Next => return Ok(Resumed::Step(Step::Yield(value))),
-            W::Yield(_) => rethrow = true,
-            W::Return => mode = if mode == Resume::Next { Resume::Return } else { Resume::Throw },
-            W::Nothing | W::Await(_) | W::Rethrow => {
-                if async_generator && mode == Resume::Return && state != S::Running {
-                    Self::coroutine_mut(a, co, |c| c.waiting = W::Return);
-                    return Ok(Resumed::Step(Step::Await(value)));
+        let mut mode = mode;
+        let (state, step, callee) = Self::coroutine_mut(a, co, |c| {
+            let (state, callee) = (c.state, c.frame.closure);
+            let mut rethrow = false;
+            match core::mem::replace(&mut c.waiting, W::Nothing) {
+                W::Yield(_) if mode == Resume::Next => return (state, Some(Step::Yield(value)), callee),
+                W::Yield(_) => rethrow = true,
+                W::Return => mode = if mode == Resume::Next { Resume::Return } else { Resume::Throw },
+                W::Nothing | W::Await(_) | W::Rethrow => {
+                    if c.requests.is_some() && mode == Resume::Return && state != S::Running {
+                        c.waiting = W::Return;
+                        return (state, Some(Step::Await(value)), callee);
+                    }
                 }
             }
-        }
-        if state == S::Suspended {
-            Self::coroutine_mut(a, co, |c| {
+            if state == S::Suspended {
                 c.state = S::Running;
                 c.mode = mode;
                 c.input = value;
@@ -3683,7 +3786,11 @@ impl Executor<'_> {
                 if rethrow {
                     c.waiting = W::Rethrow;
                 }
-            });
+            }
+            (state, None, callee)
+        });
+        if let Some(step) = step {
+            return Ok(Resumed::Step(step));
         }
         match (state, mode) {
             (S::Suspended, _) => {}
@@ -3692,7 +3799,6 @@ impl Executor<'_> {
             (S::Completed, Resume::Return) => return Ok(Resumed::Step(Step::Done(value))),
             (S::Completed, Resume::Throw) => return Err(a.throw_value(value)),
         }
-        let callee = Self::coroutine(co, |c| c.frame.closure);
         let Some(closure) = callee.as_object().and_then(|o| o.closure()) else { unreachable!("a generator's function") };
         if let Some(st) = self.open_again(a, co, self.function(closure.func), closure.func) {
             return Ok(Resumed::Frame(st, level));
@@ -3858,12 +3964,12 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         self.frames().take(limit).map(captured).collect()
     }
 
-    fn call_site(&self, a: &Scope<'scope, '_>, frame: &j8framework::Captured) -> j8framework::CallSite {
+    fn call_site(&self, _: &Scope<'scope, '_>, frame: &j8framework::Captured) -> j8framework::CallSite {
         // Errors of a quick function are thrown away: the interpreter runs it again.
         debug_assert_ne!(frame.at as usize, Frame::NOWHERE, "machine code did not say where it is");
         let loaded: &Loaded = unsafe { frame.code.get() };
         let (line, column) = self.bytecode_of(loaded).position_at(frame.at).zip(loaded.script()).map_or((0, 0), |(p, s)| s.locate(p.source));
-        j8framework::CallSite { function: loaded.info.name.as_str().into(), script: self.referrer(a, loaded.base).into(), line, column, constructor: frame.constructor }
+        j8framework::CallSite { function: loaded.info.name.as_str().into(), script: self.referrer(loaded.base).into(), line, column, constructor: frame.constructor }
     }
 
     fn collect(&self, a: &mut Scope<'scope, '_>, held: &mut [Value<'scope>]) -> bool {
@@ -3878,6 +3984,54 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
     fn constructs(&self, closure: &Closure<'scope>) -> bool {
         let loaded: &Loaded = unsafe { closure.code.expect("closures carry their code").get() };
         loaded.constructs || loaded.class_constructor
+    }
+
+    fn told_of(&self, a: &mut Scope<'scope, '_>, function: JsObject<'scope>) -> Option<Value<'scope>> {
+        let plain = |c: Closure<'scope>| {
+            let loaded = self.code(&c);
+            loaded.constructs && !loaded.class_constructor && !loaded.strict
+        };
+        let tells = |a: &Scope<'scope, '_>, o: JsObject<'scope>| !a.is_elsewhere(o) && o.closure().is_some_and(plain);
+        if !tells(a, function) {
+            return None;
+        }
+        // The first register has the function until that is overwritten.
+        let of = |st: &State<'scope>, f: &Frame| st.regs.get(f.base).and_then(|v| v.as_object()).filter(|o| o.closure().and_then(|c| c.code).is_some_and(|code| code.id() == f.loaded.0.id()));
+        // The thrower is the getter of both names, so the instruction that asks has to say which it is.
+        let mut frames = self.frames().peekable();
+        let which = |name: &str| ["caller", "arguments"].into_iter().find(|&n| n == name);
+        let asked = frames.peek().and_then(|(st, f)| {
+            let loaded: &Loaded = unsafe { f.loaded.0.get() };
+            let w = self.bytecode_of(loaded).insns.get(f.insn).copied()?;
+            match w.op()? {
+                Op::GetNamed => which(Self::name_at(loaded, usize::from(w.b()))),
+                Op::CallNamed => which(Self::name_at(loaded, usize::from(w.d()))),
+                // Also what functions with very many constants do for a name.
+                Op::GetKeyed => match st.regs.get(f.base + usize::from(w.b()))?.kind() {
+                    ValueKind::String(name) => which(&name.to_string()),
+                    _ => None,
+                },
+                _ => None,
+            }
+        });
+        let Some(asked) = asked else { return Some(Value::Null) };
+        let Some((st, f)) = frames.find(|&(st, f)| of(st, f).is_some_and(|o| ScopeLocal::ptr_eq(o, function))) else { return Some(Value::Null) };
+        if asked == "arguments" {
+            let loaded: &Loaded = unsafe { f.loaded.0.get() };
+            if !loaded.prepared().keeps_args {
+                return Some(Value::Null);
+            }
+            let args = f.args(&st.side);
+            drop(frames);
+            return Some(a.arguments_object(None, &args, Some(function.into())).into());
+        }
+        // Native functions between them start another state. The code of an `eval` is as if it were in the function.
+        let is_main = |f: &Frame| {
+            let loaded: &Loaded = unsafe { f.loaded.0.get() };
+            loaded.id.0 == loaded.base
+        };
+        let caller = frames.take_while(|(outer, _)| core::ptr::eq(*outer, st)).find(|(_, f)| !is_main(f)).and_then(|(st, f)| of(st, f));
+        Some(caller.filter(|&o| tells(a, o)).map_or(Value::Null, Value::Object))
     }
 
     fn subtracts(&self, a: &Scope<'scope, '_>, callee: Value<'scope>) -> Option<bool> {
@@ -3896,6 +4050,18 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         if of == PARAMETERS { Some(false) } else { (of == [PARAMETERS[1], PARAMETERS[0]]).then_some(true) }
     }
 
+    fn ignores_after(&self, a: &Scope<'scope, '_>, callee: Value<'scope>, count: u16) -> bool {
+        let Some((o, closure)) = callee.as_object().and_then(|o| Some((o, o.closure()?))) else { return false };
+        let loaded = self.code(&closure);
+        if a.is_elsewhere(o) || self.debug.is_some() || loaded.generator || loaded.asynchronous || loaded.class_constructor {
+            return false;
+        }
+        if loaded.body.get().is_none() {
+            self.compile_deferred(a.mc, loaded);
+        }
+        u32::from(self.bytecode_of(loaded).params) <= u32::from(count) && !loaded.prepared().keeps_args
+    }
+
     fn require_module(&self, a: &mut Scope<'scope, '_>, path: &str, text: &str) -> Result<JsObject<'scope>, Error> {
         self.require_module(a, path, text)
     }
@@ -3908,7 +4074,7 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
                 let file = Executor::source_url(src).unwrap_or(EVAL_FILE);
                 let module = match CodeUnit::compile_eval(&j8framework::Source { text: src, file }, kind, hidden, self.debug_info()) {
                     Ok(m) => m,
-                    Err(e) => return Err(a.raise(e)),
+                    Err(e) => return Err(e),
                 };
                 let main = self.load_script(a.mc, module, file, src.into());
                 self.remember_origin(main);
@@ -3918,6 +4084,12 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
         };
         let level = self.deeper(a)?;
         self.deep(level, || self.run_script_from(a, main, safe))
+    }
+
+    fn import(&self, a: &mut Scope<'scope, '_>, specifier: Value<'scope>) -> Result<Value<'scope>, Error> {
+        // The script may be one of another realm: where it is from is all that counts here.
+        let referrer = self.running_script().map(|base| self.referrer(self.origin(base))).unwrap_or_default();
+        self.dynamic_import(a, &referrer, specifier, Value::Undefined, j8framework::ImportPhase::Evaluation)
     }
 
     fn resume(&self, a: &mut Scope<'scope, '_>, co: JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error> {
@@ -3939,8 +4111,30 @@ impl<'scope> Invoke<'scope> for Executor<'_> {
 
     fn construct(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
         if let Some(o) = callee.as_object().filter(|&o| a.is_elsewhere(o)) {
-            return a.at_home_of(o, |a| self.construct(a, callee, args, new_target));
+            self.refused.set(None);
+            let made = a.at_home_of(o, |a| self.construct_here(a, callee, args, new_target));
+            // That the constructor did not make an object is found once it has ended, so not in its realm.
+            return match (made, self.refused.take()) {
+                (Err(_), Some(message)) => Err(a.throw(message.0, message.1)),
+                (made, _) => made,
+            };
         }
+        let made = self.construct_here(a, callee, args, new_target);
+        self.refused.set(None);
+        made
+    }
+}
+
+impl Executor<'_> {
+    /// Notes that the construction that started the execution fails because of what the constructor returned.
+    fn refuse<'scope>(&self, a: &Scope<'scope, '_>, st: &State<'scope>, kind: ErrorKind, message: &'static str) -> Error {
+        if st.frames.len() == 1 && st.f().construct {
+            self.refused.set(Some((kind, message)));
+        }
+        a.throw(kind, message)
+    }
+
+    fn construct_here<'scope>(&self, a: &mut Scope<'scope, '_>, callee: Value<'scope>, args: &[Value<'scope>], new_target: Value<'scope>) -> Result<Value<'scope>, Error> {
         let level = self.deeper(a)?;
         a.check_stack()?;
         let mut st = self.state(a);
@@ -4334,11 +4528,11 @@ impl<'p> Executor<'p> {
                     return Ok(Some(Execution { state, after: After::Reaction(capability) }));
                 }
             }
-            J::Reaction { reaction: R::Module { module }, value, rejected } => {
+            J::Reaction { reaction: R::Module { module, home }, value, rejected } if !a.is_elsewhere(home) => {
                 all.evaluation = Some(a.module_settled(module, value, rejected)?);
                 return Ok(None);
             }
-            J::Import { module, promise } => {
+            J::Import { module, promise, deferred: false } if !a.is_elsewhere(promise) => {
                 all.evaluation = Some(a.start_import(module, promise));
                 return Ok(None);
             }

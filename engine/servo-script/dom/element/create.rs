@@ -93,6 +93,7 @@ use crate::dom::svg::svgcircleelement::SVGCircleElement;
 use crate::dom::svg::svgdefselement::SVGDefsElement;
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::svg::svgellipseelement::SVGEllipseElement;
+use crate::dom::svg::svgforeignobjectelement::SVGForeignObjectElement;
 use crate::dom::svg::svggelement::SVGGElement;
 use crate::dom::svg::svgimageelement::SVGImageElement;
 use crate::dom::svg::svglineargradientelement::SVGLinearGradientElement;
@@ -125,12 +126,17 @@ fn create_svg_element(
     prefix: Option<Prefix>,
     document: &Document,
     proto: Option<HandleObject>,
+    creator: ElementCreator,
 ) -> DomRoot<Element> {
     assert_eq!(name.ns, ns!(svg));
 
     macro_rules! make(
         ($ctor:ident) => ({
             let obj = $ctor::new(cx, name.local, prefix, document, proto);
+            DomRoot::upcast(obj)
+        });
+        ($ctor:ident, $arg:expr) => ({
+            let obj = $ctor::new(cx, name.local, prefix, document, proto, $arg);
             DomRoot::upcast(obj)
         });
     );
@@ -140,6 +146,7 @@ fn create_svg_element(
         local_name!("circle") => make!(SVGCircleElement),
         local_name!("defs") => make!(SVGDefsElement),
         local_name!("ellipse") => make!(SVGEllipseElement),
+        local_name!("foreignObject") => make!(SVGForeignObjectElement),
         local_name!("g") => make!(SVGGElement),
         local_name!("image") => make!(SVGImageElement),
         local_name!("line") => make!(SVGLineElement),
@@ -154,7 +161,7 @@ fn create_svg_element(
         local_name!("marker") => make!(SVGMarkerElement),
         local_name!("mask") => make!(SVGMaskElement),
         local_name!("script") => make!(SVGScriptElement),
-        local_name!("style") => make!(SVGStyleElement),
+        local_name!("style") => make!(SVGStyleElement, creator),
         local_name!("title") => make!(SVGTitleElement),
         local_name!("stop") => make!(SVGStopElement),
         local_name!("rect") => make!(SVGRectElement),
@@ -527,7 +534,7 @@ pub(crate) fn create_element(
     let prefix = name.prefix.clone();
     match name.ns {
         ns!(html) => create_html_element(cx, name, prefix, is, document, creator, mode, proto),
-        ns!(svg) => create_svg_element(cx, name, prefix, document, proto),
+        ns!(svg) => create_svg_element(cx, name, prefix, document, proto, creator),
         ns!(mathml) => create_mathml_element(cx, name, prefix, document, proto),
         _ => Element::new(cx, name.local, name.ns, prefix, document, proto),
     }

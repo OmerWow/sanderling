@@ -1175,6 +1175,12 @@ impl WebViewRenderer {
         // its ancestor pipelines.
         let mut previous_pipeline_id = None;
         for hit_test_result in hit_test_results {
+            // Sanderling: a frame that lies behind what the mouse is over does not scroll.
+            if previous_pipeline_id.is_some_and(|inner| {
+                !self.is_same_or_ancestor(hit_test_result.pipeline_id, inner)
+            }) {
+                continue;
+            }
             let pipeline_details = self.pipelines.get_mut(&hit_test_result.pipeline_id)?;
             if previous_pipeline_id.replace(hit_test_result.pipeline_id) !=
                 Some(hit_test_result.pipeline_id)
@@ -1556,6 +1562,12 @@ impl WebViewRenderer {
         .then(&LayoutTransform::from_untyped(
             &pinch_zoom_transform.to_3d(),
         ))
+    }
+
+    /// Sanderling: whether a page is `inner` itself or one that `inner` is a frame of.
+    fn is_same_or_ancestor(&self, pipeline_id: PipelineId, inner: PipelineId) -> bool {
+        let parent = |id: &PipelineId| self.pipelines.get(id)?.parent_pipeline_id;
+        std::iter::successors(Some(inner), parent).any(|id| id == pipeline_id)
     }
 
     /// If the pipeline is in the current frame tree, find its parent [`PipelineId`] and

@@ -66,6 +66,14 @@ impl<'scope> Scope<'scope, '_> {
         self.mc.take_exception().unwrap_or_default()
     }
 
+    /// The error for a property of undefined or null. No script is asked for the text of its key.
+    pub fn no_properties(&self, target: Value<'scope>, key: Value<'scope>) -> Error {
+        match key.kind() {
+            ValueKind::String(s) => self.nullish_error(target, "read", &s),
+            _ => self.nullish_error(target, "read", &self.describe(key)),
+        }
+    }
+
     pub(super) fn nullish_error(&self, target: Value<'scope>, verb: &str, key: &str) -> Error {
         let what = if target == Value::Undefined { "undefined" } else { "null" };
         let doing = if verb == "set" { "setting" } else { "reading" };

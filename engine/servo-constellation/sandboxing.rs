@@ -161,15 +161,6 @@ fn place() -> impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)> {
         .chain([("LANG".into(), language.into())])
 }
 
-/// Forward only the two explicit JIT switches, never arbitrary environment contents.
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-fn jit_switches() -> impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)> {
-    [("J8_TRACE_JIT", "1"), ("J8_ADAPTIVE_JIT", "0")]
-        .into_iter()
-        .filter(|(key, value)| env::var_os(key).is_some_and(|v| v == *value))
-        .map(|(key, value)| (key.into(), value.into()))
-}
-
 /// Sanderling: keeps why the sandbox does not work here, for the user.
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn note_sandbox(error: Option<&impl ToString>) {
@@ -189,7 +180,6 @@ pub fn spawn_multiprocess(
     let environment: Vec<_> = ["RUST_BACKTRACE", "RUST_LOG", "SANDERLING_SLOW_STEPS"]
         .into_iter()
         .filter_map(|name| Some((name.into(), env::var_os(name)?)))
-        .chain(jit_switches())
         .chain(place())
         .collect();
     let child = sanderling_sandbox::spawn(
@@ -223,7 +213,6 @@ pub fn spawn_multiprocess(
     let environment = ["RUST_BACKTRACE", "RUST_LOG", "LD_LIBRARY_PATH", "LD_PRELOAD"]
         .into_iter()
         .filter_map(|name| Some((name.into(), env::var_os(name)?)))
-        .chain(jit_switches())
         .chain(place());
     let arguments = ["--content-process", &token];
     let errors = sanderling_sandbox::error_output();

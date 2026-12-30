@@ -276,7 +276,16 @@ impl Texts {
             match len.cmp(&digits) {
                 core::cmp::Ordering::Greater => ei += 1,
                 core::cmp::Ordering::Less => ei -= 1,
-                core::cmp::Ordering::Equal => return (s, ei),
+                core::cmp::Ordering::Equal => {
+                    // Rounding may have made it as large as the least number with this exponent, which is nearer with one more digit.
+                    if s[1..].bytes().all(|c| c == b'0') {
+                        let finer = Self::scaled(x, digits - ei).to_str_radix(10);
+                        if i64::try_from(finer.len()) == Ok(digits) {
+                            return (finer, ei - 1);
+                        }
+                    }
+                    return (s, ei);
+                }
             }
         }
     }
@@ -340,7 +349,7 @@ impl Texts {
         let (int, frac) = padded.split_at(padded.len() - fdu);
         let body = if fdu == 0 { String::from(int) } else { alloc::format!("{int}.{frac}") };
         let sign = if x < 0.0 { "-" } else { "" };
-        Ok(a.string(&alloc::format!("{sign}{body}")).into())
+        Ok(a.string_from(&alloc::format!("{sign}{body}"), true).into())
     }
 
     fn exponential(digits: &str, e: i64) -> String {
@@ -377,7 +386,7 @@ impl Texts {
             let (d, e) = Self::significant(ax, f as i64 + 1);
             Self::exponential(&d, e)
         };
-        Ok(a.string(&alloc::format!("{sign}{s}")).into())
+        Ok(a.string_from(&alloc::format!("{sign}{s}"), true).into())
     }
 
     fn to_precision<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
@@ -407,7 +416,7 @@ impl Texts {
         } else {
             alloc::format!("0.{}{digits}", "0".repeat(usize::try_from(-(e + 1)).unwrap_or(0)))
         };
-        Ok(a.string(&alloc::format!("{sign}{s}")).into())
+        Ok(a.string_from(&alloc::format!("{sign}{s}"), true).into())
     }
 
     locale_method!(to_locale_string, crate::intl::NumberFormats::number_to_locale_string, Self::to_locale_string_plain);

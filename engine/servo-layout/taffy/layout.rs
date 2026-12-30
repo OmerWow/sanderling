@@ -201,6 +201,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         if let Some(index) = index.checked_sub(self.source_child_nodes.len()) {
             // This also changes boxes inside of a subgrid that may have been laid out ahead.
             self.look_ahead.discard_full_layouts(|_| true);
+            self.look_ahead.measured = None;
             return compute_child_layout(
                 &mut self.items_of_subgrids[index].borrow_mut(),
                 self.layout_context,
@@ -209,12 +210,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
             )
             .output;
         }
-        // Subgrid tracks can change between two requests with identical
-        // LayoutInput. Only reuse ordinary child measurements in a full pass.
-        let ordinary_grid = self.purpose == Purpose::Layout &&
-            self.inherited_tracks.is_none() &&
-            self.items_of_subgrids.is_empty();
-        if ordinary_grid && let Some(size) = self.look_ahead.reuse_measurement(index, inputs) {
+        if let Some(size) = self.look_ahead.reuse_measurement(index, inputs) {
             return taffy::LayoutOutput::from_outer_size(size);
         }
         let ChildLayout {
@@ -238,16 +234,13 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         if inputs.run_mode == RunMode::PerformLayout {
             self.look_ahead.finished[index] = true;
             self.child_specific_layout_infos[index] = specific_layout_info;
-        } else if ordinary_grid && self.look_ahead.enabled &&
+        } else if self.look_ahead.enabled &&
             inputs.run_mode == RunMode::ComputeSize &&
             inputs.axis == RequestedAxis::Vertical &&
             inputs.available_space.height == AvailableSpace::MinContent
         {
-            let axes = self.source_child_nodes[index].borrow().subgridded_axes();
-            if !axes.width && !axes.height {
-                let recent = self.look_ahead.measured.get_or_insert_with(|| Box::new([None; RECENT]));
-                recent[index % RECENT] = Some((index, inputs, output.size));
-            }
+            let recent = self.look_ahead.measured.get_or_insert_with(|| Box::new([None; RECENT]));
+            recent[index % RECENT] = Some((index, inputs, output.size));
         }
         output
     }
@@ -694,6 +687,8 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
         area_width: f32,
     ) {
         if self.purpose.needs(axis) {
+            // A subgrid measured before has other tracks now.
+            self.look_ahead.measured = None;
             self.set_tracks_of_subgrid(usize::from(child), axis, tracks, area_width);
         }
     }

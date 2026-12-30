@@ -226,19 +226,27 @@ impl<'a> Compiler<'a, '_> {
         self.bind_pattern(pattern, entry, true)
     }
 
+    /// Evaluates what a loop goes over. The names its head declares are there, but have no value yet.
+    fn for_right(&mut self, left: &'a ForStatementLeft<'a>, right: &'a Expression<'a>, d: Reg) -> Result<(), Error> {
+        match Decls::for_right(self.src.text, left, right) {
+            Some(names) => self.scoped(&names, |c| c.expr(right, d)),
+            None => self.expr(right, d),
+        }
+    }
+
     pub(super) fn for_of(&mut self, f: &'a ForOfStatement<'a>) -> Result<(), Error> {
         if f.r#await {
             return self.for_await(f);
         }
-        let label = self.take_label();
+        let labels = self.take_labels();
         // `for (const side of [-1, 1])` needs no array.
-        let parts = Self::array_parts(&f.right).filter(|parts| !parts.is_empty());
+        let parts = Self::array_parts(&f.right).filter(|parts| !parts.is_empty() && Decls::for_right(self.src.text, &f.left, &f.right).is_none());
         let count = parts.as_ref().map_or(0, |parts| u16::try_from(parts.len()).expect("only a few"));
         let src = self.temps(count + 1);
         let iter = match parts {
             Some(parts) => self.iterate_parts(src, &parts)?,
             None => {
-                self.expr(&f.right, src)?;
+                self.for_right(&f.left, &f.right, src)?;
                 self.at_name(f.right.span().start);
                 self.iterate(src)
             }
@@ -270,7 +278,7 @@ impl<'a> Compiler<'a, '_> {
         self.iterator_next(iter, v);
         self.branch_if(Op::JumpIfTrue, iter.offset(2), &mut exit);
         self.bind(&mut got);
-        self.push_jump(label, true, true);
+        self.push_jump(labels, true, true);
         self.closing_on_throw(iter, |c| {
             c.scoped(&Decls::for_head(&f.left), |c| {
                 c.disposing(Using::in_head(&f.left), |c| {
@@ -298,9 +306,9 @@ impl<'a> Compiler<'a, '_> {
     }
 
     fn for_await(&mut self, f: &'a ForOfStatement<'a>) -> Result<(), Error> {
-        let label = self.take_label();
+        let labels = self.take_labels();
         let src = self.temp();
-        self.expr(&f.right, src)?;
+        self.for_right(&f.left, &f.right, src)?;
         let rec = self.async_iterate(src);
         let done = rec.offset(2);
         let next_result = self.temp();
@@ -324,7 +332,7 @@ impl<'a> Compiler<'a, '_> {
                 c.release(t);
                 c.get_named(next_result, next_result, "value");
                 c.boolean(done, false);
-                c.push_jump(label, true, true);
+                c.push_jump(labels, true, true);
                 c.scoped(&Decls::for_head(&f.left), |c| {
                     c.disposing(Using::in_head(&f.left), |c| {
                         c.for_left(&f.left, next_result)?;
@@ -397,10 +405,16 @@ impl<'a> Compiler<'a, '_> {
     }
 
     pub(super) fn for_in(&mut self, f: &'a ForInStatement<'a>) -> Result<(), Error> {
-        let label = self.take_label();
+        let labels = self.take_labels();
         let mut exit = Label::default();
+        // `for (var a = 1 in b)`.
+        if let ForStatementLeft::VariableDeclaration(d) = &f.left
+            && d.declarations.iter().any(|v| v.init.is_some())
+        {
+            self.declaration(d)?;
+        }
         let receiver = self.temp();
-        self.expr(&f.right, receiver)?;
+        self.for_right(&f.left, &f.right, receiver)?;
         self.branch_if(Op::JumpIfNullish, receiver, &mut exit);
         self.op(Op::ToObject, receiver, receiver, Reg(0));
         // The enumeration state: cache type, cache array, length, index.
@@ -414,7 +428,7 @@ impl<'a> Compiler<'a, '_> {
         let header = self.e().loop_header();
         self.e().branch(Op::JumpIfForInDone, index.0, length.0, &mut exit);
         self.op(Op::ForInNext, v, receiver, state);
-        self.push_jump(label, true, true);
+        self.push_jump(labels, true, true);
         let mut skip = Label::default();
         self.branch_if(Op::JumpIfUndefined, v, &mut skip);
         self.scoped(&Decls::for_head(&f.left), |c| {

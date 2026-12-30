@@ -70,13 +70,12 @@ use metrics::MAX_TASK_NS;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::image_cache::{ImageCacheFactory, ImageCacheResponseMessage};
-use net_traits::page_redirects;
 use net_traits::pub_domains::is_same_site;
 use net_traits::request::{Referrer, RequestId};
 use net_traits::response::ResponseInit;
 use net_traits::{
     FetchMetadata, FetchResponseMsg, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
-    ResourceThreads, ResourceTimingType,
+    ResourceThreads, ResourceTimingType, page_redirects,
 };
 use paint_api::{CrossProcessPaintApi, PinchZoomInfos, PipelineExitSource, VisibleArea};
 use percent_encoding::percent_decode;
@@ -147,9 +146,7 @@ use crate::dom::customelementregistry::{
     CallbackReaction, CustomElementDefinition, CustomElementReactionStack,
 };
 use crate::dom::document::focus::FocusableArea;
-use crate::dom::document::{
-    AbortReason, Document, HasBrowsingContext, IsHTMLDocument, visited,
-};
+use crate::dom::document::{AbortReason, Document, HasBrowsingContext, IsHTMLDocument, visited};
 use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmliframeelement::{HTMLIFrameElement, IframeContext, ProcessingMode};
@@ -168,12 +165,12 @@ use crate::dom::windowproxy::{CreatorBrowsingContextInfo, WindowProxy};
 use crate::event_loop::devtools::{self, DevtoolsState};
 use crate::event_loop::document_collection::DocumentCollection;
 use crate::event_loop::document_loader::DocumentLoader;
-use crate::event_loop::{known_cookies, known_storage};
 use crate::event_loop::script_mutation_observers::ScriptMutationObservers;
 use crate::event_loop::script_window_proxies::ScriptWindowProxies;
 use crate::event_loop::slow_steps::Step;
 use crate::event_loop::svg_font::SvgFontResolver;
 use crate::event_loop::webdriver_handlers::{self, jsval_to_webdriver};
+use crate::event_loop::{known_cookies, known_storage};
 use crate::fetch::network_listener::submit_timing;
 use crate::machine_code;
 use crate::messaging::{
@@ -351,6 +348,9 @@ pub struct ScriptThread {
 
     /// Changed for Sanderling: how long the last "update the rendering" took.
     last_rendering_duration: Cell<Duration>,
+    /// Added for Sanderling.
+    #[no_trace]
+    turns: Turns,
     /// State that is common to `WebView`s to be shared with all of their `Pipeline`s. Each
     /// is stored as a `Weak` and pruned lazily so that there does not need to be any
     /// management when `WebView`s are closed.
@@ -374,6 +374,9 @@ pub struct ScriptThread {
 
     /// A vector containing parser contexts which have not yet been fully processed
     incomplete_parser_contexts: IncompleteParserContexts,
+    /// Added for Sanderling: the requests for pages whose content has not arrived whole.
+    #[no_trace]
+    page_fetches: RefCell<FxHashMap<PipelineId, FetchController>>,
 
     /// An [`ImageCacheFactory`] to use for creating [`ImageCache`]s for all of the
     /// child `Pipeline`s.
@@ -695,19 +698,90 @@ impl ScriptThreadFactory for ScriptThread {
     }
 }
 
-/// Added for Sanderling: like other browsers, let pages hear of buttons and keys before their timers
-/// and other tasks. What the constellation sent before an event still comes before it.
-fn put_urgent_input_first(messages: &mut VecDeque<MixedMessage>) {
-    let is_task = |message: &MixedMessage| !matches!(message, MixedMessage::FromConstellation(_));
-    let is_urgent = |message: &MixedMessage| {
+/// Added for Sanderling: whose turn it is when both input and tasks are waiting.
+///
+/// Like in other browsers, pages hear of buttons and keys before their timers and other tasks. But
+/// if a page needs longer for each key than the next one takes to come, the tasks would wait until
+/// the typing ends, and with them all that an editor does in messages to itself. So they get a
+/// little time in between.
+#[derive(Default)]
+struct Turns {
+    /// Since when input has been put before tasks, if no task has run since.
+    tasks_wait_since: Cell<Option<Instant>>,
+    /// Since when tasks have their time.
+    tasks_run_since: Cell<Option<Instant>>,
+    /// When the page was last done with a key or a button.
+    last_input: Cell<Option<Instant>>,
+}
+
+impl Turns {
+    const LONGEST_TURN: Duration = Duration::from_millis(20);
+    const LONGEST_WAIT: Duration = Duration::from_millis(120);
+
+    fn is_urgent(message: &MixedMessage) -> bool {
         matches!(
             message,
             MixedMessage::FromConstellation(ScriptThreadMessage::SendInputEvent(_, _, event))
                 if event.event.event.is_urgent()
         )
-    };
-    if let Some(last) = messages.iter().rposition(is_urgent) {
+    }
+
+    /// Puts urgent input first if it is its turn. What the constellation sent before an event still
+    /// comes before it.
+    fn put_in_order(&self, messages: &mut VecDeque<MixedMessage>, now: Instant) {
+        let is_task =
+            |message: &MixedMessage| !matches!(message, MixedMessage::FromConstellation(_));
+        let last = messages.iter().rposition(Self::is_urgent);
+        let Some(last) = last.filter(|_| messages.iter().any(is_task)) else {
+            // Nobody has to wait for the other. Forgetting the turns also keeps this from searching
+            // all messages again for each one that is handled.
+            self.tasks_run_since.set(None);
+            self.tasks_wait_since.set(None);
+            return;
+        };
+        if self
+            .tasks_run_since
+            .get()
+            .is_some_and(|start| now.duration_since(start) >= Self::LONGEST_TURN)
+        {
+            self.tasks_run_since.set(None);
+        }
+        if self.tasks_run_since.get().is_none() && self.has_waited_long(now) {
+            self.tasks_run_since.set(Some(now));
+        }
+        if self.tasks_run_since.get().is_some() {
+            messages
+                .make_contiguous()
+                .sort_by_key(|message| !is_task(message));
+            return;
+        }
+        if self.tasks_wait_since.get().is_none() {
+            self.tasks_wait_since.set(Some(now));
+        }
         messages.make_contiguous()[..=last].sort_by_key(is_task);
+    }
+
+    fn has_waited_long(&self, now: Instant) -> bool {
+        self.tasks_wait_since
+            .get()
+            .is_some_and(|start| now.duration_since(start) >= Self::LONGEST_WAIT)
+    }
+
+    /// Whether [`Self::put_in_order`] has something to do although nothing new has come. There can be
+    /// thousands of messages, so it must not be called for each of them.
+    fn is_changing(&self) -> bool {
+        let now = Instant::now();
+        match self.tasks_run_since.get() {
+            Some(start) => now.duration_since(start) >= Self::LONGEST_TURN,
+            None => self.has_waited_long(now),
+        }
+    }
+
+    /// Has to be called for each message that is handled.
+    fn note(&self, message: &MixedMessage) {
+        if !matches!(message, MixedMessage::FromConstellation(_)) {
+            self.tasks_wait_since.set(None);
+        }
     }
 }
 
@@ -736,6 +810,15 @@ impl ScriptThread {
     pub(crate) fn runtime_handle() -> ParentRuntime {
         with_optional_script_thread(|script_thread| {
             script_thread.unwrap().js_runtime.prepare_for_new_child()
+        })
+    }
+
+    /// Added for Sanderling: whether the user is likely typing.
+    pub(crate) fn has_just_had_input() -> bool {
+        const PAUSE: Duration = Duration::from_millis(100);
+        with_script_thread(|script_thread| {
+            let last = script_thread.turns.last_input.get();
+            last.is_some_and(|last| last.elapsed() < PAUSE)
         })
     }
 
@@ -1158,10 +1241,12 @@ impl ScriptThread {
                     documents: DomRefCell::new(DocumentCollection::default()),
                     last_render_opportunity_time: Default::default(),
                     last_rendering_duration: Default::default(),
+                    turns: Default::default(),
                     window_proxies: Default::default(),
                     stopped_early: Default::default(),
                     incomplete_loads: DomRefCell::new(vec![]),
                     incomplete_parser_contexts: IncompleteParserContexts(RefCell::new(vec![])),
+                    page_fetches: Default::default(),
                     senders,
                     receivers,
                     image_cache_factory,
@@ -1393,7 +1478,11 @@ impl ScriptThread {
     fn note_animation(&self) {
         const BREAK: Duration = Duration::from_millis(500);
         let now = Instant::now();
-        if self.last_animation.replace(Some(now)).is_none_or(|last| now - last > BREAK) {
+        if self
+            .last_animation
+            .replace(Some(now))
+            .is_none_or(|last| now - last > BREAK)
+        {
             self.animating_since.set(Some(now));
         }
     }
@@ -1418,8 +1507,7 @@ impl ScriptThread {
                 !self.would_collecting_stop_a_game()
             {
                 self.schedule_tidy_up(heap, SOON);
-            } else if (self.closed_pages.get() >= MAX_CLOSED_PAGES ||
-                self.has_to_look_again.get()) &&
+            } else if (self.closed_pages.get() >= MAX_CLOSED_PAGES || self.has_to_look_again.get()) &&
                 !self.is_tidy_up_scheduled.get()
             {
                 // `keep_memory_low` only looks when something happens, and that can have been the
@@ -2148,29 +2236,7 @@ impl ScriptThread {
                 .borrow_mut()
                 .dispatch_completed_timers();
 
-            // https://html.spec.whatwg.org/multipage/#event-loop-processing-model step 7
-            match event {
-                // This has to be handled before the ResizeMsg below,
-                // otherwise the page may not have been added to the
-                // child list yet, causing the find() to fail.
-                MixedMessage::FromConstellation(ScriptThreadMessage::SpawnPipeline(
-                    new_pipeline_info,
-                )) => {
-                    self.spawn_pipeline(cx, new_pipeline_info);
-                },
-                // Added for Sanderling: no script runs for this, so it does not wait for the scripts in
-                // `sequential`. The next rendering shows the image.
-                MixedMessage::FromImageCache(message) => {
-                    self.handle_msg_from_image_cache(cx, message);
-                },
-                MixedMessage::FromScript(MainThreadScriptMsg::Inactive) => {
-                    // An event came-in from a document that is not fully-active, it has been stored by the task-queue.
-                    // Continue without adding it to "sequential".
-                },
-                _ => {
-                    sequential.push_back(event);
-                },
-            }
+            self.sort_in(cx, event, &mut sequential);
 
             // If any of our input sources has an event pending, we'll perform another
             // iteration and check for events. If there are no events pending, we'll move
@@ -2182,8 +2248,12 @@ impl ScriptThread {
         }
 
         debug!("Processing {} messages", sequential.len());
-        put_urgent_input_first(&mut sequential);
+        let mut last_look_for_tasks = Instant::now();
+        self.turns
+            .put_in_order(&mut sequential, last_look_for_tasks);
         while let Some(message) = sequential.pop_front() {
+            self.turns.note(&message);
+            let is_input = Turns::is_urgent(&message);
             let result = match message
                 .pipeline_id()
                 .and_then(|id| self.documents.borrow().find_global(id))
@@ -2199,9 +2269,12 @@ impl ScriptThread {
             if result.is_break() {
                 return result;
             }
+            if is_input {
+                self.turns.last_input.set(Some(Instant::now()));
+            }
             self.render_between_messages(cx);
             self.wait_for_first_pictures(cx, false);
-            self.take_messages_from_constellation(cx, &mut sequential);
+            self.take_new_messages(cx, &mut sequential, &mut last_look_for_tasks);
         }
         debug!("Done processing messages");
 
@@ -2236,12 +2309,46 @@ impl ScriptThread {
         ControlFlow::Continue(())
     }
 
+    /// Handles a message at once if scripts have nothing to do with it. Others go to `sequential`.
+    fn sort_in(
+        &self,
+        cx: &mut JSContext,
+        event: MixedMessage,
+        sequential: &mut VecDeque<MixedMessage>,
+    ) {
+        // https://html.spec.whatwg.org/multipage/#event-loop-processing-model step 7
+        match event {
+            // This has to be handled before the ResizeMsg below,
+            // otherwise the page may not have been added to the
+            // child list yet, causing the find() to fail.
+            MixedMessage::FromConstellation(ScriptThreadMessage::SpawnPipeline(
+                new_pipeline_info,
+            )) => {
+                self.spawn_pipeline(cx, new_pipeline_info);
+            },
+            // Added for Sanderling: no script runs for this, so it does not wait for the scripts in
+            // `sequential`. The next rendering shows the image.
+            MixedMessage::FromImageCache(message) => {
+                self.handle_msg_from_image_cache(cx, message);
+            },
+            MixedMessage::FromScript(MainThreadScriptMsg::Inactive) => {
+                // An event came-in from a document that is not fully-active, it has been stored by the task-queue.
+                // Continue without adding it to "sequential".
+            },
+            _ => {
+                sequential.push_back(event);
+            },
+        }
+    }
+
     /// Added for Sanderling: a click may come while a round with many tasks is going on. It should
-    /// not wait for all of them.
-    fn take_messages_from_constellation(
+    /// not wait for all of them. If input keeps a round going for long, new tasks come into it too, as
+    /// they would have to wait until there is no more input.
+    fn take_new_messages(
         &self,
         cx: &mut JSContext,
         sequential: &mut VecDeque<MixedMessage>,
+        last_look_for_tasks: &mut Instant,
     ) {
         // Without other tasks, the next round comes at once.
         if sequential.is_empty() {
@@ -2249,16 +2356,25 @@ impl ScriptThread {
         }
         let mut has_news = false;
         while let Ok(Ok(message)) = self.receivers.constellation_receiver.try_recv() {
-            match message {
-                ScriptThreadMessage::SpawnPipeline(info) => self.spawn_pipeline(cx, info),
-                message => {
-                    sequential.push_back(MixedMessage::FromConstellation(message));
-                    has_news = true;
-                },
-            }
+            self.sort_in(cx, MixedMessage::FromConstellation(message), sequential);
+            has_news = true;
         }
-        if has_news {
-            put_urgent_input_first(sequential);
+        if last_look_for_tasks.elapsed() >= Turns::LONGEST_WAIT {
+            // There can be thousands of messages, so they are not searched after each one.
+            if sequential.iter().any(Turns::is_urgent) {
+                self.timer_scheduler
+                    .borrow_mut()
+                    .dispatch_completed_timers();
+                let fully_active = self.get_fully_active_document_ids();
+                while let Some(message) = self.receivers.try_recv(&self.task_queue, &fully_active) {
+                    self.sort_in(cx, message, sequential);
+                    has_news = true;
+                }
+            }
+            *last_look_for_tasks = Instant::now();
+        }
+        if has_news || self.turns.is_changing() {
+            self.turns.put_in_order(sequential, Instant::now());
         }
     }
 
@@ -3830,9 +3946,7 @@ impl ScriptThread {
         // Sanderling: the focus stays where it is if the frame that takes it is not rendered. Such a
         // frame does not know this itself, as it can be in another process.
         if let (Some(refused), Some(iframe_element)) = (browsing_context_id, &iframe_element) &&
-            !iframe_element
-                .upcast::<Element>()
-                .frame_can_have_focus(cx)
+            !iframe_element.upcast::<Element>().frame_can_have_focus(cx)
         {
             let keeps_focus = match &*focus_handler.focused_area() {
                 FocusableArea::IFrameViewport { iframe_element, .. }
@@ -3843,12 +3957,9 @@ impl ScriptThread {
                 _ => None,
             }
             .filter(|keeps_focus| *keeps_focus != refused);
-            document
-                .window()
-                .send_to_constellation(ScriptToConstellationMessage::RefuseFocusOfFrame(
-                    refused,
-                    keeps_focus,
-                ));
+            document.window().send_to_constellation(
+                ScriptToConstellationMessage::RefuseFocusOfFrame(refused, keeps_focus),
+            );
             return;
         }
 
@@ -4229,6 +4340,8 @@ impl ScriptThread {
         // Abort the parser, if any,
         // to prevent any further incoming networking messages from being handled.
         let document = self.documents.borrow_mut().remove(pipeline_id);
+        // Added for Sanderling: nobody waits for the rest of the page any more.
+        Self::abort_page_fetch(pipeline_id);
         if let Some(document) = document {
             // We should never have a pipeline that's still an incomplete load, but also has a Document.
             debug_assert!(
@@ -5242,14 +5355,27 @@ impl ScriptThread {
             .push((incomplete.pipeline_id, context));
 
         let request_builder = incomplete.request_builder();
-        incomplete.controller = FetchController::new(
-            request_builder.id,
-            false,
-            self.resource_threads.core_thread.clone(),
-        );
+        self.note_page_fetch(incomplete.pipeline_id, request_builder.id);
         NavigationListener::new(request_builder, self.senders.self_sender.clone())
             .initiate_fetch(&self.resource_threads.core_thread, None);
         self.incomplete_loads.borrow_mut().push(incomplete);
+    }
+
+    fn note_page_fetch(&self, id: PipelineId, request: RequestId) {
+        let core_thread = self.resource_threads.core_thread.clone();
+        let controller = FetchController::new(request, false, core_thread);
+        self.page_fetches.borrow_mut().insert(id, controller);
+    }
+
+    /// Added for Sanderling: lets go of the connection that a page comes through, if it has not
+    /// arrived whole. The page hears that its content has ended.
+    pub(crate) fn abort_page_fetch(id: PipelineId) {
+        with_script_thread(|script_thread| {
+            let controller = script_thread.page_fetches.borrow_mut().remove(&id);
+            if let Some(mut controller) = controller {
+                controller.abort();
+            }
+        })
     }
 
     fn handle_navigation_response(
@@ -5322,6 +5448,7 @@ impl ScriptThread {
         eof: Result<(), NetworkError>,
         timing: ResourceFetchTiming,
     ) {
+        self.page_fetches.borrow_mut().remove(&id);
         let idx = self
             .incomplete_parser_contexts
             .0
@@ -5466,11 +5593,7 @@ impl ScriptThread {
                 .unwrap_or(200),
         });
 
-        incomplete_load.controller = FetchController::new(
-            request_builder.id,
-            false,
-            self.resource_threads.core_thread.clone(),
-        );
+        self.note_page_fetch(id, request_builder.id);
         NavigationListener::new(request_builder, self.senders.self_sender.clone())
             .initiate_fetch(&self.resource_threads.core_thread, response_init);
     }

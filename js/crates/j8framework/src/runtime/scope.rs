@@ -11,6 +11,8 @@ pub enum CodeKind {
     Eval,
     StrictEval,
     Script,
+    /// What the constructor `Function` makes: an expression that is only a function in brackets, which does not see its own name.
+    Function,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Collect)]
@@ -55,12 +57,28 @@ pub trait Invoke<'scope> {
         Err(agent.throw(crate::ErrorKind::Type, "require_module is not supported by this executor"))
     }
 
+    /// `import(specifier)` on behalf of the running script, in the realm that `agent` is in.
+    fn import(&self, agent: &mut Scope<'scope, '_>, _specifier: Value<'scope>) -> Result<Value<'scope>, Error> {
+        Err(agent.throw(crate::ErrorKind::Type, "import is not supported by this executor"))
+    }
+
     fn constructs(&self, closure: &crate::Closure<'scope>) -> bool;
+
+    /// What `caller` and `arguments` of `function` give, whichever the running code asks for: null unless it is running. None if it does not tell, because it
+    /// is not a function of code that is not strict, written with `function`.
+    fn told_of(&self, _agent: &mut Scope<'scope, '_>, _function: crate::JsObject<'scope>) -> Option<Value<'scope>> {
+        None
+    }
 
     /// Whether the function does nothing but subtract its second parameter from its first, as `(a, b) => a - b`, or the first from the second, for which
     /// this gives `Some(true)`, and nobody could tell if it is not called.
     fn subtracts(&self, _agent: &Scope<'scope, '_>, _callee: Value<'scope>) -> Option<bool> {
         None
+    }
+
+    /// Whether nobody could tell if the function `callee` was given more than `count` arguments, as nothing in it has any more or asks for them.
+    fn ignores_after(&self, _agent: &Scope<'scope, '_>, _callee: Value<'scope>, _count: u16) -> bool {
+        false
     }
 
     fn resume(&self, agent: &mut Scope<'scope, '_>, coroutine: crate::JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error>;
@@ -438,6 +456,7 @@ impl<'scope> Scope<'scope, '_> {
 impl<'scope> Scope<'scope, '_> {
     pub fn call(&mut self, callee: Value<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let invoke = self.invoke;
+        let callee = self.document_all(callee).map_or(callee, Value::from);
         invoke.call(self, callee, this, args)
     }
 
@@ -500,9 +519,10 @@ impl<'scope> Scope<'scope, '_> {
         if self.is_elsewhere(f) { self.in_realm(f.get().owner(), run) } else { run(self) }
     }
 
+    /// Does `run` in the realm that marks its objects `owner`, which there is.
     #[cold]
     #[inline(never)]
-    fn in_realm<R>(&mut self, owner: u16, run: impl FnOnce(&mut Self) -> Result<R, Error>) -> Result<R, Error> {
+    pub fn in_realm<R>(&mut self, owner: u16, run: impl FnOnce(&mut Self) -> Result<R, Error>) -> Result<R, Error> {
         let platform = self.platform;
         platform.enter_realm(self, owner);
         // An exception that is not made yet belongs there too.
@@ -533,8 +553,32 @@ impl<'scope> Scope<'scope, '_> {
         }
         match (self.get_named(new_target, "prototype")?).kind() {
             ValueKind::Object(p) => Ok(p),
-            _ => Ok(fallback),
+            _ => self.fallback_proto(new_target, fallback),
         }
+    }
+
+    /// What `fallback`, a prototype of the current realm, is in the realm of the constructor `new_target`.
+    #[cold]
+    pub fn fallback_proto(&mut self, new_target: Value<'scope>, fallback: JsObject<'scope>) -> Result<JsObject<'scope>, Error> {
+        let Some(function) = self.realm_function(new_target)?.filter(|&f| self.is_elsewhere(f)) else { return Ok(fallback) };
+        let here = self.context;
+        self.in_realm(function.get().owner(), |a| Ok(here.counterpart(&a.context, fallback).unwrap_or(fallback)))
+    }
+
+    /// `GetFunctionRealm`: the function whose realm that of the callable `v` is. An error for a proxy that was revoked.
+    pub fn realm_function(&self, mut v: Value<'scope>) -> Result<Option<JsObject<'scope>>, Error> {
+        loop {
+            let Some(o) = v.as_object() else { return Ok(None) };
+            v = match &o.borrow().kind {
+                crate::ObjectKind::Bound(b) => b.target,
+                crate::ObjectKind::Proxy(p) => match p.target {
+                    Some(target) => target.into(),
+                    None => break,
+                },
+                _ => return Ok(Some(o)),
+            };
+        }
+        Err(self.throw(crate::ErrorKind::Type, "The proxy has been revoked"))
     }
 
     pub fn create_from_ctor(&mut self, new_target: Value<'scope>, fallback: JsObject<'scope>, kind: crate::ObjectKind<'scope>) -> Result<JsObject<'scope>, Error> {
@@ -559,8 +603,33 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn eval_text(&mut self, src: &str, kind: CodeKind, hidden: bool) -> Result<Value<'scope>, Error> {
+        self.eval_unraised(src, kind, hidden).map_err(|e| self.raise(e))
+    }
+
+    /// As [`Scope::eval_text`], but an error in the syntax is not made into an exception yet.
+    pub fn eval_unraised(&mut self, src: &str, kind: CodeKind, hidden: bool) -> Result<Value<'scope>, Error> {
         let invoke = self.invoke;
         invoke.eval_code(self, src, kind, hidden)
+    }
+
+    /// Imports a module into the running realm, on behalf of the running script: the promise for its namespace.
+    pub fn import(&mut self, specifier: Value<'scope>) -> Result<Value<'scope>, Error> {
+        let invoke = self.invoke;
+        invoke.import(self, specifier)
+    }
+
+    /// The number of arguments that a function made for `function` says it expects: that of `function`, if it has a property for it.
+    pub fn length_of_function(&mut self, function: Value<'scope>) -> Result<f64, Error> {
+        let Some(o) = self.as_any_object(function) else { return Ok(0.0) };
+        if !self.has_own_property(o, crate::Key::Str("length"))? {
+            return Ok(0.0);
+        }
+        match self.get_named(function, "length")?.kind() {
+            ValueKind::Number(f64::INFINITY) => Ok(f64::INFINITY),
+            ValueKind::Number(f64::NEG_INFINITY) => Ok(0.0),
+            ValueKind::Number(n) => Ok(self.to_integer_or_infinity(n.into())?.max(0.0)),
+            _ => Ok(0.0),
+        }
     }
 
     pub fn resume(&mut self, coroutine: crate::JsObject<'scope>, mode: Resume, value: Value<'scope>) -> Result<Step<'scope>, Error> {

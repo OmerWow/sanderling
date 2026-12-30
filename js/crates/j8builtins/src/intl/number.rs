@@ -1,6 +1,6 @@
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 
 use fixed_decimal::{Decimal, FloatPrecision, RoundingIncrement, Sign, SignDisplay as FixedSign, SignedRoundingMode, UnsignedRoundingMode};
 use icu_decimal::options::{CompactDecimalFormatterOptions, DecimalFormatterOptions, GroupingStrategy};
@@ -13,12 +13,14 @@ use icu_locale_core::extensions::unicode::Value as Keyword;
 use icu_locale_core::preferences::extensions::unicode::keywords::NumberingSystem;
 use icu_provider::prelude::*;
 use j8framework::{Error, ErrorKind, Hint, JsObject, Scope, Value, ValueKind};
+use icu_plurals::{PluralCategory, PluralRules, PluralRulesWithRanges};
 use writeable::Part;
 
-use super::locale::{ExtKey, LocaleData, Options, Tags, choices};
+use super::locale::{ExtKey, LocaleData, Options, Tag, Tags, choices};
 
+use super::cldr::Cldr;
 use super::service::{Hosted, LITERAL, Pieces, Service, TARGET_SLOT};
-use super::usual::Usual;
+use super::usual::{Recent, Usual};
 use crate::Args;
 
 choices! {
@@ -42,8 +44,6 @@ const NAN: &str = "NaN";
 const INFINITY: &str = "∞";
 const EXPONENT: &str = "E";
 const PERCENT: &str = "%";
-const AFFIX_SPACE: &str = "\u{a0}";
-const UNIT_MARK: &str = "\u{0}";
 /// What stands for the number, for the currency and for the sign in a [`Template`]'s texts.
 const NUMBER_MARK: &str = "\u{0}";
 const CURRENCY_MARK: &str = "\u{1}";
@@ -135,9 +135,86 @@ const SANCTIONED_UNITS: [&str; 45] = [
 const DECIMAL_MAX_FRACTION: u32 = 3;
 const COMPACT_MAX_SIGNIFICANT: u32 = 2;
 
-const NUMBERING_SYSTEMS: [&str; 26] = [
-    "adlm", "arab", "arabext", "beng", "cakm", "deva", "fullwide", "gujr", "guru", "hanidec", "khmr", "knda", "laoo", "latn", "mlym", "mong", "mtei", "mymr", "nkoo", "olck", "orya", "tamldec",
-    "telu", "thai", "tibt", "vaii",
+/// Numbering systems with ten digits, sorted. A digit stands for those that icu4x has no data for: their zero, which the other nine follow.
+const NUMBERING_SYSTEMS: [(&str, Option<char>); 78] = [
+    ("adlm", None),
+    ("ahom", Some('\u{11730}')),
+    ("arab", None),
+    ("arabext", None),
+    ("bali", Some('\u{1b50}')),
+    ("beng", None),
+    ("bhks", Some('\u{11c50}')),
+    ("brah", Some('\u{11066}')),
+    ("cakm", None),
+    ("cham", Some('\u{aa50}')),
+    ("deva", None),
+    ("diak", Some('\u{11950}')),
+    ("fullwide", Some('\u{ff10}')),
+    ("gara", Some('\u{10d40}')),
+    ("gong", Some('\u{11da0}')),
+    ("gonm", Some('\u{11d50}')),
+    ("gujr", None),
+    ("gukh", Some('\u{16130}')),
+    ("guru", None),
+    ("hanidec", None),
+    ("hmng", Some('\u{16b50}')),
+    ("hmnp", Some('\u{1e140}')),
+    ("java", Some('\u{a9d0}')),
+    ("kali", Some('\u{a900}')),
+    ("kawi", Some('\u{11f50}')),
+    ("khmr", None),
+    ("knda", None),
+    ("krai", Some('\u{16d70}')),
+    ("lana", Some('\u{1a80}')),
+    ("lanatham", Some('\u{1a90}')),
+    ("laoo", None),
+    ("latn", None),
+    ("lepc", Some('\u{1c40}')),
+    ("limb", Some('\u{1946}')),
+    ("mathbold", Some('\u{1d7ce}')),
+    ("mathdbl", Some('\u{1d7d8}')),
+    ("mathmono", Some('\u{1d7f6}')),
+    ("mathsanb", Some('\u{1d7ec}')),
+    ("mathsans", Some('\u{1d7e2}')),
+    ("mlym", None),
+    ("modi", Some('\u{11650}')),
+    ("mong", Some('\u{1810}')),
+    ("mroo", Some('\u{16a60}')),
+    ("mtei", Some('\u{abf0}')),
+    ("mymr", None),
+    ("mymrepka", Some('\u{116da}')),
+    ("mymrpao", Some('\u{116d0}')),
+    ("mymrshan", Some('\u{1090}')),
+    ("mymrtlng", Some('\u{a9f0}')),
+    ("nagm", Some('\u{1e4f0}')),
+    ("newa", Some('\u{11450}')),
+    ("nkoo", None),
+    ("olck", None),
+    ("onao", Some('\u{1e5f1}')),
+    ("orya", None),
+    ("osma", Some('\u{104a0}')),
+    ("outlined", Some('\u{1ccf0}')),
+    ("rohg", Some('\u{10d30}')),
+    ("saur", Some('\u{a8d0}')),
+    ("segment", Some('\u{1fbf0}')),
+    ("shrd", Some('\u{111d0}')),
+    ("sind", Some('\u{112f0}')),
+    ("sinh", Some('\u{de6}')),
+    ("sora", Some('\u{110f0}')),
+    ("sund", Some('\u{1bb0}')),
+    ("sunu", Some('\u{11bf0}')),
+    ("takr", Some('\u{116c0}')),
+    ("talu", Some('\u{19d0}')),
+    ("tamldec", None),
+    ("telu", None),
+    ("thai", None),
+    ("tibt", None),
+    ("tirh", Some('\u{114d0}')),
+    ("tnsa", Some('\u{16ac0}')),
+    ("tols", Some('\u{11de0}')),
+    ("vaii", None),
+    ("wara", Some('\u{118e0}')),
+    ("wcho", Some('\u{1e2f0}')),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -176,7 +253,7 @@ impl From<SignDisplay> for FixedSign {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Digits {
     min_integer: u32,
     min_fraction: u32,
@@ -342,6 +419,38 @@ impl Digits {
     }
 }
 
+/// What to change in numbers that icu4x wrote.
+#[derive(Clone, Copy)]
+pub(crate) struct Figures {
+    /// The first of ten digits that icu4x does not have.
+    zero: Option<char>,
+    /// Whether to write the decimal mark and the one between thousands that go with Arabic digits.
+    has_arabic_marks: bool,
+}
+
+impl Figures {
+    pub(crate) fn apply(self, pieces: &mut Pieces) {
+        if let Some(zero) = self.zero {
+            for (_, text) in &mut pieces.0 {
+                if text.contains(|c: char| c.is_ascii_digit()) {
+                    *text = text.chars().map(|c| c.to_digit(10).and_then(|n| char::from_u32(u32::from(zero) + n)).unwrap_or(c)).collect();
+                }
+            }
+        }
+        if self.has_arabic_marks {
+            for i in 0..pieces.0.len() {
+                let mark = match pieces.0[i].0 {
+                    "decimal" => "٫",
+                    "group" => "٬",
+                    LITERAL if pieces.0.get(i + 1).is_some_and(|(kind, _)| *kind == "fractionalSecond") => "٫",
+                    _ => continue,
+                };
+                pieces.0[i].1 = String::from(mark);
+            }
+        }
+    }
+}
+
 pub(crate) enum Numeric {
     Finite(Decimal),
     NotANumber,
@@ -367,10 +476,15 @@ impl Numeric {
             ValueKind::BigInt(b) => Ok(Decimal::try_from_str(&a.bigint_text(&b.0, 10)?).map_or(Self::NotANumber, Self::Finite)),
             ValueKind::String(s) => {
                 let t = s.trim();
+                // What is beyond all numbers, or too small for one, is so for texts too.
+                let x = a.to_number(p)?;
+                if x.is_infinite() || x == 0.0 || x.is_nan() {
+                    return Ok(Self::from(x));
+                }
                 let exact = if t.is_empty() { Some(Decimal::from(0u8)) } else { Decimal::try_from_str(t).ok() };
                 match exact {
                     Some(d) => Ok(Self::Finite(d)),
-                    None => Ok(Self::from(a.to_number(p)?)),
+                    None => Ok(Self::from(x)),
                 }
             }
             _ => Ok(Self::from(a.to_number(p)?)),
@@ -378,7 +492,7 @@ impl Numeric {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Settings {
     locale: String,
     numbering_system: String,
@@ -472,13 +586,18 @@ impl Template {
     }
 }
 
-thread_local!(static USUAL: Usual<(), NumberFormat> = const { Usual::new() });
+thread_local! {
+    static USUAL: Usual<(), NumberFormat> = const { Usual::new() };
+    static RECENT: Recent<Settings, NumberFormat> = const { Recent::new() };
+}
 
 pub(crate) struct NumberFormat {
     template: Option<Template>,
     decimal: DecimalFormatter,
     exponent: DecimalFormatter,
     compact: Option<CompactDecimalFormatter>,
+    digits: Figures,
+    cldr: Cldr,
     settings: Settings,
 }
 
@@ -492,13 +611,27 @@ impl LocaleData for NumberData {
     }
 
     fn supports(_: ExtKey, value: &str, _: &Locale) -> bool {
-        NUMBERING_SYSTEMS.contains(&value)
+        NumberFormat::has_numbering(value)
     }
 }
 
 impl NumberFormat {
-    pub(crate) fn numbering_systems() -> &'static [&'static str] {
-        &NUMBERING_SYSTEMS
+    pub(crate) fn numbering_systems() -> impl Iterator<Item = &'static str> {
+        NUMBERING_SYSTEMS.iter().map(|(name, _)| *name)
+    }
+
+    pub(crate) fn has_numbering(name: &str) -> bool {
+        Self::numbering_systems().any(|known| known == name)
+    }
+
+    /// The numbering system to ask icu4x for, and what to change in what it writes.
+    pub(crate) fn numbering(name: &str, cldr: Cldr) -> (Option<NumberingSystem>, Figures) {
+        let zero = NUMBERING_SYSTEMS.iter().find(|(known, _)| *known == name).and_then(|(_, zero)| *zero);
+        let known = if zero.is_some() { "latn" } else { name };
+        // icu4x writes Arabic digits with the marks of the language, unless they are usual there.
+        let has_arabic_marks = matches!(name, "arab" | "arabext") && cldr.get("n/native") != Some(name);
+        let digits = Figures { zero, has_arabic_marks };
+        (Keyword::try_from_str(known).ok().and_then(|k| NumberingSystem::try_from(&k).ok()), digits)
     }
 
     pub(crate) fn units() -> &'static [&'static str] {
@@ -531,13 +664,13 @@ impl NumberFormat {
         CURRENCY_EXCEPTIONS.iter().find(|(c, _)| *c == code).map_or(CURRENCY_DIGITS, |&(_, d)| d)
     }
 
-    pub(crate) fn new<'scope>(a: &mut Scope<'scope, '_>, locales: Value<'scope>, options: Value<'scope>) -> Result<Self, Error> {
+    pub(crate) fn new<'scope>(a: &mut Scope<'scope, '_>, locales: Value<'scope>, options: Value<'scope>) -> Result<Arc<Self>, Error> {
         let requested = Tags::list(a, locales)?;
         let options = Options::coerce(a, options)?;
         Self::with_options(a, &requested, options)
     }
 
-    fn with_options<'scope>(a: &mut Scope<'scope, '_>, requested: &[Locale], options: Options<'scope>) -> Result<Self, Error> {
+    fn with_options<'scope>(a: &mut Scope<'scope, '_>, requested: &[Tag], options: Options<'scope>) -> Result<Arc<Self>, Error> {
         options.matcher(a)?;
         let nu = options.text(a, "numberingSystem")?;
         if nu.as_deref().is_some_and(|n| !Self::valid_numbering(n)) {
@@ -582,7 +715,7 @@ impl NumberFormat {
         Self::build(a, &resolved.locale, settings)
     }
 
-    pub(crate) fn rounding(a: &Scope<'_, '_>, locale: &Locale, digits: Digits, notation: Notation, compact_display: CompactDisplay) -> Result<Self, Error> {
+    pub(crate) fn rounding(a: &Scope<'_, '_>, locale: &Locale, digits: Digits, notation: Notation, compact_display: CompactDisplay) -> Result<Arc<Self>, Error> {
         let settings = Settings {
             locale: locale.to_string(),
             numbering_system: Self::default_numbering(locale),
@@ -618,7 +751,11 @@ impl NumberFormat {
         }
     }
 
-    fn build(a: &Scope<'_, '_>, locale: &Locale, settings: Settings) -> Result<Self, Error> {
+    /// The formatter for `settings`, which name `locale`, too.
+    fn build(a: &Scope<'_, '_>, locale: &Locale, settings: Settings) -> Result<Arc<Self>, Error> {
+        if let Some(found) = RECENT.with(|recent| recent.find(&settings)) {
+            return Ok(found);
+        }
         let strategy = match settings.grouping {
             None => GroupingStrategy::Never,
             Some(Grouping::Always) => GroupingStrategy::Always,
@@ -626,7 +763,9 @@ impl NumberFormat {
             Some(_) => GroupingStrategy::Auto,
         };
         let mut prefs = DecimalFormatterPreferences::from(&Locale::from(locale.id.clone()));
-        prefs.numbering_system = Keyword::try_from_str(&settings.numbering_system).ok().and_then(|k| NumberingSystem::try_from(&k).ok());
+        let cldr = Cldr::new(locale);
+        let (system, digits) = Self::numbering(&settings.numbering_system, cldr);
+        prefs.numbering_system = system;
         let failed = |_| a.throw(ErrorKind::Range, "Unsupported number format options");
         let decimal = DecimalFormatter::try_new(prefs, DecimalFormatterOptions::from(strategy)).map_err(failed)?;
         let exponent = DecimalFormatter::try_new(prefs, DecimalFormatterOptions::from(GroupingStrategy::Never)).map_err(failed)?;
@@ -650,7 +789,9 @@ impl NumberFormat {
             None if settings.style == Style::Percent => Template::percent(locale),
             None => None,
         };
-        Ok(Self { template, decimal, exponent, compact, settings })
+        let made = Arc::new(Self { template, decimal, exponent, compact, digits, cldr, settings });
+        RECENT.with(|recent| recent.keep(made.settings.clone(), Arc::clone(&made)));
+        Ok(made)
     }
 
     fn exponent_for(&self, magnitude: i16) -> i16 {
@@ -731,7 +872,7 @@ impl NumberFormat {
             },
             (_, Notation::Scientific | Notation::Engineering) => {
                 let mut out = Pieces::collect(&self.decimal.format(&value), Self::number_part);
-                out.push("exponentSeparator", EXPONENT);
+                out.push("exponentSeparator", self.cldr.get("n/exponential").unwrap_or(EXPONENT));
                 if exponent < 0 {
                     out.push("exponentMinusSign", "-");
                 }
@@ -764,29 +905,24 @@ impl NumberFormat {
     }
 
     pub(crate) fn pieces(&self, x: &Numeric) -> Pieces {
+        let body = self.body(x);
+        let mut out = match self.outer(self.category(x), x) {
+            Some((before, after, kind)) => Self::wrapped(&before, body, &after, kind),
+            None => body,
+        };
+        self.digits.apply(&mut out);
+        out
+    }
+
+    /// The number with its sign and with what stands for the currency or for percent, but without names.
+    fn body(&self, x: &Numeric) -> Pieces {
         let mut out = match x {
-            Numeric::NotANumber => self.special(NAN, "nan", false),
+            Numeric::NotANumber => self.special(self.cldr.get("n/nan").unwrap_or(NAN), "nan", false),
             Numeric::Infinite(negative) => self.special(INFINITY, "infinity", *negative),
             Numeric::Finite(d) => self.finite(d),
         };
-        if let Some((code, CurrencyDisplay::Name, _)) = &self.settings.currency
-            && let Some((before, after)) = self.currency_name(code, x)
-        {
-            return Self::wrapped(&before, out, &after, "currency");
-        }
-        if let Some((unit, display)) = &self.settings.unit {
-            return match self.unit_pattern(unit, *display, x) {
-                Some((before, after)) => Self::wrapped(&before, out, &after, "unit"),
-                None => {
-                    let (space, text) = self.unit_text(unit, *display, x);
-                    let between = if self.settings.locale.starts_with("en") { " " } else { AFFIX_SPACE };
-                    out.push(LITERAL, if space { between } else { "" });
-                    out.push("unit", &text);
-                    out
-                }
-            };
-        }
         match &self.template {
+            Some(_) if matches!(self.settings.currency, Some((_, CurrencyDisplay::Name, _))) => out,
             Some(template) => template.fill(out),
             None if self.settings.style == Style::Percent => {
                 out.push("percentSign", PERCENT);
@@ -794,6 +930,80 @@ impl NumberFormat {
             }
             None => out,
         }
+    }
+
+    /// What stands before and after the number if a unit or the name of a currency goes with it, and what they are.
+    fn outer(&self, category: PluralCategory, amount: &Numeric) -> Option<(String, String, &'static str)> {
+        if let Some((code, CurrencyDisplay::Name, _)) = &self.settings.currency {
+            let (before, after) = self.currency_name(code, amount).unwrap_or_else(|| (String::new(), format!(" {code}")));
+            return Some((before, after, "currency"));
+        }
+        let (unit, display) = self.settings.unit.as_ref()?;
+        let pattern = self.unit_pattern(unit, *display, category).unwrap_or_else(|| format!("{{0}} {unit}"));
+        let (before, after) = pattern.split_once("{0}")?;
+        Some((String::from(before), String::from(after), "unit"))
+    }
+
+    fn plural_rules(&self) -> Option<PluralRulesWithRanges<PluralRules>> {
+        let locale = Tags::parse(&self.settings.locale)?;
+        let mut options = icu_plurals::PluralRulesOptions::default();
+        options.rule_type = Some(icu_plurals::PluralRuleType::Cardinal);
+        super::plural::Plurals::rules(&locale, options)
+    }
+
+    /// Singular or plural, for formats that need to know it.
+    fn category(&self, x: &Numeric) -> PluralCategory {
+        if self.settings.unit.is_none() {
+            return PluralCategory::Other;
+        }
+        self.plural_rules().map_or(PluralCategory::Other, |rules| rules.rules().category_for(self.operands(x)))
+    }
+
+    fn between(&self, from: &Numeric, to: &Numeric) -> PluralCategory {
+        self.plural_rules().map_or(PluralCategory::Other, |rules| rules.category_for_range(self.operands(from), self.operands(to)))
+    }
+
+    /// A range, as ICU's `NumberRangeFormatter` writes it: what both ends have in common is there only once if it is more than one character.
+    fn range(&self, from: &Numeric, to: &Numeric) -> alloc::vec::Vec<(&'static str, Pieces)> {
+        let (start, end) = (self.body(from), self.body(to));
+        if start.0 == end.0 {
+            let mark = self.cldr.get("n/approximatelySign").unwrap_or("~");
+            let whole = self.pieces(from);
+            return Pieces::range(whole, self.pieces(to), mark, "");
+        }
+        let is_number = |(kind, _): &(&'static str, String)| !matches!(*kind, LITERAL | "currency" | "percentSign" | "plusSign" | "minusSign");
+        let split = |p: &Pieces| {
+            let first = p.0.iter().position(is_number).unwrap_or(0);
+            let last = p.0.iter().rposition(is_number).map_or(0, |i| i + 1);
+            (Pieces(p.0[..first].to_vec()), Pieces(p.0[first..last].to_vec()), Pieces(p.0[last..].to_vec()))
+        };
+        let ((before, first, after), (before_end, last, after_end)) = (split(&start), split(&end));
+        let length = |x: &Pieces, y: &Pieces| x.0.iter().chain(&y.0).map(|(_, text)| text.chars().count()).sum::<usize>();
+        let shared = before.0 == before_end.0 && after.0 == after_end.0 && length(&before, &after) > 1;
+        let is_repeated = !shared && length(&before, &after) + length(&before_end, &after_end) > 0;
+        let has_more = first.0.iter().chain(&last.0).any(|(kind, _)| matches!(*kind, "compact" | "exponentSeparator"));
+        let mut dash = String::from(self.cldr.get("n/range").and_then(|p| p.strip_prefix("{0}")?.strip_suffix("{1}")).unwrap_or("–"));
+        if (is_repeated || has_more) && !dash.starts_with(char::is_whitespace) {
+            dash = format!(" {dash} ");
+        }
+        let mut middle = Pieces::default();
+        middle.push(LITERAL, &dash);
+        let mut out = if shared {
+            alloc::vec![("shared", before), ("startRange", first), ("shared", middle), ("endRange", last), ("shared", after)]
+        } else {
+            alloc::vec![("startRange", start), ("shared", middle), ("endRange", end)]
+        };
+        if let Some((before, after, kind)) = self.outer(self.between(from, to), to) {
+            let (mut left, mut right) = (Pieces::default(), Pieces::default());
+            Self::affix(&mut left, &before, kind);
+            Self::affix(&mut right, &after, kind);
+            out.insert(0, ("shared", left));
+            out.push(("shared", right));
+        }
+        for (_, pieces) in &mut out {
+            self.digits.apply(pieces);
+        }
+        out
     }
 
     fn wrapped(before: &str, number: Pieces, after: &str, kind: &'static str) -> Pieces {
@@ -806,47 +1016,8 @@ impl NumberFormat {
         out
     }
 
-    /// Units that the language data has no names for, and whether a space goes before them.
-    fn unit_text(&self, unit: &str, display: UnitDisplay, x: &Numeric) -> (bool, String) {
-        const SYMBOLS: [(&str, &str); 19] = [
-            ("bit", "bit"),
-            ("byte", "byte"),
-            ("celsius", "°C"),
-            ("degree", "deg"),
-            ("fahrenheit", "°F"),
-            ("gigabit", "Gb"),
-            ("gigabyte", "GB"),
-            ("kilobit", "kb"),
-            ("kilobyte", "kB"),
-            ("kilometer-per-hour", "km/h"),
-            ("megabit", "Mb"),
-            ("megabyte", "MB"),
-            ("meter-per-second", "m/s"),
-            ("mile-per-gallon", "mpg"),
-            ("mile-per-hour", "mph"),
-            ("percent", "%"),
-            ("petabyte", "PB"),
-            ("terabit", "Tb"),
-            ("terabyte", "TB"),
-        ];
-        let symbol = SYMBOLS.iter().find(|(name, _)| *name == unit).map(|(_, symbol)| *symbol);
-        if display != UnitDisplay::Long || !self.settings.locale.starts_with("en") {
-            let symbol = if unit == "byte" && display == UnitDisplay::Narrow { "B" } else { symbol.unwrap_or(unit) };
-            return (display != UnitDisplay::Narrow && !symbol.starts_with(['°', '%']), String::from(symbol));
-        }
-        let one = matches!(x, Numeric::Finite(d) if self.counted(d).to_string() == "1");
-        let (first, rest) = unit.split_once('-').unwrap_or((unit, ""));
-        let text = match first {
-            "celsius" | "fahrenheit" => format!("degree{} {}{}", if one { "" } else { "s" }, first[..1].to_ascii_uppercase(), &first[1..]),
-            "percent" => String::from(first),
-            _ if one => String::from(first),
-            _ => format!("{first}s"),
-        };
-        (true, if rest.is_empty() { text } else { format!("{text} {}", rest.replace('-', " ")) })
-    }
-
     /// What stands before and after the number when the currency's name is written out: "5.00 US dollars".
-    fn currency_name(&self, code: &str, x: &Numeric) -> Option<(String, String)> {
+    fn currency_name(&self, code: &str, amount: &Numeric) -> Option<(String, String)> {
         let locale = Tags::parse(&self.settings.locale)?;
         let data_locale = DataLocale::from(&locale.id);
         let baked = &icu_experimental::provider::Baked;
@@ -856,8 +1027,8 @@ impl NumberFormat {
         let names = DataProvider::<CurrencyExtendedDataV1>::load(baked, DataRequest { id, metadata }).ok()?.payload;
         let request = DataRequest { id: DataIdentifierBorrowed::for_locale(&data_locale), ..DataRequest::default() };
         let patterns = DataProvider::<CurrencyPatternsDataV1>::load(baked, request).ok()?.payload;
-        let rules = icu_plurals::PluralRules::try_new_cardinal(icu_plurals::PluralRulesPreferences::from(&locale)).ok()?;
-        let operands = self.operands(x);
+        let rules = PluralRules::try_new_cardinal(icu_plurals::PluralRulesPreferences::from(&*locale)).ok()?;
+        let operands = self.operands(amount);
         let filled = patterns.get().get(operands, &rules).interpolate_to_string((NUMBER_MARK, names.get().get(operands, &rules)));
         let (before, after) = filled.split_once(NUMBER_MARK)?;
         Some((String::from(before), String::from(after)))
@@ -866,9 +1037,9 @@ impl NumberFormat {
     /// The rounded number that decides between singular and plural.
     fn counted(&self, x: &Decimal) -> Decimal {
         let (mut value, exponent) = self.rounded(x);
-        // "1E4 bits": all of the number counts, not the 1 in front. Many sites load their own
+        // "1E4 bits" and "1K days": all of the number counts, not the 1 in front. Many sites load their own
         // `Intl.NumberFormat` if they find this wrong (the test in @formatjs/intl-numberformat).
-        if matches!(self.settings.notation, Notation::Scientific | Notation::Engineering) {
+        if self.settings.notation != Notation::Standard {
             value.absolute.multiply_pow10(exponent);
         }
         value
@@ -894,47 +1065,28 @@ impl NumberFormat {
         out.push(LITERAL, &text[at + word.len()..]);
     }
 
-    fn unit_pattern(&self, unit: &str, display: UnitDisplay, x: &Numeric) -> Option<(String, String)> {
-        use icu_experimental::dimension::provider::units::categorized_display_names as names;
-        let width = match display {
-            UnitDisplay::Short => "short",
-            UnitDisplay::Narrow => "narrow",
-            UnitDisplay::Long => "long",
+    /// The pattern for amounts of `unit`, with `{0}` where the number goes.
+    fn unit_pattern(&self, unit: &str, display: UnitDisplay, category: PluralCategory) -> Option<String> {
+        let category = match category {
+            PluralCategory::Zero => "zero",
+            PluralCategory::One => "one",
+            PluralCategory::Two => "two",
+            PluralCategory::Few => "few",
+            PluralCategory::Many => "many",
+            PluralCategory::Other => "other",
         };
-        let attribute = format!("{width}-{unit}");
-        let attributes = DataMarkerAttributes::try_from_str(&attribute).ok()?;
-        let locale = Tags::parse(&self.settings.locale)?;
-        let data_locale = DataLocale::from(&locale.id);
-        let mut metadata = DataRequestMetadata::default();
-        metadata.silent = true;
-        let req = DataRequest { id: DataIdentifierBorrowed::for_marker_attributes_and_locale(attributes, &data_locale), metadata };
-        let baked = &icu_experimental::provider::Baked;
-        macro_rules! first_loaded {
-            ($($marker:ident),*) => {
-                None$(.or_else(|| DataProvider::<names::$marker>::load(baked, req).ok().map(|r| r.payload.cast::<names::UnitsNamesDurationCoreV1>())))*
-            };
+        let width = display.name();
+        let amount = |unit: &str, category: &str| self.cldr.get(&format!("u/{width}/{unit}/{category}")).or_else(|| self.cldr.get(&format!("u/{width}/{unit}/other")));
+        if let Some(pattern) = amount(unit, category) {
+            return Some(String::from(pattern));
         }
-        let payload = first_loaded!(
-            UnitsNamesDurationCoreV1,
-            UnitsNamesDurationExtendedV1,
-            UnitsNamesDurationOutlierV1,
-            UnitsNamesLengthCoreV1,
-            UnitsNamesLengthExtendedV1,
-            UnitsNamesLengthOutlierV1,
-            UnitsNamesMassCoreV1,
-            UnitsNamesMassExtendedV1,
-            UnitsNamesMassOutlierV1,
-            UnitsNamesVolumeCoreV1,
-            UnitsNamesVolumeExtendedV1,
-            UnitsNamesVolumeOutlierV1,
-            UnitsNamesAreaCoreV1,
-            UnitsNamesAreaExtendedV1,
-            UnitsNamesAreaOutlierV1
-        )?;
-        let rules = icu_plurals::PluralRules::try_new_cardinal(icu_plurals::PluralRulesPreferences::from(&locale)).ok()?;
-        let filled = payload.get().get(self.operands(x), &rules).interpolate_to_string([UNIT_MARK]);
-        let (before, after) = filled.split_once(UNIT_MARK)?;
-        Some((String::from(before), String::from(after)))
+        let (of, per) = unit.split_once("-per-")?;
+        let of = amount(of, category)?;
+        if let Some(pattern) = self.cldr.get(&format!("u/{width}/{per}/per")) {
+            return Some(pattern.replace("{0}", of));
+        }
+        let name = amount(per, "one")?.replace("{0}", "");
+        Some(self.cldr.get(&format!("u/{width}/per")).unwrap_or("{0}/{1}").replace("{1}", name.trim()).replace("{0}", of))
     }
 
     pub(crate) fn format(&self, x: &Numeric) -> String {
@@ -977,10 +1129,20 @@ impl Settings {
 pub(crate) struct NumberFormats;
 
 impl NumberFormats {
+    fn usual<'scope>(a: &mut Scope<'scope, '_>, args: &[Value<'scope>]) -> Result<Arc<NumberFormat>, Error> {
+        USUAL.with(|usual| usual.get(a, (), args, |a| NumberFormat::new(a, args.at(0), args.at(1))))
+    }
+
     pub(crate) fn construct<'scope>(a: &mut Scope<'scope, '_>, ctor: JsObject<'scope>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let proto = Hosted::proto(a, ctor, this);
-        let nf = NumberFormat::new(a, args.at(0), args.at(1))?;
-        Ok(Hosted::alloc(a, Service::Number(Box::new(nf)), proto).into())
+        let nf = Self::usual(a, args)?;
+        let made = Hosted::alloc(a, Service::Number(nf), proto);
+        Hosted::chained(a, ctor, this, made)
+    }
+
+    fn own<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>) -> Result<Value<'scope>, Error> {
+        let proto = a.context.intl_protos[1];
+        Hosted::unchained(a, this, proto, |service| matches!(service, Service::Number(_)))
     }
 
     fn with<'scope, R>(a: &Scope<'scope, '_>, this: Value<'scope>, method: &str, f: impl FnOnce(&NumberFormat) -> R) -> Result<R, Error> {
@@ -995,10 +1157,11 @@ impl NumberFormats {
         let target = Hosted::slot(f, TARGET_SLOT).unwrap_or_default();
         let x = Numeric::read(a, args.at(0))?;
         let s = Self::with(a, target, "format", |n| n.format(&x))?;
-        Ok(a.string(&s).into())
+        Ok(a.string_from(&s, s.is_ascii()).into())
     }
 
     pub(crate) fn format<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let this = Self::own(a, this)?;
         Self::with(a, this, "get Intl.NumberFormat.prototype.format", |_| ())?;
         Hosted::bound(a, this, Self::format_bound, 1).map(Value::from).ok_or_else(|| Hosted::incompatible(a, "format"))
     }
@@ -1022,9 +1185,7 @@ impl NumberFormats {
             return Err(a.throw(ErrorKind::Range, "A range cannot start or end at NaN"));
         }
         Self::with(a, this, method, |n| {
-            // Digits can stand right beside the dash; signs and units need room.
-            let between = if n.settings.currency.is_some() || n.settings.unit.is_some() || n.settings.style == Style::Percent { " – " } else { "–" };
-            Pieces::range(n.pieces(&from), n.pieces(&to), "~", between)
+            n.range(&from, &to)
         })
     }
 
@@ -1040,13 +1201,15 @@ impl NumberFormats {
     }
 
     pub(crate) fn resolved_options<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let this = Self::own(a, this)?;
         let settings = Self::with(a, this, "Intl.NumberFormat.prototype.resolvedOptions", |n| n.settings.clone())?;
         settings.resolved(a)
     }
 
     pub(crate) fn to_locale_string<'scope>(a: &mut Scope<'scope, '_>, x: &Numeric, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
-        let nf = USUAL.with(|usual| usual.get(a, (), args, |a| NumberFormat::new(a, args.at(0), args.at(1))))?;
-        Ok(a.string(&nf.format(x)).into())
+        let nf = Self::usual(a, args)?;
+        let s = nf.format(x);
+        Ok(a.string_from(&s, s.is_ascii()).into())
     }
 
     pub(crate) fn number_to_locale_string<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

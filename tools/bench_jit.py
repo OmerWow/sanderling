@@ -109,9 +109,9 @@ def main():
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
     parser.add_argument("--pairs", type=int, default=10)
-    parser.add_argument("--trace", action="store_true", help="diagnostic runs only")
+    parser.add_argument("--trace", action="store_true", help="Read J8_TRACE_JIT output from older diagnostic builds")
     parser.add_argument(
-        "--legacy-before", action="store_true", help="disable adaptation for the first executable"
+        "--legacy-before", action="store_true", help="Set J8_ADAPTIVE_JIT=0 for the first build if supported"
     )
     parser.add_argument("--cases", nargs="+", choices=[*KERNELS, "app", "semantics"])
     parser.add_argument("--output", type=Path, required=True)

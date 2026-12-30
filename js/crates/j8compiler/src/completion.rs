@@ -1,6 +1,6 @@
 //! The completion value of a script or eval: which expression statements assign it and which statements reset it.
 
-use rustc_hash::FxHashSet as HashSet;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use oxc_ast::ast::Statement;
 use oxc_span::GetSpan;
@@ -11,6 +11,8 @@ pub(crate) struct Rewriter {
     breakable: bool,
     pub(crate) assign: HashSet<u32>,
     pub(crate) reset: HashSet<u32>,
+    /// The `try` statements whose `finally` may end with a jump, and whether it can end without one.
+    pub(crate) finally: HashMap<u32, bool>,
 }
 
 impl Rewriter {
@@ -75,12 +77,23 @@ impl Rewriter {
                 self.is_set = true;
             }
             Statement::TryStatement(t) => {
+                if let Some(f) = t.finalizer.as_ref().filter(|_| self.breakable) {
+                    // Only what comes before a jump sets the value.
+                    let after = core::mem::replace(&mut self.is_set, true);
+                    self.process(f.body.iter());
+                    self.finally.insert(start, self.is_set);
+                    self.is_set = after;
+                }
                 let after = self.is_set;
                 self.process(t.block.body.iter());
                 let in_try = self.is_set;
                 if let Some(h) = &t.handler {
                     self.is_set = after;
                     self.process(h.body.body.iter());
+                    if !self.is_set {
+                        // It is not what the block gave before it failed.
+                        self.reset.insert(h.span.start);
+                    }
                 }
                 if !(in_try && self.is_set) {
                     self.reset.insert(start);

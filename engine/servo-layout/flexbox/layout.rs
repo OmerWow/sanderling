@@ -2401,6 +2401,15 @@ impl FlexItemBox {
             // >   - a definite cross size,
             // > then the flex base size is calculated from its used cross size and the flex item’s aspect ratio.
             if let Some(transferred_size_suggestion) = *transferred_size_suggestion {
+                // Sanderling: as in other browsers, there is room for what is in the item. The
+                // content sizes have both.
+                if cross_axis_is_item_block_axis && !flex_item.is_replaced() {
+                    let constraint_space =
+                        ConstraintSpace::new(cross_size, style, preferred_aspect_ratio);
+                    return flex_item
+                        .inline_content_sizes(layout_context, &constraint_space)
+                        .sizes;
+                }
                 return transferred_size_suggestion.into();
             }
 

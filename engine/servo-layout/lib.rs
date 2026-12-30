@@ -20,6 +20,7 @@ mod fades;
 mod moves;
 mod flexbox;
 pub mod flow;
+mod foreign_objects;
 mod formatting_contexts;
 mod fragment_tree;
 mod has_selector;

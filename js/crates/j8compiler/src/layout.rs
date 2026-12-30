@@ -1,6 +1,6 @@
 //! A module's variables: one slot each in the module context, imports as cells.
 
-use j8framework::{ImportEntry, ImportName, ModuleInfo};
+use j8framework::{ImportEntry, ImportName, ImportPhase, ModuleInfo};
 use oxc_ast::ast::{Program, Statement, VariableDeclaration, VariableDeclarationKind};
 
 use crate::names::Names;
@@ -32,7 +32,12 @@ impl<'a> Layout<'a> {
         }
     }
 
-    fn request(&mut self, spec: &str, with: Option<&oxc_ast::ast::WithClause<'a>>) -> usize {
+    fn request(&mut self, spec: &str, with: Option<&oxc_ast::ast::WithClause<'a>>, phase: Option<oxc_ast::ast::ImportPhase>) -> usize {
+        let phase = match phase {
+            None => ImportPhase::Evaluation,
+            Some(oxc_ast::ast::ImportPhase::Defer) => ImportPhase::Defer,
+            Some(oxc_ast::ast::ImportPhase::Source) => ImportPhase::Source,
+        };
         use oxc_ast::ast::ImportAttributeKey;
         let mut kind = None;
         for attribute in with.iter().flat_map(|w| &w.with_entries) {
@@ -46,10 +51,11 @@ impl<'a> Layout<'a> {
                 self.info.unsupported_attribute = Some(key.into());
             }
         }
-        let same = |(r, k): (&Box<str>, &Option<Box<str>>)| **r == *spec && k.as_deref() == kind;
-        match self.info.requests.iter().zip(&self.info.types).position(same) {
+        let same = |((r, k), p): ((&Box<str>, &Option<Box<str>>), &ImportPhase)| **r == *spec && k.as_deref() == kind && *p == phase;
+        match self.info.requests.iter().zip(&self.info.types).zip(&self.info.phases).position(same) {
             Some(i) => i,
             None => {
+                self.info.phases.push(phase);
                 self.info.types.push(kind.map(Into::into));
                 self.info.requests.push(spec.into());
                 self.info.requests.len() - 1
@@ -65,7 +71,7 @@ impl<'a> Layout<'a> {
         if lexical {
             self.info.lexical.push(self.slots);
         }
-        self.slots += 1;
+        self.slots = self.slots.saturating_add(1);
     }
 
     fn variables(&mut self, v: &'a VariableDeclaration<'a>) -> Vec<&'a str> {
@@ -128,11 +134,13 @@ impl<'a> Layout<'a> {
         for s in &program.body {
             match s {
                 Statement::ImportDeclaration(i) => {
-                    let req = l.request(i.source.value.as_str().unwrap_or_default(), i.with_clause.as_deref());
+                    let req = l.request(i.source.value.as_str().unwrap_or_default(), i.with_clause.as_deref(), i.phase);
                     for sp in i.specifiers.iter().flatten() {
                         let (local, name) = match sp {
                             ImportDeclarationSpecifier::ImportSpecifier(x) => (x.local.name.as_str(), ImportName::Named(Layout::export_name(&x.imported).into())),
+                            ImportDeclarationSpecifier::ImportDefaultSpecifier(x) if l.info.phases[req] == ImportPhase::Source => (x.local.name.as_str(), ImportName::Source),
                             ImportDeclarationSpecifier::ImportDefaultSpecifier(x) => (x.local.name.as_str(), ImportName::Named("default".into())),
+                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(x) if l.info.phases[req] == ImportPhase::Defer => (x.local.name.as_str(), ImportName::Deferred),
                             ImportDeclarationSpecifier::ImportNamespaceSpecifier(x) => (x.local.name.as_str(), ImportName::Namespace),
                         };
                         let idx = u16::try_from(l.info.imports.len()).unwrap_or(u16::MAX);
@@ -147,7 +155,7 @@ impl<'a> Layout<'a> {
                     }
                 }
                 Statement::ExportFromDeclaration(e) => {
-                    let req = l.request(e.source.value.as_str().unwrap_or_default(), e.with_clause.as_deref());
+                    let req = l.request(e.source.value.as_str().unwrap_or_default(), e.with_clause.as_deref(), None);
                     for sp in &e.specifiers {
                         l.info.indirect_exports.push((Layout::export_name(&sp.exported).into(), req, ImportName::Named(Layout::export_name(&sp.local).into())));
                     }
@@ -177,7 +185,7 @@ impl<'a> Layout<'a> {
                     l.local_exports.push(("default", local));
                 }
                 Statement::ExportAllDeclaration(e) => {
-                    let req = l.request(e.source.value.as_str().unwrap_or_default(), e.with_clause.as_deref());
+                    let req = l.request(e.source.value.as_str().unwrap_or_default(), e.with_clause.as_deref(), None);
                     match &e.exported {
                         Some(n) => l.info.indirect_exports.push((Layout::export_name(n).into(), req, ImportName::Namespace)),
                         None => l.info.star_exports.push(req),

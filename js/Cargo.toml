@@ -45,6 +45,8 @@ forget-trees = ["compiler", "j8compiler/forget-trees"]
 forget-code = ["compiler", "j8executor/forget-code"]
 # For tests: programs whose names raise no doubt about early errors get the full check too, and short ones are shared out over threads as well
 check-twice = ["compiler", "j8compiler/check-twice"]
+# For tests: constants of functions are named as in functions with more than 65536
+far-constants = ["compiler", "j8compiler/far-constants"]
 # j8::executor: the bytecode executor, implements Engine
 executor = ["dep:j8executor", "compiler"]
 # j8::builtins: built-in objects (the Intrinsics implementation)
@@ -198,6 +200,10 @@ required-features = ["jit"]
 [[test]]
 name = "wasm_dropped_module"
 path = "tests/wasm_dropped_module.rs"
+
+[[test]]
+name = "late_names"
+path = "tests/late_names.rs"
 
 [[test]]
 name = "held_texts"
@@ -365,6 +371,7 @@ icu_experimental = { version = "~0.7", default-features = false, features = ["co
 icu_provider = { version = "~2.4", default-features = false, features = ["sync"] }
 fixed_decimal = { version = "~0.7", default-features = false, features = ["ryu"] }
 writeable = { version = "~0.6", default-features = false }
+temporal = { version = "~1.0", default-features = false, features = ["compiled_data", "float64_representable_durations"] }
 jiff = { version = "~1.0", default-features = false, features = ["std", "tzdb-bundle-always"] }
 wasmparser = { version = "0.263", default-features = false, features = ["std", "validate", "features", "simd", "hash-collections"] }
 

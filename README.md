@@ -90,18 +90,18 @@ And we measure it, next to Brave and Chrome, on the same PC and the same real si
 | 26 of Boa's own benchmark scripts | | | Ours is 4.6 times faster on average, **Boa is faster on 3** |
 | Peak memory while loading the libraries, average | 69 MB | 53 MB | **Boa needs less** |
 | Peak memory in Octane, average | | | **Boa needs about a fifth of ours** |
-| [test262](https://github.com/tc39/test262), tests of the JavaScript standard passed | 84.9 % | 96.5 % | **Boa passes more** |
+| [test262](https://github.com/tc39/test262), tests of the JavaScript standard passed | 99.99 % | 96.2 % | **Ours passes more** |
 
 <details>
 <summary>How we measured, and what is wrong with it</summary>
 
 - **It is not an even match.** Our engine turns busy functions into machine code while a script runs. Boa interprets them, which keeps it small and simple. Much of the gap comes from that.
-- **Versions:** a development build of our engine, slightly newer than preview.11, against Boa 0.22.0, its latest release on 28 December 2026. Boa's newest unreleased code of that day scored about the same in Octane (663), loaded the libraries faster (138.6 ms) and needed less memory (38 MB).
+- **Versions:** the test262 row is from preview.20. All other rows are older: a development build of our engine, slightly newer than preview.11. Both were compared with Boa 0.22.0, its latest release on 29 December 2026. Boa's newest unreleased code of 28 December scored about the same in Octane (663), loaded the libraries faster (138.6 ms) and needed less memory (38 MB).
 - **Machine:** one shared cloud machine, 4 cores, Linux. Both engines were built with the same Rust compiler and settings, ours with the memory allocator mimalloc, Boa with jemalloc. We raised Boa's limits on call depth and stack, because the defaults are low for some scripts.
 - **Averages are geometric means.** Octane: two rounds, 15 scores from 13 tests. Two more tests are left out: Boa stopped with an error in Typescript, and took minutes for zlib. Octane was retired by Google in 2017 and is known to be a poor picture of today's web.
 - **Libraries:** the median of five starts each, with a stand-in for the page instead of a real one. We left out two of 22: Plotly, which Boa could not read, and AngularJS, which our stand-in does not suit in any engine.
 - **Boa's scripts:** one run each. Boa could not run a 27th. It is clearly faster at two: setting up text sorting for a language, and reading the settings of a date format.
-- **test262:** the same 53,578 tests, each engine in its own test program. Five that Boa's own settings skip count as failed. Our main gap is Temporal, the new date and time functions, which we do not have. Without those tests it is 96.9 % for ours and 96.2 % for Boa.
+- **test262:** measured again with preview.20, on the same 54,111 tests (commit 3bdf15a, 29 December 2026), each engine in its own test program, with none skipped. Ours passes all but one, Boa 52,058. On that one we do what Chrome does, because websites rely on it. Ours ran them without turning functions into machine code. A wrong result, a crash or a test that does not end counts as failed. Of Boa's 2,053 failures, 1,321 are in tests for features that Boa's own settings skip, many of them not implemented yet or still proposals. Boa's test program did not know two new features by name, so we added the names there. Two features that our engine passes tests for, ShadowRealm and AbstractModuleSource, are not available to web pages in Sanderling.
 - **Nobody from Boa has reviewed this.** If we got something wrong, please [tell us](../../issues/new/choose) and we will correct it.
 
 </details>

@@ -41,6 +41,10 @@ impl f::Platform for HostPlatform {
         self.0.time_zone()
     }
 
+    fn is_time_zone(&self, known: Option<&str>) -> bool {
+        self.0.is_time_zone(known)
+    }
+
     fn print(&self, line: &str) {
         self.0.print(line);
     }

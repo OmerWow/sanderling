@@ -42,6 +42,12 @@ const PAGE: &str = r#"<style>body { margin: 0 } iframe { border: 0; margin: 100p
     let idle;
     onmessage = (event) => seen.push(event.data);
     requestIdleCallback((deadline) => idle = deadline.timeRemaining() > 0 && !deadline.didTimeout);
+    // While the page still arrives, when the network has not told its times yet.
+    const measured = (names) => names.filter((name) => {
+        try { return !(performance.measure('until', name).duration >= 0); } catch { return true; }
+    });
+    const missingEarly = measured(['navigationStart', 'fetchStart', 'domainLookupStart',
+        'domainLookupEnd', 'connectStart', 'connectEnd', 'requestStart', 'responseStart', 'domLoading']);
     cancelIdleCallback(requestIdleCallback(() => idle = 'not cancelled'));
 </script>"#;
 
@@ -180,6 +186,19 @@ fn pages_see_a_real_mouse_and_screen() {
     expect(
         "Math.abs(performance.timing.navigationStart - performance.timeOrigin) < 1000",
         "true",
+    );
+    // Measuring from the old names of a page's times works, also for steps that were left out.
+    expect("missingEarly", "");
+    expect(
+        "(() => {
+            const names = ['navigationStart', 'fetchStart', 'domainLookupStart', 'domainLookupEnd',
+                'connectStart', 'connectEnd', 'requestStart', 'responseStart', 'domLoading',
+                'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd',
+                'domComplete', 'loadEventStart'];
+            const times = names.map((name) => performance.timing[name]);
+            return [measured(names), times.every((time, i) => time > 0 && (!i || time >= times[i - 1]))];
+        })()",
+        ",true",
     );
     expect(
         "(() => {

@@ -648,8 +648,9 @@ pub enum Op {
     /// `d = ToString(a)`.
     #[op(code = 0x23b, fmt = R, ext = J, safepoint, asm = "tostr", args = [reg, reg, none])]
     ToString,
-    /// `d = ToPropertyKey(a)`.
-    #[op(code = 0x23c, fmt = R, ext = J, safepoint, asm = "toname", args = [reg, reg, none])]
+    /// `d = ToPropertyKey(a)`. If `b` is not 0, it is the object whose property it is, which is asked for first whether it has any, and
+    /// a string or number stays what it is.
+    #[op(code = 0x23c, fmt = R, ext = J, safepoint, asm = "toname")]
     ToName,
     /// `d = ToObject(a)`.
     #[op(code = 0x23d, fmt = R, ext = J, safepoint, asm = "toobj", args = [reg, reg, none])]
@@ -803,6 +804,9 @@ pub enum Op {
     /// `d = base(base + 1, args…)`, one of the arguments being spread: `a` is an [`Amid`].
     #[op(code = 0x26b, fmt = R, ext = J, safepoint, asm = "call.spread.amid", args = [reg, imm, reg])]
     CallSpreadAmid,
+    /// `d = ` a closure of function `#k` in context `d`, as [`Self::NewClosure`], for a `#k` beyond 16 bits.
+    #[op(code = 0x26c, fmt = U, ext = J, safepoint, asm = "new.closure.far", args = [reg, pool])]
+    NewClosureFar,
     // ---- F: f64: guarded speculates numbers (the next step after int32), raw is f64 ----
     /// `d = a + b`.
     #[op(code = 0x600, fmt = R, ext = F, wasm = 0xa0, asm = "fadd")]

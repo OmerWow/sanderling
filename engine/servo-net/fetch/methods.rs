@@ -41,7 +41,7 @@ use servo_base::generic_channel::CallbackSetter;
 use servo_base::id::PipelineId;
 use servo_url::origin::EXTENSION_SCHEME;
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
-use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::{Mutex as TokioMutex, Notify};
 use tokio::sync::mpsc::{UnboundedReceiver as TokioReceiver, UnboundedSender as TokioSender};
 
 use crate::connector::CACertificates;
@@ -127,16 +127,42 @@ pub struct CancellationListener {
     cancelled: AtomicBool,
     /// Whether this became a download, which goes on without the page.
     is_detached: AtomicBool,
+    /// Sanderling: wakes who waits for something from the network.
+    wakes: Notify,
+    /// Sanderling: the request for the same page that was made when the mouse came to its link. The
+    /// page waits for its answer, so it ends with the page.
+    early: Mutex<Option<Arc<CancellationListener>>>,
 }
 
 impl CancellationListener {
     pub(crate) fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Sanderling: waits until the request is cancelled.
+    pub(crate) async fn wait(&self) {
+        loop {
+            let woken = self.wakes.notified();
+            tokio::pin!(woken);
+            // From here on nothing is missed.
+            woken.as_mut().enable();
+            if self.cancelled() {
+                return;
+            }
+            woken.await;
+        }
+    }
+
+    pub(crate) fn set_early(&self, early: Arc<CancellationListener>) {
+        *self.early.lock() = Some(early);
     }
 
     pub(crate) fn cancel(&self) {
         if !self.is_detached() {
-            self.cancelled.store(true, Ordering::Relaxed)
+            self.cancel_detached();
+            if let Some(early) = self.early.lock().take() {
+                early.cancel();
+            }
         }
     }
 
@@ -149,7 +175,8 @@ impl CancellationListener {
     }
 
     pub(crate) fn cancel_detached(&self) {
-        self.cancelled.store(true, Ordering::Relaxed)
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.wakes.notify_waiters();
     }
 }
 

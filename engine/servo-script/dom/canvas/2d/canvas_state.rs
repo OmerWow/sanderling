@@ -5,6 +5,7 @@
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -231,6 +232,9 @@ pub(super) struct CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#current-default-path>
     #[no_trace]
     current_default_path: DomRefCell<Path>,
+    /// Sanderling: the colors that were set last, see [`Self::parse_color`].
+    #[no_trace]
+    known_colors: DomRefCell<VecDeque<(String, AbsoluteColor)>>,
     /// Buffered sender for batching canvas commands.
     #[no_trace]
     pub(super) buffered_sender: GenericBufferedSender<CanvasMsg, CanvasCommand>,
@@ -317,6 +321,7 @@ impl CanvasState {
             saved_states: DomRefCell::new(Vec::new()),
             origin,
             current_default_path: DomRefCell::new(Path::new()),
+            known_colors: Default::default(),
             buffered_sender: GenericBufferedSender::new(
                 canvas_thread_sender,
                 Box::new(move |cmds| (canvas_id, CanvasCommand::ProcessBatchMessages(cmds))),
@@ -1302,7 +1307,7 @@ impl CanvasState {
         canvas: Option<&HTMLCanvasElement>,
         value: DOMString,
     ) {
-        if let Ok(rgba) = parse_color(cx, canvas, &value) {
+        if let Ok(rgba) = self.parse_color(cx, canvas, &value) {
             self.state.borrow_mut().shadow_color = rgba;
         }
     }
@@ -1324,6 +1329,36 @@ impl CanvasState {
         }
     }
 
+    /// Sanderling: [`parse_color`], but for the last few colors without reading them again. Scripts
+    /// often set the same ones for each small thing they draw, thousands of times for one frame.
+    fn parse_color(
+        &self,
+        cx: &mut JSContext,
+        canvas: Option<&HTMLCanvasElement>,
+        string: &DOMString,
+    ) -> Result<AbsoluteColor, ()> {
+        const MOST: usize = 8;
+        {
+            let text = string.str();
+            let known = self.known_colors.borrow();
+            if let Some((_, color)) = known.iter().find(|(known, _)| **known == *text) {
+                return Ok(*color);
+            }
+        }
+        let color = parse_color(cx, canvas, string)?;
+        let text = string.str();
+        // Others can depend on the element, as `currentcolor` does, also in `rgb(from ...)`.
+        let is_absolute = text.len() < 64 &&
+            (text.starts_with('#') || text.starts_with("rgb")) &&
+            !text.contains(['m', 'M']);
+        if is_absolute {
+            let mut known = self.known_colors.borrow_mut();
+            known.truncate(MOST - 1);
+            known.push_front((text.to_string(), color));
+        }
+        Ok(color)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-strokestyle>
     pub(super) fn set_stroke_style(
         &self,
@@ -1333,7 +1368,7 @@ impl CanvasState {
     ) {
         match value {
             StringOrCanvasGradientOrCanvasPattern::String(string) => {
-                if let Ok(rgba) = parse_color(cx, canvas, &string) {
+                if let Ok(rgba) = self.parse_color(cx, canvas, &string) {
                     self.state.borrow_mut().stroke_style = CanvasFillOrStrokeStyle::Color(rgba);
                 }
             },
@@ -1377,7 +1412,7 @@ impl CanvasState {
     ) {
         match value {
             StringOrCanvasGradientOrCanvasPattern::String(string) => {
-                if let Ok(rgba) = parse_color(cx, canvas, &string) {
+                if let Ok(rgba) = self.parse_color(cx, canvas, &string) {
                     self.state.borrow_mut().fill_style = CanvasFillOrStrokeStyle::Color(rgba);
                 }
             },

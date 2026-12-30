@@ -268,7 +268,7 @@ impl Writer<'_> {
         self.order.push(from_object(o));
         self.seen.insert(from_object(o), self.seen.len() as u32);
         let kind = match &o.get().borrow().kind {
-            f::ObjectKind::Ordinary => Kind::Object,
+            f::ObjectKind::Ordinary | f::ObjectKind::Unmade { .. } => Kind::Object,
             f::ObjectKind::Array => Kind::Array,
             f::ObjectKind::Primitive(v) => Kind::Wrapper(*v),
             f::ObjectKind::Date(t) => Kind::Date(*t),

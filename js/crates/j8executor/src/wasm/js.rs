@@ -43,9 +43,9 @@ impl<I> From<I> for WebAssembly<I> {
 }
 
 impl<I: Intrinsics> Intrinsics for WebAssembly<I> {
-    fn install<'scope>(&self, mc: &Mutation<'scope>, context: &Context<'scope>) {
+    fn install<'scope>(&self, mc: &Mutation<'scope>, context: ScopeLocal<'scope, Context<'scope>>) {
         self.intrinsics.install(mc, context);
-        Api { mc, cx: context }.install(self.streaming);
+        Api { mc, cx: context.get() }.install(self.streaming);
     }
 }
 

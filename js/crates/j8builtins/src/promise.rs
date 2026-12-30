@@ -18,6 +18,8 @@ enum Combinator {
 
 mod slot {
     pub const CALLED: usize = 0;
+    /// The names, for a result with names.
+    pub const KEYS: usize = 5;
     pub const INDEX: usize = 1;
     pub const VALUES: usize = 2;
     pub const SETTLE: usize = 3;
@@ -147,14 +149,16 @@ impl Promises {
 
     fn try_<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let c = Self::this_object(a, this)?;
-        let cap = Self::private_capability(a, c)?;
-        let outcome = match a.call(args.at(0), Value::Undefined, args.get(1..).unwrap_or(&[])) {
-            Ok(v) => Ok(v),
-            Err(Error::Exception) => Err(a.take_exception()),
-            Err(e) => return Err(e),
-        };
-        a.settle_capability(&cap, outcome)?;
-        Ok(cap.promise)
+        match a.call(args.at(0), Value::Undefined, args.get(1..).unwrap_or(&[])) {
+            Ok(v) => Self::resolve_with(a, c, v),
+            Err(Error::Exception) => {
+                let reason = a.take_exception();
+                let cap = Self::private_capability(a, c)?;
+                a.settle_capability(&cap, Err(reason))?;
+                Ok(cap.promise)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn this_promise<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>) -> Result<JsObject<'scope>, Error> {
@@ -263,6 +267,66 @@ impl Promises {
         }
     }
 
+    fn all_keyed<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Self::combine_keyed(a, this, args.at(0), Combinator::All)
+    }
+
+    fn all_settled_keyed<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        Self::combine_keyed(a, this, args.at(0), Combinator::AllSettled)
+    }
+
+    fn combine_keyed<'scope>(a: &mut Scope<'scope, '_>, c: Value<'scope>, promises: Value<'scope>, how: Combinator) -> Result<Value<'scope>, Error> {
+        let cap = Self::new_capability(a, c)?;
+        match Self::perform_keyed(a, c, promises, &cap, how) {
+            Ok(()) => Ok(cap.promise),
+            Err(e) => Self::reject_on(a, &cap, e),
+        }
+    }
+
+    fn perform_keyed<'scope>(a: &mut Scope<'scope, '_>, c: Value<'scope>, promises: Value<'scope>, cap: &Capability<'scope>, how: Combinator) -> Result<(), Error> {
+        let resolve = a.get_named(c, "resolve")?;
+        if !a.is_callable(resolve) {
+            return Err(a.throw(ErrorKind::Type, "Promise resolve is not a function"));
+        }
+        let Some(source) = promises.as_object() else {
+            let t = a.describe(promises);
+            return Err(a.throw(ErrorKind::Type, &alloc::format!("{t} is not an object")));
+        };
+        let (keys, values) = (a.array(Vec::new()), a.array(Vec::new()));
+        let remaining = Self::box_value(a, 1.0.into());
+        let mut index = 0.0;
+        for key in a.own_property_keys(source)? {
+            if !a.get_own_property(source, key.key())?.is_some_and(|p| p.enumerable) {
+                continue;
+            }
+            let v = a.get_key(promises, key.key(), promises)?;
+            keys.elements().push(a.mc, Value::from(key));
+            values.elements().push(a.mc, Value::Undefined);
+            let next = a.call(resolve, c, &[v])?;
+            let called = Self::box_value(a, false.into());
+            let element = |f: j8framework::ClosureFn| -> Value<'scope> { Self::closure(a, f, alloc::vec![called, index.into(), values.into(), cap.resolve, remaining, keys.into()], 1).into() };
+            let (on_fulfilled, on_rejected) = if how == Combinator::All { (element(Self::all_element), cap.reject) } else { (element(Self::settled_fulfilled), element(Self::settled_rejected)) };
+            Self::remaining_add(a, remaining, 1.0)?;
+            let then = a.get_named(next, "then")?;
+            a.call(then, next, &[on_fulfilled, on_rejected])?;
+            index += 1.0;
+        }
+        if Self::remaining_add(a, remaining, -1.0)? == 0.0 {
+            let result = Self::keyed_result(a, keys, values)?;
+            a.call(cap.resolve, Value::Undefined, &[result])?;
+        }
+        Ok(())
+    }
+
+    fn keyed_result<'scope>(a: &mut Scope<'scope, '_>, keys: JsObject<'scope>, values: JsObject<'scope>) -> Result<Value<'scope>, Error> {
+        let o = j8framework::ObjectData { proto: None, ..j8framework::ObjectData::default() }.alloc(a.mc);
+        for i in 0..keys.elements().len() {
+            let key = a.to_property_key(keys.elements().get(i).unwrap_or_default())?;
+            a.create_data_property_or_throw(o, key.key(), values.elements().get(i).unwrap_or_default())?;
+        }
+        Ok(o.into())
+    }
+
     fn box_value<'scope>(a: &Scope<'scope, '_>, v: Value<'scope>) -> Value<'scope> {
         a.array(alloc::vec![v]).into()
     }
@@ -355,6 +419,10 @@ impl Promises {
         a.create_index(values, index, v)?;
         if Self::remaining_add(a, s[slot::REMAINING], -1.0)? == 0.0 {
             let Some(values) = s[slot::VALUES].as_object() else { return Ok(Value::Undefined) };
+            if let Some(keys) = s.get(slot::KEYS).and_then(|k| k.as_object()) {
+                let result = Self::keyed_result(a, keys, values)?;
+                return a.call(s[slot::SETTLE], Value::Undefined, &[result]);
+            }
             let list = a.list_from_array_like(values.into())?;
             let arr = a.array(list);
             if how == Combinator::Any {
@@ -410,9 +478,11 @@ impl Installer<'_, '_> {
         ctor.define(self.mc, "prototype", Property { slot: Slot::Data(proto.into()), enumerable: false, writable: false, configurable: false });
         self.set(proto, "constructor", ctor.into());
         self.set(r.global, "Promise", ctor.into());
-        let statics: [(&str, j8framework::NativeFn, u32); 8] = [
+        let statics: [(&str, j8framework::NativeFn, u32); 10] = [
             ("all", Promises::all, 1),
             ("allSettled", Promises::all_settled, 1),
+            ("allKeyed", Promises::all_keyed, 1),
+            ("allSettledKeyed", Promises::all_settled_keyed, 1),
             ("any", Promises::any, 1),
             ("race", Promises::race, 1),
             ("reject", Promises::reject, 1),

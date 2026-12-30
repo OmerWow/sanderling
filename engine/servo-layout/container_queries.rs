@@ -63,6 +63,35 @@ where
     has_children
 }
 
+/// Notes for the ancestors of a container that there is one inside, see [`note_sizes`]. This is
+/// called for each element that gets a style, and so also when one has been moved elsewhere with
+/// containers in it. It is called while several threads compute styles, but always after the
+/// ancestors have got theirs.
+pub(crate) fn note_containers<'dom, E>(element: E, style: Option<&ComputedValues>)
+where
+    E: DangerousStyleElement<'dom>,
+{
+    let is_container = style.is_some_and(|style| !style.used_container_type().is_empty());
+    let is_noted = element.layout_element().style_data().is_some_and(|data| {
+        data.container_query.has_containers_inside() ||
+            data.container_query.size() != ContainerSize::Unknown
+    });
+    if !is_container && !is_noted {
+        return;
+    }
+    let mut ancestor = element.traversal_parent();
+    while let Some(element) = ancestor {
+        let was_noted = element
+            .layout_element()
+            .style_data()
+            .is_some_and(|data| data.container_query.set_has_containers_inside());
+        if was_noted {
+            break;
+        }
+        ancestor = element.traversal_parent();
+    }
+}
+
 /// Whether the children of a node have no styles yet, as they wait for a layout.
 pub(crate) fn children_await_layout(node: ServoLayoutNode<'_>) -> bool {
     node.as_element()
@@ -89,6 +118,9 @@ fn size_in_layout(node: ServoLayoutNode<'_>, container_type: ContainerType) -> C
 /// Notes the sizes of all containers after a layout. Returns whether styles depend on those that
 /// have changed. The elements then have hints, and a traversal from `root` gets to them. With
 /// `only_new`, this leaves out the containers that were in a layout before.
+///
+/// Editors ask for sizes many times for each key that is pressed, and each time there was a layout.
+/// So this only goes to the containers and to what is in those that have changed.
 pub(crate) fn note_sizes(root: ServoLayoutElement<'_>, only_new: bool) -> bool {
     let mut has_affected = false;
     let mut nodes = vec![(root.as_node(), false)];
@@ -153,6 +185,9 @@ pub(crate) fn note_sizes(root: ServoLayoutElement<'_>, only_new: bool) -> bool {
                 mark_way_to(unsafe { element.dangerous_style_element() });
                 has_affected = true;
             }
+        }
+        if !is_affected && !data.has_containers_inside() {
+            continue;
         }
         nodes.extend(
             node.flat_tree_children()

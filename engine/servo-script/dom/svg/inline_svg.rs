@@ -6,7 +6,8 @@
 //!
 //! That library knows nothing of the page's stylesheets, so the computed style of each element is
 //! written into it. Elements of the page that the drawing refers to are written too. The size of
-//! the outer element is left out, as it is drawn for the box that layout gives it.
+//! the outer element is left out, as it is drawn for the box that layout gives it. The HTML inside
+//! of a `<foreignObject>` is left out too: layout puts it over the drawing (`foreign_objects.rs`).
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -64,7 +65,11 @@ const OWN: [(&str, LonghandId, &str); 12] = [
     ("stop-opacity", LonghandId::StopOpacity, "1"),
     ("flood-color", LonghandId::FloodColor, "rgb(0, 0, 0)"),
     ("flood-opacity", LonghandId::FloodOpacity, "1"),
-    ("lighting-color", LonghandId::LightingColor, "rgb(255, 255, 255)"),
+    (
+        "lighting-color",
+        LonghandId::LightingColor,
+        "rgb(255, 255, 255)",
+    ),
     ("clip-rule", LonghandId::ClipRule, "nonzero"),
     ("text-anchor", LonghandId::TextAnchor, "start"),
     ("paint-order", LonghandId::PaintOrder, "normal"),
@@ -154,9 +159,22 @@ pub(crate) fn serialize(cx: &mut JSContext, svg: &Element) -> String {
     }
     if !others.is_empty() {
         let end = writer.xml.rfind("</svg>").unwrap_or(writer.xml.len());
-        writer.xml.insert_str(end, &format!("<defs>{others}</defs>"));
+        writer
+            .xml
+            .insert_str(end, &format!("<defs>{others}</defs>"));
     }
     writer.xml
+}
+
+/// Whether this is a `<switch>` that shows the HTML in its `<foreignObject>`, which layout does,
+/// and so not what is there for software without HTML.
+fn shows_foreign_object(element: &Element) -> bool {
+    &**element.local_name() == "switch" &&
+        element
+            .upcast::<Node>()
+            .children()
+            .find_map(DomRoot::downcast::<Element>)
+            .is_some_and(|child| &**child.local_name() == "foreignObject")
 }
 
 fn find(cx: &mut JSContext, svg: &Element, id: &str) -> Option<DomRoot<Element>> {
@@ -224,9 +242,9 @@ impl Writer {
         let is_measured = std::mem::take(&mut self.is_measuring);
         let has_transform = is_measured ||
             !is_root &&
-            style
-                .as_ref()
-                .is_some_and(|style| self.write_transform(element, style, depth));
+                style
+                    .as_ref()
+                    .is_some_and(|style| self.write_transform(element, style, depth));
         if let Some(style) = &style {
             write_geometry(&mut self.xml, element, style, &mut written);
         }
@@ -268,7 +286,9 @@ impl Writer {
             if name == "xmlns" ||
                 name.starts_with("on") ||
                 name.starts_with("data-") ||
-                name.starts_with("aria-") || !written.insert(name.to_owned()) {
+                name.starts_with("aria-") ||
+                !written.insert(name.to_owned())
+            {
                 continue;
             }
             match name {
@@ -306,14 +326,7 @@ impl Writer {
         } else if let Some(style) = &style {
             let has = |name: &str| written.contains(name);
             let is_text = matches!(&**name, "text" | "tspan" | "textPath");
-            write_style(
-                &mut style_attribute,
-                style,
-                parent,
-                &has,
-                is_root,
-                is_text,
-            );
+            write_style(&mut style_attribute, style, parent, &has, is_root, is_text);
             self.want_urls(&style_attribute);
         }
         if !style_attribute.is_empty() {
@@ -323,7 +336,11 @@ impl Writer {
         }
         self.xml.push('>');
 
+        let is_foreign = !self.is_measuring && shows_foreign_object(element);
         for child in element.upcast::<Node>().children() {
+            if is_foreign {
+                break;
+            }
             if let Some(child) = child.downcast::<Element>() {
                 self.element(child, style.as_deref().or(parent), depth + 1);
             } else if child.is::<Text>() {
@@ -383,10 +400,12 @@ impl Writer {
         let simple = match &**element.local_name() {
             "circle" => round(number("r"), number("r")),
             "ellipse" => round(number("rx"), number("ry")),
-            "rect" => number("width").zip(number("height")).map(|(width, height)| {
-                let (x, y) = (number("x").unwrap_or(0.), number("y").unwrap_or(0.));
-                (x, y, width, height)
-            }),
+            "rect" => number("width")
+                .zip(number("height"))
+                .map(|(width, height)| {
+                    let (x, y) = (number("x").unwrap_or(0.), number("y").unwrap_or(0.));
+                    (x, y, width, height)
+                }),
             _ => None,
         };
         if let Some(bounds) = simple {
@@ -550,7 +569,9 @@ pub(crate) fn text_bounds(
             let main = std::mem::take(&mut writer.xml);
             writer.element(&path, None, 1);
             let definition = std::mem::replace(&mut writer.xml, main);
-            writer.xml.insert_str(0, &format!("<defs>{definition}</defs>"));
+            writer
+                .xml
+                .insert_str(0, &format!("<defs>{definition}</defs>"));
         }
     }
     let options = element.owner_window().image_cache().inline_svg_options();
@@ -628,7 +649,11 @@ fn write_style(
     }
     if style.get_effects().mix_blend_mode != MixBlendMode::Normal {
         let id = PropertyDeclarationId::Longhand(LonghandId::MixBlendMode);
-        _ = write!(out, "mix-blend-mode:{};", style.computed_value_to_string(id));
+        _ = write!(
+            out,
+            "mix-blend-mode:{};",
+            style.computed_value_to_string(id)
+        );
     }
     if !style.get_effects().filter.0.is_empty() {
         let id = PropertyDeclarationId::Longhand(LonghandId::Filter);
@@ -668,7 +693,11 @@ fn write_text_style(out: &mut String, style: Option<&ComputedValues>) {
     if let Some(style) = style {
         write_font(out, style);
         let anchor = PropertyDeclarationId::Longhand(LonghandId::TextAnchor);
-        _ = write!(out, "text-anchor:{};", style.computed_value_to_string(anchor));
+        _ = write!(
+            out,
+            "text-anchor:{};",
+            style.computed_value_to_string(anchor)
+        );
     }
 }
 
@@ -763,9 +792,10 @@ fn measure(element: &str, options: &usvg::Options) -> Option<(f32, f32, f32, f32
         let tree = usvg::Tree::from_str(&xml, options).ok()?;
         tree.root().abs_bounding_box()
     }));
-    bounds.ok().flatten().map(|bounds| {
-        (bounds.x(), bounds.y(), bounds.width(), bounds.height())
-    })
+    bounds
+        .ok()
+        .flatten()
+        .map(|bounds| (bounds.x(), bounds.y(), bounds.width(), bounds.height()))
 }
 
 /// Whether a name can be used in XML. HTML allows almost everything.

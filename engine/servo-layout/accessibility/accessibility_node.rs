@@ -30,7 +30,7 @@ use super::accessibility_tree::{AccessibilityTree, AccessibilityUpdate, TreeChan
 use crate::ArcRefCell;
 use crate::accessibility::AccessibilityContext;
 use crate::cell::WeakRefCell;
-use crate::query::{BoxAreaInclusion, process_box_area_request};
+use crate::query::{BoxAreaInclusion, Movement, process_box_area_request};
 
 /// Convert a rectangle as layout reports it into the one [`accesskit`] wants.
 fn au_rect_to_accesskit_rect(rect: Rect<Au, CSSPixel>) -> accesskit::Rect {
@@ -451,7 +451,7 @@ impl AccessibilityNode {
         // TODO(#47166): This doesn't take any CSS transforms into account.
         let bounds = process_box_area_request(
             context.layout_thread,
-            Some(&context.stacking_context_tree.paint_info.scroll_tree),
+            &Movement::ByTree(context.stacking_context_tree),
             *dom_node,
             BoxAreaType::Border,
             BoxAreaInclusion::Inlines,

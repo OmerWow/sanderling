@@ -48,11 +48,11 @@ use selectors::matching::ElementSelectorFlags;
 use selectors::parser::SelectorList;
 use selectors::sink::Push;
 use selectors::subtree_filter::hash_for_subtree_filter;
-use string_cache::StaticAtomSet;
 use servo_arc::{Arc as ServoArc, ArcBorrow as ServoArcBorrow};
-use style::computed_values::visibility::T as Visibility;
+use string_cache::StaticAtomSet;
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
+use style::computed_values::visibility::T as Visibility;
 use style::context::QuirksMode;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::longhands::{
@@ -89,13 +89,12 @@ use crate::dom::animation::Animation;
 use crate::dom::animations::keyframeeffect::KeyframeEffect;
 use crate::dom::attr::{Attr, is_relevant_attribute};
 use crate::dom::bindings::cell::AtomicSafeBorrowMut;
+use crate::dom::bindings::codegen::Bindings::AnimatableBinding::GetAnimationsOptions;
 use crate::dom::bindings::codegen::Bindings::AttrBinding::AttrMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
-use crate::dom::bindings::codegen::Bindings::AnimatableBinding::GetAnimationsOptions;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::{
     CheckVisibilityOptions, ElementMethods, FullscreenOptions, GetHTMLOptions,
-    ScrollIntoViewContainer,
-    ScrollLogicalPosition, ShadowRootInit,
+    ScrollIntoViewContainer, ScrollLogicalPosition, ShadowRootInit,
 };
 use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::EventHandlerNonNull;
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
@@ -127,6 +126,7 @@ use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::csp::{CspReporting, InlineCheckType, SourcePosition};
+use crate::dom::css::styleblock::StyleBlock;
 use crate::dom::customelementregistry::{
     CallbackReaction, CustomElementDefinition, CustomElementReaction, CustomElementRegistry,
     CustomElementState, is_valid_custom_element_name,
@@ -137,7 +137,6 @@ use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::domrect::DOMRect;
 use crate::dom::domrectlist::DOMRectList;
 use crate::dom::domtokenlist::DOMTokenList;
-use crate::dom::FlatTreeParent;
 use crate::dom::element::attributes::storage::{
     AttrName, AttrRef, AttrValueRef, AttributeEntry, AttributeStorage, ContentAttributeData,
 };
@@ -183,6 +182,7 @@ use crate::dom::html::internals::elementinternals::ElementInternals;
 use crate::dom::intersectionobserver::{IntersectionObserver, IntersectionObserverRegistration};
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::mathmlelement::MathMLElement;
+use crate::dom::medialist::MediaList;
 use crate::dom::mutationobserver::{Mutation, MutationObserver};
 use crate::dom::namednodemap::NamedNodeMap;
 use crate::dom::node::virtualmethods::{VirtualMethods, vtable_for};
@@ -197,6 +197,7 @@ use crate::dom::servoparser::ServoParser;
 use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
 use crate::dom::svg::geometry;
 use crate::dom::svg::svgelement::SVGElement;
+use crate::dom::svg::svgstyleelement::SVGStyleElement;
 use crate::dom::text::Text;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
@@ -204,7 +205,7 @@ use crate::dom::validation::Validatable;
 use crate::dom::validitystate::ValidationFlags;
 use crate::dom::window::Window;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox};
-use crate::dom::{Promise, RootedPromise};
+use crate::dom::{FlatTreeParent, Promise, RootedPromise};
 use crate::event_loop::script_thread::ScriptThread;
 use crate::layout_dom::ServoDangerousStyleElement;
 use crate::realms::enter_auto_realm;
@@ -1228,9 +1229,7 @@ pub(crate) fn is_valid_shadow_host_name(name: &LocalName) -> bool {
 
 /// The bits for a name in [`Element::subtree_filter`]. Combine those of several names with `|`.
 #[inline]
-pub(crate) fn subtree_filter_bits<Static: StaticAtomSet>(
-    name: &string_cache::Atom<Static>,
-) -> u64 {
+pub(crate) fn subtree_filter_bits<Static: StaticAtomSet>(name: &string_cache::Atom<Static>) -> u64 {
     // This must be the hash that Stylo looks for, `AtomExt::get_hash32` in its bloom.rs.
     let hash = name.get_hash();
     hash_for_subtree_filter((hash >> 32) as u32 ^ hash as u32)
@@ -3774,7 +3773,14 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         if geometry::is_inside_drawing(self) {
             let rects = geometry::client_rect(cx, self)
                 .map(|rect| {
-                    DOMRect::new(cx, win.upcast(), rect.x0, rect.y0, rect.width(), rect.height())
+                    DOMRect::new(
+                        cx,
+                        win.upcast(),
+                        rect.x0,
+                        rect.y0,
+                        rect.width(),
+                        rect.height(),
+                    )
                 })
                 .into_iter()
                 .collect();
@@ -3802,7 +3808,14 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         let win = self.owner_window();
         if geometry::is_inside_drawing(self) {
             let rect = geometry::client_rect(cx, self).unwrap_or_default();
-            return DOMRect::new(cx, win.upcast(), rect.x0, rect.y0, rect.width(), rect.height());
+            return DOMRect::new(
+                cx,
+                win.upcast(),
+                rect.x0,
+                rect.y0,
+                rect.width(),
+                rect.height(),
+            );
         }
         let rect = self.upcast::<Node>().border_box(cx).unwrap_or_default();
         debug_assert!(rect.size.width.to_f64_px() >= 0.0 && rect.size.height.to_f64_px() >= 0.0);
@@ -4203,11 +4216,14 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
                 return false;
             };
             // Step 2 is for opacity, which also hides what is inside.
-            if style.get_display().is_none() || checks_opacity && style.get_effects().opacity == 0. {
+            if style.get_display().is_none() || checks_opacity && style.get_effects().opacity == 0.
+            {
                 return false;
             }
             next = match element.upcast::<Node>().parent_in_flat_tree(cx.no_gc()) {
-                FlatTreeParent::Parent(parent) => parent.downcast::<Element>().map(DomRoot::from_ref),
+                FlatTreeParent::Parent(parent) => {
+                    parent.downcast::<Element>().map(DomRoot::from_ref)
+                },
                 FlatTreeParent::RootNode => None,
                 FlatTreeParent::NotInFlatTree => return false,
             };
@@ -5411,8 +5427,14 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
                 )
             },
         };
-        let effect =
-            KeyframeEffect::Constructor(cx, &window, None, Some(target), keyframes, parent_options)?;
+        let effect = KeyframeEffect::Constructor(
+            cx,
+            &window,
+            None,
+            Some(target),
+            keyframes,
+            parent_options,
+        )?;
 
         // Step 4. Construct a new Animation object, animation, in the relevant Realm of target by using
         // the same procedure as the Animation() constructor, passing effect and timeline as arguments of
@@ -5443,8 +5465,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             .scripted_animations(|effect| {
                 effect.target().is_some_and(|target| {
                     *target == *self ||
-                        options.subtree &&
-                            self.upcast::<Node>().is_ancestor_of(target.upcast())
+                        options.subtree && self.upcast::<Node>().is_ancestor_of(target.upcast())
                 })
             })
     }
@@ -5905,8 +5926,34 @@ impl Element {
         element.filter(|elem| elem.is_instance_activatable())
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#matches-the-environment>
+    pub(crate) fn media_attribute_matches_media_environment(&self) -> bool {
+        // A string matches the environment of the user if it is the empty string,
+        // a string consisting of only ASCII whitespace, or is a media query list that
+        // matches the user's environment according to the definitions given in Media Queries. [MQ]
+        self.get_attribute_string_ref(&local_name!("media"))
+            .is_none_or(|media| {
+                let media = media.as_attr_ref();
+                MediaList::matches_environment(&self.owner_document(), &media.value())
+            })
+    }
+
+    /// The stylesheet of this element, if it is a `<style>` of HTML or SVG.
+    pub(crate) fn style_block(&self) -> Option<&StyleBlock> {
+        self.downcast::<HTMLStyleElement>()
+            .map(HTMLStyleElement::style_block)
+            .or_else(|| {
+                self.downcast::<SVGStyleElement>()
+                    .map(SVGStyleElement::style_block)
+            })
+    }
+
     pub(crate) fn as_stylesheet_owner(&self) -> Option<&dyn StylesheetOwner> {
         if let Some(s) = self.downcast::<HTMLStyleElement>() {
+            return Some(s as &dyn StylesheetOwner);
+        }
+
+        if let Some(s) = self.downcast::<SVGStyleElement>() {
             return Some(s as &dyn StylesheetOwner);
         }
 

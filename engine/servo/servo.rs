@@ -928,6 +928,7 @@ impl ServoInner {
             ConstellationToEmbedderMsg::AllowNavigationRequest(
                 webview_id,
                 pipeline_id,
+                request_id,
                 servo_url,
                 is_top_level,
             ) => {
@@ -936,6 +937,7 @@ impl ServoInner {
                         url: servo_url.into_url(),
                         is_top_level,
                         pipeline_id,
+                        request_id,
                         constellation_proxy: self.constellation_proxy.clone(),
                         response_sent: false,
                     };
@@ -955,6 +957,11 @@ impl ServoInner {
             ConstellationToEmbedderMsg::PageChanged(webview_id) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.delegate().notify_page_changed(webview);
+                }
+            },
+            ConstellationToEmbedderMsg::IsLeaving(webview_id, is_leaving) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.delegate().notify_leaving(webview, is_leaving);
                 }
             },
             ConstellationToEmbedderMsg::WebViewClosed(webview_id) => {
@@ -1285,6 +1292,13 @@ impl Servo {
     /// moment after a page has gone, but not while the visible page moves.
     pub fn release_memory(&self) {
         self.paint().release_memory();
+    }
+
+    /// Added for Sanderling: gives back the memory that is only needed while a page draws something
+    /// new. For when the visible page has come to rest. What it shows stays, and is painted once
+    /// more.
+    pub fn release_render_targets(&self) {
+        self.paint().release_render_targets();
     }
 
     /// Added for Sanderling: how long pages that were left stay in memory for going back. After

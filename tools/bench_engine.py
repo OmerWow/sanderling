@@ -1,8 +1,8 @@
 """Time local browser workloads in randomized blocks, checking every result.
 
 Run with the preview 11 executable first, then one or more release candidates.
-With --trace each jobs row contains bytecode instruction count, queue, compile
-and publication times in microseconds, and emitted machine code size in bytes.
+Older diagnostic builds accepted J8_TRACE_JIT and J8_ADAPTIVE_JIT.
+Use the default options for release builds.
 """
 
 import argparse
@@ -339,8 +339,8 @@ if __name__ == "__main__":
     parser.add_argument("builds", nargs="+", type=Path)
     parser.add_argument("--rounds", type=int, default=12)
     parser.add_argument("--page", choices=("suite", "layout", "reports", "app", "article", "components", "pricing"), default="suite")
-    parser.add_argument("--trace", action="store_true", help="Diagnostic runs only")
-    parser.add_argument("--legacy", action="store_true", help="Disable adaptive promotion throughout")
+    parser.add_argument("--trace", action="store_true", help="Read J8_TRACE_JIT output from older diagnostic builds")
+    parser.add_argument("--legacy", action="store_true", help="Set J8_ADAPTIVE_JIT=0 for older diagnostic builds")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     builds = {path.stem: (path, {}) for path in args.builds}

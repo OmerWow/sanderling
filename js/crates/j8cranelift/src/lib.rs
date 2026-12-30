@@ -122,37 +122,25 @@ impl Tier for Cranelift {
         if job.source.code.insns.len() > LONGEST {
             return false;
         }
+        let Some(isa) = isa(true) else { return false };
         /// What matters less counts as so many times as much work: that of a thread nobody waits for, and better code for what has some.
         const LATER: usize = 4;
         let key = job.key();
         let insns = job.source.code.insns.len() + job.callees.iter().map(|c| c.source.code.insns.len()).sum::<usize>();
         let work = insns * if self.behind { LATER } else { 1 } * if job.again { LATER } else { 1 };
-        static TRACE: OnceLock<bool> = OnceLock::new();
-        let queued = TRACE.get_or_init(|| std::env::var_os("J8_TRACE_JIT").is_some_and(|v| v == "1")).then(Instant::now);
-        let Some(isa) = isa(true) else { return false };
-        let job: Job = Box::new(move |c: &mut Compiler, batch: &mut Batch| {
-            let started = queued.map(|_| Instant::now());
-            let Some((code, entries)) = job.is_wanted().then(|| c.script(isa, &job)).flatten() else {
-                return job.install(None);
-            };
-            let ready = queued.map(|_| Instant::now());
-            let size = code.len();
-            batch.add([code, Vec::new()], move |at, memory| {
-                let merged = script::merged(&job);
-                if let Some(shelf) = job.shelf.clone().and_then(|s| s.as_any().downcast::<Kept>().ok()) {
-                    shelf.keep(&job.source, &entries, job.sites, &merged, &memory, at[0] - memory.base(), size);
-                }
-                let sites = merged.iter().map(|m| Site::new(m.called.pc, Arc::clone(&m.called.source.code), m.up)).collect();
-                // SAFETY: the code is a function of that kind, and `Script` keeps to the rules.
-                job.install(launcher().and_then(|launcher| unsafe { Machine::new(launcher, at[0], &entries, sites, Box::new(memory)) }));
-                if let (Some(queued), Some(started), Some(ready)) = (queued, started, ready) {
-                    use std::io::Write;
-                    let queue = (started - queued).as_micros();
-                    let compile = (ready - started).as_micros();
-                    let publish = ready.elapsed().as_micros();
-                    let _ = writeln!(std::io::stderr().lock(), "j8-compile insns={insns} queue_us={queue} compile_us={compile} publish_us={publish} bytes={size}");
-                }
-            });
+        let job: Job = Box::new(move |c: &mut Compiler, batch: &mut Batch| match job.is_wanted().then(|| c.script(isa, &job)).flatten() {
+            Some((code, entries)) => {
+                let size = code.len();
+                batch.add([code, Vec::new()], move |at, memory| {
+                    if let Some(shelf) = job.shelf.clone().and_then(|s| s.as_any().downcast::<Kept>().ok()) {
+                        shelf.keep(&job.source, &entries, job.sites, &script::merged(&job), &memory, at[0] - memory.base(), size);
+                    }
+                    let sites = script::merged(&job).iter().map(|m| Site::new(m.called.pc, Arc::clone(&m.called.source.code), m.up)).collect();
+                    // SAFETY: the code is a function of that kind, and `Script` keeps to the rules.
+                    job.install(launcher().and_then(|launcher| unsafe { Machine::new(launcher, at[0], &entries, sites, Box::new(memory)) }));
+                });
+            }
+            None => job.install(None),
         });
         if self.waits {
             let mut batch = Batch::default();
@@ -162,9 +150,8 @@ impl Tier for Cranelift {
         }
         let accepted = Workers::take(Waiting::new(key, work, job));
         if accepted {
-            // Generate the shared entry stubs alongside the first function.
-            // The normal installation path still initializes them on demand
-            // if no spare worker is available.
+            // The stubs that all machine code is entered with are made beside the first function.
+            // Where no thread is free for it, they are made when they are needed.
             static PREPARE: std::sync::Once = std::sync::Once::new();
             PREPARE.call_once(|| {
                 if Workers::limit() > 1 && LAUNCHER.get().is_none() {
@@ -284,8 +271,9 @@ impl Workers {
         WORKERS.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The most threads there may be.
     fn limit() -> usize {
-        // Querying available parallelism can involve reading files.
+        // Asking takes about 10 microseconds on Linux, which reads files for it, and scripts wait
         static THREADS: OnceLock<usize> = OnceLock::new();
         *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, Self::MOST)))
     }

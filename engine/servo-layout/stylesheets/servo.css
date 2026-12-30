@@ -444,7 +444,8 @@ details[open]::details-content {
 }
 
 /*
- * The other elements in an svg have no boxes either, as layout does not go into an svg.
+ * The other elements in an svg have no boxes either, as layout does not go into an svg, except for
+ * foreignObject.
  */
 svg title, svg desc, svg metadata, svg style, svg script {
   display: none;
@@ -452,6 +453,11 @@ svg title, svg desc, svg metadata, svg style, svg script {
 
 /* From the stylesheets of SVG 2 and CSS transforms. */
 svg:not(:root) {
+  overflow: hidden;
+}
+
+svg foreignObject {
+  display: block;
   overflow: hidden;
 }
 

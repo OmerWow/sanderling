@@ -5,7 +5,7 @@ use std::hash::RandomState;
 
 use crate::ScopeLocal;
 
-use crate::{Error, ErrorKind, JsObject, JsSymbol, Property, Scope, Slot, SymbolData, Value};
+use crate::{Error, ErrorKind, JsObject, JsSymbol, ObjectKind, Property, Scope, Slot, SymbolData, Value};
 
 impl<'scope> Scope<'scope, '_> {
     /// The private name that `key` is, if it is one.
@@ -57,6 +57,29 @@ impl<'scope> Scope<'scope, '_> {
         }
         o.push_private(self.mc, key.description.as_deref()?, value);
         Some(o.props().len() - 1)
+    }
+
+    /// The getter, or the `setter`, that a class has for `accessor x`, whose value is under the private name `key`.
+    pub fn auto_accessor(&self, key: Value<'scope>, setter: bool, name: &str) -> JsObject<'scope> {
+        fn slot(f: JsObject<'_>) -> JsSymbol<'_> {
+            match &f.borrow().kind {
+                ObjectKind::NativeClosure(c) => Scope::private_key(c.slots[0]).expect("made with one"),
+                _ => unreachable!("such a function"),
+            }
+        }
+        fn get<'g>(a: &mut Scope<'g, '_>, f: JsObject<'g>, this: Value<'g>, _: &[Value<'g>]) -> Result<Value<'g>, Error> {
+            let key = slot(f);
+            a.private_get(this, key)
+        }
+        fn set<'g>(a: &mut Scope<'g, '_>, f: JsObject<'g>, this: Value<'g>, args: &[Value<'g>]) -> Result<Value<'g>, Error> {
+            let key = slot(f);
+            a.private_set(this, key, args.first().copied().unwrap_or_default())?;
+            Ok(Value::Undefined)
+        }
+        let kind = ObjectKind::NativeClosure(crate::NativeClosure { f: if setter { set } else { get }, slots: alloc::vec![key], constructor: false, constant: false });
+        let f = crate::ObjectData { kind, proto: Some(self.context.function_proto), ..crate::ObjectData::default() }.alloc(self.mc);
+        self.context.name_function(self.mc, f, name, Some(u32::from(setter)));
+        f
     }
 
     pub fn private_get(&mut self, obj: Value<'scope>, key: JsSymbol<'scope>) -> Result<Value<'scope>, Error> {

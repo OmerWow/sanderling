@@ -28,10 +28,10 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use j8bytecode::{Code, Constant, Context, ContextVariable, Function, FunctionKind, Op, Runtime, ScopeInfo, ScopeType, Text, Unit, VariableMode, VariableRole};
 use j8framework::{CodeKind, Error, ModuleInfo, ScriptText, Source};
 use oxc_allocator::Allocator;
-use oxc_ast::ast::Statement;
+use oxc_ast::{AstKind, ast::Statement};
 use oxc_parser::{Parser, ParserReturn};
 use oxc_semantic::{SemanticBuilder, Stats};
-use oxc_span::{SourceType, Span};
+use oxc_span::{GetSpan, SourceType, Span};
 
 use crate::class_info::ClassInfo;
 use crate::crew;
@@ -159,7 +159,7 @@ enum Place<'a> {
 
 /// A break / continue target.
 struct Jump<'a> {
-    label: Option<&'a str>,
+    labels: Vec<&'a str>,
     breakable: bool,
     continuable: bool,
     breaks: Label,
@@ -209,7 +209,8 @@ struct Frame<'a> {
     /// The context the function's closure was created in (`ctx.of r0`).
     outer: Reg,
     controls: Vec<Control<'a>>,
-    label: Option<&'a str>,
+    /// Those of the statement that comes next.
+    labels: Vec<&'a str>,
     completion: Option<Reg>,
     /// What the `using` declarations of the innermost block with any add to.
     disposables: Option<Reg>,
@@ -251,7 +252,7 @@ impl Frame<'_> {
             scope: None,
             outer,
             controls: Vec::new(),
-            label: None,
+            labels: Vec::new(),
             completion: None,
             disposables: None,
             generator: None,
@@ -374,6 +375,8 @@ pub(crate) struct Compiler<'a, 's> {
     /// Where functions that wait for their first call find the script; absent, all are compiled at once.
     lazy: Option<Arc<lazy::Shared>>,
     around: Option<Arc<lazy::Around<'a>>>,
+    /// The functions a module declares, with their numbers.
+    declared: Vec<(&'a str, u32)>,
     /// The functions left for later that hold most of the program.
     ahead: Vec<Arc<lazy::Stub>>,
     /// All that were found in the syntax tree.
@@ -395,11 +398,15 @@ pub(crate) struct Compiler<'a, 's> {
     chains: Vec<Label>,
     completion_assign: HashSet<u32>,
     completion_reset: HashSet<u32>,
+    /// The `try` statements whose `finally` may end with a jump, and whether it can end without one.
+    completion_finally: HashMap<u32, bool>,
     for_init_text: Option<&'a str>,
     classes: Vec<Arc<ClassInfo<'a>>>,
     next_home: Option<&'static str>,
     next_source: Option<Span>,
     hidden: bool,
+    /// The function at the second character does not see its own name: see `CodeKind::Function`.
+    nameless: bool,
     debug: DebugInfo,
     /// Every branch goes through `jl`: set when a function's branches outgrew 16 bits.
     long: bool,
@@ -426,6 +433,7 @@ impl<'a, 's> Compiler<'a, 's> {
             alloc,
             tables,
             lazy: None,
+            declared: Vec::new(),
             around: None,
             ahead: Vec::new(),
             found: Vec::new(),
@@ -441,11 +449,13 @@ impl<'a, 's> Compiler<'a, 's> {
             chains: Vec::new(),
             completion_assign: HashSet::default(),
             completion_reset: HashSet::default(),
+            completion_finally: HashMap::default(),
             for_init_text: None,
             classes: Vec::new(),
             next_home: None,
             next_source: None,
             hidden,
+            nameless: false,
             debug,
             long,
             overflow: false,
@@ -492,6 +502,9 @@ struct Checked {
 }
 
 impl Checked {
+    /// What the parser says of a call that is assigned to.
+    const CALL: &str = "Cannot assign to a call";
+
     /// About what minified code of this length holds, to reserve room at once. The checker would otherwise walk the whole tree first to count.
     /// Room that is not used costs next to nothing: it is never touched.
     fn room(text: &str) -> Stats {
@@ -499,9 +512,16 @@ impl Checked {
         Stats::new(one_in(3), one_in(30), one_in(25), one_in(7))
     }
 
-    fn of(src: &Source<'_>, program: &oxc_ast::ast::Program<'_>, caller: EvalCaller) -> Result<Self, Error> {
-        let checked = SemanticBuilder::new().with_stats(Self::room(src.text)).with_build_nodes(caller.has_home()).with_check_syntax_error(true).build(program);
-        caller.check(src, program, &checked)?;
+    fn of(src: &Source<'_>, program: &oxc_ast::ast::Program<'_>, caller: EvalCaller, privates: &[String], calls: bool) -> Result<Self, Error> {
+        let checked = SemanticBuilder::new().with_stats(Self::room(src.text)).with_build_nodes(caller.has_home() || calls).with_check_syntax_error(true).build(program);
+        caller.check(src, program, &checked, privates)?;
+        if calls {
+            let semantic = &checked.semantic;
+            let is_strict = |node: &&oxc_semantic::AstNode<'_>| matches!(node.kind(), AstKind::TSNonNullExpression(_)) && semantic.scoping().scope_flags(node.scope_id()).is_strict_mode();
+            if let Some(node) = semantic.nodes().iter().find(is_strict) {
+                return Err(src.syntax(Some(node.kind().span().start as usize), Self::CALL));
+            }
+        }
         let scoping = checked.semantic.scoping();
         let written_once = scoping.symbol_ids().filter(|&id| scoping.get_resolved_references(id).filter(|r| r.is_write()).count() == 1).map(|id| scoping.symbol_span(id).start).collect();
         Ok(Self { written_once })
@@ -646,25 +666,45 @@ impl Compiler<'_, '_> {
         pieces: Option<&Pieces<'_>>,
     ) -> Result<Option<Unit>, Error> {
         let allocator = arena_for(src.text.len());
-        let ret = Self::parse(&allocator, src.text, false, pieces);
-        if let Some(d) = ret.diagnostics.iter().find(|d| ret.fatal_error || !caller.in_function() || d.message != "Unexpected new.target expression") {
+        let (direct_parameters, told) = direct_parameters.map(ClassInfo::split).unzip();
+        let told = told.unwrap_or_default();
+        let privates = ClassInfo::told_names(told);
+        let mut ret = Self::parse(&allocator, src.text, false, pieces);
+        // Code that is not strict may assign to calls: it throws when it gets there.
+        let calls = ret.diagnostics.iter().any(|d| d.message == Checked::CALL);
+        let is_fine = |message: &str| caller.in_function() && message == "Unexpected new.target expression" || kind != CodeKind::StrictEval && message == Checked::CALL;
+        if let Some(d) = ret.diagnostics.iter().find(|d| ret.fatal_error || !is_fine(&d.message)) {
             return Err(src.syntax(d.labels.first().map(|l| l.offset() as usize), d));
+        }
+        // The checks know of strict code only what the text says.
+        let inherits = kind == CodeKind::StrictEval && !Flavor::use_strict(&ret.program.directives);
+        if inherits {
+            // It is not in the text, so it has no place there.
+            let strict = Self::parse(&allocator, "'use strict'", false, None).program.directives.pop().map(|mut d| {
+                (d.span, d.expression.span) = Default::default();
+                d
+            });
+            ret.program.directives.extend(strict);
+            Checked::of(src, &ret.program, caller, &privates, false)?;
+            ret.program.directives.pop();
         }
         let program = &ret.program;
         let strict = kind == CodeKind::StrictEval || Flavor::use_strict(&program.directives);
         let local = (kind != CodeKind::Script).then(|| Decls::eval_local(&program.body, strict));
         let written = Checked::compiling(
-            kind == CodeKind::Script && caller == EvalCaller::default(),
-            || Checked::of(src, program, caller),
+            kind == CodeKind::Script && caller == EvalCaller::default() && !calls,
+            || if inherits { Ok(Checked { written_once: HashSet::default() }) } else { Checked::of(src, program, caller, &privates, calls) },
             || {
                 let doubt = early::is_doubtful(program, false, strict);
                 let around = Outer { this: Decls::PROGRAM_THIS, local: local.as_ref(), names: None };
-                let mut r = Resolver::script(src.text, &program.body, &allocator, around, strict, early::evals(program), text.map(|(_, levels)| levels));
+                let mut r = Resolver::script(src.text, &program.body, &allocator, around, strict, early::evals(program), kind == CodeKind::Function, text.map(|(_, levels)| levels));
                 r.doubt |= doubt;
                 r
             },
             |r| {
                 let mut c = Compiler::first(src, &allocator, r, hidden, debug, long, text, false);
+                c.classes = ClassInfo::from_told(told, &allocator);
+                c.nameless = kind == CodeKind::Function;
                 c.script(program, local.as_ref(), strict, direct_parameters, caller)?;
                 Ok(c.written(text))
             },
@@ -694,15 +734,19 @@ impl Compiler<'_, '_> {
         }
         let program = &ret.program;
         let (names, info) = Layout::of(program);
+        if names.len() >= usize::from(u16::MAX) - Context::MIN_SLOTS as usize {
+            return Err(src.unsupported(0, "a module with more than 65536 names"));
+        }
         let order: Vec<&str> = names.iter().map(|&(n, _)| n).collect();
         let suspends = core::cell::Cell::new(0);
+        let mut functions = Vec::new();
         let written = Checked::compiling(
             true,
-            || Checked::of(src, program, EvalCaller::default()),
+            || Checked::of(src, program, EvalCaller::default(), &[], false),
             || {
                 let doubt = early::is_doubtful(program, true, true);
                 let around = Outer { this: Decls::PROGRAM_THIS, local: None, names: Some(core::slice::from_ref(&order)) };
-                let mut r = Resolver::script(src.text, &program.body, &allocator, around, true, early::evals(program), text.map(|(_, levels)| levels));
+                let mut r = Resolver::script(src.text, &program.body, &allocator, around, true, early::evals(program), false, text.map(|(_, levels)| levels));
                 r.doubt |= doubt;
                 r
             },
@@ -739,11 +783,15 @@ impl Compiler<'_, '_> {
                     .collect();
                 let scope = ScopeInfo { scope_type: Some(ScopeType::ModuleScope), variables, has_extension: false };
                 c.module_body(program, suspend_count, scope)?;
+                functions.extend(c.declared.iter().filter_map(|&(name, n)| match names.get(name) {
+                    Some(&(_, ModuleName::Slot { slot, .. })) => Some((slot, n)),
+                    _ => None,
+                }));
                 Ok(c.written(text))
             },
         )?;
         drop(ret);
-        Ok(written.unit(allocator, pieces).map(|unit| (unit, ModuleInfo { top_level_await: suspends.get() > 0, ..info })))
+        Ok(written.unit(allocator, pieces).map(|unit| (unit, ModuleInfo { top_level_await: suspends.get() > 0, functions, ..info })))
     }
 
     fn parse<'a>(alloc: &'a Allocator, text: &'a str, module: bool, pieces: Option<&'a Pieces<'_>>) -> ParserReturn<'a> {
@@ -804,7 +852,7 @@ impl<'a> Compiler<'a, '_> {
         match f.finish(source) {
             Ok(function) => self.unit[index] = function,
             Err(Overflow::Branches) => self.overflow = true,
-            Err(Overflow::Limits) => return Err(self.unsupported(source.unwrap_or_default(), "a function with more than 65536 registers or constants")),
+            Err(Overflow::Limits) => return Err(self.unsupported(source.unwrap_or_default(), "a function with more than 65536 registers or scopes")),
         }
         Ok(u32::try_from(index).expect("fewer than 2^32 functions"))
     }
@@ -839,6 +887,14 @@ impl<'a> Compiler<'a, '_> {
         self.frames.last().and_then(|f| f.eval_parameter_scope)
     }
 
+    /// The variables of the scope at `index` of the constants.
+    fn scope_variables(&mut self, index: u16) -> Vec<ContextVariable> {
+        match self.e().constant_at(index) {
+            Some(Constant::Scope(scope)) => scope.variables.to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
     // ---- registers and the pool ----
 
     fn temp(&mut self) -> Reg {
@@ -862,11 +918,16 @@ impl<'a> Compiler<'a, '_> {
         self.e().release_to(mark);
     }
 
-    fn constant(&mut self, c: Constant) -> u16 {
+    fn constant(&mut self, c: Constant) -> u32 {
         self.e().constant(c)
     }
 
-    fn name(&mut self, s: &str) -> u16 {
+    /// As [`Self::constant`], for an instruction that has only 16 bits for it.
+    fn near(&mut self, c: Constant) -> u16 {
+        self.e().near(c)
+    }
+
+    fn name(&mut self, s: &str) -> u32 {
         self.e().name(s)
     }
 
@@ -882,8 +943,8 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// `U` with a pool index.
-    fn op_k(&mut self, op: Op, d: Reg, k: u16) {
-        self.e().wide(op, d, u32::from(k));
+    fn op_k(&mut self, op: Op, d: Reg, k: u32) {
+        self.e().wide(op, d, k);
     }
 
     /// A small constant as the bits of a 16-bit immediate field.
@@ -931,7 +992,7 @@ impl<'a> Compiler<'a, '_> {
         self.op_k(Op::LoadConst, d, k);
     }
 
-    fn load_const(&mut self, d: Reg, k: u16) {
+    fn load_const(&mut self, d: Reg, k: u32) {
         self.op_k(Op::LoadConst, d, k);
     }
 
@@ -981,16 +1042,27 @@ impl<'a> Compiler<'a, '_> {
         self.release(w);
     }
 
-    fn get_named(&mut self, d: Reg, obj: Reg, name: &str) {
+    /// `named d, obj, #name`; `keyed`, with the name in a register, if the pool has it where 16 bits do not reach.
+    fn op_named(&mut self, named: Op, keyed: Op, d: Reg, obj: Reg, name: &str) {
         let k = self.name(name);
-        self.op_n(Op::GetNamed, d, obj, k);
+        if let Ok(k) = u16::try_from(k) {
+            self.op_n(named, d, obj, k);
+        } else {
+            let key = self.temp();
+            self.e().operand(key, k);
+            self.op(keyed, d, obj, key);
+            self.release(key);
+        }
+    }
+
+    fn get_named(&mut self, d: Reg, obj: Reg, name: &str) {
+        self.op_named(Op::GetNamed, Op::GetKeyed, d, obj, name);
     }
 
     /// `obj.name = value`, strict or sloppy as the code around it.
     fn set_named(&mut self, value: Reg, obj: Reg, name: &str) {
-        let k = self.name(name);
-        let op = if self.strict_here() { Op::SetNamed } else { Op::SetNamedSloppy };
-        self.op_n(op, value, obj, k);
+        let (named, keyed) = if self.strict_here() { (Op::SetNamed, Op::SetKeyed) } else { (Op::SetNamedSloppy, Op::SetKeyedSloppy) };
+        self.op_named(named, keyed, value, obj, name);
     }
 
     /// `obj[key] = value`, strict or sloppy as the code around it.
@@ -1000,13 +1072,12 @@ impl<'a> Compiler<'a, '_> {
     }
 
     fn define_named(&mut self, value: Reg, obj: Reg, name: &str) {
-        let k = self.name(name);
-        self.op_n(Op::DefineNamed, value, obj, k);
+        self.op_named(Op::DefineNamed, Op::DefineKeyed, value, obj, name);
     }
 
     /// A dynamically scoped access to `name`, looked up from the innermost context: `op d, ctx, #name`.
     fn lookup_op(&mut self, op: Op, d: Reg, name: &str) {
-        let k = self.name(name);
+        let k = self.near(Constant::String(name.into()));
         let ctx = self.context();
         self.op_n(op, d, ctx, k);
     }
@@ -1055,7 +1126,12 @@ impl<'a> Compiler<'a, '_> {
     fn closure(&mut self, d: Reg, index: u32) {
         let k = self.constant(Constant::Function(index));
         let ctx = self.context();
-        self.op_n(Op::NewClosure, d, ctx, k);
+        if let Ok(k) = u16::try_from(k) {
+            self.op_n(Op::NewClosure, d, ctx, k);
+        } else {
+            self.mov(d, ctx);
+            self.op_k(Op::NewClosureFar, d, k);
+        }
     }
 
     fn statements(&mut self, stmts: &'a [Statement<'a>]) -> Result<(), Error> {

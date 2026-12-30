@@ -27,6 +27,7 @@ use style::computed_values::background_blend_mode::SingleComputedValue as Backgr
 use style::computed_values::border_image_outset::T as BorderImageOutset;
 use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
 use style::computed_values::overflow_x::T as ComputedOverflow;
+use style::computed_values::pointer_events::T as PointerEvents;
 use style::computed_values::text_decoration_style::T as ComputedTextDecorationStyle;
 use style::computed_values::text_decoration_thickness::T as TextDecorationThickness;
 use style::dom::OpaqueNode;
@@ -175,6 +176,9 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// Glyphs of the text fragment being built, reused across fragments to avoid
     /// an allocation per fragment.
     glyph_buffer: Vec<GlyphInstance>,
+
+    /// Sanderling: where the frames are that have been painted so far.
+    painted_frames: Vec<(ScrollTreeNodeId, LayoutRect)>,
 }
 
 struct InspectorHighlight {
@@ -288,6 +292,7 @@ impl DisplayListBuilder<'_> {
             frame_focused,
             caret_place,
             glyph_buffer: Vec::new(),
+            painted_frames: Vec::new(),
         };
 
         // Clear any caret color from previous display list constructions.
@@ -738,6 +743,35 @@ impl DisplayListBuilder<'_> {
         }
     }
 
+    /// Sanderling: Tells the painter that the mouse finds this before the frames below it.
+    /// Otherwise a frame gets all input inside its box, even if it lies behind something else, as
+    /// the one that Google Maps puts behind each map.
+    fn cover_frames(&mut self, state: &TraversalState, rect: LayoutRect, style: &ComputedValues) {
+        // The usual page has no frames, or none near this. Things in different scroll nodes can
+        // move over each other without a new display list.
+        let may_cover = self
+            .painted_frames
+            .iter()
+            .any(|(spatial_id, frame)| *spatial_id != state.spatial_id || frame.intersects(&rect));
+        if may_cover && style.get_inherited_ui().pointer_events != PointerEvents::None {
+            self.push_hit_test(state, rect, style);
+        }
+    }
+
+    fn push_hit_test(&mut self, state: &TraversalState, rect: LayoutRect, style: &ComputedValues) {
+        let external_scroll_node_id = self
+            .paint_info
+            .external_scroll_id_for_scroll_tree_node(state.spatial_id);
+        let common = self.common_properties(state, rect, style);
+        self.wr().push_hit_test(
+            common.clip_rect,
+            common.clip_chain_id,
+            common.spatial_id,
+            common.flags,
+            (external_scroll_node_id.0, 0), /* tag */
+        );
+    }
+
     /// Draw highlights around the node that is currently hovered in the devtools.
     fn paint_dom_inspector_highlight(&mut self) {
         let Some(highlight) = self
@@ -1064,6 +1098,12 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             pipeline_id,
             true,
         );
+        // Sanderling: a frame with `pointer-events: none` leaves the mouse to this page.
+        if style.get_inherited_ui().pointer_events == PointerEvents::None {
+            self.push_hit_test(state, rect, &style);
+        } else {
+            self.painted_frames.push((state.spatial_id, rect));
+        }
         // From <https://www.w3.org/TR/paint-timing/#mark-paint-timing>:
         // > A parent frame should not be aware of the paint events from its
         // > child iframes, and vice versa. This means that a frame that
@@ -1097,6 +1137,7 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             .unwrap_or(fragment.clip)
             .translate(containing_block.origin.to_vector())
             .to_webrender();
+        self.cover_frames(state, clip, &style);
         let common = self.common_properties(state, clip, &style);
 
         if let Some(image_key) = fragment.image_key {
@@ -1196,6 +1237,12 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         if style.get_inherited_box().visibility != Visibility::Visible {
             return;
         }
+        let rect = fragment
+            .base
+            .rect()
+            .translate(line_box_rect.origin.to_vector())
+            .to_webrender();
+        self.cover_frames(state, rect, &style);
         Fragment::build_display_list_for_text_fragment(fragment, self, state, &line_box_rect);
     }
 
@@ -1937,6 +1984,7 @@ impl<'a> BuilderForBoxFragment<'a> {
     }
 
     fn build(&mut self, builder: &mut DisplayListBuilder, state: &TraversalState) {
+        builder.cover_frames(state, self.border_rect, self.fragment.style());
         if self
             .fragment
             .base
@@ -1961,7 +2009,7 @@ impl<'a> BuilderForBoxFragment<'a> {
             |overflow| matches!(overflow, ComputedOverflow::Scroll | ComputedOverflow::Auto);
         if (scrolls_via_user_input(overflow.x) || scrolls_via_user_input(overflow.y)) &&
             self.fragment.style().get_inherited_ui().pointer_events !=
-                style::computed_values::pointer_events::T::None
+                PointerEvents::None
         {
             let mut inner_state = state.clone();
             inner_state.spatial_id = self
@@ -1970,35 +2018,15 @@ impl<'a> BuilderForBoxFragment<'a> {
                 .unwrap_or(state.spatial_id);
             inner_state.clip_id = self.fragment.generated_clip_id().unwrap_or(state.clip_id);
 
-            self.build_hit_test(
-                builder,
+            builder.push_hit_test(
                 &inner_state,
                 self.fragment
                     .scrollable_overflow()
                     .translate(self.containing_block_origin.to_vector())
                     .to_webrender(),
+                self.fragment.style(),
             );
         }
-    }
-
-    fn build_hit_test(
-        &self,
-        builder: &mut DisplayListBuilder,
-        state: &TraversalState,
-        rect: LayoutRect,
-    ) {
-        let external_scroll_node_id = builder
-            .paint_info
-            .external_scroll_id_for_scroll_tree_node(state.spatial_id);
-
-        let common = builder.common_properties(state, rect, self.fragment.style());
-        builder.wr().push_hit_test(
-            common.clip_rect,
-            common.clip_chain_id,
-            common.spatial_id,
-            common.flags,
-            (external_scroll_node_id.0, 0), /* tag */
-        );
     }
 
     fn build_background_for_painter(

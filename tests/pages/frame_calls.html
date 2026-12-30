@@ -4,6 +4,11 @@
 <p id="target">text</p>
 <!-- It comes late, so that the page is only done loading once everything below has run. -->
 <img src="late.gif" alt="">
+<script type="module">
+// An error made in a frame names the module that called, though the frame has no modules.
+const stack = window.stack_of_frame(() => new Error("x").stack);
+window.module_stack = stack.includes(location.href) ? true : stack;
+</script>
 <script>
 // A function runs in the page it was made in, whichever page calls it.
 let word = "page";
@@ -61,6 +66,7 @@ run(`
     new parent.MutationObserver(() => { seen.observer = mine(); }).observe(parent.document.body, { attributes: true });
     parent.queueMicrotask(() => { seen.microtask = mine(); });
     parent.last = mine;
+    parent.stack_of_frame = made_there => { made_there(); return new Error("x").stack; };
 `);
 check("count", calls === 30000);
 check("still here", here());
@@ -74,6 +80,7 @@ setTimeout(() => {
     const all = ["call", "again", "many", "map", "own", "getter", "setter", "made", "array", "element", "listener", "message", "timer", "timer_of_page",
         "job", "job_of_page", "waits", "observer", "microtask"];
     for (const what of all) check(what, seen[what] === true);
+    check("stack through a frame: " + window.module_stack, window.module_stack === true);
     // The functions of a frame that is gone are still its own.
     const kept = last, object = inner.Object;
     frame.remove();

@@ -121,7 +121,10 @@ fn serve(requests: Arc<Mutex<Vec<String>>>) -> Url {
 /// Fails when the browser has closed the connection, which is part of the test.
 fn answer(mut stream: TcpStream, requests: &Mutex<Vec<String>>) -> std::io::Result<()> {
     let mut lines = BufReader::new(stream.try_clone()?).lines();
-    let first = lines.next().unwrap_or(Ok(String::new()))?;
+    // The browser can open a connection and then not need it.
+    let Some(first) = lines.next().transpose()? else {
+        return Ok(());
+    };
     let path = first.split(' ').nth(1).unwrap_or_default().to_owned();
     while lines
         .next()

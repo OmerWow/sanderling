@@ -93,6 +93,8 @@ impl Bindings {
         let place = match binding {
             ResolvedBinding::Slot(env, slot) => Place::Slot(core::ptr::from_ref(env.get()).cast(), slot),
             ResolvedBinding::Namespace(m) => Place::Module(Value::from(a.modules().get(m as usize)?.namespace?).bits()),
+            ResolvedBinding::Deferred(m) => Place::Module(Value::from(a.modules().get(m as usize)?.deferred_namespace?).bits()),
+            ResolvedBinding::Source(m) => Place::Module(Value::from(a.modules().get(m as usize)?.source?).bits()),
         };
         // SAFETY: as in `get`.
         let table = unsafe { &mut *self.0.as_ptr() };
@@ -109,7 +111,7 @@ impl Bindings {
         import.module.set(value.bits());
         import.place.set(match binding {
             ResolvedBinding::Slot(env, slot) => env.get().place(usize::from(slot)).addr(),
-            ResolvedBinding::Namespace(_) => import.module.as_ptr().addr(),
+            ResolvedBinding::Namespace(_) | ResolvedBinding::Deferred(_) | ResolvedBinding::Source(_) => import.module.as_ptr().addr(),
         });
         import.generation.set(a.mc.generation());
         Some(value)

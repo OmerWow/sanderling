@@ -10,6 +10,7 @@ use icu_locale_core::subtags::{Region, Script};
 use icu_provider::prelude::*;
 use j8framework::{Error, ErrorKind, JsObject, Scope, Value, ValueKind};
 
+use super::cldr::Cldr;
 use super::collator::Collation;
 use super::ilocale::Subtags;
 use super::locale::{ExtKey, LocaleData, Options, Tags, choices};
@@ -104,7 +105,7 @@ impl DisplayNames {
         if !variants.is_empty() && Subtags::variants(&variants.join("-")).is_none() {
             return None;
         }
-        Some(Tags::parse(code).map_or_else(|| code.to_ascii_lowercase(), |l| l.id.to_string()))
+        Some(Tags::parse(code).map_or_else(|| code.to_ascii_lowercase(), |l| l.base_name()))
     }
 
     fn canonical(&self, code: &str) -> Option<String> {
@@ -139,7 +140,8 @@ impl DisplayNames {
             NameType::Currency => {
                 Self::currency(&DataLocale::from(&Tags::parse(&self.locale)?.id), code)
             }
-            NameType::Calendar | NameType::DateTimeField => None,
+            NameType::Calendar => Cldr::new(&*Tags::parse(&self.locale)?).get(&alloc::format!("c/{code}")).map(String::from),
+            NameType::DateTimeField => Cldr::new(&*Tags::parse(&self.locale)?).get(&alloc::format!("f/{}/{code}", self.style.name())).map(String::from),
         }
     }
 

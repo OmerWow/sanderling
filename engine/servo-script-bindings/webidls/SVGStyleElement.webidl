@@ -3,7 +3,11 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 // Added for Sanderling. https://svgwg.org/svg2-draft/styling.html#InterfaceSVGStyleElement
-// Only the interface: the text inside is read when the drawing is drawn.
 [Exposed=Window]
 interface SVGStyleElement : SVGElement {
+  attribute DOMString type;
+  attribute DOMString media;
+  // attribute DOMString title;
 };
+
+SVGStyleElement includes LinkStyle;

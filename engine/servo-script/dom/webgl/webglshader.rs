@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use sanderling_glsl::{Extensions, Limits, Settings, Stage};
+use sanderling_glsl::{Extensions, Limits, Report, Settings, Stage};
 use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::reflect_weak_referenceable_dom_object;
@@ -147,6 +147,47 @@ impl WebGLShader {
             debug!("Compiling already compiled shader {}", self.id());
         }
 
+        let report = self.translate(webgl_version, limits, ext);
+        self.compilation_status.set(match report.text {
+            Some(text) => {
+                debug!("Shader translated: {}", text);
+                self.upcast()
+                    .send_command(WebGLCommand::CompileShader(self.id(), text));
+                ShaderCompilationStatus::Succeeded
+            },
+            None => {
+                debug!("Shader {} compilation failed: {}", self.id(), report.log);
+                ShaderCompilationStatus::Failed
+            },
+        });
+
+        *self.info_log.borrow_mut() = report.log.into();
+
+        Ok(())
+    }
+
+    /// Added for Sanderling, for `WEBGL_debug_shaders`: what the source was made into, or nothing
+    /// if it did not compile. It is made again each time instead of being kept, because hardly any
+    /// page asks for it.
+    pub(crate) fn translated_source(
+        &self,
+        webgl_version: WebGLVersion,
+        limits: &GLLimits,
+        ext: &WebGLExtensions,
+    ) -> DOMString {
+        if !self.successfully_compiled() {
+            return DOMString::new();
+        }
+        let report = self.translate(webgl_version, limits, ext);
+        report.text.unwrap_or_default().into()
+    }
+
+    fn translate(
+        &self,
+        webgl_version: WebGLVersion,
+        limits: &GLLimits,
+        ext: &WebGLExtensions,
+    ) -> Report {
         let source = self.source.borrow();
 
         let webgl2 = webgl_version == WebGLVersion::WebGL2;
@@ -178,23 +219,7 @@ impl WebGLShader {
             },
         };
 
-        let report = sanderling_glsl::check(&source.str(), &settings);
-        self.compilation_status.set(match report.text {
-            Some(text) => {
-                debug!("Shader translated: {}", text);
-                self.upcast()
-                    .send_command(WebGLCommand::CompileShader(self.id(), text));
-                ShaderCompilationStatus::Succeeded
-            },
-            None => {
-                debug!("Shader {} compilation failed: {}", self.id(), report.log);
-                ShaderCompilationStatus::Failed
-            },
-        });
-
-        *self.info_log.borrow_mut() = report.log.into();
-
-        Ok(())
+        sanderling_glsl::check(&source.str(), &settings)
     }
 
     /// Mark this shader as deleted (if it wasn't previously)

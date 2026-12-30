@@ -436,7 +436,7 @@ impl StackingContextTree {
 
     /// Sanderling: How far the content of this fragment has been scrolled in it.
     pub(crate) fn scroll_offset_in(&self, fragment: &Fragment) -> Vector2D<Au, CSSPixel> {
-        let Fragment::Box(fragment) = fragment else {
+        let Some(fragment) = fragment.retrieve_box_fragment() else {
             return Vector2D::zero();
         };
         let Some(tag) = fragment.base.tag.filter(|_| {

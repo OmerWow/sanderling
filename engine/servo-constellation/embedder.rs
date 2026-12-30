@@ -8,6 +8,7 @@ use embedder_traits::{
 };
 use servo_base::generic_channel::GenericSender;
 use servo_base::id::{PipelineId, WebViewId};
+use servo_constellation_traits::NavigationRequestId;
 use servo_url::ServoUrl;
 
 /// Messages sent from the `Constellation` to the embedder.
@@ -47,10 +48,13 @@ pub enum ConstellationToEmbedderMsg {
     /// Sanderling: another page has taken the place of the one in this tab, or the same one was loaded
     /// again.
     PageChanged(WebViewId),
+    /// Sanderling: whether this tab is on its way to another page that has not come yet.
+    IsLeaving(WebViewId, bool),
     /// Whether or not to allow a pipeline to load a url.
     ///
-    /// Sanderling: also says whether it is the page of the whole tab, and not one in a frame.
-    AllowNavigationRequest(WebViewId, PipelineId, ServoUrl, bool),
+    /// Sanderling: also has the number that the answer needs, and says whether it is the page of the
+    /// whole tab, and not one in a frame.
+    AllowNavigationRequest(WebViewId, PipelineId, NavigationRequestId, ServoUrl, bool),
     /// The history state has changed.
     HistoryChanged(WebViewId, Vec<ServoUrl>, usize),
     /// Added for Sanderling: pages that were left long ago are not kept any more.

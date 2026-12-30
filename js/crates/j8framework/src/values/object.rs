@@ -79,6 +79,8 @@ pub enum ObjectKind<'scope> {
     Proxy(ProxyData<'scope>),
     IteratorHelper(Box<IteratorHelper<'scope>>),
     WrappedIterator(crate::IterRecord<'scope>),
+    /// What `JSON.rawJSON` gives: `JSON.stringify` writes its text as it is.
+    RawJson,
     AsyncFromSyncIterator(crate::IterRecord<'scope>),
     ArrayBuffer(Box<BufferData>),
     Date(f64),
@@ -100,8 +102,12 @@ pub enum ObjectKind<'scope> {
         by: &'static dyn crate::Exotic,
     },
     ModuleNamespace(Vec<(JsString<'scope>, crate::ResolvedBinding<'scope>)>),
+    /// The namespace of the module with this number, which is evaluated when it is first asked for an export.
+    DeferredNamespace(#[collect(require_static)] u32),
     WeakRef(crate::WeakTarget<'scope>),
     DisposableStack(Box<crate::Disposables<'scope>>),
+    /// A `ShadowRealm`, with the number that marks the objects of its realm.
+    ShadowRealm(#[collect(require_static)] u16),
     FinalizationRegistry {
         cleanup: Value<'scope>,
         cells: Vec<crate::RegistryCell<'scope>>,
@@ -115,6 +121,12 @@ pub enum ObjectKind<'scope> {
     },
     TypedArray(ElementKind, ViewData<'scope>),
     DataView(ViewData<'scope>),
+    /// An ordinary object of this realm whose properties `make` defines when one of them is first asked for: see [`crate::Scope::make`].
+    Unmade {
+        realm: ScopeLocal<'scope, crate::Context<'scope>>,
+        #[collect(require_static)]
+        make: crate::Make,
+    },
 }
 
 impl ObjectKind<'_> {
@@ -124,9 +136,11 @@ impl ObjectKind<'_> {
             ObjectKind::Proxy(_)
                 | ObjectKind::Exotic { .. }
                 | ObjectKind::Resolving { .. }
+                | ObjectKind::Unmade { .. }
                 | ObjectKind::Array
                 | ObjectKind::TypedArray(..)
                 | ObjectKind::ModuleNamespace(_)
+                | ObjectKind::DeferredNamespace(_)
                 | ObjectKind::Arguments(_)
         ) || matches!(self, ObjectKind::Primitive(v) if matches!(v.kind(), ValueKind::String(_))))
     }
@@ -316,7 +330,7 @@ impl<'scope> ObjectState<'scope> {
 impl fmt::Debug for ObjectState<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self.kind {
-            ObjectKind::Ordinary | ObjectKind::Arguments(_) | ObjectKind::CollectionEra { .. } => "Object",
+            ObjectKind::Ordinary | ObjectKind::Unmade { .. } | ObjectKind::RawJson | ObjectKind::Arguments(_) | ObjectKind::CollectionEra { .. } => "Object",
             ObjectKind::Error(_) => "Error",
             ObjectKind::Array => "Array",
             ObjectKind::Function(_) | ObjectKind::Native(_) | ObjectKind::Bound(_) | ObjectKind::Resolver { .. } | ObjectKind::NativeClosure(_) => "Function",
@@ -324,9 +338,10 @@ impl fmt::Debug for ObjectState<'_> {
             ObjectKind::ArrayBuffer(_) => "ArrayBuffer",
             ObjectKind::Date(_) => "Date",
             ObjectKind::Host(_) | ObjectKind::Embedded(_) | ObjectKind::Hosting | ObjectKind::Resolving { .. } | ObjectKind::Exotic { .. } => "Host",
-            ObjectKind::ModuleNamespace(_) => "Module",
+            ObjectKind::ModuleNamespace(_) | ObjectKind::DeferredNamespace(_) => "Module",
             ObjectKind::WeakRef(_) => "WeakRef",
             ObjectKind::DisposableStack(_) => "DisposableStack",
+            ObjectKind::ShadowRealm(_) => "ShadowRealm",
             ObjectKind::FinalizationRegistry { .. } => "FinalizationRegistry",
             ObjectKind::RegExpStringIterator { .. } => "RegExp String Iterator",
             ObjectKind::TypedArray(..) => "TypedArray",
@@ -483,7 +498,7 @@ impl Class {
         let bit = |b: bool, v: u8| if b { v } else { 0 };
         bit(matches!(kind, ObjectKind::Array), Self::ARRAY)
             | bit(kind.has_ordinary_properties(), Self::ORDINARY)
-            | bit(!matches!(kind, ObjectKind::Proxy(_) | ObjectKind::Exotic { .. } | ObjectKind::TypedArray(..) | ObjectKind::ModuleNamespace(_)), Self::PLAIN)
+            | bit(!matches!(kind, ObjectKind::Proxy(_) | ObjectKind::Exotic { .. } | ObjectKind::Unmade { .. } | ObjectKind::TypedArray(..) | ObjectKind::ModuleNamespace(_) | ObjectKind::DeferredNamespace(_)), Self::PLAIN)
             | bit(kind.is_callable(), Self::CALLABLE)
     }
 }
@@ -1403,6 +1418,39 @@ impl<'scope> Object<'scope> {
     /// The indices of the elements between gaps.
     pub fn indices_between_gaps(&self) -> Vec<u32> {
         if self.has_gaps() { self.elements.all_between_gaps().into_iter().map(|(i, _)| i).collect() } else { Vec::new() }
+    }
+
+    /// How much there is to look at for [`Self::far_indices`].
+    pub fn far_count(&self) -> usize {
+        self.props.len() + if self.has_gaps() { self.elements.among_gaps() } else { 0 }
+    }
+
+    /// The indices, in order, of the elements that come after those in one piece from the start. None if this is no array, if it inherits elements, or if
+    /// reading one could run code.
+    pub fn far_indices(&self) -> Option<Vec<u32>> {
+        if !self.is_array() || !self.no_indexed_protos() {
+            return None;
+        }
+        if !self.digit_keys() {
+            return Some(Vec::new());
+        }
+        let near = self.elements.len();
+        let mut far = self.indices_between_gaps();
+        let mut plain = true;
+        self.props.each_key(|name, _| {
+            if !plain || !name.starts_with(|c: char| c.is_ascii_digit()) {
+                return;
+            }
+            let data = self.props.position(name).is_some_and(|i| matches!(self.props.slot(i), Slot::Data(_)));
+            match crate::index_of_str(name) {
+                Some(i) if data => far.push(i),
+                // Larger than any index, and still what a method can come to
+                _ => plain = false,
+            }
+        });
+        far.retain(|&i| i as usize >= near);
+        far.sort_unstable();
+        plain.then_some(far)
     }
 
     /// Lets this array have gaps, if it can. Those that others inherit from had better not.

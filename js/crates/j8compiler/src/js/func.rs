@@ -4,7 +4,7 @@ use alloc::sync::Arc;
 
 use j8bytecode::{CatchPrediction, Constant, ContextVariable, Op, Runtime, ScopeInfo, ScopeType, VariableMode, VariableRole};
 use j8framework::Error;
-use oxc_ast::ast::{BindingIdentifier, BindingPattern, Expression, FormalParameters, Function as AstFunction};
+use oxc_ast::ast::{BindingIdentifier, BindingPattern, Expression, FormalParameters, Function as AstFunction, Statement};
 use oxc_span::{GetSpan, Span};
 
 use super::{COMPLETION_RETURN, Compiler, Control, Exit, Frame, Place, RESUME_NEXT, RESUME_RETURN, RESUME_THROW};
@@ -98,7 +98,8 @@ impl<'a> Compiler<'a, '_> {
         };
         let sloppy_eval = params.is_some_and(|p| !strict && self.tables.eval_fns.get(&p.span.start) == Some(&true));
         self.frame().sloppy_eval = sloppy_eval;
-        let mut decls = Decls::function(this, self_name, params, stmts, !strict, None);
+        let apart = params.filter(|_| Decls::are_apart(self.src.text, params, stmts)).map(|p| (p, stmts));
+        let mut decls = Decls::function(this, self_name, params, if apart.is_some() { &[] } else { stmts }, !strict, None);
         if simple_params && !strict && decls.0.iter().any(|d| matches!(d.kind, DeclKind::Arguments) && self.tables.used.contains(&d.key) && !self.tables.lean.contains(&d.key)) {
             for d in &decls.0 {
                 if let DeclKind::Param(_) = d.kind {
@@ -174,6 +175,7 @@ impl<'a> Compiler<'a, '_> {
             self.frame().prologue = true;
             self.prologue(p)?;
             self.frame().prologue = false;
+            self.enter_body(apart)?;
         }
         if flavor.generator {
             self.generator_object(Runtime::InlineCreateJSGeneratorObject);
@@ -225,6 +227,7 @@ impl<'a> Compiler<'a, '_> {
                         c.frame().prologue = true;
                         c.prologue(p)?;
                         c.frame().prologue = false;
+                        c.enter_body(apart)?;
                     }
                     c.function_body(body)
                 },
@@ -236,8 +239,41 @@ impl<'a> Compiler<'a, '_> {
         } else {
             self.function_body(body)?;
         }
+        if apart.is_some() {
+            self.levels.pop();
+        }
         self.levels.pop();
         self.close_function(source)
+    }
+
+    /// The variables of a function's body, if they are `apart` from the parameters (see [`Decls::are_apart`]).
+    fn enter_body(&mut self, apart: Option<(&'a FormalParameters<'a>, &'a [Statement<'a>])>) -> Result<(), Error> {
+        let Some((params, stmts)) = apart else { return Ok(()) };
+        let sloppy = !self.strict_here();
+        let decls = Decls::of_body(params, stmts, sloppy);
+        // Those with the name of a parameter begin with its value.
+        let parameters = Arc::clone(&self.levels.last().expect("the level of the parameters").names);
+        let same: Vec<(&'a str, Reg)> = decls
+            .0
+            .iter()
+            .filter(|d| matches!(d.kind, DeclKind::Var) && parameters.get(d.name).is_some())
+            .map(|d| {
+                let value = self.temp();
+                self.load(d.name, value);
+                (d.name, value)
+            })
+            .collect();
+        self.enter(&decls, ScopeType::FunctionScope)?;
+        if self.frame().sloppy_eval && let Some(s) = self.frame().scope.as_mut() {
+            s.has_extension = true;
+        }
+        if sloppy {
+            self.frame().var_level = Some(self.levels.len() - 1);
+        }
+        for (name, value) in same {
+            self.store(name, true, value);
+        }
+        Ok(())
     }
 
     fn add_eval_binding(&mut self, decls: &mut Decls<'a>, this: Key, name: &'static str, index: usize) {
@@ -312,7 +348,7 @@ impl<'a> Compiler<'a, '_> {
                     .map(|d| ContextVariable { name: d.name.into(), mode: VariableMode::Let, role: VariableRole::Local })
                     .collect();
                 let scope = ScopeInfo { scope_type: Some(ScopeType::BlockScope), variables, has_extension: false };
-                let index = self.constant(Constant::Scope(scope.into()));
+                let index = self.near(Constant::Scope(scope.into()));
                 self.frame().eval_parameter_scope = Some(index);
             }
         }
@@ -356,8 +392,8 @@ impl<'a> Compiler<'a, '_> {
                 Control::Finally(_) => return Exit::Finally(i),
                 Control::Jump(j) => {
                     let hit = match target {
-                        Some((Some(l), false)) => j.label == Some(l),
-                        Some((Some(l), true)) => j.label == Some(l) && j.continuable,
+                        Some((Some(l), false)) => j.labels.contains(&l),
+                        Some((Some(l), true)) => j.labels.contains(&l) && j.continuable,
                         Some((None, false)) => j.breakable,
                         Some((None, true)) => j.continuable,
                         None => false,
@@ -433,7 +469,7 @@ impl<'a> Compiler<'a, '_> {
         let g = self.frame().generator.expect("a generator register");
         let id = self.frame().suspends;
         self.frame().suspends += 1;
-        let live = u16::try_from(self.mark()).expect("fewer than 65536 registers");
+        let live = u16::try_from(self.mark()).unwrap_or(u16::MAX);
         self.e().op3(Op::SuspendGenerator, v.0, g.0, live);
         let table = self.frame().resume_table.take().expect("the resume table");
         self.e().bind_case(&table, i32::try_from(id).unwrap_or(i32::MAX));
@@ -603,7 +639,7 @@ impl<'a> Compiler<'a, '_> {
         let body = f.body.as_ref().ok_or_else(|| self.unsupported(f.span, "a function without a body"))?;
         let name = f.id.as_ref().map_or(inferred, |id| id.name.as_str());
         self.next_source = Some(f.span);
-        self.function(name, flavor, Some(Decls::this_key(f.span)), if self_name { f.id.as_ref() } else { None }, Some(&f.params), Body::Statements(&body.statements))
+        self.function(name, flavor, Some(Decls::this_key(f.span)), if self_name && !(self.nameless && f.span.start == 1) { f.id.as_ref() } else { None }, Some(&f.params), Body::Statements(&body.statements))
     }
 
     pub(super) fn method(&mut self, name: &str, f: &'a AstFunction<'a>, kind: Kind) -> Result<u32, Error> {

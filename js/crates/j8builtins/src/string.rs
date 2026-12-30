@@ -110,6 +110,7 @@ impl Strings {
     fn mapped_units(s: JsString<'_>, upper: bool) -> usize {
         char::decode_utf16(s.encode_utf16())
             .map(|c| match c {
+                Ok(c) if Self::has_newer_case(c) => c.len_utf16(),
                 Ok(c) if upper => c.to_uppercase().map(char::len_utf16).sum(),
                 Ok(c) => c.to_lowercase().map(char::len_utf16).sum(),
                 Err(_) => 1,
@@ -144,8 +145,28 @@ impl Strings {
         Self::map_text(a, s, if upper { str::to_uppercase } else { str::to_lowercase })
     }
 
+    /// Whether `c` has another case only since Unicode 18, which Rust's tables follow already. The engine follows Unicode 17 throughout, as the
+    /// tables of its regular expressions do: /i and `toUpperCase` have to agree. Remove this when those go to 18.
+    fn has_newer_case(c: char) -> bool {
+        matches!(
+            u32::from(c),
+            0x277 | 0x27C | 0xA7DD | 0xA7E2 | 0xAB4B | 0xAB4C | 0xAB6C | 0xAB6D | 0x1DF40 | 0x1DF41 | 0x1DF48..=0x1DF4B | 0x1DF4D | 0x1DF4E | 0x1DF51 | 0x1DF52 | 0x1DF68..=0x1DF6F | 0x1DF72..=0x1DF7F | 0x1DF95
+        )
+    }
+
     /// `s` with its text mapped by `map`; surrogates without a partner stay as they are.
     pub(crate) fn map_text<'scope>(a: &Scope<'scope, '_>, s: JsString<'scope>, map: impl Fn(&str) -> String) -> Result<Value<'scope>, Error> {
+        let map = |text: &str| {
+            if text.is_ascii() || !text.contains(Self::has_newer_case) {
+                return map(text);
+            }
+            text.split_inclusive(Self::has_newer_case).fold(String::with_capacity(text.len()), |mut out, part| {
+                let end = part.char_indices().next_back().filter(|(_, c)| Self::has_newer_case(*c)).map_or(part.len(), |(at, _)| at);
+                out.push_str(&map(&part[..end]));
+                out.push_str(&part[end..]);
+                out
+            })
+        };
         let Some(w) = s.wide().filter(|_| s.lone_surrogates()) else { return Ok(a.try_string(&map(&s))?.into()) };
         let mut out = Vec::with_capacity(w.len());
         let mut run = String::new();
@@ -709,7 +730,7 @@ impl Strings {
         let (neg, x) = (x < 0.0, libm::fabs(x));
         let digits = Self::digits(x, radix);
         let s = String::from_utf8(digits).unwrap_or_default();
-        Ok(a.string(&if neg { alloc::format!("-{s}") } else { s }).into())
+        Ok(a.string_from(&if neg { alloc::format!("-{s}") } else { s }, true).into())
     }
 
     fn number_value_of<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

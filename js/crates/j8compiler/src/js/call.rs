@@ -3,13 +3,14 @@
 //! A call evaluates straight into its window: the callee in `w`, the receiver (or new.target) in `w + 1`, the arguments
 //! from `w + 2`. The window is allocated last, so it is the topmost live registers when the call runs.
 
-use j8bytecode::{Constant, NativeContextIndex, Op, Runtime, TemplateObject};
+use j8bytecode::{Constant, NativeContextIndex, Op, Runtime, ScopeInfo, ScopeType, TemplateObject};
 use j8framework::Error;
 use oxc_ast::ast::{Argument, CallExpression, Expression, MemberExpression, NewExpression, TaggedTemplateExpression};
 use oxc_span::{GetSpan, Span};
 
 use super::expr::Element;
 use super::{Compiler, Place};
+use crate::class_info::ClassInfo;
 use crate::emit::{Label, Reg};
 use crate::scope::{Hidden, THIS, applies, spreads};
 
@@ -76,8 +77,13 @@ impl<'a> Compiler<'a, '_> {
         if let Some((op, given)) = self.passes_on(c) {
             return self.pass_on(c, op, given, d);
         }
-        let (n, spread) = self.argument_count(&c.arguments, c.span)?;
-        let amid = Self::amid(c.arguments.iter().map(Element::from)).filter(|_| spread && !matches!(c.arguments.last(), Some(Argument::SpreadElement(_))));
+        let (mut n, spread) = self.argument_count(&c.arguments, c.span)?;
+        // The code that an `eval` gets has to be known before the call.
+        let evals = spread && !c.optional && c.callee.without_parentheses().is_specific_id("eval");
+        if evals {
+            n = 1;
+        }
+        let amid = Self::amid(c.arguments.iter().map(Element::from)).filter(|_| spread && !evals && !matches!(c.arguments.last(), Some(Argument::SpreadElement(_))));
         let w = self.temps(amid.unwrap_or(n) + 2);
         let receiver = w.offset(1);
         let mut fused = Fused::None;
@@ -109,23 +115,47 @@ impl<'a> Compiler<'a, '_> {
         }
         let laid = match amid {
             Some(_) => Spread::Amid(self.lay_amid(c.arguments.iter().map(Element::from), w.offset(2))?),
+            None if evals => {
+                self.spread_array(c.arguments.iter().map(Element::from), w.offset(2))?;
+                Spread::Array
+            }
             None => self.arguments(&c.arguments, w)?,
         };
-        if !c.optional && laid == Spread::None && callee.is_specific_id("eval") {
-            self.resolve_possibly_direct_eval(w, n, c.span);
+        if evals {
+            let first = self.temp();
+            self.int(first, 0);
+            self.op(Op::GetKeyed, first, w.offset(2), first);
+            self.resolve_possibly_direct_eval(w, Some(first), c.span);
+            self.release(first);
+        } else if !c.optional && laid == Spread::None && callee.is_specific_id("eval") {
+            self.resolve_possibly_direct_eval(w, (n > 0).then_some(w.offset(2)), c.span);
         }
         let at = self.call_position(&c.callee);
         self.at_name(at);
         match (fused, laid) {
             (Fused::Named(name), _) => {
                 let k = self.name(name);
-                self.e().op3(Op::CallNamed, k, n, w.0);
-                self.mov(d, w);
+                if let Ok(k) = u16::try_from(k) {
+                    self.e().op3(Op::CallNamed, k, n, w.0);
+                    self.mov(d, w);
+                } else {
+                    self.e().operand(w, k);
+                    self.op(Op::GetKeyed, w, receiver, w);
+                    self.at_name(at);
+                    self.call_window(d, w, n);
+                }
             }
             (Fused::Global(name), _) => {
                 let k = self.name(name);
-                self.e().op3(Op::CallGlobal, k, n, w.0);
-                self.mov(d, w);
+                if let Ok(k) = u16::try_from(k) {
+                    self.e().op3(Op::CallGlobal, k, n, w.0);
+                    self.mov(d, w);
+                } else {
+                    self.op_k(Op::LoadGlobal, w, k);
+                    self.undefined(receiver);
+                    self.at_name(at);
+                    self.call_window(d, w, n);
+                }
             }
             (Fused::None, Spread::Array) => self.reflect(NativeContextIndex::ReflectApply, &[w, receiver, w.offset(2)], d),
             (Fused::None, Spread::Amid(amid)) => _ = self.e().op3(Op::CallSpreadAmid, d.0, amid, w.0),
@@ -269,19 +299,26 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// `eval(...)` may be a direct eval: replaces the callee with what to call.
-    fn resolve_possibly_direct_eval(&mut self, w: Reg, argc: u16, span: Span) {
+    fn resolve_possibly_direct_eval(&mut self, w: Reg, code: Option<Reg>, span: Span) {
         let list = self.temps(7);
         self.mov(list, w);
-        if argc > 0 {
-            self.mov(list.offset(1), w.offset(2));
-        } else {
-            self.undefined(list.offset(1));
+        match code {
+            Some(code) => self.mov(list.offset(1), code),
+            None => self.undefined(list.offset(1)),
         }
         self.mov(list.offset(2), Reg::CALLEE);
         let strict = self.strict_here();
         let caller = self.eval_caller();
         self.int(list.offset(3), caller.encode(strict));
-        let parameter_scope = self.eval_parameter_scope().map_or(0, |index| i32::from(index) + 1);
+        let mut scope = self.eval_parameter_scope();
+        let told = ClassInfo::told(&self.classes);
+        if !told.is_empty() {
+            let mut variables = scope.map(|index| self.scope_variables(index)).unwrap_or_default();
+            variables.extend(told);
+            let info = ScopeInfo { scope_type: Some(ScopeType::BlockScope), variables: variables.into(), has_extension: false };
+            scope = Some(self.near(Constant::Scope(info.into())));
+        }
+        let parameter_scope = scope.map_or(0, |index| i32::from(index) + 1);
         self.int(list.offset(4), parameter_scope);
         self.int(list.offset(5), i32::try_from(span.start).unwrap_or(i32::MAX));
         let ctx = self.context();

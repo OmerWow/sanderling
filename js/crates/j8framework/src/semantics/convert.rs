@@ -1,7 +1,7 @@
 //! Type conversion (ECMA-262 7.1) and `typeof`.
 
 use super::errors::ErrorKind;
-use super::numbers::{MAX_SAFE_INTEGER, modulo_u32, number_text, parse_number};
+use super::numbers::{MAX_SAFE_INTEGER, modulo_u32, parse_number};
 use crate::ScopeLocal;
 use crate::ValueKind;
 use crate::{Error, JsObject, JsString, JsSymbol, ObjectData, ObjectKind, Scope, Value};
@@ -17,7 +17,10 @@ pub enum Hint {
 
 impl<'scope> Scope<'scope, '_> {
     pub fn is_callable(&self, v: Value<'scope>) -> bool {
-        v.as_object().is_some_and(|o| o.is_callable())
+        match v.as_object() {
+            Some(o) => o.is_callable(),
+            None => self.document_all(v).is_some_and(|o| o.is_callable()),
+        }
     }
 
     #[inline]

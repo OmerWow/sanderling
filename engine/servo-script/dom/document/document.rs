@@ -3419,6 +3419,9 @@ impl Document {
         self.asap_in_order_scripts_list.clear();
         self.deferred_scripts.clear();
 
+        // Sanderling: also what is missing of the page itself.
+        ScriptThread::abort_page_fetch(self.window.pipeline_id());
+
         let global = self.window.as_global_scope();
         let loads_cancelled = global.fetch_group_mut().terminate(global);
         let event_sources_canceled = global.close_event_sources();
@@ -5262,6 +5265,37 @@ impl Document {
         self.navigation_timing.clone()
     }
 
+    /// Sanderling: When a step of the request for this page was. The network tells its times only
+    /// once all of the page has arrived, and it has none for steps that were left out, such as
+    /// connecting on a connection that was open already. As in other browsers, such a step was when
+    /// the one before it was, so that `performance.measure()` does not fail.
+    pub(crate) fn time_of_request(&self, name: &str) -> Option<CrossProcessInstant> {
+        let navigation = self.navigation_timing();
+        let timing = self.resource_fetch_timing();
+        let timing = timing.as_ref();
+        let known = |time: fn(&ResourceFetchTiming) -> Option<CrossProcessInstant>| {
+            timing.and_then(time)
+        };
+
+        let fetch_start = known(|timing| timing.fetch_start).or(navigation.navigation_start.get());
+        let lookup_start = known(|timing| timing.domain_lookup_start).or(fetch_start);
+        let connect_start = known(|timing| timing.connect_start).or(lookup_start);
+        let connect_end = known(|timing| timing.connect_end).or(connect_start);
+        let request_start = known(|timing| timing.request_start).or(connect_end);
+        match name {
+            "fetchStart" => fetch_start,
+            "domainLookupStart" => lookup_start,
+            "domainLookupEnd" | "connectStart" => connect_start,
+            "connectEnd" => connect_end,
+            "requestStart" => request_start,
+            // The document is made when the answer begins.
+            "responseStart" => known(|timing| timing.response_start)
+                .or(navigation.dom_loading.get())
+                .or(request_start),
+            _ => None,
+        }
+    }
+
     pub(crate) fn performance_timing_attribute(
         &self,
         name: &str,
@@ -5280,6 +5314,10 @@ impl Document {
             "domComplete" => self.navigation_timing().dom_complete.get(),
             "loadEventStart" => self.navigation_timing().load_event_start.get(),
             "loadEventEnd" => self.navigation_timing().load_event_end.get(),
+            // Added for Sanderling.
+            "domLoading" => self.navigation_timing().dom_loading.get(),
+            "fetchStart" | "domainLookupStart" | "domainLookupEnd" | "connectStart" |
+            "connectEnd" | "requestStart" | "responseStart" => self.time_of_request(name),
             "redirectStart" | "redirectEnd" | "secureConnectionStart" | "responseEnd" => self
                 .resource_fetch_timing()
                 .as_ref()
@@ -5679,25 +5717,11 @@ impl Document {
         owner_node: &Element,
         sheet: Arc<Stylesheet>,
     ) {
-        let insertion_point = {
-            let stylesheets = &mut *self.stylesheets.borrow_mut();
-
-            // FIXME(stevennovaryo): This is almost identical with the one in ShadowRoot::add_stylesheet.
-            stylesheets
-                .iter()
-                .map(|(sheet, _origin)| sheet)
-                .find(|sheet_in_doc| {
-                    match &sheet_in_doc.owner {
-                        StylesheetSource::Element(other_node) => owner_node
-                            .upcast::<Node>()
-                            .is_before(no_gc, other_node.upcast()),
-                        // Non-constructed stylesheet should be ordered before the
-                        // constructed ones.
-                        StylesheetSource::Constructed(_) => true,
-                    }
-                })
-                .cloned()
-        };
+        let insertion_point = DocumentOrShadowRoot::stylesheet_after(
+            no_gc,
+            self.stylesheets.borrow().iter().map(|(sheet, _origin)| sheet),
+            owner_node,
+        );
 
         if self.has_browsing_context() {
             #[cfg_attr(crown, expect(crown::unrooted_must_root))] // `owner_node` is rooted.

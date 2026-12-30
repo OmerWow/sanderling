@@ -45,8 +45,8 @@ use servo_geometry::DeviceIndependentPixel;
 use smallvec::SmallVec;
 use style_traits::CSSPixel;
 use webrender::{
-    MemoryReport, ONE_TIME_USAGE_HINT, RenderApi, RenderBackendHooks, SceneBuilderHooks,
-    ShaderPrecacheFlags, Transaction, UploadMethod,
+    ClearCache, DebugCommand, MemoryReport, ONE_TIME_USAGE_HINT, RenderApi, RenderBackendHooks,
+    SceneBuilderHooks, ShaderPrecacheFlags, Transaction, UploadMethod,
 };
 use webrender_api::units::{
     DevicePixel, DevicePoint, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D, WorldPoint,
@@ -693,6 +693,17 @@ impl Painter {
             Box::new(FrameBuilt(is_built)),
         ));
         self.generate_frame(&mut transaction, RenderReasons::SCENE);
+        self.send_transaction(transaction);
+    }
+
+    /// Added for Sanderling: gives back the textures that WebRender only needs while it draws
+    /// something new. What is on the screen stays, so this is good for a page that has come to rest.
+    /// The first frame that needs them makes new ones.
+    pub(crate) fn release_render_targets(&mut self) {
+        self.webrender_api
+            .send_debug_cmd(DebugCommand::ClearCaches(ClearCache::RENDER_TARGETS));
+        let mut transaction = Transaction::new();
+        self.generate_frame(&mut transaction, RenderReasons::empty());
         self.send_transaction(transaction);
     }
 

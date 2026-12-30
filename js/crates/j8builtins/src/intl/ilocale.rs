@@ -10,11 +10,11 @@ use icu_locale_core::{LanguageIdentifier, Locale};
 use icu_time::zone::iana::IanaParserExtended;
 use j8framework::{Error, ErrorKind, JsObject, Scope, Value, ValueKind};
 
+use super::cldr::Cldr;
 use super::collator::Collation;
-use super::datetime::DateTimeFormat;
-use super::locale::{Options, Tags};
+use super::locale::{Options, Tag, Tags};
 use super::number::NumberFormat;
-use super::service::{Hosted, PROTO_SLOT, Service};
+use super::service::{Hosted, Service};
 use crate::Args;
 
 const WORLD: &str = "001";
@@ -127,14 +127,14 @@ impl Subtags {
 pub(crate) struct Locales;
 
 impl Locales {
-    pub(crate) fn of<'scope>(a: &Scope<'scope, '_>, v: Value<'scope>) -> Option<Locale> {
+    pub(crate) fn of<'scope>(a: &Scope<'scope, '_>, v: Value<'scope>) -> Option<Tag> {
         Hosted::with(a, v, |h| match &h.service {
             Service::Locale(l) => Some((**l).clone()),
             _ => None,
         })
     }
 
-    fn this<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>, method: &str) -> Result<Locale, Error> {
+    fn this<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>, method: &str) -> Result<Tag, Error> {
         Self::of(a, this).ok_or_else(|| Hosted::incompatible(a, method))
     }
 
@@ -142,7 +142,7 @@ impl Locales {
         a.throw(ErrorKind::Range, &alloc::format!("Incorrect locale information provided: {what}"))
     }
 
-    fn apply<'scope>(a: &mut Scope<'scope, '_>, mut locale: Locale, options: Options<'scope>) -> Result<Locale, Error> {
+    fn apply<'scope>(a: &mut Scope<'scope, '_>, mut locale: Tag, options: Options<'scope>) -> Result<Tag, Error> {
         let language = options.text(a, "language")?;
         if language.as_deref().is_some_and(|s| !Subtags::language(s)) {
             return Err(Self::bad(a, "language"));
@@ -160,7 +160,9 @@ impl Locales {
             None => None,
         };
         if let Some(l) = language {
-            locale.id.language = Language::try_from_str(&l).map_err(|_| Self::bad(a, "language"))?;
+            if !locale.set_language(&l) {
+                return Err(Self::bad(a, "language"));
+            }
         }
         if let Some(s) = script {
             locale.id.script = Some(Script::try_from_str(&s).map_err(|_| Self::bad(a, "script"))?);
@@ -231,6 +233,11 @@ impl Locales {
         id.region.map_or_else(|| String::from(WORLD), |r| String::from(r.as_str()))
     }
 
+    /// The clocks where `locale` is spoken, as in [`Cldr::clocks`].
+    pub(crate) fn clocks(locale: &Locale) -> String {
+        Cldr::clocks(locale.id.language.as_str(), &Self::region_of(locale))
+    }
+
     fn regional(locale: &Locale) -> Locale {
         let mut id = LanguageIdentifier::from(locale.id.language);
         id.script = locale.id.script;
@@ -293,13 +300,26 @@ impl Locales {
 
     pub(crate) fn get_hour_cycles<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let l = Self::this(a, this, "Intl.Locale.prototype.getHourCycles")?;
-        let items = Self::preferred(&l, Keyed::HourCycle).unwrap_or_else(|| DateTimeFormat::preferred_cycle(&Self::regional(&l)).map_or_default(|c| alloc::vec![String::from(c)]));
+        let named = |clock: char| match clock {
+            'K' => "h11",
+            'h' => "h12",
+            'H' => "h23",
+            _ => "h24",
+        };
+        let items = Self::preferred(&l, Keyed::HourCycle).unwrap_or_else(|| Self::clocks(&l).chars().map(|c| String::from(named(c))).collect());
         Ok(Self::list(a, &items))
     }
 
     pub(crate) fn get_numbering_systems<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let l = Self::this(a, this, "Intl.Locale.prototype.getNumberingSystems")?;
-        let items = Self::preferred(&l, Keyed::Numbering).unwrap_or_else(|| alloc::vec![NumberFormat::default_numbering(&Locale::from(l.id.clone()))]);
+        let items = Self::preferred(&l, Keyed::Numbering).unwrap_or_else(|| {
+            let locale = Locale::from(l.id.clone());
+            let mut found = alloc::vec![NumberFormat::default_numbering(&locale)];
+            if let Some(native) = Cldr::new(&locale).get("n/native").filter(|native| found[0] != *native && NumberFormat::has_numbering(native)) {
+                found.push(String::from(native));
+            }
+            found
+        });
         Ok(Self::list(a, &items))
     }
 
@@ -317,7 +337,9 @@ impl Locales {
     pub(crate) fn get_text_info<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let l = Self::this(a, this, "Intl.Locale.prototype.getTextInfo")?;
         let mut id = l.id.clone();
-        Self::maximized(&mut id);
+        if !l.has_long_language() {
+            Self::maximized(&mut id);
+        }
         let unknown = l.id.script.is_some_and(|s| s.as_str() == UNKNOWN_SCRIPT);
         let dir = match LocaleDirectionality::new_extended().get(&id).filter(|_| !unknown) {
             Some(Direction::RightToLeft) => a.string("rtl").into(),
@@ -344,14 +366,18 @@ impl Locales {
 
     pub(crate) fn maximize<'scope>(a: &mut Scope<'scope, '_>, f: JsObject<'scope>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let mut l = Self::this(a, this, "Intl.Locale.prototype.maximize")?;
-        Self::maximized(&mut l.id);
+        if !l.has_long_language() {
+            Self::maximized(&mut l.id);
+        }
         Self::fresh(a, f, l)
     }
 
     pub(crate) fn minimize<'scope>(a: &mut Scope<'scope, '_>, f: JsObject<'scope>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let mut l = Self::this(a, this, "Intl.Locale.prototype.minimize")?;
-        Self::maximized(&mut l.id);
-        LocaleExpander::new_extended().minimize(&mut l.id);
+        if !l.has_long_language() {
+            Self::maximized(&mut l.id);
+            LocaleExpander::new_extended().minimize(&mut l.id);
+        }
         Self::fresh(a, f, l)
     }
 
@@ -366,8 +392,8 @@ impl Locales {
         }
     }
 
-    fn fresh<'scope>(a: &mut Scope<'scope, '_>, f: JsObject<'scope>, l: Locale) -> Result<Value<'scope>, Error> {
-        let proto = Hosted::slot(f, PROTO_SLOT).and_then(Value::as_object).unwrap_or(a.context.object_proto);
+    fn fresh<'scope>(a: &mut Scope<'scope, '_>, f: JsObject<'scope>, l: Tag) -> Result<Value<'scope>, Error> {
+        let proto = Hosted::slot(f, 0).and_then(Value::as_object).unwrap_or(a.context.object_proto);
         Ok(Hosted::alloc(a, Service::Locale(Box::new(l)), proto).into())
     }
 
@@ -383,12 +409,12 @@ impl Locales {
 
     pub(crate) fn base_name<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let l = Self::this(a, this, "get Intl.Locale.prototype.baseName")?;
-        Ok(a.string(&l.id.to_string()).into())
+        Ok(a.string(&l.base_name()).into())
     }
 
     pub(crate) fn language<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let l = Self::this(a, this, "get Intl.Locale.prototype.language")?;
-        Ok(a.string(l.id.language.as_str()).into())
+        Ok(a.string(l.language()).into())
     }
 
     pub(crate) fn script<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {

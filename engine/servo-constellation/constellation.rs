@@ -176,6 +176,7 @@ use servo_constellation_traits::{
     AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, ConstellationInterest,
     EmbedderToConstellationMessage, HistoryTraversalSource, IFrameLoadInfo, IFrameLoadInfoWithData,
     IFrameSizeMsg, LoadData, LoadOrigin, LogEntry, MessagePortMsg, NavigationHistoryBehavior,
+    NavigationRequestId,
     PaintMetricEvent, PortMessageTask, PortTransferInfo, RemoteFocusOperation, SWManagerSenders,
     ScreenshotReadinessResponse, ScriptToConstellationMessage, ScrollStateUpdate,
     ServiceWorkerAlgorithm, ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
@@ -208,12 +209,20 @@ use crate::serviceworker::ServiceWorkerUnprivilegedContent;
 use crate::session_history::{NeedsToReload, SessionHistoryChange, SessionHistoryDiff};
 
 struct PendingApprovalNavigation {
+    /// Sanderling: the request that the embedder answers.
+    request_id: NavigationRequestId,
     load_data: LoadData,
     history_behaviour: NavigationHistoryBehavior,
     target_snapshot_params: TargetSnapshotParams,
 }
 
-type PendingApprovalNavigations = FxHashMap<PipelineId, PendingApprovalNavigation>;
+/// Changed for Sanderling: a page can ask for another address before the embedder has answered. The
+/// newest one is the last.
+type PendingApprovalNavigations = FxHashMap<PipelineId, Vec<PendingApprovalNavigation>>;
+
+/// Added for Sanderling: for how many addresses of one page answers are awaited. A page that asks
+/// for more loses the oldest.
+const MOST_PENDING_APPROVALS: usize = 8;
 
 #[derive(Debug)]
 /// The state used by MessagePortInfo to represent the various states the port can be in.
@@ -544,6 +553,9 @@ pub struct Constellation<STF, SWF> {
     /// Navigation requests from script awaiting approval from the embedder.
     pending_approval_navigations: PendingApprovalNavigations,
 
+    /// Added for Sanderling: the number of the last such request.
+    last_navigation_request_id: NavigationRequestId,
+
     /// Sanderling: the addresses that led these frames to another site, until the page there loads.
     redirected_urls: FxHashMap<BrowsingContextId, Vec<UrlWithBlobClaim>>,
 
@@ -607,7 +619,21 @@ pub struct Constellation<STF, SWF> {
 
     /// Added for Sanderling: when to look for pages that were left that long ago.
     look_for_left_pages_at: Option<Instant>,
+
+    /// Added for Sanderling: scripts of the embedder for tabs whose first page is still on its way.
+    early_scripts: Vec<EarlyScript>,
 }
+
+/// Added for Sanderling: see `Constellation::run_early_scripts`.
+struct EarlyScript {
+    webview_id: WebViewId,
+    evaluation_id: JavaScriptEvaluationId,
+    script: String,
+    give_up_at: Instant,
+}
+
+/// Added for Sanderling: how long a script waits for the first page of its tab.
+const EARLY_SCRIPT_WAITS_FOR: Duration = Duration::from_secs(5);
 
 /// State needed to construct a constellation.
 pub struct InitialConstellationState {
@@ -825,6 +851,7 @@ where
                     webxr_registry: state.webxr_registry,
                     canvas: OnceCell::new(),
                     pending_approval_navigations: Default::default(),
+                    last_navigation_request_id: Default::default(),
                     redirected_urls: Default::default(),
                     pressed_mouse_buttons: MouseButtons::empty(),
                     active_keyboard_modifiers: Modifiers::empty(),
@@ -847,6 +874,7 @@ where
                     online: true,
                     keep_left_pages_for: None,
                     look_for_left_pages_at: None,
+                    early_scripts: Vec::new(),
                 };
 
                 constellation.run();
@@ -889,8 +917,10 @@ where
             // This is for testing the hardening of the constellation.
             self.maybe_close_random_pipeline();
             self.handle_request();
+            self.run_early_scripts();
             self.finish_completed_session_history_traversal_requests();
             self.clean_up_finished_script_event_loops();
+            self.notify_leaving();
         }
         self.handle_shutdown();
 
@@ -1344,8 +1374,10 @@ where
         let request = {
             let oper = {
                 let _span = profile_traits::trace_span!("handle_request::select").entered();
-                match self.look_for_left_pages_at {
-                    // Changed for Sanderling: when that time has come, the next call sees to it.
+                let give_up_at = self.early_scripts.iter().map(|early| early.give_up_at).min();
+                match self.look_for_left_pages_at.into_iter().chain(give_up_at).min() {
+                    // Changed for Sanderling: when that time has come, `run` or the next call sees
+                    // to it.
                     Some(time) => match sel.select_deadline(time) {
                         Ok(oper) => oper,
                         Err(_) => return,
@@ -1521,8 +1553,12 @@ where
             EmbedderToConstellationMessage::Exit => {
                 self.handle_exit();
             },
-            EmbedderToConstellationMessage::AllowNavigationResponse(pipeline_id, allowed) => {
-                self.handle_allow_navigation_response(pipeline_id, allowed);
+            EmbedderToConstellationMessage::AllowNavigationResponse(
+                pipeline_id,
+                request_id,
+                allowed,
+            ) => {
+                self.handle_allow_navigation_response(pipeline_id, request_id, allowed);
             },
             // Load a new page from a typed url
             // If there is already a pending page (self.pending_changes), it is overridden.
@@ -1537,9 +1573,11 @@ where
                 let pipeline_id = match self.browsing_contexts.get(&ctx_id) {
                     Some(ctx) => ctx.pipeline_id,
                     None => {
-                        return warn!("{}: LoadUrl for unknown browsing context", webview_id);
+                        return self.load_another_first_page(webview_id, load_data);
                     },
                 };
+                // Sanderling: the user goes elsewhere now, whatever the page has asked for before.
+                self.pending_approval_navigations.remove(&pipeline_id);
                 // Since this is a top-level load, initiated by the embedder, go straight to load_url,
                 // bypassing schedule_navigation.
                 self.load_url(
@@ -1826,6 +1864,17 @@ where
         script: String,
     ) {
         let browsing_context_id = BrowsingContextId::from(webview_id);
+        // Changed for Sanderling: a page tells the embedder itself that it has loaded, which can be
+        // before its `ActivateDocument` is read here.
+        if self.is_first_page_on_its_way(webview_id) {
+            self.early_scripts.push(EarlyScript {
+                webview_id,
+                evaluation_id,
+                script,
+                give_up_at: Instant::now() + EARLY_SCRIPT_WAITS_FOR,
+            });
+            return;
+        }
         let Some(pipeline) = self
             .browsing_contexts
             .get(&browsing_context_id)
@@ -1852,6 +1901,45 @@ where
                 evaluation_id,
                 Err(JavaScriptEvaluationError::InternalError),
             );
+        }
+    }
+
+    /// Sanderling: whether a tab has no page yet, but will get one.
+    fn is_first_page_on_its_way(&self, webview_id: WebViewId) -> bool {
+        !self
+            .browsing_contexts
+            .contains_key(&BrowsingContextId::from(webview_id)) &&
+            self.webviews.get(&webview_id).is_some_and(|webview| {
+                webview
+                    .pending_changes
+                    .iter()
+                    .any(|change| change.browsing_context_id == webview_id)
+            })
+    }
+
+    /// Sanderling: runs the scripts that came before the first page of their tab, in their order,
+    /// once it is there. They fail if it never comes: the tab was closed, its process ended, or
+    /// the server does not answer.
+    fn run_early_scripts(&mut self) {
+        if self.early_scripts.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        for early in std::mem::take(&mut self.early_scripts) {
+            if !self.is_first_page_on_its_way(early.webview_id) {
+                self.handle_evaluate_javascript(
+                    early.webview_id,
+                    early.evaluation_id,
+                    early.script,
+                );
+            } else if early.give_up_at <= now {
+                self.handle_finish_javascript_evaluation(
+                    early.evaluation_id,
+                    Err(JavaScriptEvaluationError::WebViewNotReady),
+                );
+            } else {
+                self.early_scripts.push(early);
+            }
         }
     }
 
@@ -3477,6 +3565,7 @@ where
             return;
         };
         page_redirects::forget(pipeline_id);
+        self.pending_approval_navigations.remove(&pipeline_id);
         pipeline.event_loop.remove_page(pipeline_id);
 
         self.stop_waiting_for_pending_service_worker_state_update(&pipeline_id);
@@ -4236,6 +4325,19 @@ where
         );
     }
 
+    /// Sanderling: tells the embedder which tabs are on their way to another page. The load status is
+    /// that of the page which is still there.
+    fn notify_leaving(&mut self) {
+        for (webview_id, webview) in self.webviews.iter_mut() {
+            let is_leaving = webview.is_leaving();
+            if is_leaving != webview.was_leaving {
+                webview.was_leaving = is_leaving;
+                self.constellation_to_embedder_proxy
+                    .send(ConstellationToEmbedderMsg::IsLeaving(*webview_id, is_leaving));
+            }
+        }
+    }
+
     /// Sanderling: tells the embedder when a tab has another page, before anything that the page asks
     /// for.
     fn notify_page_changed(&self, webview_id: WebViewId, browsing_context_id: BrowsingContextId) {
@@ -4693,27 +4795,29 @@ where
         history_handling: NavigationHistoryBehavior,
         target_snapshot_params: TargetSnapshotParams,
     ) {
-        match self.pending_approval_navigations.entry(source_id) {
-            Entry::Occupied(_) => {
-                return warn!(
-                    "{}: Tried to schedule a navigation while one is already pending",
-                    source_id
-                );
-            },
-            Entry::Vacant(entry) => {
-                let _ = entry.insert(PendingApprovalNavigation {
-                    load_data: load_data.clone(),
-                    history_behaviour: history_handling,
-                    target_snapshot_params,
-                });
-            },
-        };
+        // Changed for Sanderling: Servo dropped the address if the page still waited for the answer
+        // to another one, so a second click did nothing while the embedder was busy.
+        self.last_navigation_request_id.0 += 1;
+        let request_id = self.last_navigation_request_id;
+        let pending = self
+            .pending_approval_navigations
+            .entry(source_id)
+            .or_default();
+        if pending.len() == MOST_PENDING_APPROVALS {
+            pending.remove(0);
+        }
+        pending.push(PendingApprovalNavigation {
+            request_id,
+            load_data: load_data.clone(),
+            history_behaviour: history_handling,
+            target_snapshot_params,
+        });
 
         if load_data.is_initial_about_blank {
             assert_eq!(load_data.url.as_str(), "about:blank");
             // The initial about:blank is not a navigation; the embedder only
             // cares about a navigation that follows it.
-            self.handle_allow_navigation_response(source_id, true);
+            self.handle_allow_navigation_response(source_id, request_id, true);
         } else {
             // Allow the embedder to handle the url itself
             let is_top_level = self.is_top_level_pipeline(webview_id, source_id);
@@ -4721,6 +4825,7 @@ where
                 ConstellationToEmbedderMsg::AllowNavigationRequest(
                     webview_id,
                     source_id,
+                    request_id,
                     load_data.url,
                     is_top_level,
                 ),
@@ -4730,8 +4835,35 @@ where
 
     /// Perform a navigation previously requested by script, if approved by the embedder.
     /// If there is already a pending page (self.pending_changes), it is overridden.
-    fn handle_allow_navigation_response(&mut self, pipeline_id: PipelineId, allowed: bool) {
-        let pending = self.pending_approval_navigations.remove(&pipeline_id);
+    ///
+    /// Changed for Sanderling: an answer counts for the address that it was asked for, and for no
+    /// other. The newest address that is allowed wins: older ones are forgotten with it, whatever
+    /// their answers. A refused one leaves the others alone.
+    fn handle_allow_navigation_response(
+        &mut self,
+        pipeline_id: PipelineId,
+        request_id: NavigationRequestId,
+        allowed: bool,
+    ) {
+        let mut pending = None;
+        let mut are_others_pending = false;
+        if let Entry::Occupied(mut entry) = self.pending_approval_navigations.entry(pipeline_id) {
+            let requests = entry.get_mut();
+            if let Some(index) = requests
+                .iter()
+                .position(|request| request.request_id == request_id)
+            {
+                pending = if allowed {
+                    requests.drain(..=index).next_back()
+                } else {
+                    Some(requests.remove(index))
+                };
+            }
+            are_others_pending = !requests.is_empty();
+            if !are_others_pending {
+                entry.remove();
+            }
+        }
 
         let webview_id = match self.pipelines.get(&pipeline_id) {
             Some(pipeline) => pipeline.webview_id,
@@ -4748,7 +4880,7 @@ where
                         pending.history_behaviour,
                         pending.target_snapshot_params,
                     );
-                } else {
+                } else if !are_others_pending {
                     let pipeline_is_top_level_pipeline = self
                         .browsing_contexts
                         .get(&BrowsingContextId::from(webview_id))
@@ -4919,6 +5051,42 @@ where
                 Some(new_pipeline_id)
             },
         }
+    }
+
+    /// Sanderling: the embedder goes elsewhere in a tab whose first page has not come yet. The new
+    /// page becomes the first one, so there is nothing to go back to.
+    fn load_another_first_page(&mut self, webview_id: WebViewId, load_data: LoadData) {
+        let Some(change) = self.webviews.get(&webview_id).and_then(|webview| {
+            let mut changes = webview.pending_changes.iter();
+            changes.find(|change| change.browsing_context_id == webview_id)
+        }) else {
+            return warn!("{webview_id}: LoadUrl for unknown browsing context");
+        };
+        let change = change.clone();
+        let old_pipeline_id = change.new_pipeline_id;
+        let is_private = change
+            .new_browsing_context_info
+            .as_ref()
+            .is_some_and(|info| info.is_private);
+
+        let new_pipeline_id = PipelineId::new();
+        self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStart);
+        self.new_pipeline(
+            new_pipeline_id,
+            change.browsing_context_id,
+            webview_id,
+            None,
+            None,
+            change.viewport_details,
+            load_data,
+            is_private,
+            TargetSnapshotParams::default(),
+            None,
+        );
+        if let Some(webview) = self.webviews.get_mut(&webview_id) {
+            webview.replace_pending_change(change, new_pipeline_id);
+        }
+        self.close_pipeline(old_pipeline_id, DiscardBrowsingContext::No);
     }
 
     /// Sanderling: a page that is still loading was redirected to another site, which belongs in
@@ -5747,6 +5915,14 @@ where
             self.close_pipeline(change.new_pipeline_id, DiscardBrowsingContext::No);
         }
         self.finish_completed_session_history_traversal_requests();
+        // Nor does the page go where it has asked to go.
+        if let Some(browsing_context) = self
+            .browsing_contexts
+            .get(&BrowsingContextId::from(webview_id))
+        {
+            self.pending_approval_navigations
+                .remove(&browsing_context.pipeline_id);
+        }
 
         let unfinished: Vec<_> = self
             .fully_active_browsing_contexts_iter(webview_id)

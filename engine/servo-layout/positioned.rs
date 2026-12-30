@@ -35,7 +35,10 @@ use crate::geom::{
     PhysicalPoint, PhysicalRect, PhysicalSize, PhysicalVec,
 };
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
-use crate::sizing::{LazySize, Size, SizeConstraint, Sizes, compute_ratio_dependent_block_size};
+use crate::sizing::{
+    ContentSizes, LazySize, Size, SizeConstraint, Sizes, TransferredInlineSize,
+    compute_ratio_dependent_block_size,
+};
 use crate::style_ext::{Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, DisplayInside};
 
 #[derive(Debug, MallocSizeOf)]
@@ -753,12 +756,36 @@ impl IndependentFormattingContext {
 
         // The block size can depend on layout results, so we only solve it tentatively,
         // we may have to resolve it properly later on.
-        let block_automatic_size = block_axis_solver.automatic_size();
+        //
+        // Sanderling: with a preferred aspect ratio, a size that is only automatic follows from the
+        // other one instead of stretching. If both are, the block size does.
+        let mut inline_automatic_size = inline_axis_solver.automatic_size();
+        let mut block_automatic_size = block_axis_solver.automatic_size();
+        if preferred_aspect_ratio.is_some() {
+            let may_follow = |solver: &AbsoluteAxisSolver, size: Size<Au>| {
+                solver.computed_sizes.preferred.is_initial() &&
+                    size == Size::Stretch &&
+                    solver.alignment.value() != AlignFlags::STRETCH
+            };
+            let is_automatic = |solver: &AbsoluteAxisSolver, size: Size<Au>| {
+                solver.computed_sizes.preferred.is_initial() && size != Size::Stretch
+            };
+            if may_follow(&block_axis_solver, block_automatic_size) {
+                if !is_automatic(&inline_axis_solver, inline_automatic_size) {
+                    block_automatic_size = Size::FitContent;
+                }
+            } else if may_follow(&inline_axis_solver, inline_automatic_size) &&
+                !is_automatic(&block_axis_solver, block_automatic_size)
+            {
+                inline_automatic_size = Size::FitContent;
+            }
+        }
         let block_stretch_size = Some(block_axis_solver.stretch_size());
-        let inline_stretch_size = Some(inline_axis_solver.stretch_size());
+        let mut inline_stretch_size = Some(inline_axis_solver.stretch_size());
         let tentative_block_content_size =
             self.tentative_block_content_size(preferred_aspect_ratio, inline_stretch_size);
-        let tentative_block_size = if let Some(block_content_size) = tentative_block_content_size {
+        let mut tentative_block_size = if let Some(block_content_size) = tentative_block_content_size
+        {
             SizeConstraint::Definite(block_axis_solver.computed_sizes.resolve(
                 LogicalAxis::Block,
                 block_automatic_size,
@@ -766,8 +793,6 @@ impl IndependentFormattingContext {
                 block_stretch_size,
                 || block_content_size,
                 is_table,
-                // TODO: Resolve the ratio-dependent block size here, so that the contents can
-                // resolve block percentages against it.
                 || None, /* ratio_dependent_block_size */
             ))
         } else {
@@ -777,6 +802,15 @@ impl IndependentFormattingContext {
                 block_stretch_size,
             )
         };
+
+        if inline_automatic_size == Size::Stretch &&
+            inline_axis_solver.computed_sizes.preferred.is_initial() &&
+            let Some(transferred) =
+                TransferredInlineSize::new(preferred_aspect_ratio, tentative_block_size) &&
+            !transferred.is_definite()
+        {
+            inline_stretch_size = inline_stretch_size.map(|size| transferred.apply(size));
+        }
 
         // The inline axis can be fully resolved, computing intrinsic sizes using the
         // extrinsic block size.
@@ -788,13 +822,30 @@ impl IndependentFormattingContext {
         };
         let inline_size = inline_axis_solver.computed_sizes.resolve(
             LogicalAxis::Inline,
-            inline_axis_solver.automatic_size(),
+            inline_automatic_size,
             Au::zero,
             inline_stretch_size,
             get_inline_content_size,
             is_table,
             || None, /* ratio_dependent_block_size */
         );
+
+        // Sanderling: the contents can resolve block percentages against a block size that follows
+        // from the inline size.
+        let ratio_dependent_block_size =
+            compute_ratio_dependent_block_size(preferred_aspect_ratio, inline_size);
+        if ratio_dependent_block_size.is_some() && !tentative_block_size.is_definite() {
+            tentative_block_size =
+                SizeConstraint::Definite(block_axis_solver.computed_sizes.resolve(
+                    LogicalAxis::Block,
+                    block_automatic_size,
+                    Au::zero,
+                    block_stretch_size,
+                    ContentSizes::default,
+                    is_table,
+                    || ratio_dependent_block_size,
+                ));
+        }
 
         let containing_block_for_children = ContainingBlock {
             size: ContainingBlockSize::new(inline_size, tentative_block_size),
@@ -810,7 +861,7 @@ impl IndependentFormattingContext {
             Au::zero,
             block_stretch_size,
             is_table,
-            compute_ratio_dependent_block_size(preferred_aspect_ratio, inline_size),
+            ratio_dependent_block_size,
         );
 
         let containing_block = &containing_block.into();

@@ -5532,6 +5532,8 @@ impl<'a> Script<'a> {
                 self.b.ins().jump(ask, &[]);
                 self.b.switch_to_block(ask);
                 self.call(Op::CallNamed);
+                // What goes on has the number there, not the function.
+                self.forget_from(win, win);
                 return Some(true);
             }
         }
@@ -6850,11 +6852,12 @@ impl<'a> Script<'a> {
                 self.arithmetic(op, d, a, a, |s, a, _| s.b.ins().fneg(a));
             }
             // A number stays one until the parts of its template are joined.
-            Op::ToNumber | Op::ToNumeric | Op::ToString if self.known(x).number => {
+            Op::ToNumber | Op::ToNumeric | Op::ToString | Op::ToName if self.known(x).number && (op != Op::ToName || y != 0) => {
                 let float = self.float(x);
                 self.put(d, float, self.known(x));
             }
-            Op::ToString => {
+            // A key stays one too, and else the interpreter also looks at the object.
+            Op::ToString | Op::ToName if op == Op::ToString || y != 0 => {
                 // Read before the common case parts from the others.
                 let word = self.word(x);
                 self.common_or_step(op, |s, other| {
@@ -7313,6 +7316,7 @@ impl<'a> Script<'a> {
                 self.restore(before);
                 if self.inner.is_some() && !self.frames {
                     self.call(op);
+                    self.forget_from(y, d);
                 } else {
                     self.call_other(MachineCtx::CALL, w.b(), w.a(), w.d());
                 }

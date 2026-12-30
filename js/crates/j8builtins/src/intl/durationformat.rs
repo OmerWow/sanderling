@@ -11,6 +11,7 @@ use super::locale::{ExtKey, LocaleData, Options, Tags, choices};
 use super::number::{NumberFormat, Numeric};
 use super::service::{Hosted, LITERAL, Service};
 use crate::Args;
+use crate::temporal::Temporal;
 
 choices! {
     BaseStyle { Long = "long", Short = "short", Narrow = "narrow", Digital = "digital" }
@@ -147,7 +148,7 @@ impl LocaleData for DurationData {
     }
 
     fn supports(_: ExtKey, value: &str, _: &icu_locale_core::Locale) -> bool {
-        NumberFormat::numbering_systems().contains(&value)
+        NumberFormat::has_numbering(value)
     }
 }
 
@@ -235,8 +236,11 @@ impl Durations {
     fn record<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>) -> Result<Record, Error> {
         match v.kind() {
             ValueKind::Object(_) => {}
-            ValueKind::String(_) => return Err(a.throw(ErrorKind::Range, "Duration strings are not supported")),
+            ValueKind::String(_) => return Ok(Record(Temporal::parts(&Temporal::duration(a, v)?))),
             _ => return Err(a.throw(ErrorKind::Type, "Duration must be an object")),
+        }
+        if let Some(parts) = Temporal::duration_parts(v) {
+            return Ok(Record(parts));
         }
         let mut fields = [0.0; 10];
         let mut any = false;
@@ -431,6 +435,14 @@ impl DurationFormats {
         let proto = Hosted::proto(a, ctor, this);
         let d = Durations::new(a, args.at(0), args.at(1))?;
         Ok(Hosted::alloc(a, Service::Duration(Box::new(d)), proto).into())
+    }
+
+    /// `Temporal.Duration.prototype.toLocaleString`.
+    pub(crate) fn temporal_text<'scope>(a: &mut Scope<'scope, '_>, v: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
+        let d = Durations::new(a, args.at(0), args.at(1))?;
+        let r = Durations::record(a, v)?;
+        let text: String = d.partition(a, &r)?.iter().map(|(_, t, _)| t.as_str()).collect();
+        Ok(a.string(&text).into())
     }
 
     fn settings<'scope>(a: &Scope<'scope, '_>, this: Value<'scope>, method: &str) -> Result<Durations, Error> {

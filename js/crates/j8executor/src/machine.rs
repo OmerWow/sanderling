@@ -322,7 +322,7 @@ impl MachineCtx {
         if st.frames.capacity() - st.frames.len() < Self::SPARE {
             st.frames.reserve(2 * Self::SPARE);
         }
-        (st.frames.capacity() - Self::SPARE).min((crate::STACK_LIMIT - 1).saturating_sub(st.outer))
+        (st.frames.capacity() - Self::SPARE).min((Executor::MANY - 1).saturating_sub(st.outer))
     }
 
     /// Where the registers of a frame may end, so that there are [`Self::MERGED`] after them. They do now.
@@ -1658,13 +1658,11 @@ pub(crate) struct Heat {
     enter: Cell<Option<Enter>>,
     /// The registers it has at least, its parameters among them.
     registers: Cell<u16>,
-    /// Iterations handled by the integer fast path in this tier interval.
+    /// The turns of loops since it was last hot that were taken together, see `batch_counted`.
     pub(crate) batched: Cell<u16>,
     pub(crate) count: Cell<u32>,
     /// How often it was hot and not compiled out of patience.
     waits: Cell<u8>,
-    /// A caller requested this body in its first compilation.
-    inline_requested: Cell<bool>,
     /// How often it was looked for the machine code that it was asked for.
     looks: Cell<u8>,
     entries: Cell<*const [u16]>,
@@ -1705,7 +1703,7 @@ pub(crate) struct Heat {
 impl Default for Heat {
     fn default() -> Self {
         // The first call is the first look.
-        Self { batched: Cell::new(0), count: Cell::new(u32::MAX - 1), waits: Cell::new(0), inline_requested: Cell::new(false), looks: Cell::new(0), stage: core::cell::RefCell::default(), enter: Cell::new(None), registers: Cell::new(0), entries: Cell::new(&[]), sites: Cell::new(core::ptr::null()), strays: Cell::new(0), unrun: Cell::new(0), used: Cell::new(false), seen: Cell::new(0), all: core::cell::RefCell::default(), all_sites: core::cell::RefCell::default(), kept: core::cell::RefCell::default(), reaches: core::cell::RefCell::default(), calls: core::cell::RefCell::default(), missed: core::cell::RefCell::default(), misses: Cell::new(0), apart: Cell::new(false), guesses: Cell::new(false), merged: core::cell::RefCell::default(), held: Cell::new(false), rests: Cell::new(0), simple: Cell::new(false), samples: Cell::new(0) }
+        Self { batched: Cell::new(0), count: Cell::new(u32::MAX - 1), waits: Cell::new(0), looks: Cell::new(0), stage: core::cell::RefCell::default(), enter: Cell::new(None), registers: Cell::new(0), entries: Cell::new(&[]), sites: Cell::new(core::ptr::null()), strays: Cell::new(0), unrun: Cell::new(0), used: Cell::new(false), seen: Cell::new(0), all: core::cell::RefCell::default(), all_sites: core::cell::RefCell::default(), kept: core::cell::RefCell::default(), reaches: core::cell::RefCell::default(), calls: core::cell::RefCell::default(), missed: core::cell::RefCell::default(), misses: Cell::new(0), apart: Cell::new(false), guesses: Cell::new(false), merged: core::cell::RefCell::default(), held: Cell::new(false), rests: Cell::new(0), simple: Cell::new(false), samples: Cell::new(0) }
     }
 }
 
@@ -1953,7 +1951,7 @@ impl Executor<'_> {
                 }
                 heat.simple.set(false);
                 let mut callees = Vec::new();
-                self.callees(&mut callees, &mut Vec::new(), (None, 0), (&loaded.bytecode().insns, prepared), Some(&mut crate::Relied::default()));
+                self.callees(&mut callees, &mut Vec::new(), (None, 0, None), (&loaded.bytecode().insns, prepared), Some(&mut crate::Relied::default()));
                 // Else there is nothing that the first left out, unless that was for any page.
                 if !callees.is_empty() || self.shelf_of(loaded).is_some() {
                     self.ask(loaded, prepared);
@@ -2004,7 +2002,7 @@ impl Executor<'_> {
 
     /// Adds the small functions that calls of the one with `prepared` went to, which is at `by`, and those that calls of these did if there may be `more`
     /// levels. `kept` is as for [`Source::new`].
-    fn callees<'l>(&'l self, to: &mut Vec<Called>, all: &mut Vec<(&'l Loaded, &'l ExecutionData)>, (by, more): (Option<usize>, usize), (insns, prepared): (&[Insn], &ExecutionData), mut kept: Option<&mut crate::Relied>) {
+    fn callees<'l>(&'l self, to: &mut Vec<Called>, all: &mut Vec<(&'l Loaded, &'l ExecutionData)>, (by, more, budget): (Option<usize>, usize, Option<usize>), (insns, prepared): (&[Insn], &ExecutionData), mut kept: Option<&mut crate::Relied>) {
         /// The most instructions of one, and of one that is called less often than its caller.
         const SMALL: [usize; 2] = [100, 20];
         /// The most functions for one, where those that are hardly longer than a call count for a quarter.
@@ -2020,6 +2018,12 @@ impl Executor<'_> {
         for (pc, func, bound, seldom) in calls.chain(getters.filter_map(|(pc, ic)| Some((pc, ic.called()?, false, false)))) {
             let Some(loaded) = self.live_function(func) else { continue };
             let most = SMALL[usize::from(seldom)];
+            // The whole initial job has one inlining budget, including nested
+            // callees. Later optimized jobs retain their usual weight limit.
+            let most = budget.map_or(most, |n| {
+                let spent = all.iter().map(|(_, data)| data.handlers.len()).sum::<usize>();
+                most.min(32).min(n.saturating_sub(spent))
+            });
             let Some(prepared) = loaded.prepared.get().filter(|p| p.handlers.len() <= most && Self::merges(loaded, p, insns[pc as usize].op() == Some(Op::Construct))) else { continue };
             // One that calls itself would come up again and again.
             let mut above = by;
@@ -2036,9 +2040,48 @@ impl Executor<'_> {
             to.push(Called { pc, by, bound, source: Source::new(self, loaded, prepared, kept.as_deref_mut()) });
             all.push((loaded, prepared));
             if more > 0 {
-                self.callees(to, all, (Some(to.len() - 1), more - 1), (&loaded.bytecode().insns, prepared), kept.as_deref_mut());
+                self.callees(to, all, (Some(to.len() - 1), more - 1, budget), (&loaded.bytecode().insns, prepared), kept.as_deref_mut());
             }
         }
+    }
+
+    /// A compact loop that has already taken many back edges. Look at calls
+    /// only at a tier boundary, never in the interpreter's dispatch path.
+    fn busy_loop(&self, prepared: &ExecutionData) -> bool {
+        self.debug.is_none()
+            && self.machine_threshold.0 >= 100
+            && prepared.handlers.len() <= 48
+            && matches!(&*prepared.loops, [turns] if turns.get() >= self.machine_threshold.0 / 2)
+    }
+
+    /// An unvisited branch does not disqualify a loop. At least one call must
+    /// have kept a single JS target through half the feedback interval.
+    fn steady_calls(&self, prepared: &ExecutionData) -> bool {
+        let Some(calls) = prepared.calls.get() else { return false };
+        calls.iter().all(|(_, site)| matches!(site.seen(), ic::CallSeen::None | ic::CallSeen::Function(_)))
+            && calls.iter().any(|(_, site)| site.count() >= self.last_look() / 2 && matches!(site.seen(), ic::CallSeen::Function(_)))
+    }
+
+    /// A loop can call a wrapper which in turn calls very small functions.
+    /// Give those sites one ordinary observation interval before asking the
+    /// worker. Each helper starts recording just once.
+    fn observe_wrappers(&self, prepared: &ExecutionData) -> bool {
+        let mut started = false;
+        for (_, site) in prepared.calls.get().into_iter().flatten() {
+            let ic::CallSeen::Function(id) = site.seen() else { continue };
+            if site.count() < self.last_look() / 2 {
+                continue;
+            }
+            let Some(wrapper) = self.live_function(id) else { continue };
+            let Some(data) = wrapper.prepared.get() else { continue };
+            if data.handlers.len() <= 32 && data.loops.is_empty() && data.calls.get().is_none()
+                && !data.heat.is_made() && wrapper.bytecode().insns.iter().any(ExecutionData::is_call)
+            {
+                data.record_calls(wrapper.bytecode());
+                started = true;
+            }
+        }
+        started
     }
 
     /// So many times hot, a function is compiled whatever patience there is left for others: one long loop would take all of it, in the interpreter.
@@ -2049,14 +2092,8 @@ impl Executor<'_> {
     #[cold]
     fn hot(&self, loaded: &Loaded, prepared: &ExecutionData) {
         let heat = &prepared.heat;
-        // A loop running mostly as native integer arithmetic takes longer
-        // to repay compilation. Check again at the next ordinary boundary.
         let batched = heat.batched.replace(0);
-        if batched != 0 && self.debug.is_none() && prepared.calls.get().is_none()
-            && self.jit_policy.delay_batch(self.machine_threshold.0, batched, &prepared.loops)
-            && matches!(*heat.stage.borrow(), Stage::Interpreted) && !self.lasts(loaded)
-        {
-            self.jit_policy.event("batch", prepared.code.insns.len(), heat.waits.get());
+        if self.waits_for_batches(prepared, batched) && !self.lasts(loaded) {
             return heat.count.set(0);
         }
         if matches!(*heat.stage.borrow(), Stage::New) {
@@ -2065,7 +2102,6 @@ impl Executor<'_> {
             const LEARN: u32 = 16;
             let found = machine.is_some();
             if found {
-                self.jit_policy.event("cache_hit", loaded.bytecode().insns.len(), heat.waits.get());
                 let made = Arc::new(OnceBox::default());
                 made.get_or_init(|| machine);
                 heat.stage.replace(Stage::Asked(made));
@@ -2087,22 +2123,17 @@ impl Executor<'_> {
                 return heat.seen.set(heat.count.get());
             }
         } else if let Some(left) = self.patience.get().checked_sub(1).filter(|_| heat.waits.get() < Self::ENOUGH && !self.lasts(loaded)) {
-            let size = loaded.bytecode().insns.len();
-            let waits = heat.waits.get();
-            // Check only at the existing threshold. Keep the normal call feedback window,
-            // and let a pending job poll at its usual cadence once promoted.
-            let has_calls = || prepared.calls.get().map_or_else(
-                || loaded.bytecode().insns.iter().any(ExecutionData::is_call),
-                |calls| !calls.is_empty(),
-            );
-            if self.debug.is_some() || !self.jit_policy.promote(self.machine_threshold.0, waits, size, &prepared.loops, has_calls) {
-                self.jit_policy.event("defer", size, waits);
-                heat.count.set(0);
-                heat.waits.set(waits + 1);
-                return self.patience.set(left);
+            let observe = self.busy_loop(prepared) && self.shelf_of(loaded).is_none();
+            if observe && prepared.calls.get().is_none() && loaded.bytecode().insns.iter().any(ExecutionData::is_call) {
+                // Gather the same feedback as an ordinary first job, while
+                // startup still defers less frequently used functions.
+                prepared.record_calls(loaded.bytecode());
+                return heat.count.set(self.machine_threshold.0 - self.last_look());
             }
-            if matches!(*heat.stage.borrow(), Stage::Interpreted) && prepared.calls.get().is_none() {
-                self.jit_policy.event("promote", size, waits);
+            if !observe || !self.steady_calls(prepared) {
+                heat.count.set(0);
+                heat.waits.set(heat.waits.get() + 1);
+                return self.patience.set(left);
             }
         }
         heat.count.set(0);
@@ -2111,18 +2142,27 @@ impl Executor<'_> {
                 prepared.record_calls(loaded.bytecode());
                 return heat.count.set(self.machine_threshold.0 - self.last_look());
             }
-            // Keep recording targets while waiting for a caller's machine code.
-            let requested = heat.inline_requested.get();
-            if self.debug.is_none() && (requested || prepared.calls.get().is_some_and(|calls| !calls.is_empty()))
-                && self.jit_policy.delay_helper(self.machine_threshold.0, heat.waits.get(), prepared.handlers.len(), &prepared.loops, requested)
-                && !self.lasts(loaded)
-            {
-                self.jit_policy.event("defer", prepared.handlers.len(), heat.waits.get());
-                return heat.waits.set(heat.waits.get() + 1);
+            if self.busy_loop(prepared) && self.shelf_of(loaded).is_none() && self.steady_calls(prepared) && self.observe_wrappers(prepared) {
+                return heat.count.set(self.machine_threshold.0 - self.last_look());
             }
             self.ask(loaded, prepared);
         }
         self.take_up(loaded, prepared);
+    }
+
+    /// Whether a function that got hot by its only loop, most turns of which were taken together, can wait: machine code takes long to pay for itself then,
+    /// and other functions need the threads that make it. Not for ever, as it is faster in the end.
+    fn waits_for_batches(&self, prepared: &ExecutionData, batched: u16) -> bool {
+        /// So many times hot, it waits no longer.
+        const TIMES: u32 = 64;
+        let threshold = self.machine_threshold.0;
+        batched != 0
+            && threshold >= 100
+            && u32::from(batched) >= threshold.div_ceil(2)
+            && matches!(&*prepared.loops, [turns] if turns.get() < threshold.saturating_mul(TIMES))
+            && self.debug.is_none()
+            && prepared.calls.get().is_none()
+            && matches!(*prepared.heat.stage.borrow(), Stage::Interpreted)
     }
 
     /// Has the function compiled.
@@ -2144,30 +2184,23 @@ impl Executor<'_> {
         // Each level is a frame that may have to be opened.
         let more = if trusts { MachineCtx::SPARE - 2 } else { 0 };
         let first = heat.all.borrow().is_empty();
-        // A cold arm of a small wrapper has no target yet. Inline only
-        // observed direct functions, leaving the normal path for other calls.
         let simple = first && self.begins_simple(loaded);
-        let combine = simple && self.debug.is_none()
-            && self.jit_policy.combine(self.machine_threshold.0, prepared.handlers.len(), &prepared.loops)
-            && prepared.calls.get().is_some_and(|calls| {
-                (1..=2).contains(&calls.len())
-                    && calls.iter().any(|(_, ic)| matches!(ic.seen(), ic::CallSeen::Function(_)))
-                    && calls.iter().all(|(_, ic)| matches!(ic.seen(), ic::CallSeen::Function(_) | ic::CallSeen::None))
-            });
-        let alone = simple && !combine;
-        // A small loop can include the wrapper and its immediate callees.
-        let more = if combine { more.min(usize::from(!prepared.loops.is_empty())) } else { more };
-        heat.simple.set(alone || first && shelf.is_some_and(|shelf| !shelf.lasts()));
+        // Only page-local jobs can rely on the observed callees. Retain the
+        // normal promotion path if the loop outlives this small first job.
+        let early = simple && trusts && self.busy_loop(prepared) && self.steady_calls(prepared);
+        let alone = simple && !early;
+        heat.simple.set(simple || first && shelf.is_some_and(|shelf| !shelf.lasts()));
         heat.samples.set(0);
         if !alone {
-            self.callees(&mut callees, &mut all, (None, more), (&loaded.bytecode().insns, prepared), kept.as_mut());
+            let limits = if early { (None, more.min(1), Some(64)) } else { (None, more, None) };
+            self.callees(&mut callees, &mut all, limits, (&loaded.bytecode().insns, prepared), kept.as_mut());
         }
         let mut reaches = 0;
         let mut calls = (0, Vec::new());
         if let Some(kept) = kept {
             let mut records = Vec::new();
             heat.merged.replace(all.iter().map(|(loaded, _)| loaded.id).collect());
-            for (which, (loaded, prepared)) in (0..).zip([(loaded, prepared)].into_iter().chain(all.iter().copied())) {
+            for (which, (loaded, prepared)) in (0..).zip([(loaded, prepared)].into_iter().chain(all)) {
                 let insns = &loaded.bytecode().insns;
                 for (pc, seen) in prepared.calls.get().into_iter().flatten() {
                     let w = insns[*pc as usize];
@@ -2207,15 +2240,7 @@ impl Executor<'_> {
         let (places, changes) = if source.guesses() { (core::ptr::from_ref(self.lookups.places()).expose_provenance(), Places::changes().expose_provenance()) } else { (0, 0) };
         let job = MachineJob { shelf: shelf.cloned(), source, callees, sites, reaches, places, changes, calls, again: heat.is_made(), made: Arc::clone(&made) };
         heat.stage.replace(match self.wasm_tier.as_ref().filter(|_| self.debug.is_none()) {
-            Some(t) if t.script(job) => {
-                if combine {
-                    for (_, callee) in &all {
-                        callee.heat.inline_requested.set(true);
-                    }
-                }
-                self.jit_policy.event(if first { "request" } else { "recompile" }, loaded.bytecode().insns.len(), heat.waits.get());
-                Stage::Asked(made)
-            },
+            Some(t) if t.script(job) => Stage::Asked(made),
             _ => Stage::Never,
         });
     }
@@ -2236,12 +2261,8 @@ impl Executor<'_> {
                 }
                 return;
             }
-            Some(None) => {
-                self.jit_policy.event("failed", loaded.bytecode().insns.len(), heat.waits.get());
-                Stage::Never
-            },
+            Some(None) => Stage::Never,
             Some(Some(machine)) => {
-                self.jit_policy.event("install", loaded.bytecode().insns.len(), heat.waits.get());
                 let entries = machine.entries.iter().copied().chain(core::iter::repeat(Machine::NO_ENTRY));
                 for ((handler, entry), &w) in prepared.handlers.iter().zip(entries).zip(&loaded.bytecode().insns) {
                     if entry != Machine::NO_ENTRY {

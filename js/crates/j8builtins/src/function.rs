@@ -32,14 +32,14 @@ impl Functions {
         let src = alloc::format!("({prefix} anonymous({}\n) {{\n{body_text}\n}})", params_text.join(","));
         // The parameters must be some on their own too: what opens a comment in them may not end in the body.
         let params_only = params_text.join(",");
-        if params_only.contains(['/', ')', '`', '"', '\'']) {
+        if params_only.contains(['/', '(', ')', '`', '"', '\'']) {
             let src = alloc::format!("({prefix} anonymous({params_only}\n) {{\n}})");
-            let f = a.eval_text(&src, CodeKind::Eval, hidden)?;
+            let f = a.eval_text(&src, CodeKind::Function, hidden)?;
             Self::whole(a, f, &src)?;
         }
         let given = (!args.is_empty()).then_some(body);
         a.platform.allow_code(a, &src[1..src.len() - 1], CodeSource::Function { parameters: params, texts: &params_text, body: given, body_text: &body_text })?;
-        let f = a.eval_text(&src, CodeKind::Eval, hidden)?;
+        let f = a.eval_text(&src, CodeKind::Function, hidden)?;
         if body_text.contains('}') {
             Self::whole(a, f, &src)?;
         }
@@ -119,6 +119,10 @@ impl<'scope> Installer<'_, 'scope> {
                 proto.define(self.mc, "prototype", Property { writable: false, ..Property::hidden(i.into()) });
                 i.define(self.mc, "constructor", Property { writable: false, ..Property::hidden(proto.into()) });
             }
+        }
+        let thrower = r.throw_type_error(self.mc);
+        for name in ["arguments", "caller"] {
+            r.function_proto.define(self.mc, name, Property { slot: Slot::Accessor { get: Some(thrower), set: Some(thrower) }, ..Property::hidden(Value::Undefined) });
         }
         r.eval.borrow_mut(self.mc).kind = ObjectKind::Native(Native::function(Functions::eval));
         r.name_function(self.mc, r.eval, "eval", Some(1));

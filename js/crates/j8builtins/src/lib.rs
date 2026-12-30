@@ -39,14 +39,21 @@ mod object;
 mod promise;
 mod reflect;
 mod regexp;
+mod shadow;
+mod source;
 mod string;
+#[cfg(feature = "intl")]
+mod temporal;
 mod text;
 mod timsort;
 mod typed;
 mod weak;
 
+pub use shadow::install_shadow_realm;
+pub use source::abstract_module_source;
+
 use j8framework::Mutation;
-use j8framework::{Context, Error, Intrinsics, JsObject, Scope, Value};
+use j8framework::{Context, Error, Intrinsics, JsObject, Scope, ScopeLocal, Value};
 
 #[cfg(feature = "intl")]
 const LOCALE_ARGS: usize = 2;
@@ -58,8 +65,8 @@ const LOCALE_ARGS: usize = 0;
 pub struct Builtins;
 
 impl Intrinsics for Builtins {
-    fn install<'scope>(&self, mc: &Mutation<'scope>, context: &Context<'scope>) {
-        let mut b = Installer { mc, context };
+    fn install<'scope>(&self, mc: &Mutation<'scope>, realm: ScopeLocal<'scope, Context<'scope>>) {
+        let mut b = Installer { mc, context: realm.get(), realm };
         b.global();
         b.object();
         b.functions();
@@ -86,6 +93,8 @@ impl Intrinsics for Builtins {
         b.reflect();
         #[cfg(feature = "intl")]
         b.intl();
+        #[cfg(feature = "intl")]
+        b.temporal();
         b.tags();
     }
 }
@@ -93,6 +102,7 @@ impl Intrinsics for Builtins {
 struct Installer<'r, 'scope> {
     mc: &'r Mutation<'scope>,
     context: &'r Context<'scope>,
+    realm: ScopeLocal<'scope, Context<'scope>>,
 }
 
 impl<'scope> Installer<'_, 'scope> {
@@ -220,12 +230,6 @@ impl<'scope> Installer<'_, 'scope> {
         for (o, tag) in tagged {
             let v = self.text(tag);
             o.borrow_mut(self.mc).define_symbol(r.symbols.to_string_tag, j8framework::Property { slot: j8framework::Slot::Data(v), enumerable: false, writable: false, configurable: true });
-        }
-    }
-
-    fn not_constructor(&self, f: JsObject<'scope>) {
-        if let j8framework::ObjectKind::Native(native) = &mut f.borrow_mut(self.mc).kind {
-            native.constructor = false;
         }
     }
 

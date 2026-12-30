@@ -510,6 +510,8 @@ pub struct ResourceCache {
 
     /// A pool of render targets for use by the render task graph
     render_target_pool: Vec<RenderTarget>,
+    /// Sanderling: whether render targets were cleared since the last frame.
+    has_dropped_render_targets: bool,
 
     /// An empty (1x1 transparent) image used when a stacking context snapshot
     /// is missing.
@@ -565,6 +567,7 @@ impl ResourceCache {
             image_templates_memory: 0,
             font_templates_memory: 0,
             render_target_pool: Vec::new(),
+            has_dropped_render_targets: false,
             fallback_handle: TextureCacheHandle::invalid(),
             debug_fallback_panic: false,
             debug_fallback_pink: false,
@@ -1515,6 +1518,7 @@ impl ResourceCache {
         );
         self.cached_render_tasks.begin_frame(&mut self.texture_cache);
         self.current_frame_id = stamp.frame_id();
+        self.has_dropped_render_targets = false;
 
         // Pop the old frame and push a new one.
         // Recycle the allocation if any.
@@ -1879,6 +1883,7 @@ impl ResourceCache {
             32 * 1024 * 1024 * 10,
             60,
         );
+        self.drop_forgotten_render_targets();
 
         self.texture_cache.end_frame(profile);
         self.picture_textures.gc(
@@ -1921,6 +1926,8 @@ impl ResourceCache {
             self.picture_textures.clear(&mut self.texture_cache.pending_updates);
         }
         if what.contains(ClearCache::RENDER_TARGETS) {
+            // Sanderling: the textures only go with the next frame, so there has to be one.
+            self.has_dropped_render_targets |= !self.render_target_pool.is_empty();
             self.clear_render_target_pool();
         }
     }
@@ -2145,6 +2152,29 @@ impl ResourceCache {
         }
 
         self.render_target_pool.extend(retained_targets);
+    }
+
+    /// Sanderling: whether the renderer waits for a frame to hear of cleared render targets.
+    pub fn has_dropped_render_targets(&self) -> bool {
+        self.has_dropped_render_targets
+    }
+
+    /// Sanderling: drops render targets that no frame has used for long, however small the pool is.
+    /// While a video plays, WebRender otherwise keeps up to 64 MiB, and their depth buffers, from
+    /// when the page was drawn.
+    fn drop_forgotten_render_targets(&mut self) {
+        /// Two seconds on a fast screen, and twelve of a film.
+        const FORGOTTEN_AFTER: u64 = 300;
+
+        let current_frame_id = self.current_frame_id;
+        let texture_cache = &mut self.texture_cache;
+        self.render_target_pool.retain(|target| {
+            let is_kept = target.is_active || target.used_recently(current_frame_id, FORGOTTEN_AFTER);
+            if !is_kept {
+                texture_cache.free_render_target(target.texture_id);
+            }
+            is_kept
+        });
     }
 
     #[cfg(test)]

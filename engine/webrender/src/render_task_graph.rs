@@ -301,6 +301,52 @@ pub struct RenderTaskGraphBuilder {
     active_surfaces: FastHashMap<CacheTextureId, Surface>,
 }
 
+/// Sanderling: how wide and high the shared surfaces of a pass are.
+struct SharedSurfaceSizes {
+    color: i32,
+    alpha: i32,
+}
+
+/// Sanderling: chooses surfaces that have room for the shared tasks of a pass. WebRender made all of
+/// them as large as possible, so that one small shadow took 16 MiB, and as much again for depth.
+/// There are only a few sizes, so that the next frame can use the same surfaces. What does not fit
+/// because of gaps gets another surface.
+fn shared_surface_sizes(
+    tasks: &[RenderTask],
+    task_ids: &[RenderTaskId],
+    largest: i32,
+) -> SharedSurfaceSizes {
+    const SMALLEST: i32 = 512;
+
+    // The longest side and the area in pixels, of colour and alpha tasks.
+    let mut needs = [(0, 0i64); 2];
+    for task_id in task_ids {
+        let task = &tasks[task_id.index as usize];
+        let RenderTaskLocation::Unallocated { size } = task.location else {
+            continue;
+        };
+        let longest = size.width.max(size.height);
+        if !task.kind.can_use_shared_surface() || longest > largest {
+            continue;
+        }
+        let need = match task.kind.target_kind() {
+            RenderTargetKind::Color => &mut needs[0],
+            RenderTargetKind::Alpha => &mut needs[1],
+        };
+        need.0 = need.0.max(longest);
+        need.1 += i64::from(size.width) * i64::from(size.height);
+    }
+    let [color, alpha] = needs.map(|(longest, area)| {
+        let mut side = SMALLEST.min(largest);
+        // Tasks never fill a surface, so twice their area.
+        while side < largest && (side < longest || i64::from(side) * i64::from(side) < 2 * area) {
+            side = (side * 2).min(largest);
+        }
+        side
+    });
+    SharedSurfaceSizes { color, alpha }
+}
+
 impl RenderTaskGraphBuilder {
     /// Construct a new graph builder. Typically constructed once and maintained
     /// over many frames, to avoid extra heap allocations where possible.
@@ -530,6 +576,9 @@ impl RenderTaskGraphBuilder {
         for (pass_id, pass) in graph.passes.iter_mut().enumerate().rev() {
             assert!(self.textures_to_free.is_empty());
 
+            let shared_sizes =
+                shared_surface_sizes(&graph.tasks, &pass.task_ids, max_shared_surface_size);
+
             // Phase 1: Allocate all tasks in this pass to surfaces, incrementing
             // pending_frees on each surface for every task (including Existing).
             for task_id in &pass.task_ids {
@@ -576,10 +625,11 @@ impl RenderTaskGraphBuilder {
                                 size.height <= max_shared_surface_size;
 
                             let surface_size = if can_use_shared_surface {
-                                DeviceIntSize::new(
-                                    max_shared_surface_size,
-                                    max_shared_surface_size,
-                                )
+                                let side = match kind {
+                                    RenderTargetKind::Color => shared_sizes.color,
+                                    RenderTargetKind::Alpha => shared_sizes.alpha,
+                                };
+                                DeviceIntSize::new(side, side)
                             } else {
                                 // Round up size here to avoid constant re-allocs during resizing
                                 DeviceIntSize::new(
