@@ -1,0 +1,73 @@
+name: Speedometer 3.1 - build the PR and two isolated Mac trials
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths:
+      - .github/workflows/speedometer-mac-build.yml
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: macos-15
+    timeout-minutes: 165
+    env:
+      CARGO_INCREMENTAL: "0"
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      CARGO_PROFILE_RELEASE_STRIP: none
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 6
+          persist-credentials: false
+      - name: Check which files differ from the PR engine
+        shell: bash
+        run: |
+          set -eu
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          df -h /
+          sysctl hw.memsize hw.ncpu machdep.cpu.brand_string
+          rustc -vV
+          mkdir -p archive
+          a=c02edba219d48136d91387bfb888dd715abd31e7
+          b=01cd835dffe4da8c233a8035375c402548518a31
+          c=4856cf9d1e89891b9d4175a86fc9e56ed06f9cf3
+          test "$(git diff --name-only "$a" "$b")" = src/agent/window.rs
+          test "$(git diff --name-only "$a" "$c")" = "$(printf 'engine/servo-net/image_cache.rs\nengine/servo-net/inline_svg.rs')"
+          shasum -a 256 Cargo.lock packaging/profile/often.profdata.xz > archive/inputs.sha256
+          rustc -vV > archive/rust.txt
+      - name: Build the three revisions with identical preview settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          function build_browser {
+            label=$1
+            source=$2
+            git switch --detach "$source"
+            test "$(git rev-parse HEAD)" = "$source"
+            shasum -a 256 -c archive/inputs.sha256
+            python3 packaging/profile/build.py --profile preview --locked --bin sanderling
+            git diff --exit-code -- Cargo.lock Cargo.toml engine js src
+            # The project signs its own local trials. Use its trial packaging path,
+            # without release credentials, for the binary just built in preview.
+            mkdir -p target/trial
+            cp target/preview/sanderling target/trial/sanderling
+            python3 packaging/macos/package.py app 0.0.0-test trial
+            app=target/package/macos/Sanderling.app
+            codesign --verify --strict "$app"
+            hash=$(shasum -a 256 "$app/Contents/MacOS/sanderling" | cut -d ' ' -f 1)
+            echo "$label $source $hash" | tee -a archive/builds.txt
+            ditto -c -k --keepParent "$app" "archive/$label.zip"
+            df -h /
+          }
+          build_browser pr22 c02edba219d48136d91387bfb888dd715abd31e7
+          build_browser wake22 01cd835dffe4da8c233a8035375c402548518a31
+          build_browser svg22 4856cf9d1e89891b9d4175a86fc9e56ed06f9cf3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-browsers22
+          path: archive/
+          retention-days: 3
+          if-no-files-found: warn
