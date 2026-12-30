@@ -12,10 +12,9 @@ from bench_speedometer import REVISION
 
 
 # Each build occupies each position once. Each ordered pair of neighbors
-# occurs once across the four rounds. Reverse all 16 slots from the
-# first trial, with the Preview 20 PR replacing the own-property build.
-ORDERS = ("BAPC", "PBCA", "CPAB", "ACBP")
-LABELS = {"P": "Preview 14", "A": "inlined", "B": "inline21", "C": "query21"}
+# occurs once across the four rounds.
+ORDERS = ("PACB", "ABPC", "BCAP", "CPBA")
+LABELS = {"P": "Preview 14", "A": "inline21", "B": "tables21", "C": "shared21"}
 
 
 def compare():
