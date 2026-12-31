@@ -1,8 +1,8 @@
-name: Speedometer 3.1 - count J8 builtin entries and array slice lengths on Preview 25 without scoring
+name: Speedometer 3.1 - measure the cost of geometry queries on Preview 25 without scoring
 on:
   push:
     branches: [bench/speedometer-windows]
-    paths: [.github/workflows/speedometer-jobs.yml, tools/trace_builtin_counts.py]
+    paths: [.github/workflows/speedometer-jobs.yml, tools/trace_geometry31.py]
 permissions:
   contents: read
 
@@ -52,12 +52,12 @@ jobs:
           git rev-parse HEAD > ../results/revision.txt
           rustc -vV > ../results/rust.txt
           sha256sum Cargo.lock packaging/profile/often.profdata.xz > ../results/inputs.sha256
-          python3 ../harness/tools/trace_builtin_counts.py
+          python3 ../harness/tools/trace_geometry31.py
           git diff --check
-          git diff -- js > ../results/instrumentation.patch
+          git diff -- engine > ../results/instrumentation.patch
           python3 packaging/profile/build.py --profile preview --locked --bin sanderling
           sha256sum -c ../results/inputs.sha256
-          git diff --exit-code -- Cargo.lock Cargo.toml src engine
+          git diff --exit-code -- Cargo.lock Cargo.toml src js
           install -m 755 target/preview/sanderling ../engines/J/sanderling
       - name: Supply the original resources and graphics stack
         run: |
@@ -89,13 +89,13 @@ jobs:
           export SANDERLING_PAGE_ERRORS="$PWD/results/jobs.log"
           xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/trace_linux.py
           gzip results/scheduler.jsonl
-          grep -c '^J8BUILTIN ' results/jobs.log
-          python3 harness/tools/trace_builtin_counts.py results/jobs.log
+          grep -c '^GEOMETRY31 ' results/jobs.log
+          python3 harness/tools/trace_geometry31.py results/jobs.log
           gzip results/jobs.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: speedometer-linux-builtins25-${{ matrix.label }}
+          name: speedometer-linux-geometry25-${{ matrix.label }}
           path: results/
           retention-days: 7
           if-no-files-found: warn
