@@ -1025,6 +1025,16 @@ impl Document {
             .remove(&Dom::from_ref(element));
     }
 
+    /// Added for Sanderling: whether a film or sound is playing.
+    pub(crate) fn plays_media(&self) -> bool {
+        use crate::dom::bindings::codegen::Bindings::HTMLMediaElementBinding::HTMLMediaElementMethods;
+
+        self.active_media_elements
+            .borrow()
+            .iter()
+            .any(|element| !element.Paused())
+    }
+
     /// Added for Sanderling.
     pub(crate) fn wait_to_load_media(&self, element: &HTMLMediaElement) {
         self.waiting_media_elements

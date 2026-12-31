@@ -277,6 +277,14 @@ mod platform {
         }
     }
 
+    /// Sanderling: tells the system that this process will need hardly any of its memory soon.
+    /// Windows then uses the room for others, and brings back what is touched. Other systems find
+    /// that out by themselves.
+    pub fn set_memory_aside() {
+        #[cfg(windows)]
+        sanderling_memory::set_aside();
+    }
+
     #[cfg(windows)]
     unsafe extern "C" {
         fn _heapmin() -> std::os::raw::c_int;

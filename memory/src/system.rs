@@ -87,7 +87,7 @@ mod windows {
         MEM_COMMIT, MEM_DECOMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::SystemInformation::{
         GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX,
@@ -162,5 +162,12 @@ mod windows {
     /// How much of the computer's memory nobody uses, in bytes.
     pub fn unused_memory() -> Option<usize> {
         Some(status()?.ullAvailPhys as usize)
+    }
+
+    /// Tells the system that this process will need hardly any of its memory soon. All of it keeps
+    /// what it holds.
+    pub fn set_aside() {
+        // SAFETY: the handle always means this process and needs no closing.
+        unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
     }
 }
