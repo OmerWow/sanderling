@@ -2324,7 +2324,7 @@ impl LayoutThread {
         let fragment_tree = self.fragment_tree.borrow();
         fragment_tree.as_ref().expect("missing fragment tree").find(
             |fragment, _level, content_rect| {
-                fragment.set_cumulative_content_rect(content_rect);
+                fragment.set_cumulative_content_origin(content_rect.origin);
                 None::<()>
             },
         );

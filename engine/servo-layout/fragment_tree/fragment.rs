@@ -193,16 +193,16 @@ impl Fragment {
         })
     }
 
-    pub(crate) fn set_cumulative_content_rect(&self, content_rect: &PhysicalRect<Au>) {
+    pub(crate) fn set_cumulative_content_origin(&self, origin: PhysicalPoint<Au>) {
         match self {
             Fragment::LayoutRoot(layout_root_fragment) => layout_root_fragment
                 .inner()
-                .set_cumulative_content_rect(content_rect),
+                .set_cumulative_content_origin(origin),
             Fragment::Box(box_fragment) | Fragment::Float(box_fragment) => {
-                box_fragment.set_cumulative_content_rect(content_rect)
+                box_fragment.set_cumulative_content_origin(origin)
             },
             Fragment::Positioning(positioning_fragment) => {
-                positioning_fragment.set_cumulative_content_rect(content_rect)
+                positioning_fragment.set_cumulative_content_origin(origin)
             },
             Fragment::AbsoluteOrFixedPositionedPlaceholder(..) |
             Fragment::Text(..) |
