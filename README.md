@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://sanderlingbrowser.com"><img src="docs/pictures/banner.png" alt="Sanderling: a quick little browser, built in Rust. A small shorebird runs along the edge of the waves"></a>
+  <a href="https://sanderlingbrowser.com"><img src="docs/pictures/banner.png" alt="Sanderling: a quick little browser, 100% Rust. A small shorebird runs along the edge of the waves"></a>
 </p>
 
 <p align="center">
