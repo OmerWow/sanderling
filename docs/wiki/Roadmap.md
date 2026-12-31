@@ -60,7 +60,6 @@ Besides the above:
 - Spell checking
 - Portable mode, with all data in the program's folder
 - Warnings about known phishing sites, without telling anyone where you go
-- A cache divided by site
 - A limit on memory for each page
 - Crash reports that you can read before you send them
 - Taking in a newer Servo

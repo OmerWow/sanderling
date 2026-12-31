@@ -61,8 +61,6 @@ Known gaps are in [engine/README.md](https://github.com/sanderlingbrowser/sander
 
 A private window is a process of its own that isn't told where the profile is. We preferred that to a flag that each feature has to check: whoever forgets to think of private windows in new code gets an error, and not a trace on the disk. All storage is in memory there.
 
-What still may leave traces is the graphics driver, which has its own cache of compiled shaders.
-
 ## Signing in
 
 Sign-in windows ("Continue with …") need a surprising number of things to be exactly right at the same time: the window has to open from a click, know who opened it, send a message back, have its cookies, and close itself. Each of these has a rule that restricts it. Passkeys work on Windows through the system.
@@ -71,7 +69,6 @@ Sign-in windows ("Continue with …") need a surprising number of things to be e
 
 - **HTTP/3.**
 - **Encrypting cookies on Linux.** On Windows they are encrypted with the user's account, and on a Mac with a key in the keychain, if Apple's certificate signed the app.
-- **A cache divided by site**, so that no site can find out from loading times where you have been.
 - **A password manager**, and passkeys on macOS.
 - **Permissions** that belong to a site and can be looked at and taken back in one place.
 - **Service workers and their cache**, for sites that work offline.
