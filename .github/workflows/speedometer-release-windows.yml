@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - J8 tier scheduling against published Preview 24 on Windows
+name: Speedometer 3.1 - J8 tier scheduling against published Preview 25 on Windows
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -9,7 +9,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: speedometer-windows-tier24
+  group: speedometer-windows-tier25
   cancel-in-progress: false
 
 jobs:
@@ -67,12 +67,12 @@ jobs:
           path: benchmark
           persist-credentials: false
 
-      - name: Verify and unpack the official Preview 24 Windows release
+      - name: Verify and unpack the official Preview 25 Windows release
         run: |
           $releaseHashes = @{
-            '24' = '5c7e637f57dff12b2ea2bd48d72ed8acbc00dfad6ee1625414e04a934c8a146f'
+            '25' = 'e43c6a1cc94cd07ce4bc15a137c0c52daecfbaa406b73a1b7eec859d4be5ff7e'
           }
-          foreach ($v in @('24')) {
+          foreach ($v in @('25')) {
             $name = "sanderling-0.1.0-preview.$v-windows-x64"
             $url = "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.$v/$name.zip"
             Invoke-WebRequest -Uri $url -OutFile "$name.zip" -MaximumRetryCount 2
@@ -83,44 +83,44 @@ jobs:
             "PREVIEW$v=$($exes[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           }
 
-      - name: Reuse the exact Preview 24 build with the PR changes
+      - name: Reuse the exact Preview 25 build with the PR changes
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52862540242
-          name: engine-inline24
-          path: engines/engine-inline24
+          run-id: 52901647167
+          name: engine-inline25
+          path: engines/engine-inline25
 
-      - name: Get the checked depth24 build
+      - name: Get the checked depth25 build
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52862540242
-          name: engine-depth24
-          path: engines/engine-depth24
+          run-id: 52901647167
+          name: engine-depth25
+          path: engines/engine-depth25
 
-      - name: Get the checked size24 build
+      - name: Get the checked size25 build
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52862540242
-          name: engine-size24
-          path: engines/engine-size24
+          run-id: 52901647167
+          name: engine-size25
+          path: engines/engine-size25
 
       - name: Validate builds and use the same filter lists
         run: |
           $refs = @{
-            inline24 = '71d1bd33a7a7e851b04455241156617773f892ce'
-            depth24 = '25ef581bca5b00436a11fe0af87cca13be165e2c'
-            size24 = 'c249297b8d637d314845118122cd288f456b7b40'
+            inline25 = '4ccb13ad40c4c2ed16f8ba26089b798c4a0cbdf0'
+            depth25 = '4f925dcfc603b9fd6b6d62f4629c203bf0de4e28'
+            size25 = '1eb38e59ca34a7b86825eaf6f80773492eac2180'
           }
-          $metadata = foreach ($key in 'inline24','depth24','size24') {
+          $metadata = foreach ($key in 'inline25','depth25','size25') {
             $base = Resolve-Path "engines/engine-$key"
             $info = Get-Content "$base/build.json" -Raw | ConvertFrom-Json
             if ($info.revision -ne $refs[$key]) { throw "Wrong revision for $key" }
             if ((Get-FileHash "$base/sanderling.exe").Hash -ne $info.sha256) { throw "Wrong binary for $key" }
             Copy-Item "$base/build.json" "results/$key.json"
-            $source = Split-Path $env:PREVIEW24
+            $source = Split-Path $env:PREVIEW25
             Copy-Item "$source/lists" -Destination $base -Recurse
             if (Test-Path "$source/extensions") { Copy-Item "$source/extensions" -Destination $base -Recurse }
             $info
@@ -128,8 +128,8 @@ jobs:
           foreach ($key in 0,1,2) {
             if ($metadata[$key].profile -ne '9A4DBD7A9E140D50B032D1BFB898FB775C8E96AED7FA9250C13485DF86940F00') { throw 'Different Windows archive' }
           }
-          if ($metadata[0].sha256 -ne '1e78209de069f7285f25060ac6fc6a2b66037fbdff951f2aaf4fd1d12c618cba') { throw 'Wrong Preview 24 PR executable' }
-          if ($metadata[1].sha256 -ne '34cfa36c954625b38752762a40a0d14f178c647fa999136dbe548be2e4e06d00' -or $metadata[2].sha256 -ne '507e7d07a777b81ba41bf60c08eeefe773687497327b0f7bd4429585a01417f7') { throw 'Wrong tier binary' }
+          if ($metadata[0].sha256 -ne '476ed4d7dcd1aa76e85eba4d65f1a87e4f51d1647c17a296d9fe70e7ace2ebdc') { throw 'Wrong Preview 25 PR executable' }
+          if ($metadata[1].sha256 -ne '1a5dfd72a993342a7c3428b4e25b4b18952ad40ea78f8334951aff550dde27d0' -or $metadata[2].sha256 -ne '6fdb145a028c04f059aeb907f3b8bf2dad7120fa52d4d916fb9df27a0cc53393') { throw 'Wrong tier binary' }
           foreach ($field in 'lock','rust') {
             if (@($metadata.$field | Sort-Object -Unique).Count -ne 1) { throw "Mismatched $field" }
           }
@@ -151,7 +151,7 @@ jobs:
           $drivers = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
           New-Item -Path $drivers -Force | Out-Null
           New-ItemProperty -Path $drivers -Name "$mesa\lvp_icd.x86_64.json" -Value 0 -PropertyType DWord -Force | Out-Null
-          $binaries = @($env:PREVIEW24) + @(Get-ChildItem 'engines/engine-*/sanderling.exe' | ForEach-Object { $_.FullName })
+          $binaries = @($env:PREVIEW25) + @(Get-ChildItem 'engines/engine-*/sanderling.exe' | ForEach-Object { $_.FullName })
           if ($binaries.Count -ne 4) { throw 'Missing executable' }
           foreach ($exe in $binaries) {
             Copy-Item -LiteralPath "$mesa\opengl32.dll","$mesa\libgallium_wgl.dll",$loader.FullName -Destination (Split-Path $exe)
@@ -159,8 +159,8 @@ jobs:
 
       - name: Record the hash of the release executable
         run: |
-          if ((Get-FileHash $env:PREVIEW24).Hash -ne 'c57079b710bea561902e43140ab23e622eb4c7c9b0ae2f87d19c8737a26ea359') { throw 'Unexpected release executable' }
-          (Get-FileHash -Algorithm SHA256 $env:PREVIEW24).Hash | Set-Content results/release.sha256 -Encoding ascii
+          if ((Get-FileHash $env:PREVIEW25).Hash -ne '3faeeee6983212ec3096d33c403a805d3e16d65d150d673536e89ee6ea38492f') { throw 'Unexpected release executable' }
+          (Get-FileHash -Algorithm SHA256 $env:PREVIEW25).Hash | Set-Content results/release.sha256 -Encoding ascii
 
       - name: Compare 508 SVG and bitmap boxes, hit targets, image centers and full window pixels
         timeout-minutes: 8
@@ -178,7 +178,7 @@ jobs:
         timeout-minutes: 90
         run: |
           $builds = @()
-          foreach ($entry in @('preview24','inline24','depth24','size24')) {
+          foreach ($entry in @('preview25','inline25','depth25','size25')) {
             $source = if ($entry -like 'preview*') {
               [Environment]::GetEnvironmentVariable($entry.ToUpperInvariant())
             } else { "engines/engine-$entry/sanderling.exe" }
@@ -196,7 +196,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: speedometer-windows-tier24
+          name: speedometer-windows-tier25
           overwrite: true
           path: results/
           if-no-files-found: warn

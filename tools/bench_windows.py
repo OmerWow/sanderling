@@ -1,4 +1,4 @@
-"""Compare the engine builds and Preview 24 on a single GitHub-hosted VM."""
+"""Compare the engine builds and Preview 25 on a single GitHub-hosted VM."""
 
 import hashlib
 import json
@@ -13,11 +13,11 @@ from bench_speedometer import REVISION
 
 # Each block of four balances positions and ordered neighbors.
 ORDERS = ("RACB", "ABRC", "BCAR", "CRBA", "RCAB", "CBRA", "BACR", "ARBC")
-LABELS = {"R": "Preview 24", "A": "inline24", "B": "depth24", "C": "size24"}
+LABELS = {"R": "Preview 25", "A": "inline25", "B": "depth25", "C": "size25"}
 
 
 def applications():
-    builds = {"preview24": Path(os.environ["PREVIEW24"])}
+    builds = {"preview25": Path(os.environ["PREVIEW25"])}
     for k in "ABC":
         builds[LABELS[k]] = Path("engines") / ("engine-" + LABELS[k]) / "sanderling.exe"
     return builds
