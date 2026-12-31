@@ -1,8 +1,8 @@
-name: Speedometer 3.1 - check host frame boundaries on the four Preview 25 binaries
+name: Speedometer 3.1 - check array edge cases on both Preview 25 controls
 on:
   push:
     branches: [bench/speedometer-windows]
-    paths: [.github/workflows/speedometer-host-checks.yml, tests/j8-host-frames.js]
+    paths: [.github/workflows/speedometer-host-checks.yml, tests/j8-array-slices.js]
 permissions:
   contents: read
   actions: read
@@ -29,38 +29,12 @@ jobs:
           run-id: 52901647382
           name: linux-size25
           path: archive
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 52911000996
-          name: linux-frames25
-          path: frames
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 52911000996
-          name: linux-dom25
-          path: dom
       - name: Verify sources, matching toolchains and identical release resources
         shell: bash
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          mkdir -p results engines/{R,J,P,F}
-          test "$(cat frames/revision.txt)" = 92e9156f64509da9b90031d85a182f17fde73bd7
-          test "$(cat dom/revision.txt)" = 0a1213837dfb22461cf10a85dc2d97383d0a75cc
-          echo '84a73e00dcc9c0d7325328d045d587df3de9e907656ff4ebfb891dc0dbfa6efe  frames/sanderling' | sha256sum -c -
-          echo '19883013969602e4416fd796a61d77e5d9fe02024b14c6f31d067cc22897b43d  dom/sanderling' | sha256sum -c -
-          for slot in P F; do
-            source=frames
-            if [[ "$slot" == F ]]; then source=dom; fi
-            cmp "$source/rust.txt" archive/rust.txt
-            cmp "$source/inputs.sha256" archive/inputs.sha256
-            (cd "$source" && head -1 builds.sha256 | sha256sum -c -)
-            cp "$source/builds.sha256" "results/$slot.sha256"
-            cp "$source/revision.txt" "results/$slot-revision.txt"
-            install -m 755 "$source/sanderling" "engines/$slot/sanderling"
-          done
+          mkdir -p results engines/{R,J}
           (cd archive && head -1 builds.sha256 | sha256sum -c -)
           echo '127f18ca57c7c64d22a6b8e5bfa1492462fd96fde6e67f22fabd758589e7a62b  archive/sanderling' | sha256sum -c -
           (cd harness && sha256sum -c ../archive/inputs.sha256)
@@ -79,7 +53,7 @@ jobs:
           install -m 755 "${apps[0]}" engines/R/sanderling
           echo '2d64689924ac3515ffa772636fa3f5c1041e682397dc2bf839565459b049cf79  engines/R/sanderling' | sha256sum -c -
           assets=$(dirname "${apps[0]}")
-          for slot in R J P F; do
+          for slot in R J; do
             cp -a "$assets/lists" "engines/$slot/"
             if [[ -d "$assets/extensions" ]]; then cp -a "$assets/extensions" "engines/$slot/"; fi
           done
@@ -90,7 +64,7 @@ jobs:
             libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
             libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
           dpkg-query -W libegl1 libgl1 libgl1-mesa-dri > results/graphics.txt
-      - name: Exercise setters, receiver checks, missing arguments and conversion in fresh browsers
+      - name: Check slices, splice results and observable effects on both controls
         run: |
           xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u - <<'PY'
           from pathlib import Path
@@ -98,9 +72,9 @@ jobs:
           import sys
           sys.path.insert(0, "harness/tools")
           from bench_speedometer import Browser, require
-          case = Path("harness/tests/j8-host-frames.js").read_text(encoding="utf8")
+          case = Path("harness/tests/j8-array-slices.js").read_text(encoding="utf8")
           failures = []
-          for label in "RJPF":
+          for label in "RJ":
               log = Path("results") / (label + ".log")
               with log.open("wb") as err, subprocess.Popen(
                   [str(Path("engines", label, "sanderling").resolve()), "--mcp"],
@@ -112,7 +86,7 @@ jobs:
                       browser.call("open", url="about:blank")
                       answer = browser.evaluate(case)
                       print(label, answer)
-                      require(answer == "host frames ok", "Host frame check failed")
+                      require(answer == "slice ok", "Array check failed")
                   except Exception as exc:
                       print(label, str(exc)[:320])
                       failures.append(label)
