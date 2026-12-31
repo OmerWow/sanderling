@@ -164,6 +164,39 @@ def linux_comparisons():
         yield f"| {name} | {n} | {math.expm1(mean):+.2%} | {interval} | {wins}/{total} |"
 
 
+def report_remainder25():
+    """Compare depth and size with Preview 25 outside the timed report script."""
+    jobs = [
+        ("Windows", "windows-tier25", 52904855680, 36, "preview25", "size25"),
+        ("Linux", "linux-tier25", 52904423298, 36, "R", "S"),
+        ("Linux replication", "linux-repeat25", 52912062640, 72, "R", "S"),
+        ("Linux host calls", "linux-host25", 52913706467, 36, "R", "J"),
+    ]
+
+    for label, stem, run, count, ref, candidate in jobs:
+        rows = read_rows(stem + "-pages", run)
+        groups = [{} for _ in range(count)]
+        for row in rows:
+            if row["page"] != "reports":
+                continue
+            i, key = int(row["round"]), row["build"]
+            require(0 <= i < count and key not in groups[i], "Bad report round in " + stem)
+            load, script = float(row["load_ms"]), float(row["metrics"])
+            require(valid((load, script, load - script)), "Bad report timing in " + stem)
+            groups[i][key] = (load, script, load - script)
+
+        deltas = []
+        for i, group in enumerate(groups):
+            require(len(group) == 4 and {candidate, ref} <= group.keys(), "Missing build in " + stem)
+            if i % 2:
+                require(list(group) == list(reversed(groups[i - 1])), "Missing reverse order in " + stem)
+            deltas.append([a - b for a, b in zip(group[candidate], group[ref], strict=True)])
+
+        mean_ms = [f"{statistics.mean(column):+.3f}" for column in zip(*deltas, strict=True)]
+        change = compare([g[candidate][2] for g in groups], [g[ref][2] for g in groups], times=True)
+        yield "| " + " | ".join((label, *mean_ms, *change)) + " |"
+
+
 def check_replication(preview, run):
     keys = "RJDS"
     names = {k: k for k in keys}
@@ -211,7 +244,17 @@ def check(stem, run, keys, rounds):
     hashes = WINDOWS if windows else LINUX
     labels = LABELS
     page_counts = (("pricing", 40), ("reports", 24))
-    if stem in ("linux-paths24", "linux-dispatch24"):
+    if stem == "linux-host25":
+        hashes = {
+            "R": RELEASE25["linux-tier25"]["R"],
+            "J": RELEASE25["linux-tier25"]["S"],
+            "P": "84a73e00dcc9c0d7325328d045d587df3de9e907656ff4ebfb891dc0dbfa6efe",
+            "F": "19883013969602e4416fd796a61d77e5d9fe02024b14c6f31d067cc22897b43d",
+        }
+        labels = {"R": "Preview 25", "J": "Depth and size", "P": "Short frames", "F": "DOM wrappers"}
+        page_counts = (("pricing", 60), ("reports", 36))
+        names = {k: k for k in keys}
+    elif stem in ("linux-paths24", "linux-dispatch24"):
         if stem == "linux-paths24":
             variants = {
                 "P": ("Cached paths", "72ea3176ec8810c08f17be47959fe4a82c4056ec12ad6d3330cee2ea79d08629"),
@@ -331,3 +374,7 @@ if __name__ == "__main__":
             check(stem, run, keys, 8)
         check_suites(platforms, "25")
         check_replication("25", 52912062640)
+        check("linux-host25", 52913706467, "RJPF", 8)
+        summary = (DOCS / "release-25.md").read_text(encoding="utf8").splitlines()
+        for line in report_remainder25():
+            require(summary.count(line) == 1, f"Check report time against {line}")

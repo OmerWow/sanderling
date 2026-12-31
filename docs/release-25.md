@@ -1,6 +1,6 @@
 # Sanderling Preview 25 on Speedometer 3.1
 
-The [depth and size build](https://github.com/sanderlingbrowser/sanderling/tree/1eb38e59ca34a7b86825eaf6f80773492eac2180) gained **2.43% on Windows** and **2.20% on Linux** against the [published browser](https://github.com/sanderlingbrowser/sanderling/releases/tag/v0.1.0-preview.25). It won 15 of 16 paired rounds. The fastest median was 8.671 on Windows. A score of 30 would require another 3.46× increase on that VM.
+The [depth and size build](https://github.com/sanderlingbrowser/sanderling/tree/1eb38e59ca34a7b86825eaf6f80773492eac2180) gained **2.43% on Windows** and **2.20% on Linux** against the [published browser](https://github.com/sanderlingbrowser/sanderling/releases/tag/v0.1.0-preview.25). It won 15 of the initial 16 paired rounds and all eight in a [third comparison](linux-host25.md). In these two jobs the fastest median was 8.671 on Windows. A score of 30 would require another 3.46× increase on that VM.
 
 The first Linux VM took 3.51% longer to load the report page with that build. Timing the aggregation inside the page gave a much smaller difference of −0.66%. A [second Linux VM](linux-repeat25.md) did not reproduce the slowdown. Its report load time fell by 0.88% with a 95% interval from −3.01% to +1.31%. I kept the scheduling changes on the benchmark branch while the discrepancy remains unresolved.
 
@@ -30,8 +30,29 @@ Each value is the change in elapsed time for depth and size against Preview 25. 
 | [Windows](windows-tier25.md) | −1.40% | +2.45% | −9.36% | −0.24% | −1.51% |
 | [Linux](linux-tier25.md) | −4.53% | −0.35% | −16.96% | +3.51% | −0.66% |
 | [Linux replication](linux-repeat25.md) | −4.02% | −1.25% | −12.25% | −0.88% | −0.21% |
+| [Linux host calls](linux-host25.md) | −3.90% | −0.30% | −17.84% | +0.72% | −0.86% |
 
-The first two jobs each ran 60 pricing rounds and 36 report rounds. The second Linux host ran 120 and 72 rounds, respectively, including each permutation of the four builds five times for pricing and three times for reports. Timing intervals use pairs of rounds with reversed order. All 1,536 navigations returned the expected values. These navigations do not enter the Speedometer score.
+Each job except the replication ran 60 pricing rounds and 36 report rounds. The replication ran 120 and 72 rounds, respectively, including each permutation of the four builds five times for pricing and three times for reports. Timing intervals use pairs of rounds with reversed order. All 1,920 navigations returned the expected values. These navigations do not enter the Speedometer score.
+
+### Where report time changed
+
+The page timer starts when the tab opens and stops at the first completed load. The script times creation, validation and aggregation of 6,000 reports. Subtracting this interval leaves everything before and after the timed script, including result serialization. The remainder cannot identify a particular browser subsystem.
+
+The millisecond columns give the arithmetic mean of paired differences between the scheduling build and the release. Percentages and wins use the remaining time only. Each pair of reversed browser orders supplies one observation for the interval.
+
+| Job | Load Δ (ms) | Script Δ (ms) | Remainder Δ (ms) | Remainder | Approx. 95% interval | Faster |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+
+| Windows | -0.354 | -0.399 | +0.045 | +0.23% | -5.56% to +6.37% | 17/36 |
+| Linux | +3.761 | -0.190 | +3.951 | +5.23% | +2.45% to +8.08% | 11/36 |
+| Linux replication | -0.810 | -0.034 | -0.776 | -1.18% | -4.00% to +1.73% | 41/72 |
+| Linux host calls | +1.090 | -0.331 | +1.421 | +1.32% | -2.13% to +4.89% | 17/36 |
+
+On the first Linux VM, the time outside the measured script accounted for the entire increase in report load time. The other three intervals for that portion include zero. The script itself ran slightly faster on average in all four jobs.
+
+## Host calls
+
+In [eight more paired rounds](linux-host25.md) on a separate Linux VM the scheduling build gained 1.75% (+1.09% to +2.41%) against Preview 25. Its median was 5.450 against 5.365 for the release on that host. Reducing the size of short argument frames changed the score by −0.13% against the scheduling build. Inlining the DOM dispatcher lost 0.89% and trailed in all eight rounds. Both experiments remain separate from the scheduling patch.
 
 ## Time by suite
 
@@ -67,5 +88,5 @@ Each cell compares the depth and size build with its indicated baseline. Lower t
 - [Release verification](https://github.com/sanderlingbrowser/sanderling/actions/runs/52901647185) checked the [tag](https://github.com/sanderlingbrowser/sanderling/tree/6889cf77503a0725d4bed18a0093929ae17cbb46), archive sizes and SHA-256 digests against GitHub’s release metadata. Each scored job also checked the packaged executable. The candidates used the release filter lists and extension resources.
 - Each [Windows](https://github.com/sanderlingbrowser/sanderling/actions/runs/52901647167) and [Linux](https://github.com/sanderlingbrowser/sanderling/actions/runs/52901647382) build passed 41 enabled Rust tests with two ignored. The browser fixtures include JS calls, property reads, DOM, repeated navigation, fragment geometry, images and hit targets. The Linux JPEG comparisons may hide small pixel differences.
 - [Windows](https://github.com/sanderlingbrowser/sanderling/actions/runs/52904855680) used an AMD EPYC 9V45 at 850 × 650. [Linux](https://github.com/sanderlingbrowser/sanderling/actions/runs/52904423298) used an AMD EPYC 9V74 at 1280 × 900. Each session opened a fresh visible browser with software graphics at scale 1. Compare each build with its control on the same VM.
-- Each platform ran eight balanced rounds of four browsers. All 64 sessions completed the [unmodified Speedometer 3.1 release](https://github.com/WebKit/Speedometer/tree/1386415be8fef2f6b6bbdbe1828872471c5d802a) with 20 suites, ten iterations and 580 actions per session. Recalculating every iteration from 37,120 actions reproduced all reported scores. Percentage changes use the geometric mean of paired ratios. The approximate 95% intervals use the t distribution on log ratios.
+- The two initial jobs and the host-call comparison each ran eight balanced rounds of four browsers. All 96 sessions completed the [unmodified Speedometer 3.1 release](https://github.com/WebKit/Speedometer/tree/1386415be8fef2f6b6bbdbe1828872471c5d802a) with 20 suites, ten iterations and 580 actions per session. Recalculating every iteration from 55,680 actions reproduced all reported scores. Percentage changes use the geometric mean of paired ratios. The approximate 95% intervals use the t distribution on log ratios.
 - Run `python tools/review_release.py --preview 25` to check the detailed comparison tables and per-suite results from the CSV files. The [Preview 24 report](https://github.com/sanderlingbrowser/sanderling/blob/93482c0527c90827c341df9db91823ea1f3b96ac/docs/release-24.md) uses other browser builds and VMs.

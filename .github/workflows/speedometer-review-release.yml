@@ -10,6 +10,7 @@ on:
       - docs/linux-tier2*
       - docs/linux-paths2*
       - docs/linux-dispatch2*
+      - docs/linux-host2*
       - docs/linux-repeat2*
       - docs/*-release23*
       - docs/linux-cold23*
