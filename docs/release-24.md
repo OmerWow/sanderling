@@ -2,9 +2,7 @@
 
 The [depth and size build](https://github.com/sanderlingbrowser/sanderling/tree/c249297b8d637d314845118122cd288f456b7b40) beat the [published Preview 24 browser](https://github.com/sanderlingbrowser/sanderling/releases/tag/v0.1.0-preview.24) in all eight rounds on each VM. The paired gain was **1.64% on Linux** and **1.27% on Windows**. The fastest median on those two VMs was 5.523. Reaching 30 would take another 5.43× on that host.
 
-I kept the scheduling experiment on the benchmark branch. Its incremental Windows result against the PR control was +0.36% (−0.86% to +1.60%). Cold pricing calls took 5.57% longer on the first Linux VM. A second Linux host did not reproduce the slowdown. The two runs leave first-call performance unresolved.
-
-A [second Linux comparison](linux-paths24.md) used an AMD EPYC 9V45. The same depth and size build gained 3.52% against Preview 24 in that run. Neither change to the compiled code cache improved on it.
+I kept the scheduling experiment on the benchmark branch. Its incremental Windows result against the PR control was +0.36% (−0.86% to +1.60%). Cold pricing calls took 5.57% longer on the first Linux VM. The three other Linux hosts did not reproduce the slowdown. First-call performance remains uncertain.
 
 ## Scores
 
@@ -24,6 +22,25 @@ The [PR control](https://github.com/sanderlingbrowser/sanderling/tree/71d1bd33a7
 Score changes are geometric means of paired ratios within rounds. Dividing the two medians generally gives a different result. Each platform ran two blocks of four rounds, balanced for starting position and for the browser immediately preceding each build within a round. Intervals use paired log ratios and a Student t critical value. They describe these runs on one host per platform.
 
 Against the PR control, depth and size gained 1.66% on Linux (+1.05% to +2.28%, 8/8) and 0.36% on Windows (5/8). Against depth alone, the size adjustment gained 1.04% on Linux and 0.88% on Windows. The largest time reductions occurred in the two React TodoMVC suites. On Windows, Lit and ES6 Webpack took 2.91% and 2.85% longer than the PR control.
+
+## The same binaries on several Linux VMs
+
+The depth and size build beat Preview 24 in **23 of 24** matched rounds across three hosts. Its paired score gain ranged from 1.27% to 3.52%. The fastest median was 7.976 on the EPYC 9V45 against 7.638 for the release on that host. Reaching 30 there would take a further 3.76× increase.
+
+The [first Linux comparison](linux-tier24.md), [cache experiment](linux-paths24.md) and [interpreter experiment](linux-dispatch24.md) all included the same release executable and the same depth and size executable. A [fourth VM](linux-repeat24.md) ran only the page tests. The additional changes to instruction coverage, property reads and call recording showed no clear benefit over depth and size. The results below exclude those variants.
+
+| Measure | VMs | Change vs release | Approx. 95% across VMs | Faster rounds |
+| --- | ---: | ---: | ---: | ---: |
+| Speedometer 3.1 | 3 | +2.14% | -0.81% to +5.17% | 23/24 |
+| Pricing load | 4 | -3.36% | -4.37% to -2.34% | 219/300 |
+| Cold pricing call | 4 | -0.35% | -6.46% to +6.15% | 149/300 |
+| Warmed calls | 4 | -14.64% | -18.98% to -10.07% | 278/300 |
+| Report load | 4 | +0.71% | -2.84% to +4.39% | 89/180 |
+| Aggregation | 4 | -0.37% | -3.19% to +2.53% | 88/180 |
+
+Higher is better for Speedometer. All other rows measure elapsed time, where lower is better. Each VM contributes its average log ratio for matched rounds. The change gives each VM equal weight and converts the mean back to a percentage. The intervals use Student’s t with the hosts as observations. With only three or four machines they are imprecise. Faster rounds count individual pairs, so the longer page replication contributes more pairs to that column.
+
+Pricing loads and warmed calls took less time on every Linux VM. The figures still allow for a regression in cold pricing calls or report performance. The Windows comparison above used a different platform and viewport and is reported separately.
 
 ## Separate page timings
 
@@ -76,7 +93,7 @@ Each cell compares the depth and size build with its indicated baseline. Lower t
 - The [input job](https://github.com/sanderlingbrowser/sanderling/actions/runs/52862756719) checked GitHub’s latest release, tag commit, package sizes and SHA-256 digests, then hashed the Linux and Windows executables. All builds used the same lists and extension resources from their platform package. The only runtime file changed from Preview 24 in the three source builds was `js/crates/j8executor/src/machine.rs`. The profile archives, manifests and lockfile matched the release.
 - The [Linux builds](https://github.com/sanderlingbrowser/sanderling/actions/runs/52862539982) and [Windows builds](https://github.com/sanderlingbrowser/sanderling/actions/runs/52862540242) passed 41 enabled J8 Rust tests apiece, with two ignored each. All four browsers per host passed JavaScript and DOM checks. Geometry, state, hit targets and image captures matched across builds within each host. Windows used RGB PNG for the three mixed image stages. Linux and the fragment checks used JPEG, which can hide small differences.
 - The [Linux job](https://github.com/sanderlingbrowser/sanderling/actions/runs/52865707631) used an Intel Xeon Platinum 8370C at 1280 × 900. The [Windows job](https://github.com/sanderlingbrowser/sanderling/actions/runs/52867013891) used an AMD EPYC 7763 at 850 × 650. Both used software graphics, visible windows and fresh profiles at scale 1. Absolute scores across hosts or releases are not directly comparable. The earlier [Preview 23 comparison](https://github.com/sanderlingbrowser/sanderling/blob/68b9a9d692215e329351ffcbd47abc2df1d05bf0/docs/release-23.md) used different VMs.
-- The 64 scored sessions used the [unmodified Speedometer 3.1 release](https://github.com/WebKit/Speedometer/tree/1386415be8fef2f6b6bbdbe1828872471c5d802a). The raw results reproduced the displayed scores from 37,120 actions in 640 iterations of all 20 suites. All 1,536 additional navigations returned the expected pricing and report values. None of the separate page timings entered a Speedometer score.
+- All 128 scored sessions, including the two follow-up studies, used the [unmodified Speedometer 3.1 release](https://github.com/WebKit/Speedometer/tree/1386415be8fef2f6b6bbdbe1828872471c5d802a). The raw results reproduced the displayed scores from 74,240 actions in 1,280 iterations of all 20 suites. All 2,304 additional navigations returned the expected pricing and report values. None of the separate page timings entered a Speedometer score.
 - In a [separate compiler experiment](https://github.com/sanderlingbrowser/sanderling/actions/runs/52862622606), a single register map lookup and a second change to conflict tracking preserved every checked allocation, move, slot count, offset and debug location over 82 inputs in all six orders. Summed allocator time fell by 1.27% and 1.03% respectively against the original. The browser comparisons omit both experiments.
 
 Run `python tools/review_release.py --preview 24` from the repository root to recalculate the tables from the CSV files. The script checks binary identities, the suite totals against each session’s ten iteration scores, browser order and the paired page measurements.

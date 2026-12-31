@@ -107,6 +107,47 @@ def page_timings(stem, run, names, page_counts, *, balanced=False):
     return timings
 
 
+def linux_comparisons():
+    """Compare the same two executables across hosts, giving each VM equal weight."""
+    jobs = [
+        ("linux-tier24", 52865707631, "S"),
+        ("linux-paths24", 52882720973, "J"),
+        ("linux-dispatch24", 52889986779, "J"),
+        ("linux-repeat24", 52875567584, "S"),
+    ]
+    changes = {}
+    for stem, run, candidate in jobs:
+        if stem != "linux-repeat24":
+            rows = read_rows(stem, run)
+            order = RELEASE24["linux-tier24"]
+            scores = {}
+            for key, sha in (("R", order["R"]), (candidate, order["S"])):
+                readings = sorted((int(row["round"]), float(row["score"]))
+                                  for row in rows if row["key"] == key and row["sha256"] == sha)
+                require([r for r, _ in readings] == list(range(1, 9)), "Missing match on " + stem)
+                scores[key] = [value for _, value in readings]
+            changes.setdefault("Speedometer 3.1", []).append((scores[candidate], scores["R"]))
+        rows = read_rows(stem + "-pages", run)
+        for page, fields in FIELDS.items():
+            groups = [row for row in rows if row["page"] == page]
+            for field, name in fields.items():
+                values = {key: [float(row[field]) for row in groups if row["build"] == key]
+                          for key in ("R", candidate)}
+                changes.setdefault(name, []).append((values[candidate], values["R"]))
+
+    for name, samples in changes.items():
+        logs = [[math.log(x/y) for x, y in zip(a, b, strict=True)] for a, b in samples]
+        means = [statistics.mean(row) for row in logs]
+        n = len(means)
+        mean = statistics.mean(means)
+        radius = statistics.stdev(means) * {3: 4.302653, 4: 3.182446}[n] / math.sqrt(n)
+        interval = f"{math.expm1(mean - radius):+.2%} to {math.expm1(mean + radius):+.2%}"
+        direction = 1 if name == "Speedometer 3.1" else -1
+        wins = sum(direction * value > 0 for row in logs for value in row)
+        total = sum(map(len, logs))
+        yield f"| {name} | {n} | {math.expm1(mean):+.2%} | {interval} | {wins}/{total} |"
+
+
 def check_replication():
     keys = "RJDS"
     names = {k: k for k in keys}
@@ -154,14 +195,22 @@ def check(stem, run, keys, rounds):
     hashes = WINDOWS if windows else LINUX
     labels = LABELS
     page_counts = (("pricing", 40), ("reports", 24))
-    if stem == "linux-paths24":
-        hashes = {
-            "R": RELEASE24["linux-tier24"]["R"],
-            "J": RELEASE24["linux-tier24"]["S"],
-            "P": "72ea3176ec8810c08f17be47959fe4a82c4056ec12ad6d3330cee2ea79d08629",
-            "F": "66a124ef36fcea947e97ee8e2e017225ba7b5d78027e0847ab516c4d4fc1d3f8",
-        }
-        labels = {"R": "Preview 24", "J": "Depth and size", "P": "Cached paths", "F": "Four calls"}
+    if stem in ("linux-paths24", "linux-dispatch24"):
+        if stem == "linux-paths24":
+            variants = {
+                "P": ("Cached paths", "72ea3176ec8810c08f17be47959fe4a82c4056ec12ad6d3330cee2ea79d08629"),
+                "F": ("Four calls", "66a124ef36fcea947e97ee8e2e017225ba7b5d78027e0847ab516c4d4fc1d3f8"),
+            }
+        else:
+            variants = {
+                "P": ("Guarded reads", "f92a6831b8de86c956314c74903ac00ba0453f63fc84794f80e456dde1f2b28f"),
+                "F": ("Closure calls", "428d94ce25c079813a9b67b66fb0d9249ec8a0fa4a5fd6fc2a5131549b5d1602"),
+            }
+        hashes = {"R": RELEASE24["linux-tier24"]["R"], "J": RELEASE24["linux-tier24"]["S"]}
+        labels = {"R": "Preview 24", "J": "Depth and size"}
+        for key, (label, sha) in variants.items():
+            hashes[key] = sha
+            labels[key] = label
         page_counts = (("pricing", 60), ("reports", 36))
         names = {k: k for k in keys}
     elif stem in RELEASE24:
@@ -254,3 +303,8 @@ if __name__ == "__main__":
         check_suites(platforms)
         check_replication()
         check("linux-paths24", 52882720973, "RJPF", 8)
+        check("linux-dispatch24", 52889986779, "RJPF", 8)
+        summary = (DOCS / "release-24.md").read_text(encoding="utf8").splitlines()
+        for row in linux_comparisons():
+            require(summary.count(row) == 1, f"Check the Linux summary against {row}")
+            print(row)
