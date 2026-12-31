@@ -1,4 +1,4 @@
-"""Compare the engine builds and Preview 23 on a single GitHub-hosted VM."""
+"""Compare the engine builds and Preview 24 on a single GitHub-hosted VM."""
 
 import hashlib
 import json
@@ -11,10 +11,16 @@ import sys
 from bench_speedometer import REVISION
 
 
-# Each build occupies each position once. Each ordered pair of neighbors
-# occurs once across the four rounds.
-ORDERS = ("RACB", "ABRC", "BCAR", "CRBA")
-LABELS = {"R": "Preview 23", "A": "inline23", "B": "depth23", "C": "size23"}
+# Each block of four balances positions and ordered neighbors.
+ORDERS = ("RACB", "ABRC", "BCAR", "CRBA", "RCAB", "CBRA", "BACR", "ARBC")
+LABELS = {"R": "Preview 24", "A": "inline24", "B": "depth24", "C": "size24"}
+
+
+def applications():
+    builds = {"preview24": Path(os.environ["PREVIEW24"])}
+    for k in "ABC":
+        builds[LABELS[k]] = Path("engines") / ("engine-" + LABELS[k]) / "sanderling.exe"
+    return builds
 
 
 def compare():
@@ -22,9 +28,12 @@ def compare():
         sys.exit("Use the GitHub-hosted Windows workflow.")
     out = Path("results")
     harness = Path(__file__).with_name("bench_speedometer.py")
-    builds = {"R": Path(os.environ["PREVIEW23"])}
-    for key in "ABC":
-        builds[key] = Path("engines") / ("engine-" + LABELS[key]) / "sanderling.exe"
+    builds = dict(zip("RABC", applications().values(), strict=True))
+    for group in (ORDERS[:4], ORDERS[4:]):
+        if any(set(position) != set(builds) for position in zip(*group, strict=True)):
+            raise ValueError("Unequal position counts")
+        if len({order[i:i+2] for order in group for i in range(3)}) != 12:
+            raise ValueError("Unequal neighbor counts")
     scores = {key: [] for key in builds}
     digests = {}
     for key, path in builds.items():

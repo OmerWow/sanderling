@@ -137,5 +137,5 @@ def compare(apps):
 
 
 if __name__ == "__main__":
-    from bench_windows import LABELS
-    compare({LABELS[k]: Path("engines")/("engine-"+LABELS[k])/"sanderling.exe" for k in "ABC"})
+    from bench_windows import applications
+    compare(applications())

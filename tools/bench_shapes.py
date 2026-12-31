@@ -12,7 +12,7 @@ from http.server import HTTPServer
 
 from bench_jit import Page
 from bench_speedometer import Browser
-from bench_windows import LABELS
+from bench_windows import applications
 
 
 CASES = [
@@ -125,6 +125,6 @@ if __name__ == "__main__":
         keys = {"--tiers": "RJDS", "--tags": "RJT", "--cold": "RJLH"}[sys.argv[1]]
         verify_apps({k: Path("engines")/k/"sanderling" for k in keys})
     elif sys.platform == "win32":
-        verify_apps({LABELS[k]: Path("engines")/("engine-" + LABELS[k])/"sanderling.exe" for k in "ABC"})
+        verify_apps(applications())
     else:
         sys.exit("Unsupported test configuration.")
