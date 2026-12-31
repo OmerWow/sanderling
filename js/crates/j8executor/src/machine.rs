@@ -2142,14 +2142,18 @@ impl Executor<'_> {
                 heat.stage.replace(Stage::Interpreted);
             }
             if found && self.machine_threshold.0 > LEARN && !self.lasts(loaded) && self.debug.is_none() {
-                if let Some(bits) = cold.as_deref().filter(|bits| bits.len() == prepared.handlers.len().div_ceil(64)) {
+                let learn = if let Some(bits) = cold.as_deref().filter(|bits| bits.len() == prepared.handlers.len().div_ceil(64)) {
+                    // The compiled paths are known. Keep the first few calls
+                    // for receiver, argument and call-target feedback here.
                     prepared.watch_cold(bits);
+                    4
                 } else {
                     prepared.watch();
-                }
+                    LEARN
+                };
                 prepared.record_calls(loaded.bytecode());
                 heat.simple.set(true);
-                return heat.count.set(self.machine_threshold.0 - LEARN);
+                return heat.count.set(self.machine_threshold.0 - learn);
             }
             if !found && self.machine_threshold.0 > 1 {
                 if self.wasm_tier.is_some() && self.debug.is_none() {
