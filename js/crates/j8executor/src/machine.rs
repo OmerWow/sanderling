@@ -1488,16 +1488,6 @@ impl Source {
         }
     }
 
-    /// Instructions skipped by this compilation. Only the in-memory shelf
-    /// uses this, and only after it matches the function's bytecode.
-    pub fn cold_instructions(&self) -> Arc<[u64]> {
-        let mut cold = alloc::vec![0u64; self.code.insns.len().div_ceil(64)];
-        for &pc in &self.unrun {
-            cold[pc as usize / 64] |= 1u64 << (pc % 64);
-        }
-        cold.into()
-    }
-
     /// See [`Nature`].
     pub fn nature(&self) -> Nature {
         Nature { wraps_this: self.wraps_this, derived: self.derived }
@@ -1619,24 +1609,6 @@ impl ExecutionData {
     /// The instructions that have not run since [`Self::watch`].
     fn unrun(&self) -> impl Iterator<Item = u32> {
         self.handlers.iter().zip(0..).filter(|(h, _)| h.get() == interp::HandlerIndex::UNRUN).map(|(_, pc)| pc)
-    }
-
-    /// Code on the shelf bypasses the interpreter. Preserve the paths that
-    /// were compiled before, even if the first calls here take another branch.
-    /// Property and call feedback still comes from this execution alone.
-    fn watch_cold(&self, cold: &[u64]) {
-        let mut left = 0;
-        for (chunk, &bits) in self.handlers.chunks(64).zip(cold) {
-            let mut bits = bits;
-            while bits != 0 {
-                if let Some(handler) = chunk.get(bits.trailing_zeros() as usize) {
-                    handler.set(interp::HandlerIndex::UNRUN);
-                    left += 1;
-                }
-                bits &= bits - 1;
-            }
-        }
-        self.heat.unrun.set(left);
     }
 
     /// From now on it is known which instructions ran.
@@ -2129,8 +2101,7 @@ impl Executor<'_> {
             return heat.count.set(0);
         }
         if matches!(*heat.stage.borrow(), Stage::New) {
-            let mut cold = None;
-            let machine = self.shelf_of(loaded).and_then(|shelf| shelf.find_with_cold(loaded.bytecode(), loaded.nature(), &mut cold));
+            let machine = self.shelf_of(loaded).and_then(|shelf| shelf.find(loaded.bytecode(), loaded.nature()));
             /// So often a function runs before it gets the machine code that was kept, for what better one is to go by.
             const LEARN: u32 = 16;
             let found = machine.is_some();
@@ -2142,18 +2113,10 @@ impl Executor<'_> {
                 heat.stage.replace(Stage::Interpreted);
             }
             if found && self.machine_threshold.0 > LEARN && !self.lasts(loaded) && self.debug.is_none() {
-                let learn = if let Some(bits) = cold.as_deref().filter(|bits| bits.len() == prepared.handlers.len().div_ceil(64)) {
-                    // The compiled paths are known. Keep the first few calls
-                    // for receiver, argument and call-target feedback here.
-                    prepared.watch_cold(bits);
-                    4
-                } else {
-                    prepared.watch();
-                    LEARN
-                };
+                prepared.watch();
                 prepared.record_calls(loaded.bytecode());
                 heat.simple.set(true);
-                return heat.count.set(self.machine_threshold.0 - learn);
+                return heat.count.set(self.machine_threshold.0 - LEARN);
             }
             if !found && self.machine_threshold.0 > 1 {
                 if self.wasm_tier.is_some() && self.debug.is_none() {
