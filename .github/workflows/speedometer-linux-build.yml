@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - build independent J8 property and call variants on Preview 24 Linux
+name: Speedometer 3.1 - build the three Preview 25 Linux variants
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -12,10 +12,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: reads24
-            revision: 05e5be89d901df6d827e68d207811bc4f97b5f10
-          - label: calls24
-            revision: c0177c8e51099ec236f7967b97ca0e56d118ac3e
+          - label: inline25
+            revision: 4ccb13ad40c4c2ed16f8ba26089b798c4a0cbdf0
+          - label: depth25
+            revision: 4f925dcfc603b9fd6b6d62f4629c203bf0de4e28
+          - label: size25
+            revision: 1eb38e59ca34a7b86825eaf6f80773492eac2180
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:

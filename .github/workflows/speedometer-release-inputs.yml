@@ -21,7 +21,7 @@ jobs:
         run: |
           set -euo pipefail
           gh api "repos/$GITHUB_REPOSITORY/releases/latest" > release.json
-          python3 tools/resolve_preview.py v0.1.0-preview.24 792452c0bd7e59e5128514dc451c3b63c41b46cf
+          python3 tools/resolve_preview.py v0.1.0-preview.25 6889cf77503a0725d4bed18a0093929ae17cbb46
       - uses: actions/upload-artifact@v4
         with:
           name: release-inputs
