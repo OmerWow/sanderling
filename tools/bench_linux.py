@@ -19,10 +19,14 @@ def timeout(*_):
 def compare(mode):
     tiers = mode != '--tags'
     names = {"R": "Preview 24", "J": "PR on Preview 24"}
+    if mode == "--paths":
+        names["J"] = "Depth and size"
     if tiers:
         extra = {"D": "Stack depth", "S": "Depth and size"} if mode == "--tiers" else {
             "L": "Later compile", "H": "Also shared code",
         }
+        if mode == "--paths":
+            extra = {"P": "Cached paths", "F": "Four calls"}
         names.update(extra)
         # Two balanced rotations. Each binary starts twice in each position.
         trials = ("RJSD", "JDRS", "DSJR", "SRDJ", "RSJD", "SDRJ", "DJSR", "JRDS")
@@ -42,7 +46,7 @@ def compare(mode):
     executables = {k: Path("engines") / k / "sanderling" for k in names}
     hashes = {k: hashlib.sha256(p.read_bytes()).hexdigest() for k,p in executables.items()}
     require(len(set(hashes.values())) == len(names), "Duplicate executable")
-    require(hashes["J"] == (out/"builds.sha256").read_text().split()[0], "Wrong PR executable")
+    require(hashes["J"] == (out/"builds.sha256").read_text().split()[0], "Wrong J8 control executable")
     require(hashes["R"] == "0075eba9ff85c0012e62ac9beb8681572b3117753a62925dc4ef1168f08da332",
             "Expected the published Preview 24 Linux x64 executable")
     if not tiers:
@@ -91,5 +95,5 @@ def compare(mode):
 
 
 if __name__ == "__main__":
-    require(sys.argv[1:] in (["--tags"], ["--tiers"], ["--cold"]), "Specify --tags, --tiers or --cold")
+    require(sys.argv[1:] in (["--tags"], ["--tiers"], ["--cold"], ["--paths"]), "Specify --tags, --tiers, --cold or --paths")
     compare(sys.argv[1])

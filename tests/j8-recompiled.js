@@ -173,5 +173,48 @@
     check(select(ticket, false), 6);
     check(exits, 65537 + extraExits);
 
+    // Span several 64-instruction words. On the next page the cached
+    // branch is cold for the first calls, then enters again with a new
+    // prototype and a different closure. The last case is reached late.
+    const inherited = { value: 30 + visit };
+    const packet = Object.create(inherited);
+    packet.read = function (n) { return n + visit; };
+    function dispatch(mode, row) {
+        switch (mode) {
+        case 0: return row.read(1) + row.value;
+        case 1: return row.read(2) + row.value;
+        case 2: return row.read(3) + row.value;
+        case 3: return row.read(4) + row.value;
+        case 4: return row.read(5) + row.value;
+        case 5: return row.read(6) + row.value;
+        case 6: return row.read(7) + row.value;
+        case 7: return row.read(8) + row.value;
+        case 8: return row.read(9) + row.value;
+        case 9: return row.read(10) + row.value;
+        case 10: return row.read(11) + row.value;
+        case 11: return row.read(12) + row.value;
+        default: return row.read(row.value);
+        }
+    }
+    const primary = visit % 2 ? 11 : 0;
+    for (let i = 0; i < 32768; ++i)
+        check(dispatch(primary, packet), 31 + primary + 2 * visit);
+    for (let i = 0; i < 16384; ++i)
+        check(dispatch(11 - primary, packet), 42 - primary + 2 * visit);
+    if (visit >= 2) {
+        let hits = 0;
+        Object.defineProperty(inherited, "value", { get() { ++hits; return 7; } });
+        packet.read = n => n * 3;
+        for (let i = 0; i < 12; ++i)
+            check(dispatch(i, packet), 3 * (i + 1) + 7);
+        check(dispatch(12, packet), 21);
+        check(hits, 13);
+        packet.read = () => { throw error; };
+        let thrownHere;
+        try { dispatch(11, packet); } catch (err) { thrownHere = err; }
+        check(thrownHere, error);
+        check(hits, 13);
+    }
+
     document.title = window.checkTiers();
 }());
