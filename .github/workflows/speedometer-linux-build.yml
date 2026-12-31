@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - build J8 slice and splice copy experiments on Preview 25 Linux
+name: Speedometer 3.1 - build compact fragment origins and a direct layout traversal on Preview 25 Linux
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -12,10 +12,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: slice25
-            revision: ab2b69e1b9d2c16f84b4316c6bf6f4d077cee6a1
-          - label: splice25
-            revision: a4f638565d32a76205f3c1f80404454c05b3cfaf
+          - label: origins25
+            revision: e1ab1da2677df94ca589c177f08db004f6577163
+          - label: traversal25
+            revision: bcb27c15adc7790ab41f73fdeae8f90d94e0e165
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
