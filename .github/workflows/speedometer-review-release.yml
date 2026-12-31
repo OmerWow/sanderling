@@ -5,9 +5,12 @@ on:
     paths:
       - .github/workflows/speedometer-review-release.yml
       - tools/review_release.py
-      - docs/release-23.md
-      - docs/windows-*23*
-      - docs/linux-*23*
+      - docs/release-2*.md
+      - docs/windows-tier2*
+      - docs/linux-tier2*
+      - docs/linux-repeat2*
+      - docs/*-release23*
+      - docs/linux-cold23*
 permissions:
   contents: read
 

@@ -1,6 +1,7 @@
-"""Verify the paired Preview 23 tables, including the order of every timed run."""
+"""Verify the paired Preview 23 and Preview 24 tables, including the order of every timed run."""
+import argparse
 import csv
-from itertools import combinations, pairwise
+from itertools import combinations, pairwise, permutations
 import math
 from pathlib import Path
 import statistics
@@ -53,7 +54,7 @@ def compare(lhs, rhs, *, times=False):
         samples = changes
     n = len(samples)
     critical = {4: 3.182446, 6: 2.570582, 8: 2.364624, 12: 2.200985,
-                18: 2.109816, 20: 2.093024, 30: 2.04523}[n]
+                18: 2.109816, 20: 2.093024, 30: 2.04523, 36: 2.030108, 60: 2.000995}[n]
     mean = statistics.mean(samples)
     radius = statistics.stdev(samples) * critical / math.sqrt(n)
     wins = sum((d < 0 if times else d > 0) for d in changes)
@@ -61,12 +62,105 @@ def compare(lhs, rhs, *, times=False):
     return f"{math.expm1(mean):+.2%}", interval, f"{wins}/{len(changes)}"
 
 
+RELEASE24 = {
+    "windows-tier24": {
+        "R": "c57079b710bea561902e43140ab23e622eb4c7c9b0ae2f87d19c8737a26ea359",
+        "A": "1e78209de069f7285f25060ac6fc6a2b66037fbdff951f2aaf4fd1d12c618cba",
+        "B": "34cfa36c954625b38752762a40a0d14f178c647fa999136dbe548be2e4e06d00",
+        "C": "507e7d07a777b81ba41bf60c08eeefe773687497327b0f7bd4429585a01417f7",
+    },
+    "linux-tier24": {
+        "R": "0075eba9ff85c0012e62ac9beb8681572b3117753a62925dc4ef1168f08da332",
+        "J": "634fdfb7688b75accf13c90cc8a7319527a84898c401d87c70e776b1d561a832",
+        "D": "67273caf2728ad990603b4397ff4248619b4c845507ff3b5171cd565081d95a1",
+        "S": "19ad59685d88f895ea02acd74ca1afe6a1bcb08bd2563d9739f80e2f8555a3bb",
+    },
+}
+
+
+def page_timings(stem, run, names, page_counts, *, balanced=False):
+    keys = tuple(names)
+    nav = read_rows(stem + "-pages", run)
+    require(len(nav) == len(keys) * sum(n for _, n in page_counts), "Missing navigations")
+    timings = {}
+    for page, n in page_counts:
+        previous = []
+        rotation = set()
+        for i in range(n):
+            group = [x for x in nav if x["page"] == page and int(x["round"]) == i]
+            order = [x["build"] for x in group]
+            require(sorted(order) == sorted(names.values()), "Bad navigation group")
+            require(i % 2 == 0 or order == previous[::-1], "Missing reverse order")
+            previous = order
+            if balanced:
+                rotation.add(tuple(order))
+                if (i + 1) % 24 == 0:
+                    require(rotation == set(permutations(names.values())), "Unbalanced orders")
+                    rotation.clear()
+            for field, label in FIELDS[page].items():
+                times = timings.setdefault(label, {k: [] for k in keys})
+                values = {x["build"]: float(x[field]) for x in group}
+                require(valid(values.values()), "Invalid time")
+                for key in keys:
+                    times[key].append(values[names[key]])
+
+    return timings
+
+
+def check_replication():
+    keys = "RJDS"
+    names = {k: k for k in keys}
+    labels = dict(zip(keys, ("Preview 24", "PR 9 on 24", "Depth", "Depth and size"), strict=True))
+    timings = page_timings("linux-repeat24", 52875567584, names, (("pricing", 120), ("reports", 72)), balanced=True)
+    rows = (DOCS / "linux-repeat24.md").read_text(encoding="utf8").splitlines()
+    for base, candidate in combinations(keys, 2):
+        pair = labels[candidate] + " vs " + labels[base]
+        for name, group in timings.items():
+            comparison = compare(group[candidate], group[base], times=True)
+            line = "| " + " | ".join((pair, name, *comparison)) + " |"
+            require(rows.count(line) == 1, f"Check replication against {line}")
+    print("\nVerified 768 additional navigations and every four-browser order.")
+
+
+def check_suites(platforms):
+    report = (DOCS/"release-24.md").read_text(encoding="utf8").splitlines()
+    table = {}
+    for stem, run, keys in platforms:
+        rows = read_rows(stem + "-suites", run)
+        sessions = read_rows(stem, run)
+        require(len(rows) == 32 * 20, "Incomplete suites")
+        times = {}
+        for row in rows:
+            key = row["key"], int(row["round"])
+            times.setdefault(key, {})[row["suite"]] = float(row["geomean_ms"])
+        for row in sessions:
+            group = times[row["key"], int(row["round"])]
+            require(len(group) == 20 and valid(group.values()), "Bad suite duration")
+            score = statistics.geometric_mean(float(row[f"iteration_{i}"]) for i in range(1, 11))
+            require(math.isclose(score, 1000 / statistics.geometric_mean(group.values())), "Suite totals changed")
+        for suite in times[keys[0], 1]:
+            columns = table.setdefault(suite, [])
+            for ref in keys[:2]:
+                ratios = [times[keys[-1], i][suite] / times[ref, i][suite] for i in range(1, 9)]
+                columns.append(f"{statistics.geometric_mean(ratios)-1:+.2%}")
+    require(len(table) == 20, "Different suites")
+    for suite, columns in table.items():
+        line = "| " + " | ".join((suite, *columns)) + " |"
+        require(report.count(line) == 1, f"Check {line}")
+
+
 def check(stem, run, keys, rounds):
     windows = stem.startswith("windows")
     hashes = WINDOWS if windows else LINUX
     labels = LABELS
     page_counts = (("pricing", 40), ("reports", 24))
-    if stem == "windows-tier23":
+    if stem in RELEASE24:
+        hashes = RELEASE24[stem]
+        labels = dict(zip(keys, ("Preview 24", "PR 9 on 24", "Depth", "Depth and size"), strict=True))
+        page_counts = (("pricing", 60), ("reports", 36))
+        builds = ("preview24", "inline24", "depth24", "size24") if windows else keys
+        names = dict(zip(keys, builds, strict=True))
+    elif stem == "windows-tier23":
         hashes = {
             "R": WINDOWS["R"],
             "A": WINDOWS["B"],
@@ -112,23 +206,7 @@ def check(stem, run, keys, rounds):
             if a != b:
                 require(neighbors.count((a, b)) == rounds // size, "Unbalanced running order")
 
-    nav = read_rows(stem + "-pages", run)
-    require(len(nav) == size * sum(n for _, n in page_counts), "Missing navigations")
-    timings = {}
-    for page, n in page_counts:
-        previous = []
-        for i in range(n):
-            group = [x for x in nav if x["page"] == page and int(x["round"]) == i]
-            order = [x["build"] for x in group]
-            require(sorted(order) == sorted(names.values()), "Bad navigation group")
-            require(i % 2 == 0 or order == previous[::-1], "Missing reverse order")
-            previous = order
-            for field, label in FIELDS[page].items():
-                times = timings.setdefault(label, {k: [] for k in keys})
-                values = {x["build"]: float(x[field]) for x in group}
-                require(valid(values.values()), "Invalid time")
-                for key in keys:
-                    times[key].append(values[names[key]])
+    timings = page_timings(stem, run, names, page_counts)
 
     report = (DOCS / (stem + ".md")).read_text(encoding="utf8").splitlines()
 
@@ -150,8 +228,18 @@ def check(stem, run, keys, rounds):
 
 
 if __name__ == "__main__":
-    check("windows-release23", 52843069765, "RABC", 4)
-    check("linux-release23", 52842931817, "RJT", 6)
-    check("linux-tier23", 52846272446, "RJDS", 8)
-    check("linux-cold23", 52847937717, "RJLH", 8)
-    check("windows-tier23", 52859928071, "RABC", 4)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preview", choices=("23", "24"), help="Limit verification to one release.")
+    args = parser.parse_args()
+    if args.preview in (None, "23"):
+        check("windows-release23", 52843069765, "RABC", 4)
+        check("linux-release23", 52842931817, "RJT", 6)
+        check("linux-tier23", 52846272446, "RJDS", 8)
+        check("linux-cold23", 52847937717, "RJLH", 8)
+        check("windows-tier23", 52859928071, "RABC", 4)
+    if args.preview in (None, "24"):
+        platforms = [("linux-tier24", 52865707631, "RJDS"), ("windows-tier24", 52867013891, "RABC")]
+        for stem, run, keys in platforms:
+            check(stem, run, keys, 8)
+        check_suites(platforms)
+        check_replication()
