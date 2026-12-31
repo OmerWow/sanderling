@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - unscored script process sampling with Preview 23 resources
+name: Speedometer 3.1 - unscored script process sampling with Preview 25 resources
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -32,34 +32,34 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52821884974
-          name: linux-inline23
+          run-id: 52901647382
+          name: linux-size25
           path: archive
-      - name: Verify the untagged PR build with native symbols retained
+      - name: Verify the J8 scheduling build with native symbols retained
         shell: bash
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           mkdir -p results engines/J
           (cd archive && sha256sum -c builds.sha256)
-          echo '1b9ae5bc080047e227d0e4db5e06a40067706e55e687ee732f6ebe78bc1fddde  archive/sanderling' | sha256sum -c -
-          echo '895f865a8eb3c6e41b5c62f9b41988d05de2f9ca06424e18d11b945f963676c7  archive/sanderling.debug' | sha256sum -c -
+          echo '127f18ca57c7c64d22a6b8e5bfa1492462fd96fde6e67f22fabd758589e7a62b  archive/sanderling' | sha256sum -c -
+          echo 'c63ab8aac698c1536a31dbf12a0781a311e2973978696ee897eb49815c983945  archive/sanderling.debug' | sha256sum -c -
           (cd harness && sha256sum -c ../archive/inputs.sha256)
-          test "$(cat archive/revision.txt)" = f4be6d136c8759e46077047a65c9ca80095279c8
+          test "$(cat archive/revision.txt)" = 1eb38e59ca34a7b86825eaf6f80773492eac2180
           cp archive/*.txt archive/*.sha256 results/
           install -m 755 archive/sanderling.debug engines/J/sanderling
           objcopy --dump-section .text=raw.text archive/sanderling.debug symbol-copy
           objcopy --dump-section .text=release.text archive/sanderling release-copy
           cmp raw.text release.text
           sha256sum raw.text release.text > results/text.sha256
-          name="sanderling-0.1.0-preview.23-linux-x64.tar.xz"
-          url="https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.23/$name"
+          name="sanderling-0.1.0-preview.25-linux-x64.tar.xz"
+          url="https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.25/$name"
           curl -fsSL --retry 2 "$url" -o "$name"
-          sha=b831ac8ac729dc33ca4bc262b1357966063c007e712cec78adff83367d2c86cd
+          sha=caf26c3413da9a7a10f5637a0e47ad2d321b7e9c5ee84053a7aefe9c574f4f7e
           echo "$sha  $name" | tee results/releases.txt | sha256sum -c -
-          mkdir release23
-          tar -xJf "$name" -C release23
-          mapfile -t apps < <(find release23 -type f -name sanderling)
+          mkdir release25
+          tar -xJf "$name" -C release25
+          mapfile -t apps < <(find release25 -type f -name sanderling)
           test "${#apps[@]}" = 1
           assets=$(dirname "${apps[0]}")
           cp -a "$assets/lists" engines/J/
@@ -89,7 +89,7 @@ jobs:
           "$perf_path" --version | tee results/profiler.txt
           test "$(stat -c %u "$perf_path")" = 0
           echo "PERF=$perf_path" >> "$GITHUB_ENV"
-      - name: Profile only the PR control script process
+      - name: Profile only the J8 scheduling control script process
         timeout-minutes: 13
         shell: bash
         run: |
@@ -102,7 +102,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: speedometer-linux-process23
+          name: speedometer-linux-process25
           path: results/
           retention-days: 7
           if-no-files-found: warn
