@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - build the three Preview 25 Linux variants
+name: Speedometer 3.1 - build short host frames and WebIDL wrappers on Preview 25 Linux
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -12,12 +12,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: inline25
-            revision: 4ccb13ad40c4c2ed16f8ba26089b798c4a0cbdf0
-          - label: depth25
-            revision: 4f925dcfc603b9fd6b6d62f4629c203bf0de4e28
-          - label: size25
-            revision: 1eb38e59ca34a7b86825eaf6f80773492eac2180
+          - label: frames25
+            revision: 92e9156f64509da9b90031d85a182f17fde73bd7
+          - label: dom25
+            revision: 0a1213837dfb22461cf10a85dc2d97383d0a75cc
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
