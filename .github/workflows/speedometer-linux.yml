@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - compare cached paths with depth and size and the official Preview 24 release on Linux
+name: Speedometer 3.1 - compare J8 property reads and closure calls against Preview 24 on Linux
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -38,28 +38,28 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52880426285
-          name: linux-paths24
-          path: paths
+          run-id: 52887191396
+          name: linux-reads24
+          path: reads
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52880426285
-          name: linux-learn24
-          path: learn
+          run-id: 52887191396
+          name: linux-calls24
+          path: calls
       - name: Verify sources, matching toolchains and identical release resources
         shell: bash
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           mkdir -p results engines/{R,J,P,F}
-          test "$(cat paths/revision.txt)" = 8ab5780ecc4d916592b8ef2b210a7e35dfcdf3c3
-          test "$(cat learn/revision.txt)" = 22b7ad2d064c25498ca1a76bfd3e3b3b12775e32
-          echo '72ea3176ec8810c08f17be47959fe4a82c4056ec12ad6d3330cee2ea79d08629  paths/sanderling' | sha256sum -c -
-          echo '66a124ef36fcea947e97ee8e2e017225ba7b5d78027e0847ab516c4d4fc1d3f8  learn/sanderling' | sha256sum -c -
+          test "$(cat reads/revision.txt)" = 05e5be89d901df6d827e68d207811bc4f97b5f10
+          test "$(cat calls/revision.txt)" = c0177c8e51099ec236f7967b97ca0e56d118ac3e
+          echo 'f92a6831b8de86c956314c74903ac00ba0453f63fc84794f80e456dde1f2b28f  reads/sanderling' | sha256sum -c -
+          echo '428d94ce25c079813a9b67b66fb0d9249ec8a0fa4a5fd6fc2a5131549b5d1602  calls/sanderling' | sha256sum -c -
           for slot in P F; do
-            source=paths
-            if [[ "$slot" == F ]]; then source=learn; fi
+            source=reads
+            if [[ "$slot" == F ]]; then source=calls; fi
             cmp "$source/rust.txt" archive/rust.txt
             cmp "$source/inputs.sha256" archive/inputs.sha256
             (cd "$source" && head -1 builds.sha256 | sha256sum -c -)
@@ -98,7 +98,7 @@ jobs:
           dpkg-query -W libegl1 libgl1 libgl1-mesa-dri > results/graphics.txt
       - name: Check JS, DOM and repeated calls to hot functions on all four builds
         timeout-minutes: 18
-        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_shapes.py --paths
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_shapes.py --dispatch
       - name: Compare bitmap and inline SVG geometry, hit targets and complete frames
         timeout-minutes: 8
         run: |
@@ -111,7 +111,7 @@ jobs:
           PY
       - name: Run the full benchmark with a fresh visible browser for every session
         timeout-minutes: 146
-        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_linux.py --paths
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_linux.py --dispatch
       - name: Check cold pricing, warmed calls and reports in fresh processes
         shell: bash
         timeout-minutes: 60
@@ -127,7 +127,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: speedometer-linux-paths24
+          name: speedometer-linux-dispatch24
           path: results/
           retention-days: 7
           if-no-files-found: warn

@@ -121,8 +121,8 @@ def verify_apps(builds):
 
 
 if __name__ == "__main__":
-    if sys.platform == "linux" and sys.argv[1:] in (["--tiers"], ["--tags"], ["--cold"], ["--paths"]):
-        keys = {"--tiers": "RJDS", "--tags": "RJT", "--cold": "RJLH", "--paths": "RJPF"}[sys.argv[1]]
+    if sys.platform == "linux" and sys.argv[1:] in (["--tiers"], ["--tags"], ["--cold"], ["--paths"], ["--dispatch"]):
+        keys = {"--tiers": "RJDS", "--tags": "RJT", "--cold": "RJLH", "--paths": "RJPF", "--dispatch": "RJPF"}[sys.argv[1]]
         verify_apps({k: Path("engines")/k/"sanderling" for k in keys})
     elif sys.platform == "win32":
         verify_apps(applications())

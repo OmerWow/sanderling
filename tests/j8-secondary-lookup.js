@@ -61,5 +61,78 @@
     check(property({value: -0}), -0);
     check(property({value: NaN}), NaN);
     check(property({value: token}), token);
+
+    // Warm both a missing lookup and a lookup through two prototypes.
+    // Same-shaped holders still have their own live values.
+    function distance(o) { return o.distance; }
+    function invoke(o) { return o.step(2); }
+    function plus(n) { return this.offset + n; }
+    function minus(n) { return this.offset - n; }
+    const left = { distance: 4, step: plus };
+    const right = { distance: 8, step: minus };
+    const absent = Object.create(null);
+    const mid = Object.create(left);
+    const near = Object.create(mid);
+    const far = Object.create(Object.create(right));
+    absent.missing = true;
+    near.offset = 11;
+    far.offset = 17;
+    far.extra = 1;
+    for (let i = 0; i < 8192; ++i) {
+        const item = i & 1 ? near : far;
+        check(distance(item), i & 1 ? 4 : 8);
+        check(invoke(item), i & 1 ? 13 : 15);
+        check(distance(absent), undefined);
+    }
+    right.distance = -0;
+    check(distance(far), -0);
+    Object.setPrototypeOf(mid, right);
+    check(distance(near), -0);
+    check(invoke(near), 9);
+    Object.setPrototypeOf(absent, mid);
+    check(distance(absent), -0);
+    let reads = 0;
+    Object.defineProperty(mid, "distance", {
+        configurable: true,
+        get() { ++reads; return this.offset; }
+    });
+    check(distance(near), 11);
+    check(distance(far), -0);
+    check(distance(absent), undefined);
+    check(reads, 2);
+    delete mid.distance;
+    delete right.distance;
+    check(distance(near), undefined);
+    const trap = new Proxy({}, { get(target, key, receiver) {
+        check(receiver, near);
+        check(key, "distance");
+        ++reads;
+        throw token;
+    } });
+    Object.setPrototypeOf(mid, trap);
+    caught = null;
+    try { distance(near); } catch (error) { caught = error; }
+    check(caught, token);
+    check(reads, 3);
+    Object.setPrototypeOf(mid, null);
+    check(distance(near), undefined);
+
+    // Pass the same call site from one target through several to saturation.
+    function run(fn, n) { return fn(n); }
+    function adder(delta) { return n => n + delta; }
+    const targets = [adder(1), n => n + 2, n => n + 3, n => n + 4, n => n + 5, adder(6)];
+    for (let width = 1; width <= targets.length; ++width) {
+        for (let n = 0; n < 4096; ++n) {
+            const which = n % width;
+            check(run(targets[which], n), n + which + 1);
+        }
+    }
+    check(run(Math.floor, 2.25), 2);
+    check(run(plus.bind(near), 3), 14);
+    check(run(function () { return arguments.length; }, 1), 1);
+    caught = null;
+    try { run(() => { throw token; }, 1); } catch (error) { caught = error; }
+    check(caught, token);
+    check(run(targets[0], 2), 3);
     return "secondary ok";
 })()
