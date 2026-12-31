@@ -2322,12 +2322,10 @@ impl LayoutThread {
             return;
         }
         let fragment_tree = self.fragment_tree.borrow();
-        fragment_tree.as_ref().expect("missing fragment tree").find(
-            |fragment, _level, content_rect| {
-                fragment.set_cumulative_content_origin(content_rect.origin);
-                None::<()>
-            },
-        );
+        fragment_tree
+            .as_ref()
+            .expect("missing fragment tree")
+            .assign_parent_origins();
         self.need_containing_block_calculation.set(false)
     }
 }
