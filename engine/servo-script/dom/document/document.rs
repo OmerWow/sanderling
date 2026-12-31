@@ -1025,14 +1025,12 @@ impl Document {
             .remove(&Dom::from_ref(element));
     }
 
-    /// Added for Sanderling: whether a film or sound is playing.
-    pub(crate) fn plays_media(&self) -> bool {
-        use crate::dom::bindings::codegen::Bindings::HTMLMediaElementBinding::HTMLMediaElementMethods;
-
+    /// Added for Sanderling: whether something is playing that may be heard.
+    pub(crate) fn plays_sound(&self) -> bool {
         self.active_media_elements
             .borrow()
             .iter()
-            .any(|element| !element.Paused())
+            .any(|element| element.may_be_heard())
     }
 
     /// Added for Sanderling.

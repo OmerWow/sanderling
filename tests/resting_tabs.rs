@@ -58,6 +58,20 @@ var check = () => {
 };
 </script>"#;
 
+/// A silent video of a few seconds, over and over.
+fn video() -> String {
+    let file = include_bytes!("../media/tests/files/index-first.mp4");
+    format!(
+        "var video = document.createElement('video');
+        video.src = URL.createObjectURL(new Blob([new Uint8Array({file:?})], {{ type: 'video/mp4' }}));
+        video.muted = video.loop = true;
+        video.play();
+        document.body.append(video);
+        var pictures = () => video.getVideoPlaybackQuality().totalVideoFrames;
+        1"
+    )
+}
+
 #[derive(Default)]
 struct Page {
     has_loaded: Cell<bool>,
@@ -110,24 +124,49 @@ fn hidden_pages_rest_and_go_on() {
         .url(url)
         .build();
     wait_until(&servo, "loading", || page.has_loaded.get());
+    let number = |script: &str| match ask(&servo, &view, script) {
+        JSValue::Number(number) => number,
+        other => panic!("{script} gave {other:?}"),
+    };
+    ask(&servo, &view, &video());
+    // Without the libraries for it on Linux there are none.
+    let started = Instant::now();
+    while number("pictures()") < 3. && started.elapsed() < Duration::from_secs(5) {
+        servo.spin_event_loop();
+    }
+    let has_video = number("pictures()") >= 3.;
+    assert!(has_video || cfg!(target_os = "linux"), "no video");
 
     view.hide();
     // A page rests after ten seconds.
     let hidden = Instant::now();
-    wait_until(&servo, "a rest", || hidden.elapsed() > Duration::from_secs(12));
+    wait_until(&servo, "a rest", || {
+        hidden.elapsed() > Duration::from_secs(12)
+    });
     // Its timers go on, though not as often.
-    let ticks = |view| match ask(&servo, view, "ticks") {
-        JSValue::Number(ticks) => ticks,
-        other => panic!("{other:?}"),
-    };
-    let first = ticks(&view);
-    wait_until(&servo, "timers", || ticks(&view) > first);
+    let first = number("ticks");
+    wait_until(&servo, "timers", || number("ticks") > first);
+    if has_video {
+        // Playback goes on without pictures.
+        let (time, pictures) = (number("video.currentTime"), number("pictures()"));
+        wait_until(&servo, "playback", || number("video.currentTime") != time);
+        let start = Instant::now();
+        wait_until(&servo, "a second", || {
+            start.elapsed() > Duration::from_secs(1)
+        });
+        assert_eq!(number("pictures()"), pictures, "while hidden");
+        assert_eq!(ask(&servo, &view, "video.paused"), JSValue::Boolean(false));
+    }
     assert_eq!(text(&servo, &view, "check()"), "fine", "while hidden");
     wait_until(&servo, "the async function", || {
         ask(&servo, &view, "answered") == JSValue::Number(42.0)
     });
 
     view.show();
+    if has_video {
+        let pictures = number("pictures()");
+        wait_until(&servo, "pictures", || number("pictures()") > pictures + 2.);
+    }
     assert_eq!(text(&servo, &view, "check()"), "fine", "shown again");
     ask(&servo, &view, "waits.return(); 1");
     assert_eq!(ask(&servo, &view, "ended"), JSValue::Boolean(true));

@@ -1446,8 +1446,8 @@ impl ScriptThread {
     /// Added for Sanderling: people keep many tabs open and look at one of them. When all pages of
     /// this thread have been hidden for a while, they keep what cannot be made again. Compiled code
     /// can: a function that still runs is compiled when it is called next. What is left is set
-    /// aside, so that the system can use the room until the page needs it. A page that plays
-    /// something goes on as it is.
+    /// aside, so that the system can use the room until the page needs it. A page that can be heard
+    /// goes on as it is.
     fn rest_while_hidden(&self, cx: &mut JSContext) {
         const LOOK_AGAIN: Duration = Duration::from_secs(10);
         /// A timer can be a little early.
@@ -1466,7 +1466,7 @@ impl ScriptThread {
             self.documents
                 .borrow()
                 .iter()
-                .any(|(_, document)| document.plays_media())
+                .any(|(_, document)| document.plays_sound())
         {
             self.schedule_rest(LOOK_AGAIN);
             return;
