@@ -481,16 +481,6 @@ impl Arrays {
         Ok((len + count).into())
     }
 
-    /// Collects a result before a splice can change the source. Both callers
-    /// have checked the species and the source range.
-    fn copy_elements<'scope>(a: &Scope<'scope, '_>, o: JsObject<'scope>, from: usize, count: usize) -> JsObject<'scope> {
-        let result = a.array_from_slice(&[]);
-        if count > 0 {
-            result.elements().replace_range(a.mc, o.elements(), from, count);
-        }
-        result
-    }
-
     fn slice<'scope>(a: &mut Scope<'scope, '_>, this: Value<'scope>, args: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let (o, len) = Self::target(a, this)?;
         let mut k = Self::relative(a, args.at(0), len, 0.0)?;
@@ -501,7 +491,8 @@ impl Arrays {
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "both are integers from 0 to the array's length")]
             let (from, count) = (k as usize, count as usize);
             a.work(count / Self::ELEMENTS_PER_UNIT)?;
-            return Ok(Self::copy_elements(a, o, from, count).into());
+            let items = o.elements().copied(from, count);
+            return Ok(a.array(items).into());
         }
         let (arr, own) = Self::species_create(a, o, count)?;
         let filled = if own { Filled::of(a, o, k, end)? } else { None };
@@ -584,7 +575,7 @@ impl Arrays {
         let count = count.trunc().clamp(0.0, length - start);
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "they are integers from 0 to the array's length")]
         let (start, count) = (start as usize, count as usize);
-        let removed = Self::copy_elements(a, o, start, count);
+        let removed = a.array(elements.copied(start, count));
         o.elements().splice(a.mc, start, count, items);
         Some(removed.into())
     }
@@ -624,7 +615,7 @@ impl Arrays {
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "they are integers from 0 to the array's length")]
         let (len, start, count) = (len as usize, start as usize, count as usize);
         a.work(len / Self::ELEMENTS_PER_UNIT)?;
-        let removed = Self::copy_elements(a, o, start, count);
+        let removed = a.array(elements.copied(start, count));
         o.elements().splice(a.mc, start, count, items);
         Ok(Some(removed))
     }

@@ -871,20 +871,6 @@ impl<'scope> ValueArray<'scope> {
         self.len.set(u32::try_from(values.len()).expect("array length fits u32"));
     }
 
-    /// Copies a range into a fresh store, avoiding a temporary vector when it fits in one leaf on both sides.
-    pub fn replace_range(&self, mc: &Mutation<'scope>, source: &Self, from: usize, count: usize) {
-        if (1..=FAN).contains(&count)
-            && let Some(cells) = source.piece(from).get(..count)
-        {
-            let fresh = Store::leaf(mc, count, &[]);
-            Self::move_run(mc, cells, &fresh.run_mut(mc, 0)[..count]);
-            self.root.set(mc.gc_scope(), Some(fresh.gc()));
-            self.len.set(u32::try_from(count).expect("a leaf fits u32"));
-        } else {
-            self.replace(mc, &source.copied(from, count));
-        }
-    }
-
     pub fn to_vec(&self) -> alloc::vec::Vec<Value<'scope>> {
         let mut out = alloc::vec::Vec::new();
         self.extend_into(&mut out);
