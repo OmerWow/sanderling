@@ -42,6 +42,8 @@ flowchart LR
   gl --> screen
 ```
 
+How they work, what failed and where they are still slow: [Inside Sanderling's engines](docs/blog/README.md), a series of seven posts.
+
 ## Built for speed
 
 Pages should snap on, not trickle in. So Sanderling:
