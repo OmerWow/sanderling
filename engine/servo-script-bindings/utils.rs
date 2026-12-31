@@ -424,6 +424,9 @@ pub struct CallPolicyInfo {
     pub needs_security_check_on_interface_match: bool,
 }
 
+// Each wrapper passes a fixed WebIDL policy and callback. Specialize the
+// dispatch in that wrapper while keeping the receiver and origin checks here.
+#[inline(always)]
 unsafe fn generic_call<D: DomTypes, const EXCEPTION_TO_REJECTION: bool>(
     cx: &mut JSContext,
     argc: libc::c_uint,

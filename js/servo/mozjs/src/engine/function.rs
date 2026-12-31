@@ -59,44 +59,24 @@ fn call_native<'scope>(
         // Natives know nothing of `document.all`, only of the object behind it.
         a.document_all(this).map_or_else(|| from_value(this), |all| from_value(all.into()))
     };
-    // A short call needs only the callee, receiver and actual arguments.
-    // The native and the collector can write the live slots in every case.
-    let function = from_value(callee.into());
-    let (mut zero, mut one, mut two, mut few, mut many);
-    let vp: &mut [JSVal] = match (construct, args) {
-        (false, []) => {
-            zero = [function, this];
-            &mut zero
-        },
-        (false, [x]) => {
-            one = [function, this, from_value(*x)];
-            &mut one
-        },
-        (false, [x, y]) => {
-            two = [function, this, from_value(*x), from_value(*y)];
-            &mut two
-        },
-        _ => {
-            let count = 2 + args.len() + usize::from(construct);
-            let vp = if count <= 8 {
-                few = [UNDEFINED_VALUE; 8];
-                &mut few[..count]
-            } else {
-                many = vec![UNDEFINED_VALUE; count];
-                &mut many[..]
-            };
-            vp[0] = function;
-            vp[1] = this;
-            for (to, from) in vp[2..].iter_mut().zip(args) {
-                *to = from_value(*from);
-            }
-            if construct {
-                vp[count - 1] = from_value(new_target);
-            }
-            vp
-        }
+    // Most calls have few arguments, for which it is not worth to ask for memory.
+    let count = 2 + args.len() + usize::from(construct);
+    let (mut few, mut many) = ([UNDEFINED_VALUE; 8], Vec::new());
+    let vp = if count <= few.len() {
+        &mut few[..count]
+    } else {
+        many.resize(count, UNDEFINED_VALUE);
+        &mut many[..]
     };
-    let frame = Frame { vp: vp.as_mut_ptr(), len: vp.len() };
+    vp[0] = from_value(callee.into());
+    vp[1] = this;
+    for (to, from) in vp[2..].iter_mut().zip(args) {
+        *to = from_value(*from);
+    }
+    if construct {
+        vp[count - 1] = from_value(new_target);
+    }
+    let frame = Frame { vp: vp.as_mut_ptr(), len: count };
     // A function runs in its own realm, which most often is the one it is called from.
     let elsewhere = callee.get().owner() != a.mc.owner() || !cx.is_entered();
     let depth = cx.realms.borrow().len();
