@@ -16,6 +16,7 @@ from bench_windows import applications
 
 
 CASES = [
+    ("j8-array-slices.js", "slice ok"),
     ("j8-host-frames.js", "host frames ok"),
     ("j8-weighted-calls.js", "frames ok"),
     ("j8-packed-tags.js", "packed ok"),
@@ -122,8 +123,8 @@ def verify_apps(builds):
 
 
 if __name__ == "__main__":
-    if sys.platform == "linux" and sys.argv[1:] in (["--tiers"], ["--tags"], ["--cold"], ["--paths"], ["--dispatch"], ["--host"]):
-        keys = {"--tiers": "RJDS", "--tags": "RJT", "--cold": "RJLH", "--paths": "RJPF", "--dispatch": "RJPF", "--host": "RJPF"}[sys.argv[1]]
+    if sys.platform == "linux" and sys.argv[1:] in (["--tiers"], ["--tags"], ["--cold"], ["--paths"], ["--dispatch"], ["--host"], ["--arrays"]):
+        keys = {"--tiers": "RJDS", "--tags": "RJT", "--cold": "RJLH", "--paths": "RJPF", "--dispatch": "RJPF", "--host": "RJPF", "--arrays": "RJPF"}[sys.argv[1]]
         verify_apps({k: Path("engines")/k/"sanderling" for k in keys})
     elif sys.platform == "win32":
         verify_apps(applications())

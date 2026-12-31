@@ -19,7 +19,7 @@ def timeout(*_):
 def compare(mode):
     tiers = mode != '--tags'
     names = {"R": "Preview 25", "J": "PR on Preview 25"}
-    if mode in ("--paths", "--dispatch", "--host"):
+    if mode in ("--paths", "--dispatch", "--host", "--arrays"):
         names["J"] = "Depth and size"
     if tiers:
         extra = {"D": "Stack depth", "S": "Depth and size"} if mode == "--tiers" else {
@@ -31,6 +31,8 @@ def compare(mode):
             extra = {"P": "Guarded reads", "F": "Closure calls"}
         if mode == "--host":
             extra = {"P": "Short frames", "F": "DOM wrappers"}
+        if mode == "--arrays":
+            extra = {"P": "Slice", "F": "Slice and splice"}
         names.update(extra)
         # Two balanced rotations. Each binary starts twice in each position.
         trials = ("RJSD", "JDRS", "DSJR", "SRDJ", "RSJD", "SDRJ", "DJSR", "JRDS")
@@ -61,11 +63,18 @@ def compare(mode):
         for four in (orders[:4], orders[4:]):
             require(all(set(column) == set(names) for column in zip(*four)), "Unbalanced starting positions")
             require(len({row[i:i+2] for row in four for i in range(3)}) == 12, "Unbalanced adjacencies")
+    first = 1
+    if mode == "--arrays":
+        # Keep each four-round rotation intact on one machine.
+        block = os.environ["SPEEDOMETER_BLOCK"]
+        require(block in ("first", "second"), "Unknown rotation")
+        first = 1 if block == "first" else 5
+        orders = orders[first-1:first+3]
     scores = {k: [] for k in names}
     lines = ["## Speedometer 3.1 on Linux x64", "",
              "| Round | Order | " + " | ".join(names.values()) + " |",
              "| ---: | --- |" + " ---: |" * len(names)]
-    for i, order in enumerate(orders, 1):
+    for i, order in enumerate(orders, first):
         for k in order:
             folder = out/f"round-{i}-{k}"
             print(folder, names[k], flush=True)
@@ -99,5 +108,5 @@ def compare(mode):
 
 
 if __name__ == "__main__":
-    require(sys.argv[1:] in (["--tags"], ["--tiers"], ["--cold"], ["--paths"], ["--dispatch"], ["--host"]), "Specify --tags, --tiers, --cold, --paths, --dispatch or --host")
+    require(sys.argv[1:] in (["--tags"], ["--tiers"], ["--cold"], ["--paths"], ["--dispatch"], ["--host"], ["--arrays"]), "Specify --tags, --tiers, --cold, --paths, --dispatch, --host or --arrays")
     compare(sys.argv[1])

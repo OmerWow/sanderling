@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - compare short host frames and specialized DOM wrappers against Preview 25 on Linux
+name: Speedometer 3.1 - compare contiguous slice and splice copies against Preview 25 on Linux
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -11,7 +11,13 @@ jobs:
   linux:
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        block: [first, second, pages]
+    env:
+      SPEEDOMETER_BLOCK: ${{ matrix.block }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,28 +44,28 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52911000996
-          name: linux-frames25
-          path: frames
+          run-id: 52919251303
+          name: linux-slice25
+          path: slice
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52911000996
-          name: linux-dom25
-          path: dom
+          run-id: 52919251303
+          name: linux-splice25
+          path: splice
       - name: Verify sources, matching toolchains and identical release resources
         shell: bash
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           mkdir -p results engines/{R,J,P,F}
-          test "$(cat frames/revision.txt)" = 92e9156f64509da9b90031d85a182f17fde73bd7
-          test "$(cat dom/revision.txt)" = 0a1213837dfb22461cf10a85dc2d97383d0a75cc
-          echo '84a73e00dcc9c0d7325328d045d587df3de9e907656ff4ebfb891dc0dbfa6efe  frames/sanderling' | sha256sum -c -
-          echo '19883013969602e4416fd796a61d77e5d9fe02024b14c6f31d067cc22897b43d  dom/sanderling' | sha256sum -c -
+          test "$(cat slice/revision.txt)" = ab2b69e1b9d2c16f84b4316c6bf6f4d077cee6a1
+          test "$(cat splice/revision.txt)" = a4f638565d32a76205f3c1f80404454c05b3cfaf
+          echo '861bdd81162f98c6b5ee0689b8f336f727e7fcc484b6efc0df341bd7dbadccc5  slice/sanderling' | sha256sum -c -
+          echo '7edfd63eef280736361d1b638a4d3f3b90790118d1a845fb4421c55dca252a2b  splice/sanderling' | sha256sum -c -
           for slot in P F; do
-            source=frames
-            if [[ "$slot" == F ]]; then source=dom; fi
+            source=slice
+            if [[ "$slot" == F ]]; then source=splice; fi
             cmp "$source/rust.txt" archive/rust.txt
             cmp "$source/inputs.sha256" archive/inputs.sha256
             (cd "$source" && head -1 builds.sha256 | sha256sum -c -)
@@ -97,9 +103,11 @@ jobs:
             libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
           dpkg-query -W libegl1 libgl1 libgl1-mesa-dri > results/graphics.txt
       - name: Check JS, DOM and repeated calls to hot functions on all four builds
+        if: matrix.block != 'pages'
         timeout-minutes: 18
-        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_shapes.py --host
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_shapes.py --arrays
       - name: Compare bitmap and inline SVG geometry, hit targets and complete frames
+        if: matrix.block != 'pages'
         timeout-minutes: 8
         run: |
           xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u - <<'PY'
@@ -110,13 +118,17 @@ jobs:
           compare({k: Path("engines")/k/"sanderling" for k in ("R","J","P","F")})
           PY
       - name: Run the full benchmark with a fresh visible browser for every session
+        if: matrix.block != 'pages'
         timeout-minutes: 146
-        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_linux.py --host
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_linux.py --arrays
       - name: Check cold pricing, warmed calls and reports in fresh processes
+        if: matrix.block == 'pages'
         shell: bash
         timeout-minutes: 60
         run: |
           set -euo pipefail
+          lscpu > results/page-cpu.txt
+          echo "$ImageVersion" > results/page-image.txt
           for label in R J P F; do cp "engines/$label/sanderling" "engines/$label/$label"; done
           for page in pricing reports; do
             rounds=60
@@ -127,7 +139,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: speedometer-linux-host25
+          name: speedometer-linux-arrays25-${{ matrix.block }}
           path: results/
           retention-days: 7
           if-no-files-found: warn
