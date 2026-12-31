@@ -758,7 +758,7 @@ impl Ic {
             return None;
         }
         if shape != self.shape.get() {
-            return self.other_own(d, shape);
+            return self.other_value(o, shape);
         }
         let slot = self.slot.get() as usize;
         let depth = usize::from(self.depth.get());
@@ -775,19 +775,35 @@ impl Ic {
         holder.props().read_near(slot)
     }
 
-    /// An own data slot at a polymorphic read. The other shapes are traced
-    /// with this instruction. Never reuse a prototype or an accessor here.
+    /// A read that missed the last data shape. Check the whole path again:
+    /// a different object of this shape can have different prototypes.
     #[inline]
-    fn other_own<'scope>(&self, d: &Object<'scope>, shape: usize) -> Option<Value<'scope>> {
-        let others = self.far.get()?.others.borrow();
-        if others.is_empty() || others.len() > CASES || shape == DICT || !d.has_ordinary_properties() {
+    fn other_value<'scope>(&self, o: JsObject<'scope>, shape: usize) -> Option<Value<'scope>> {
+        let far = self.far.get()?;
+        let d = o.get();
+        if shape == DICT || !d.has_ordinary_properties() {
+            return None;
+        }
+        if far.absent.get() == shape && self.absent(o) {
+            return Some(Value::Undefined);
+        }
+        let others = far.others.borrow();
+        if others.is_empty() || others.len() > CASES {
             return None;
         }
         let found = &others.iter().find(|m| m.found.shape == shape)?.found;
-        if found.kind != Kind::Data || found.depth != 0 {
-            return None;
+        let mut holder = d;
+        for &expected in found.chain.get(..usize::from(found.depth))? {
+            holder = holder.proto()?.get();
+            if !holder.has_ordinary_properties() || !plain(holder) || addr(holder) != expected {
+                return None;
+            }
         }
-        d.props().read_near(found.slot as usize)
+        match found.kind {
+            Kind::Data => holder.props().read_near(found.slot as usize),
+            Kind::Absent => holder.proto().is_none().then_some(Value::Undefined),
+            Kind::Accessor => None,
+        }
     }
 
     /// The accessor that a load or store found the last time, if `o` still leads to one there.
