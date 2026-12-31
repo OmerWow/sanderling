@@ -47,7 +47,7 @@ use net_traits::cookie_context::CookieContext;
 use net_traits::pub_domains::{is_same_site, reg_suffix};
 use net_traits::request::{
     BodyChunkRequest, BodyChunkResponse, CacheMode, CredentialsMode, Destination, Initiator,
-    Origin, RedirectMode, Referrer, Request, RequestBuilder, RequestClient, RequestMode,
+    Origin, RedirectMode, Referrer, Request, RequestBuilder, RequestMode,
     ResponseTainting, ServiceWorkersMode, TraversableForUserPrompts, get_cors_unsafe_header_names,
     is_cors_non_wildcard_request_header_name, is_cors_safelisted_method,
     is_cors_safelisted_request_header,
@@ -70,6 +70,7 @@ use servo_base::generic_channel::GenericSharedMemory;
 use servo_base::id::HistoryStateId;
 use servo_config::pref;
 use servo_url::origin::{BROWSER_SCHEME, EXTENSION_SCHEME};
+use servo_url::outside::leads_outside;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::mpsc::{
     Receiver as TokioReceiver, Sender as TokioSender, UnboundedReceiver, UnboundedSender, channel,
@@ -1165,7 +1166,7 @@ pub(crate) async fn http_fetch(
         request.client.as_ref().is_some_and(|client| {
             cross_origin_resource_policy_check(
                 &request.origin,
-                client,
+                client.policy_container.embedder_policy.value,
                 &response,
                 ForNavigation::No,
             ) == CrossOriginResourcePolicy::Blocked
@@ -1223,6 +1224,15 @@ pub(crate) async fn http_fetch(
                         let Err(error) = note_page_redirect(request, &response, to)
                     {
                         return Response::network_error(error);
+                    }
+                    // Those of other apps are for `outside_links`, and an error page says so of the
+                    // rest.
+                    if let Some(Ok(to)) = &location_url &&
+                        !is_from_extension &&
+                        !matches!(to.scheme(), "http" | "https") &&
+                        !leads_outside(to.as_url())
+                    {
+                        return Response::network_error(NetworkError::UnsupportedScheme);
                     }
                     response.actual_response_mut().location_url = location_url;
                     response
@@ -1781,7 +1791,8 @@ async fn http_network_or_cache_fetch_once(
 
     // Step 8.4: If Cross-Origin-Embedder-Policy allows credentials with request returns false, then
     // set includeCredentials to false.
-    // TODO(#33616): Requires request's client object
+    let include_credentials =
+        include_credentials && !http_request.embedder_policy_forbids_credentials();
 
     // Step 8.5 Let contentLength be httpRequest’s body’s length, if httpRequest’s body is non-null;
     // otherwise null.
@@ -2414,21 +2425,23 @@ async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut 
 ///
 /// This is obtained from [cross_origin_resource_policy_check]
 #[derive(PartialEq)]
-enum CrossOriginResourcePolicy {
+pub(crate) enum CrossOriginResourcePolicy {
     Allowed,
     Blocked,
 }
 
-enum ForNavigation {
-    #[expect(dead_code)]
+pub(crate) enum ForNavigation {
     Yes,
     No,
 }
 
 /// <https://fetch.spec.whatwg.org/#cross-origin-resource-policy-check>
-fn cross_origin_resource_policy_check(
+///
+/// Changed for Sanderling: takes the policy of the client instead of the client, as that of a page
+/// in a frame is the page around it, which has not asked for it if the frame navigates itself.
+pub(crate) fn cross_origin_resource_policy_check(
     origin: &Origin,
-    request_client: &RequestClient,
+    embedder_policy: EmbedderPolicyValue,
     response: &Response,
     for_navigation: ForNavigation,
 ) -> CrossOriginResourcePolicy {
@@ -2437,7 +2450,6 @@ fn cross_origin_resource_policy_check(
     // That's the default value of the enum
 
     // Step 2. Let embedderPolicy be settingsObject’s policy container’s embedder policy.
-    let embedder_policy = &request_client.policy_container.embedder_policy;
 
     // Step 3. If the cross-origin resource policy internal check with origin, "unsafe-none",
     // response, and forNavigation returns blocked, then return blocked.
@@ -2460,7 +2472,7 @@ fn cross_origin_resource_policy_check(
     // value, response, and forNavigation returns allowed, then return allowed.
     if cross_origin_resource_policy_internal_check(
         origin,
-        embedder_policy.value,
+        embedder_policy,
         response,
         &for_navigation,
     ) == CrossOriginResourcePolicy::Allowed
@@ -2504,6 +2516,11 @@ fn cross_origin_resource_policy_internal_check(
             EmbedderPolicyValue::UnsafeNone => None,
             // Set policy to `same-origin`.
             EmbedderPolicyValue::RequireCorp => Some("same-origin"),
+            // Set policy to `same-origin` if: response’s request-includes-credentials is true, or
+            // forNavigation is true.
+            EmbedderPolicyValue::Credentialless => (response.request_includes_credentials ||
+                matches!(for_navigation, ForNavigation::Yes))
+            .then_some("same-origin"),
         });
 
     // Step 5. Switch on policy:

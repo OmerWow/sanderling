@@ -62,6 +62,8 @@ pub mod http_status;
 pub mod image_cache;
 pub mod mime_classifier;
 pub mod doubted_sites;
+pub mod opener_policy;
+pub mod page_policies;
 pub mod page_redirects;
 pub mod playback_sites;
 pub mod policy_container;
@@ -71,6 +73,7 @@ pub mod request;
 pub(crate) mod resource_fetch_timing;
 pub mod response;
 pub mod sites;
+pub mod structured_token;
 pub use resource_fetch_timing::{
     RedirectEndValue, RedirectStartValue, ResourceAttribute, ResourceFetchTiming,
     ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType,
@@ -1254,6 +1257,8 @@ pub struct Metadata {
     pub tls_security_info: Option<TlsSecurityInfo>,
     /// Redirect taint of response
     pub redirect_taint: RedirectTaint,
+    /// Sanderling: whether this is for a page that is isolated, see [`page_policies::settle`].
+    pub is_isolated: bool,
 }
 
 impl Metadata {
@@ -1272,6 +1277,7 @@ impl Metadata {
             redirected: false,
             tls_security_info: None,
             redirect_taint: Default::default(),
+            is_isolated: false,
         }
     }
 

@@ -172,6 +172,11 @@ winresource = "0.1"
 name = "companions"
 harness = false
 
+[[test]]
+# The same for an app that opens addresses.
+name = "other_apps"
+harness = false
+
 [dev-dependencies]
 # For the ids of tabs.
 servo-base = "=0.9.0"

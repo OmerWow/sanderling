@@ -3513,6 +3513,7 @@ dependencies = [
  "j8framework",
  "j8lockfree",
  "j8taskqueue",
+ "memchr",
  "num-bigint 0.4.8",
  "num-traits",
  "ryu-js",

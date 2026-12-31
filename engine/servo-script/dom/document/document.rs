@@ -5702,6 +5702,18 @@ impl Document {
         shadow_roots.remove(&Dom::from_ref(shadow_root));
     }
 
+    /// Whether an element in one of the document's shadow trees may have all the names that `bits`
+    /// stand for. See [`Element::subtree_may_have`].
+    pub(crate) fn shadow_trees_may_have(&self, no_gc: &NoGC, bits: u64) -> bool {
+        self.shadow_roots.borrow().iter().any(|shadow_root| {
+            shadow_root
+                .upcast::<Node>()
+                .children_unrooted(no_gc)
+                .filter_map(UnrootedDom::downcast::<Element>)
+                .any(|element| element.subtree_may_have(bits))
+        })
+    }
+
     pub(crate) fn invalidate_shadow_roots_stylesheets(&self) {
         self.shadow_roots_styles_changed.set(true);
     }
@@ -6168,6 +6180,15 @@ impl Document {
         } else {
             DocumentVisibilityState::Visible
         };
+        let playing: Vec<DomRoot<HTMLMediaElement>> = self
+            .active_media_elements
+            .borrow()
+            .iter()
+            .map(|element| DomRoot::from_ref(&**element))
+            .collect();
+        for element in &playing {
+            element.follow_tab_visibility();
+        }
         self.update_visibility_state(cx, state);
     }
 

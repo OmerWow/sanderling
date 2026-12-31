@@ -1,6 +1,7 @@
 //! Whether an extension loses what an optional permission gave it as soon as the permission is taken
-//! back, and has it again when the user allows it again. All in one test, because a process can have
-//! only one Servo.
+//! back, and has it again when the user allows it again. Also whether its manifest can allow its
+//! pages to run code that is not among its files. All in one test, because a process can have only
+//! one Servo.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -87,6 +88,25 @@ const SCRIPT: &str = r#"
             await call("again", "again").catch(() => names.push(name));
         }
         return names.join();
+    };
+    // What runs of a string, a script from elsewhere, a string in a worker, and WebAssembly.
+    const run = async () => {
+        const attempt = (action) => { try { return action(); } catch (error) { return error.name; } };
+        const load = (src) => new Promise((done) => {
+            const script = document.createElement("script");
+            script.onload = () => done("loaded");
+            script.onerror = () => done("blocked");
+            script.src = src;
+            document.head.append(script);
+        });
+        const inWorker = new Promise((done) => {
+            new Worker("worker.js").onmessage = ({ data }) => done(data);
+        });
+        const empty = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+        return [
+            attempt(() => eval("1")), attempt(() => new Function("return 1")()), await load(site + "x"),
+            await load("content.js"), await inWorker, attempt(() => String(new WebAssembly.Module(empty))),
+        ].join();
     };
     const redirected = async (path) => {
         const response = await fetch(site + path);
@@ -276,11 +296,19 @@ fn what_a_permission_gave_ends_with_it() {
         "manifest_version": 3, "name": "Test", "version": "1.0", "site": site, "action": {},
         "host_permissions": ["http://127.0.0.1/*"],
         "optional_permissions": PERMISSIONS,
+        // More than Chrome allows.
+        "content_security_policy": {
+            "extension_pages": "script-src 'self' 'unsafe-eval' 'unsafe-inline' http://127.0.0.1:*",
+        },
     });
     for (name, text) in [
         ("manifest.json", manifest.to_string().as_str()),
         ("page.html", "<!DOCTYPE html><script src=page.js></script>"),
         ("page.js", SCRIPT),
+        (
+            "worker.js",
+            "try { postMessage(eval('1')); } catch (error) { postMessage(error.name); }",
+        ),
         (
             "content.js",
             "document.documentElement.dataset.script = 'ran';",
@@ -394,6 +422,12 @@ fn what_a_permission_gave_ends_with_it() {
     // What it has registered counts again once the user allows it.
     allow();
     assert_eq!(look(), everything());
+
+    // The policy in its manifest does not count for more than what Chrome allows.
+    assert_eq!(
+        browser.text(&own, "run()"),
+        "EvalError,EvalError,blocked,loaded,EvalError,[object WebAssembly.Module]"
+    );
 
     // The address that an answer came from.
     assert_eq!(browser.text(&own, "redirected('from')"), "to,true,/to");

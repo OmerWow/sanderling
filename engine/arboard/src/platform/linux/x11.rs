@@ -424,6 +424,11 @@ impl Inner {
 		Err(Error::ContentNotAvailable)
 	}
 
+	/// Added for Sanderling: what programs ask for when they want what is stored as `UTF8_STRING`.
+	fn names_of_text(&self) -> [Atom; 3] {
+		[self.atoms.UTF8_MIME_0, self.atoms.UTF8_MIME_1, self.atoms.TEXT_MIME_UNKNOWN]
+	}
+
 	fn atom_of(&self, selection: LinuxClipboardKind) -> Atom {
 		match selection {
 			LinuxClipboardKind::Clipboard => self.atoms.CLIPBOARD,
@@ -615,7 +620,7 @@ impl Inner {
 			let data = self.selection_of(selection).data.read();
 			let (data_targets, excluded) = if let Some(data_list) = &*data {
 				// Estimation based on current data types, plus the other UTF-8 ones, plus `SAVE_TARGETS`.
-				let mut targets = Vec::with_capacity(data_list.len() + 3);
+				let mut targets = Vec::with_capacity(data_list.len() + 4);
 				let mut excluded = false;
 
 				for data in data_list {
@@ -623,8 +628,7 @@ impl Inner {
 					if data.format == self.atoms.UTF8_STRING {
 						// When we are storing a UTF8 string,
 						// add all equivalent formats to the supported targets
-						targets.push(self.atoms.UTF8_MIME_0);
-						targets.push(self.atoms.UTF8_MIME_1);
+						targets.extend(self.names_of_text());
 					}
 
 					if data.format == self.atoms.X_KDE_PASSWORDMANAGERHINT {
@@ -669,7 +673,15 @@ impl Inner {
 			trace!("Handling request for (probably) the clipboard contents.");
 			let data = self.selection_of(selection).data.read();
 			if let Some(data_list) = &*data {
-				success = match data_list.iter().find(|d| d.format == event.target) {
+				// Changed for Sanderling: text also goes out under its other names. They were offered,
+				// but whoever asked for one of them was refused. On GNOME with Wayland, Chromium and
+				// Brave pasted nothing then.
+				let format = if self.names_of_text().contains(&event.target) {
+					self.atoms.UTF8_STRING
+				} else {
+					event.target
+				};
+				success = match data_list.iter().find(|d| d.format == format) {
 					Some(data) => {
 						self.server
 							.conn
@@ -1195,6 +1207,53 @@ impl Drop for Clipboard {
 					}
 				}
 			}
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Whoever offers something under a name has to hand it out when asked for it by that name.
+	#[test]
+	fn text_goes_out_under_every_name_that_is_offered() {
+		// `ask` below connects by itself, so this needs a server, but no window.
+		if std::env::var_os("DISPLAY").is_none() {
+			eprintln!("There is no X server to try this with.");
+			return;
+		}
+		let clipboard = Clipboard::new().unwrap();
+		// Not the one that people paste from, as another test uses that.
+		let selection = LinuxClipboardKind::Secondary;
+		let text = "text \u{e4}\u{20ac}";
+		let inner = &clipboard.inner;
+		let ask = |target| inner.read_single(&XContext::new().unwrap(), selection, target);
+
+		clipboard.set_text(text.into(), selection, WaitConfig::None, false).unwrap();
+		let names = [
+			inner.atoms.UTF8_STRING,
+			inner.atoms.UTF8_MIME_0,
+			inner.atoms.UTF8_MIME_1,
+			inner.atoms.TEXT_MIME_UNKNOWN,
+		];
+		for name in names {
+			assert_eq!(ask(name).unwrap(), text.as_bytes(), "{}", inner.atom_name_dbg(name));
+		}
+		assert!(ask(inner.atoms.HTML).is_err());
+
+		clipboard
+			.set_html("<b>text</b>".into(), Some(text.into()), selection, WaitConfig::None, false)
+			.unwrap();
+		assert_eq!(ask(inner.atoms.TEXT_MIME_UNKNOWN).unwrap(), text.as_bytes());
+		assert_eq!(ask(inner.atoms.HTML).unwrap(), b"<b>text</b>");
+
+		// Without text there is none under any name.
+		clipboard
+			.set_html("<b>text</b>".into(), None, selection, WaitConfig::None, false)
+			.unwrap();
+		for name in names {
+			assert!(ask(name).is_err(), "{}", inner.atom_name_dbg(name));
 		}
 	}
 }

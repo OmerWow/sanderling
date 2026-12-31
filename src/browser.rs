@@ -4,6 +4,7 @@
 mod ad_blocking;
 mod address_clicks;
 mod address_menu;
+mod app_links;
 mod bookmark_bar;
 mod extension_installs;
 mod extension_moves;
@@ -343,10 +344,13 @@ struct Browser {
     undrawn_since: Option<Instant>,
     /// The window comes before getting ready for pages.
     has_drawn: bool,
+    /// Whether the window has got another size since the last time something was drawn.
+    is_resized: bool,
     /// For `--pdf`. None before it has started.
     has_saved_pdf: Option<bool>,
     /// Lists, menus and messages of pages. Only those of the active tab show.
     overlays: Vec<Overlay>,
+    app_links: app_links::AppLinks,
     tabs: Rc<Tabs>,
     servo: Servo,
     strip: Strip,
@@ -722,8 +726,10 @@ impl Browser {
             title: String::new(),
             undrawn_since: None,
             has_drawn: false,
+            is_resized: false,
             has_saved_pdf: None,
             overlays: Vec::new(),
+            app_links: app_links::AppLinks::default(),
             tabs,
             servo,
             strip,
@@ -888,6 +894,7 @@ impl Browser {
         }
         self.tabs.clean_up();
         self.update_controls();
+        self.update_app_links();
         self.update_password_windows();
         self.update_passkeys();
         self.open_chosen_files();
@@ -921,6 +928,7 @@ impl Browser {
             self.page_input = None;
             self.close_popup();
             self.close_lists();
+            self.overlays.iter_mut().for_each(Overlay::hidden);
             self.close_find_bar();
             self.address.set("");
             // An empty tab is for typing an address in.
@@ -1093,7 +1101,7 @@ impl Browser {
     }
 
     fn draw(&mut self) {
-        self.tabs.is_frame_ready.set(false);
+        let has_new_frame = self.tabs.is_frame_ready.take();
         self.undrawn_since = None;
         self.has_drawn = true;
         self.update_popup();
@@ -1101,10 +1109,20 @@ impl Browser {
             popup.prepare();
         }
         self.prepare_side_panel();
+        let page = self.tabs.page();
+        if page.is_none()
+            && has_new_frame
+            && let Some(hidden) = self.tabs.any_page()
+        {
+            // While an empty tab is in front, the pages behind it have nothing to show. But the engine
+            // tells of its frame again and again until somebody paints it, and each time the
+            // window would be drawn again.
+            hidden.paint();
+        }
         // A page that has nothing to show yet draws nothing, and must not leave another page's
         // picture under its own address.
         self.clear();
-        if let Some(page) = self.tabs.page() {
+        if let Some(page) = page {
             page.paint();
         }
         if self.tabs.strip_height() > 0 {
@@ -1195,6 +1213,12 @@ impl Browser {
         self.draw_frame();
         self.window.pre_present_notify();
         self.context.present();
+        // On X11 without a driver for the graphics card, the first picture after that still goes into a
+        // buffer of the old size, and shows shifted. Pages soon draw another one, but the page of a new
+        // tab stayed like that until the mouse moved.
+        if std::mem::take(&mut self.is_resized) && cfg!(target_os = "linux") {
+            self.window.request_redraw();
+        }
     }
 
     fn draw_private_note(&mut self) {
@@ -1339,7 +1363,10 @@ impl Browser {
         }
         let panel = self.tabs.panel_page.get();
         self.overlays
-            .retain(|overlay| self.tabs.has(overlay.page) || Some(overlay.page) == panel);
+            .retain(|overlay| match overlay.page {
+                Some(page) => self.tabs.has(page) || Some(page) == panel,
+                None => self.tabs.page().is_none(),
+            });
         self.update_ime();
     }
 
@@ -1393,6 +1420,7 @@ impl Browser {
                 &click.item,
                 &click.info,
             ),
+            Outcome::OpenApp(url) => self.open_app(url),
             Outcome::Stays | Outcome::Closed => {}
         }
         self.window.request_redraw();
@@ -1460,6 +1488,7 @@ impl Browser {
 
     /// Call this when the window has another size.
     fn resized(&mut self) {
+        self.is_resized = true;
         self.frame_changed();
         self.window.note_size();
         self.close_popup();
@@ -1475,7 +1504,7 @@ impl Browser {
         let panel = (self.tabs.panel_page.get()).map(|page| (page, self.panel_room()));
         for overlay in &mut self.overlays {
             match panel {
-                Some((page, room)) if page == overlay.page => overlay.center(room),
+                Some((page, room)) if Some(page) == overlay.page => overlay.center(room),
                 _ => overlay.center(room),
             }
         }
@@ -3544,7 +3573,7 @@ fn overlay<'a>(overlays: &'a mut [Overlay], tabs: &Tabs) -> Option<&'a mut Overl
     overlays
         .iter_mut()
         .rev()
-        .find(|overlay| [page, panel].contains(&Some(overlay.page)))
+        .find(|overlay| overlay.page == page || overlay.page.is_some() && overlay.page == panel)
 }
 
 /// Whether a key pastes into a text box.

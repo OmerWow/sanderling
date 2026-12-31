@@ -152,7 +152,7 @@ impl Browser {
     /// Closes what belongs to a page that goes to another window. Returns the questions of its
     /// servers for a password, which it still waits for there.
     fn page_leaves(&mut self, page: WebViewId) -> Vec<(WebViewId, AuthenticationRequest)> {
-        self.overlays.retain(|overlay| overlay.page != page);
+        self.overlays.retain(|overlay| overlay.page != Some(page));
         self.tabs.cancel_passkeys_of(page);
         self.close_find_bar();
         let mut requests = Vec::new();

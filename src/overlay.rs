@@ -2,6 +2,7 @@
 //! the right-click menu, colours, and messages.
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use sanderling::extensions::{MenuEntry, MenuKind};
 use serde_json::Value;
@@ -69,7 +70,21 @@ pub enum Outcome {
     SavePage,
     /// Closed, and this item of an extension was chosen.
     Extension(ExtensionClick),
+    /// Closed, and this address is to go to its app.
+    OpenApp(Url),
 }
+
+/// What the browser itself asks or says about a page, such as whether it may open another app.
+pub struct Question {
+    pub title: String,
+    pub text: String,
+    /// The address to open and what the button for that says. None if there is nothing to choose.
+    pub app_link: Option<(Url, &'static str)>,
+}
+
+/// A click or a key this soon after a question has come was meant for the page. So are those that
+/// follow it fast, as in a game.
+const CALM: Duration = Duration::from_millis(500);
 
 pub struct ExtensionClick {
     pub page: WebViewId,
@@ -189,12 +204,20 @@ enum Content {
         field: TextField,
         buttons: Vec<Rect>,
     },
+    Question {
+        app_link: Option<(Url, &'static str)>,
+        lines: Vec<Line>,
+        buttons: Vec<Rect>,
+        /// Since when it has been on the screen without a click or a key that was not meant for it.
+        calm_since: Option<Instant>,
+    },
 }
 
 pub struct Overlay {
-    /// The page that it belongs to.
-    pub page: WebViewId,
-    id: EmbedderControlId,
+    /// The page that it belongs to. None if the tab has none.
+    pub page: Option<WebViewId>,
+    /// None if no page has asked for it.
+    id: Option<EmbedderControlId>,
     canvas: Canvas,
     room: Room,
     /// On the window, in pixels of the screen.
@@ -322,8 +345,8 @@ impl Overlay {
         };
         Some(
             Self {
-                page,
-                id,
+                page: Some(page),
+                id: Some(id),
                 canvas: Canvas::new(window),
                 room,
                 place,
@@ -337,8 +360,60 @@ impl Overlay {
         )
     }
 
+    /// A question of the browser about a page.
+    pub fn ask(
+        page: Option<WebViewId>,
+        question: Question,
+        window: Rc<WindowRenderingContext>,
+        fonts: &mut Fonts,
+        room: Room,
+    ) -> Self {
+        let count = if question.app_link.is_some() { 2 } else { 1 };
+        let layout = Layout::new(&question.title, &question.text, None, count, fonts, room);
+        Self {
+            page,
+            id: None,
+            canvas: Canvas::new(window),
+            room,
+            place: layout.place,
+            content: Some(Content::Question {
+                app_link: question.app_link,
+                lines: layout.lines,
+                buttons: layout.buttons,
+                calm_since: None,
+            }),
+            rows: Vec::new(),
+            chosen: None,
+            offset: 0.0,
+            is_drawn: false,
+        }
+    }
+
     pub fn is(&self, id: EmbedderControlId) -> bool {
-        self.id == id
+        self.id == Some(id)
+    }
+
+    pub fn is_question(&self) -> bool {
+        matches!(self.content, Some(Content::Question { .. }))
+    }
+
+    /// Another tab is on the screen now.
+    pub fn hidden(&mut self) {
+        if let Some(Content::Question { calm_since, .. }) = &mut self.content {
+            *calm_since = None;
+        }
+    }
+
+    /// Whether a click or a key now can be an answer. If not, that has to wait once more.
+    fn is_calm(&mut self) -> bool {
+        let Some(Content::Question { calm_since, .. }) = &mut self.content else {
+            return true;
+        };
+        let is_calm = calm_since.is_some_and(|since| since.elapsed() >= CALM);
+        if !is_calm && calm_since.is_some() {
+            *calm_since = Some(Instant::now());
+        }
+        is_calm
     }
 
     pub fn is_closed(&self) -> bool {
@@ -347,7 +422,10 @@ impl Overlay {
 
     /// Messages stay until they are answered. Clicking elsewhere closes the others.
     pub fn is_dialog(&self) -> bool {
-        matches!(self.content, Some(Content::Dialog { .. }))
+        matches!(
+            self.content,
+            Some(Content::Dialog { .. } | Content::Question { .. })
+        )
     }
 
     pub fn is_select(&self) -> bool {
@@ -429,7 +507,12 @@ impl Overlay {
                 Outcome::Stays
             };
         }
-        if let Some(Content::Dialog { buttons, .. }) = &self.content {
+        if !self.is_calm() {
+            return Outcome::Stays;
+        }
+        if let Some(Content::Dialog { buttons, .. } | Content::Question { buttons, .. }) =
+            &self.content
+        {
             let (x, y) = self.inside(point);
             let button = buttons.iter().position(|button| button.contains((x, y)));
             return match button {
@@ -494,6 +577,19 @@ impl Overlay {
             self.toggle(index);
             return Outcome::Stays;
         }
+        // A held key comes again and again, and never gets there.
+        if !self.is_calm() {
+            return Outcome::Stays;
+        }
+        if let Some(Content::Question { app_link, .. }) = &mut self.content {
+            let app_link = app_link.take();
+            self.content = None;
+            return app_link.map_or(Outcome::Closed, |(url, _)| Outcome::OpenApp(url));
+        }
+        // Pages have asked for all the others.
+        let Some(owner) = self.page else {
+            return self.dismiss();
+        };
         match (self.content.take(), action) {
             (Some(Content::Menu { menu, .. }), Some(Action::Inspect)) => {
                 let point = menu.position().min.to_f32();
@@ -504,7 +600,7 @@ impl Overlay {
                 let entry = &entries[index];
                 if let MenuKind::Item { id, .. } = &entry.kind {
                     let click = ExtensionClick {
-                        page: self.page,
+                        page: owner,
                         extension_id: entry.extension_id.clone(),
                         item: id.clone(),
                         info: menu.element_info().clone(),
@@ -533,7 +629,7 @@ impl Overlay {
                 let url = match what {
                     Saved::Page => return Outcome::SavePage,
                     Saved::Link => match info.link_url {
-                        Some(url) => return Outcome::SaveLink(self.page, url),
+                        Some(url) => return Outcome::SaveLink(owner, url),
                         None => None,
                     },
                     Saved::Picture => info.image_url,
@@ -543,7 +639,7 @@ impl Overlay {
                 let page = info.frame.map(|(_, url)| url).or(info.page_url);
                 if let Some(url) = url {
                     let page = page.unwrap_or_else(|| url.clone());
-                    return Outcome::SaveFile(self.page, url, page);
+                    return Outcome::SaveFile(owner, url, page);
                 }
             }
             (Some(Content::Menu { menu, .. }), Some(Action::CopyPicture)) => {
@@ -552,7 +648,7 @@ impl Overlay {
                 if let Some(url) = info.image_url {
                     let page = info.frame.map(|(_, url)| url).or(info.page_url);
                     let page = page.unwrap_or_else(|| url.clone());
-                    return Outcome::CopyPicture(self.page, url, page);
+                    return Outcome::CopyPicture(owner, url, page);
                 }
             }
             (Some(Content::Menu { menu, .. }), Some(Action::CopyAddress(what))) => {
@@ -639,6 +735,7 @@ impl Overlay {
     pub fn dismiss(&mut self) -> Outcome {
         match self.content.take() {
             Some(Content::Dialog { dialog, .. }) => dialog.dismiss(),
+            Some(Content::Question { .. }) => {}
             // Keeps what was selected before.
             Some(Content::Select(select)) => select.submit(),
             Some(Content::Menu { menu, .. }) => menu.dismiss(),
@@ -698,6 +795,9 @@ impl Overlay {
             self.is_drawn = true;
             self.draw_picture(fonts, theme);
         }
+        if let Some(Content::Question { calm_since, .. }) = &mut self.content {
+            calm_since.get_or_insert_with(Instant::now);
+        }
         self.canvas
             .show(self.place.x0.round() as i32, self.place.y0.round() as i32);
     }
@@ -718,24 +818,39 @@ impl Overlay {
 
         if let Some(Content::Color { picker, .. }) = &mut self.content {
             picker.draw(canvas, fonts, colors, scale);
-        } else if let Some(Content::Dialog {
-            dialog,
-            lines,
-            field,
-            buttons,
-        }) = &self.content
-        {
+        } else if let Some((lines, prompt, buttons, labels)) = match &self.content {
+            Some(Content::Dialog {
+                dialog,
+                lines,
+                field,
+                buttons,
+            }) => {
+                let prompt = matches!(dialog, SimpleDialog::Prompt(_)).then_some(field);
+                Some((lines, prompt, buttons, ["OK", "Cancel"]))
+            }
+            Some(Content::Question {
+                app_link,
+                lines,
+                buttons,
+                ..
+            }) => {
+                let label = app_link.as_ref().map_or("OK", |(_, label)| label);
+                Some((lines, None, buttons, [label, "Cancel"]))
+            }
+            _ => None,
+        } {
+            let is_question = matches!(self.content, Some(Content::Question { .. }));
             for (index, line) in lines.iter().enumerate() {
                 let y = (DIALOG_PADDING + index as f64 * LINE + 14.0) * scale;
-                // The first says which site this is.
-                let color = if index == 0 {
+                // The first of a page's own says which site this is.
+                let color = if index == 0 && !is_question {
                     colors.faint
                 } else {
                     colors.text
                 };
                 canvas.text(line, size, (DIALOG_PADDING * scale, y), color);
             }
-            if let SimpleDialog::Prompt(_) = dialog {
+            if let Some(field) = prompt {
                 let bottom = buttons[0].y0 - DIALOG_PADDING / 2.0;
                 let place = Rect::new(
                     DIALOG_PADDING,
@@ -746,12 +861,12 @@ impl Overlay {
                 strip::draw_field(canvas, fonts, field, place, true, scale, colors);
             }
             for (index, place) in buttons.iter().enumerate() {
-                let (label, back, text) = match index {
-                    0 => ("OK", colors.accent, colors.front),
-                    _ => ("Cancel", colors.field, colors.text),
+                let (back, text) = match index {
+                    0 => (colors.accent, colors.front),
+                    _ => (colors.field, colors.text),
                 };
                 canvas.fill(&rounded(*place, 6.0, scale), back);
-                let line = fonts.line(label, size);
+                let line = fonts.line(labels[index], size);
                 let x = place.center().x * scale - f64::from(line.width) / 2.0;
                 let y = (place.center().y + strip::TEXT_SIZE * 0.36) * scale;
                 canvas.text(&line, size, (x, y), text);
@@ -986,46 +1101,72 @@ fn dialog_content(
     fonts: &mut Fonts,
     room: Room,
 ) -> (Content, Rect) {
-    let size = (strip::TEXT_SIZE * room.scale) as f32;
-    let width = DIALOG_WIDTH.min((room.width - room.left) / room.scale);
-    let message: String = dialog.message().chars().take(LONGEST_MESSAGE).collect();
-    let text_width = ((width - 2.0 * DIALOG_PADDING) * room.scale) as f32;
-    let mut lines = vec![fonts.line(&format!("{site} says"), size)];
-    lines.extend(
-        wrap(&message, |text| fonts.line(text, size).width <= text_width)
-            .iter()
-            .take(MOST_LINES)
-            .map(|text| fonts.line(text, size)),
-    );
     let mut field = TextField::default();
-    let mut height = DIALOG_PADDING + lines.len() as f64 * LINE + DIALOG_PADDING / 2.0;
+    let mut field_height = None;
     if let SimpleDialog::Prompt(prompt) = &dialog {
         field.set(prompt.current_value());
         field.select_all();
-        height += FIELD + DIALOG_PADDING / 2.0;
+        field_height = Some(FIELD);
     }
     let count = if matches!(dialog, SimpleDialog::Alert(_)) {
         1
     } else {
         2
     };
-    let buttons = (0..count)
-        .map(|index| {
-            let right = width - DIALOG_PADDING - index as f64 * (BUTTON.0 + 8.0);
-            Rect::new(right - BUTTON.0, height, right, height + BUTTON.1)
-        })
-        .collect();
-    height += BUTTON.1 + DIALOG_PADDING;
-
-    let (width, height) = ((width * room.scale).round(), (height * room.scale).round());
-    let place = centered(width, height, room);
+    let title = format!("{site} says");
+    let layout = Layout::new(&title, dialog.message(), field_height, count, fonts, room);
     let content = Content::Dialog {
         dialog,
-        lines,
+        lines: layout.lines,
         field,
-        buttons,
+        buttons: layout.buttons,
     };
-    (content, place)
+    (content, layout.place)
+}
+
+/// Where the parts of a message are.
+struct Layout {
+    lines: Vec<Line>,
+    buttons: Vec<Rect>,
+    place: Rect,
+}
+
+impl Layout {
+    fn new(
+        title: &str,
+        text: &str,
+        field: Option<f64>,
+        count: usize,
+        fonts: &mut Fonts,
+        room: Room,
+    ) -> Self {
+        let size = (strip::TEXT_SIZE * room.scale) as f32;
+        let width = DIALOG_WIDTH.min((room.width - room.left) / room.scale);
+        let text: String = text.chars().take(LONGEST_MESSAGE).collect();
+        let text_width = ((width - 2.0 * DIALOG_PADDING) * room.scale) as f32;
+        let mut lines = vec![fonts.line(title, size)];
+        lines.extend(
+            wrap(&text, |text| fonts.line(text, size).width <= text_width)
+                .iter()
+                .take(MOST_LINES)
+                .map(|text| fonts.line(text, size)),
+        );
+        let mut height = DIALOG_PADDING + lines.len() as f64 * LINE + DIALOG_PADDING / 2.0;
+        height += field.map_or(0.0, |field| field + DIALOG_PADDING / 2.0);
+        let buttons = (0..count)
+            .map(|index| {
+                let right = width - DIALOG_PADDING - index as f64 * (BUTTON.0 + 8.0);
+                Rect::new(right - BUTTON.0, height, right, height + BUTTON.1)
+            })
+            .collect();
+        height += BUTTON.1 + DIALOG_PADDING;
+        let (width, height) = ((width * room.scale).round(), (height * room.scale).round());
+        Self {
+            lines,
+            buttons,
+            place: centered(width, height, room),
+        }
+    }
 }
 
 pub fn centered(width: f64, height: f64, room: Room) -> Rect {
