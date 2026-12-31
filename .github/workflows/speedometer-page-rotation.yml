@@ -1,4 +1,4 @@
-name: Speedometer follow-up - Preview 24 page times in all 24 orders on Linux
+name: Speedometer follow-up - Preview 25 page times in all 24 orders on Linux
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -26,20 +26,20 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52862539982
-          name: linux-inline24
+          run-id: 52901647382
+          name: linux-inline25
           path: archive
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52862539982
-          name: linux-depth24
+          run-id: 52901647382
+          name: linux-depth25
           path: depth
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52862539982
-          name: linux-size24
+          run-id: 52901647382
+          name: linux-size25
           path: size
       - name: Verify sources, matching toolchains and identical release resources
         shell: bash
@@ -47,10 +47,10 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           mkdir -p results engines/{R,J,D,S}
-          test "$(cat depth/revision.txt)" = 25ef581bca5b00436a11fe0af87cca13be165e2c
-          test "$(cat size/revision.txt)" = c249297b8d637d314845118122cd288f456b7b40
-          echo '67273caf2728ad990603b4397ff4248619b4c845507ff3b5171cd565081d95a1  depth/sanderling' | sha256sum -c -
-          echo '19ad59685d88f895ea02acd74ca1afe6a1bcb08bd2563d9739f80e2f8555a3bb  size/sanderling' | sha256sum -c -
+          test "$(cat depth/revision.txt)" = 4f925dcfc603b9fd6b6d62f4629c203bf0de4e28
+          test "$(cat size/revision.txt)" = 1eb38e59ca34a7b86825eaf6f80773492eac2180
+          echo '89bddd7e7e4383bdc60962265a178f3103abf44b47f3612d0fc20b0cc8b27fa4  depth/sanderling' | sha256sum -c -
+          echo '127f18ca57c7c64d22a6b8e5bfa1492462fd96fde6e67f22fabd758589e7a62b  size/sanderling' | sha256sum -c -
           for slot in D S; do
             source=depth
             if [[ "$slot" == S ]]; then source=size; fi
@@ -62,22 +62,22 @@ jobs:
             install -m 755 "$source/sanderling" "engines/$slot/sanderling"
           done
           (cd archive && head -1 builds.sha256 | sha256sum -c -)
-          echo '634fdfb7688b75accf13c90cc8a7319527a84898c401d87c70e776b1d561a832  archive/sanderling' | sha256sum -c -
+          echo 'bf6163628a58b7224c827adacc54a3b521080e7b7f38fd86ade361ace2472326  archive/sanderling' | sha256sum -c -
           (cd harness && sha256sum -c ../archive/inputs.sha256)
-          test "$(cat archive/revision.txt)" = 71d1bd33a7a7e851b04455241156617773f892ce
+          test "$(cat archive/revision.txt)" = 4ccb13ad40c4c2ed16f8ba26089b798c4a0cbdf0
           cp archive/*.txt archive/*.sha256 results/
           install -m 755 archive/sanderling engines/J/sanderling
-          name="sanderling-0.1.0-preview.24-linux-x64.tar.xz"
-          url="https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.24/$name"
+          name="sanderling-0.1.0-preview.25-linux-x64.tar.xz"
+          url="https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.25/$name"
           curl -fsSL --retry 2 "$url" -o "$name"
-          sha=51acd604e1bc0909093c9da59e7704692b3ca1592f2bebd914b26b87c91d5230
+          sha=caf26c3413da9a7a10f5637a0e47ad2d321b7e9c5ee84053a7aefe9c574f4f7e
           echo "$sha  $name" | tee results/releases.txt | sha256sum -c -
-          mkdir release24
-          tar -xJf "$name" -C release24
-          mapfile -t apps < <(find release24 -type f -name sanderling)
+          mkdir release25
+          tar -xJf "$name" -C release25
+          mapfile -t apps < <(find release25 -type f -name sanderling)
           test "${#apps[@]}" = 1
           install -m 755 "${apps[0]}" engines/R/sanderling
-          echo '0075eba9ff85c0012e62ac9beb8681572b3117753a62925dc4ef1168f08da332  engines/R/sanderling' | sha256sum -c -
+          echo '2d64689924ac3515ffa772636fa3f5c1041e682397dc2bf839565459b049cf79  engines/R/sanderling' | sha256sum -c -
           assets=$(dirname "${apps[0]}")
           for slot in R J D S; do
             cp -a "$assets/lists" "engines/$slot/"
@@ -99,7 +99,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: speedometer-linux-pages24
+          name: speedometer-linux-pages25
           path: results/
           retention-days: 7
           if-no-files-found: warn
