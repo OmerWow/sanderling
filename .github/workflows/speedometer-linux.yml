@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - J8 tier scheduling against the official Preview 25 release and PR on Linux
+name: Speedometer 3.1 - compare short host frames and specialized DOM wrappers against Preview 25 on Linux
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -33,33 +33,33 @@ jobs:
         with:
           github-token: ${{ github.token }}
           run-id: 52901647382
-          name: linux-inline25
+          name: linux-size25
           path: archive
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52901647382
-          name: linux-depth25
-          path: depth
+          run-id: 52911000996
+          name: linux-frames25
+          path: frames
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52901647382
-          name: linux-size25
-          path: size
+          run-id: 52911000996
+          name: linux-dom25
+          path: dom
       - name: Verify sources, matching toolchains and identical release resources
         shell: bash
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          mkdir -p results engines/{R,J,D,S}
-          test "$(cat depth/revision.txt)" = 4f925dcfc603b9fd6b6d62f4629c203bf0de4e28
-          test "$(cat size/revision.txt)" = 1eb38e59ca34a7b86825eaf6f80773492eac2180
-          echo '89bddd7e7e4383bdc60962265a178f3103abf44b47f3612d0fc20b0cc8b27fa4  depth/sanderling' | sha256sum -c -
-          echo '127f18ca57c7c64d22a6b8e5bfa1492462fd96fde6e67f22fabd758589e7a62b  size/sanderling' | sha256sum -c -
-          for slot in D S; do
-            source=depth
-            if [[ "$slot" == S ]]; then source=size; fi
+          mkdir -p results engines/{R,J,P,F}
+          test "$(cat frames/revision.txt)" = 92e9156f64509da9b90031d85a182f17fde73bd7
+          test "$(cat dom/revision.txt)" = 0a1213837dfb22461cf10a85dc2d97383d0a75cc
+          echo '84a73e00dcc9c0d7325328d045d587df3de9e907656ff4ebfb891dc0dbfa6efe  frames/sanderling' | sha256sum -c -
+          echo '19883013969602e4416fd796a61d77e5d9fe02024b14c6f31d067cc22897b43d  dom/sanderling' | sha256sum -c -
+          for slot in P F; do
+            source=frames
+            if [[ "$slot" == F ]]; then source=dom; fi
             cmp "$source/rust.txt" archive/rust.txt
             cmp "$source/inputs.sha256" archive/inputs.sha256
             (cd "$source" && head -1 builds.sha256 | sha256sum -c -)
@@ -68,9 +68,9 @@ jobs:
             install -m 755 "$source/sanderling" "engines/$slot/sanderling"
           done
           (cd archive && head -1 builds.sha256 | sha256sum -c -)
-          echo 'bf6163628a58b7224c827adacc54a3b521080e7b7f38fd86ade361ace2472326  archive/sanderling' | sha256sum -c -
+          echo '127f18ca57c7c64d22a6b8e5bfa1492462fd96fde6e67f22fabd758589e7a62b  archive/sanderling' | sha256sum -c -
           (cd harness && sha256sum -c ../archive/inputs.sha256)
-          test "$(cat archive/revision.txt)" = 4ccb13ad40c4c2ed16f8ba26089b798c4a0cbdf0
+          test "$(cat archive/revision.txt)" = 1eb38e59ca34a7b86825eaf6f80773492eac2180
           cp archive/*.txt archive/*.sha256 results/
           install -m 755 archive/sanderling engines/J/sanderling
           name="sanderling-0.1.0-preview.25-linux-x64.tar.xz"
@@ -85,7 +85,7 @@ jobs:
           install -m 755 "${apps[0]}" engines/R/sanderling
           echo '2d64689924ac3515ffa772636fa3f5c1041e682397dc2bf839565459b049cf79  engines/R/sanderling' | sha256sum -c -
           assets=$(dirname "${apps[0]}")
-          for slot in R J D S; do
+          for slot in R J P F; do
             cp -a "$assets/lists" "engines/$slot/"
             if [[ -d "$assets/extensions" ]]; then cp -a "$assets/extensions" "engines/$slot/"; fi
           done
@@ -98,7 +98,7 @@ jobs:
           dpkg-query -W libegl1 libgl1 libgl1-mesa-dri > results/graphics.txt
       - name: Check JS, DOM and repeated calls to hot functions on all four builds
         timeout-minutes: 18
-        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_shapes.py --tiers
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_shapes.py --host
       - name: Compare bitmap and inline SVG geometry, hit targets and complete frames
         timeout-minutes: 8
         run: |
@@ -107,27 +107,27 @@ jobs:
           sys.path.insert(0, "harness/tools")
           from pathlib import Path
           from bench_images import compare
-          compare({k: Path("engines")/k/"sanderling" for k in ("R","J","D","S")})
+          compare({k: Path("engines")/k/"sanderling" for k in ("R","J","P","F")})
           PY
       - name: Run the full benchmark with a fresh visible browser for every session
         timeout-minutes: 146
-        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_linux.py --tiers
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_linux.py --host
       - name: Check cold pricing, warmed calls and reports in fresh processes
         shell: bash
         timeout-minutes: 60
         run: |
           set -euo pipefail
-          for label in R J D S; do cp "engines/$label/sanderling" "engines/$label/$label"; done
+          for label in R J P F; do cp "engines/$label/sanderling" "engines/$label/$label"; done
           for page in pricing reports; do
             rounds=60
             if [[ "$page" == reports ]]; then rounds=36; fi
             xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_engine.py \
-              engines/R/R engines/J/J engines/D/D engines/S/S --rounds "$rounds" --page "$page" --output "results/$page.jsonl"
+              engines/R/R engines/J/J engines/P/P engines/F/F --rounds "$rounds" --page "$page" --output "results/$page.jsonl"
           done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: speedometer-linux-tier25
+          name: speedometer-linux-host25
           path: results/
           retention-days: 7
           if-no-files-found: warn

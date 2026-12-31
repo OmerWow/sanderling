@@ -19,7 +19,7 @@ def timeout(*_):
 def compare(mode):
     tiers = mode != '--tags'
     names = {"R": "Preview 25", "J": "PR on Preview 25"}
-    if mode in ("--paths", "--dispatch"):
+    if mode in ("--paths", "--dispatch", "--host"):
         names["J"] = "Depth and size"
     if tiers:
         extra = {"D": "Stack depth", "S": "Depth and size"} if mode == "--tiers" else {
@@ -29,6 +29,8 @@ def compare(mode):
             extra = {"P": "Cached paths", "F": "Four calls"}
         if mode == "--dispatch":
             extra = {"P": "Guarded reads", "F": "Closure calls"}
+        if mode == "--host":
+            extra = {"P": "Short frames", "F": "DOM wrappers"}
         names.update(extra)
         # Two balanced rotations. Each binary starts twice in each position.
         trials = ("RJSD", "JDRS", "DSJR", "SRDJ", "RSJD", "SDRJ", "DJSR", "JRDS")
@@ -97,5 +99,5 @@ def compare(mode):
 
 
 if __name__ == "__main__":
-    require(sys.argv[1:] in (["--tags"], ["--tiers"], ["--cold"], ["--paths"], ["--dispatch"]), "Specify --tags, --tiers, --cold, --paths or --dispatch")
+    require(sys.argv[1:] in (["--tags"], ["--tiers"], ["--cold"], ["--paths"], ["--dispatch"], ["--host"]), "Specify --tags, --tiers, --cold, --paths, --dispatch or --host")
     compare(sys.argv[1])
