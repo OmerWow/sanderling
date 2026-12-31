@@ -53,6 +53,41 @@
     check(node.textContent, "ab!cdefghijklmnopqr");
     check(sentinel.parentNode, node);
 
+    // Extracted setters receive undefined for an omitted argument. Methods
+    // with required WebIDL arguments must instead reject the call.
+    const id = Object.getOwnPropertyDescriptor(Element.prototype, "id");
+    check(id.set.call(node), undefined);
+    check(id.get.call(node), "undefined");
+    check(id.set.call(node, "x"), undefined);
+    check(id.get.call(node), "x");
+    let missing = 0;
+    for (const call of [() => node.getAttribute(), () => node.setAttribute("id")]) {
+        try { call(); } catch (error) {
+            if (!(error instanceof TypeError)) throw error;
+            ++missing;
+        }
+    }
+    check(missing, 2);
+    check(node.id, "x");
+
+    const handler = Object.getOwnPropertyDescriptor(Document.prototype, "onreadystatechange");
+    check(handler.get.call({}), undefined);
+    check(handler.set.call({}, null), undefined);
+
+    // Keep the outer arguments live while a nested conversion allocates.
+    let conversions = 0;
+    node.setAttribute("data-live", {
+        toString() {
+            const kept = [];
+            for (let i = 0; i < 32768; ++i) kept.push({ i, text: String(i) });
+            check(get.call(node, "id"), "x");
+            ++conversions;
+            return kept[17083].text;
+        }
+    });
+    check(node.getAttribute("data-live"), "17083");
+    check(conversions, 1);
+
     const url = new URL("one", "https://example.test/two");
     check(url.pathname, "/one");
     check(new URL(url.href).href, url.href);
