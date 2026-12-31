@@ -1614,18 +1614,10 @@ impl Likely {
 const FEW: usize = 4;
 
 impl CallIc {
-    /// Count a call of a local closure if recording it would leave the
-    /// target list unchanged. New targets still go through `record`.
+    /// Records a call of `func`, if that was the only function so far.
     #[inline]
     pub fn again(&self, func: FuncId) -> bool {
-        let same = match self.0.get() {
-            CallSeen::Function(seen) => seen == func,
-            CallSeen::Many => self.2.get().is_some_and(|all| {
-                let few = all.get();
-                few.contains(&CallSeen::Function(func)) || few.contains(&CallSeen::Many)
-            }),
-            _ => false,
-        };
+        let same = matches!(self.0.get(), CallSeen::Function(seen) if seen == func);
         if same {
             self.1.set(self.1.get().saturating_add(1));
         }
