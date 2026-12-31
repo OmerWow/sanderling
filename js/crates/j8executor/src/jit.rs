@@ -74,6 +74,13 @@ pub trait Shelf: Send + Sync {
     /// That of a function, if it is there.
     fn find(&self, code: &Code, nature: Nature) -> Option<Machine>;
 
+    /// Like `find`, with an optional bit for each instruction left out of
+    /// the cached compilation. A shelf without this information can still
+    /// supply code and let the interpreter watch the whole function.
+    fn find_with_cold(&self, code: &Code, nature: Nature, _cold: &mut Option<Arc<[u64]>>) -> Option<Machine> {
+        self.find(code, nature)
+    }
+
     /// For the tier it is of.
     fn as_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Send + Sync>;
 }

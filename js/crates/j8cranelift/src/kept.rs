@@ -355,6 +355,8 @@ struct Function {
     at: usize,
     size: usize,
     entries: Box<[u32]>,
+    /// One bit per instruction in the in-memory cache. Omitted from files and IPC.
+    cold: Option<Arc<[u64]>>,
     /// The functions merged into it: the instruction that calls, and the digest of the bytecode.
     merged: Box<[(u32, Digest)]>,
     /// How often the file was written since a run called it.
@@ -403,7 +405,8 @@ impl Kept {
             }
         }
         let memory = if *loose { Held::Noted(Arc::downgrade(memory)) } else { Held::Kept(Arc::clone(memory)) };
-        if let Some(before) = all.insert(digest, Function { memory, at, size, entries: entries.into(), merged, age: 0 })
+        let cold = self.file.is_none().then(|| source.cold_instructions());
+        if let Some(before) = all.insert(digest, Function { memory, at, size, entries: entries.into(), cold, merged, age: 0 })
             && self.file.is_none()
         {
             *sum -= before.size;
@@ -461,7 +464,7 @@ impl Kept {
         let memory = Arc::new(Executable::new(&found.iter().map(|f| f.4).collect::<Vec<_>>())?);
         let mut at = 0;
         let functions = found.into_iter().map(|(digest, age, entries, merged, code)| {
-            let function = Function { memory: Held::Kept(Arc::clone(&memory)), at, size: code.len(), entries, merged, age };
+            let function = Function { memory: Held::Kept(Arc::clone(&memory)), at, size: code.len(), entries, cold: None, merged, age };
             at += code.len().next_multiple_of(Executable::ALIGN);
             (digest, function)
         });
@@ -471,6 +474,10 @@ impl Kept {
 
 impl Shelf for Kept {
     fn find(&self, code: &Code, nature: Nature) -> Option<Machine> {
+        self.find_with_cold(code, nature, &mut None)
+    }
+
+    fn find_with_cold(&self, code: &Code, nature: Nature, cold: &mut Option<Arc<[u64]>>) -> Option<Machine> {
         let mut functions = self.functions();
         if functions.loose {
             return None;
@@ -479,6 +486,7 @@ impl Shelf for Kept {
         let function = all.get_mut(&digest(code, nature)).filter(|f| f.entries.is_sorted() && f.entries.last().is_some_and(|&last| (last as usize) < code.insns.len()))?;
         function.age = 0;
         let memory = function.memory.get()?;
+        *cold = function.cold.clone();
         let sites = function.merged.iter().map(|&(pc, merged)| Site::later(pc, Arc::new(move |code: &Code, nature| digest(code, nature) == merged))).collect();
         // SAFETY: a program that is the same one made it for the same bytecode, see `mark` and `digest`.
         unsafe { Machine::new(crate::launcher()?, memory.base() + function.at, &function.entries, sites, Box::new(memory)) }
