@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - build short host frames and WebIDL wrappers on Preview 25 Linux
+name: Speedometer 3.1 - build J8 slice and splice copy experiments on Preview 25 Linux
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -12,10 +12,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: frames25
-            revision: 92e9156f64509da9b90031d85a182f17fde73bd7
-          - label: dom25
-            revision: 0a1213837dfb22461cf10a85dc2d97383d0a75cc
+          - label: slice25
+            revision: ab2b69e1b9d2c16f84b4316c6bf6f4d077cee6a1
+          - label: splice25
+            revision: a4f638565d32a76205f3c1f80404454c05b3cfaf
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
