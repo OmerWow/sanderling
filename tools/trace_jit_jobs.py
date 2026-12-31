@@ -59,6 +59,11 @@ src = replace(src, """if heat.is_made() && matches!(*heat.stage.borrow(), Stage:
                 measure_job("observed", heat.adopted.replace(0), format_args!("0"));
             }
             if heat.is_made() && matches!(*heat.stage.borrow(), Stage::Asked(_)) {""")
+# Keep the same diagnostic event at each cache hit in both builds.
+src = replace(src, """                prepared.record_calls(loaded.bytecode());
+                heat.simple.set(true);""", """                prepared.record_calls(loaded.bytecode());
+                std::eprintln!("J8PATH {} {} {}", prepared.handlers.len(), prepared.unrun().count(), heat.unrun.get());
+                heat.simple.set(true);""")
 source.write_text(src)
 
 source = Path("js/crates/j8cranelift/src/lib.rs")
