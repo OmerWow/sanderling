@@ -47,6 +47,10 @@ const CLICK_LIMIT: Duration = Duration::from_millis(400);
 /// What a sleeping tab holds instead of its page. The engine then keeps only the address, the data
 /// of the session and what the page has put in its history. constellation.rs has the same address.
 const ASLEEP: &str = "about:blank#sanderling-asleep";
+/// How long a tab that nobody looks at stays awake at most when the computer is short of memory, and
+/// how often to look whether it is.
+const SLEEP_SOON: Duration = Duration::from_secs(60);
+const LOOK_FOR_ROOM: Duration = Duration::from_secs(30);
 /// How long after a page has gone or been left its memory is given back. That takes a moment, so it
 /// also waits until the user has done nothing for as long as `CALM`.
 const RELEASE_AFTER: Duration = Duration::from_secs(4);
@@ -182,6 +186,23 @@ enum Sleep {
     Asleep,
     /// The page is coming back.
     Waking,
+}
+
+/// When a tab that was left at `left_at` sleeps, and when to look again whether the computer has
+/// become short of memory.
+fn bedtime(
+    left_at: Instant,
+    sleep_after: Duration,
+    is_short: bool,
+    now: Instant,
+) -> (Instant, Instant) {
+    let soonest = left_at + sleep_after.min(SLEEP_SOON);
+    let sleeps_at = if is_short {
+        soonest
+    } else {
+        left_at + sleep_after
+    };
+    (sleeps_at, soonest.max(now + LOOK_FOR_ROOM))
 }
 
 /// Stays the same while the tabs move and others close.
@@ -933,6 +954,7 @@ impl Tabs {
             self.look(&webview);
         }
         if let Some(sleep_after) = self.sleep_after.get() {
+            let is_short = servo_allocator::is_memory_short();
             let mut tired = Vec::new();
             for tab in self.tabs.borrow_mut().iter_mut() {
                 let (Some(left_at), Some(webview)) = (tab.left_at, &tab.webview) else {
@@ -949,8 +971,9 @@ impl Tabs {
                 if !can_sleep {
                     continue;
                 }
-                if left_at + sleep_after > now {
-                    at(left_at + sleep_after);
+                let (sleeps_at, look_at) = bedtime(left_at, sleep_after, is_short, now);
+                if sleeps_at > now {
+                    at(sleeps_at.min(look_at));
                     continue;
                 }
                 tab.sleep = Sleep::Asked;
@@ -2346,5 +2369,26 @@ fn name(tab: &Tab) -> String {
     match &tab.url {
         Some(url) => crate::address::short(url).chars().take(LONGEST).collect(),
         None => "New tab".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleeps_sooner_without_room() {
+        let left_at = Instant::now();
+        let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
+        let (sleeps_at, look_at) = bedtime(left_at, minutes(10), false, left_at);
+        assert_eq!((sleeps_at, look_at), (left_at + minutes(10), left_at + minutes(1)));
+        // From then on it looks now and then.
+        let later = left_at + minutes(5);
+        let (sleeps_at, look_at) = bedtime(left_at, minutes(10), false, later);
+        assert_eq!((sleeps_at, look_at), (left_at + minutes(10), later + LOOK_FOR_ROOM));
+        assert_eq!(bedtime(left_at, minutes(10), true, later).0, left_at + minutes(1));
+        // Never later than the user wants.
+        let soon = Duration::from_secs(30);
+        assert_eq!(bedtime(left_at, soon, true, left_at).0, left_at + soon);
     }
 }

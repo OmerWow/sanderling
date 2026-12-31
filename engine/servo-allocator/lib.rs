@@ -95,6 +95,15 @@ pub fn process_memory() -> Option<usize> {
     None
 }
 
+/// Sanderling: whether other programs could use what this one can do without, where that is easy to
+/// know.
+pub fn is_memory_short() -> bool {
+    #[cfg(all(windows, sanderling_memory_enabled))]
+    return sanderling_memory::is_memory_short();
+    #[cfg(not(all(windows, sanderling_memory_enabled)))]
+    false
+}
+
 /// Sanderling: how much of the computer's memory nobody uses, in bytes, where that is easy to know.
 pub fn unused_memory() -> Option<usize> {
     #[cfg(all(windows, sanderling_memory_enabled))]

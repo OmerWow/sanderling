@@ -164,6 +164,11 @@ mod windows {
         Some(status()?.ullAvailPhys as usize)
     }
 
+    /// Whether the computer has hardly any memory left that nobody uses.
+    pub fn is_memory_short() -> bool {
+        status().is_some_and(|status| status.dwMemoryLoad >= 90)
+    }
+
     /// Tells the system that this process will need hardly any of its memory soon. All of it keeps
     /// what it holds.
     pub fn set_aside() {
