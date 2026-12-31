@@ -1,8 +1,8 @@
-name: Speedometer 3.1 - count J8 call and property dispatch on Preview 24 without scoring
+name: Speedometer 3.1 - identify J8 compiled call fallbacks on Preview 24 without scoring
 on:
   push:
     branches: [bench/speedometer-windows]
-    paths: [.github/workflows/speedometer-jobs.yml, tools/trace_dispatch.py]
+    paths: [.github/workflows/speedometer-jobs.yml, tools/trace_call_exits.py]
 permissions:
   contents: read
 
@@ -52,7 +52,7 @@ jobs:
           git rev-parse HEAD > ../results/revision.txt
           rustc -vV > ../results/rust.txt
           sha256sum Cargo.lock packaging/profile/often.profdata.xz > ../results/inputs.sha256
-          python3 ../harness/tools/trace_dispatch.py
+          python3 ../harness/tools/trace_call_exits.py
           git diff --check
           git diff -- js > ../results/instrumentation.patch
           python3 packaging/profile/build.py --profile preview --locked --bin sanderling
@@ -89,13 +89,13 @@ jobs:
           export SANDERLING_PAGE_ERRORS="$PWD/results/jobs.log"
           xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/trace_linux.py
           gzip results/scheduler.jsonl
-          grep -c '^J8DISPATCH ' results/jobs.log
-          python3 harness/tools/trace_dispatch.py results/jobs.log
+          grep -c '^J8EXIT ' results/jobs.log
+          python3 harness/tools/trace_call_exits.py results/jobs.log
           gzip results/jobs.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: speedometer-linux-dispatch24-${{ matrix.label }}
+          name: speedometer-linux-exits24-${{ matrix.label }}
           path: results/
           retention-days: 7
           if-no-files-found: warn
