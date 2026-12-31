@@ -1,8 +1,8 @@
-name: Speedometer 3.1 - identify J8 compiled call fallbacks on Preview 24 without scoring
+name: Speedometer 3.1 - measure the J8 host argument bridge on Preview 25 without scoring
 on:
   push:
     branches: [bench/speedometer-windows]
-    paths: [.github/workflows/speedometer-jobs.yml, tools/trace_call_exits.py]
+    paths: [.github/workflows/speedometer-jobs.yml, tools/trace_host_calls.py]
 permissions:
   contents: read
 
@@ -14,7 +14,7 @@ jobs:
       matrix:
         include:
           - label: prior
-            revision: c249297b8d637d314845118122cd288f456b7b40
+            revision: 1eb38e59ca34a7b86825eaf6f80773492eac2180
     runs-on: ubuntu-24.04
     timeout-minutes: 115
     steps:
@@ -52,7 +52,7 @@ jobs:
           git rev-parse HEAD > ../results/revision.txt
           rustc -vV > ../results/rust.txt
           sha256sum Cargo.lock packaging/profile/often.profdata.xz > ../results/inputs.sha256
-          python3 ../harness/tools/trace_call_exits.py
+          python3 ../harness/tools/trace_host_calls.py
           git diff --check
           git diff -- js > ../results/instrumentation.patch
           python3 packaging/profile/build.py --profile preview --locked --bin sanderling
@@ -62,14 +62,14 @@ jobs:
       - name: Supply the original resources and graphics stack
         run: |
           set -euo pipefail
-          name="sanderling-0.1.0-preview.24-linux-x64.tar.xz"
-          url="https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.24/$name"
+          name="sanderling-0.1.0-preview.25-linux-x64.tar.xz"
+          url="https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.25/$name"
           curl -fsSL --retry 2 "$url" -o "$name"
-          sha=51acd604e1bc0909093c9da59e7704692b3ca1592f2bebd914b26b87c91d5230
+          sha=caf26c3413da9a7a10f5637a0e47ad2d321b7e9c5ee84053a7aefe9c574f4f7e
           echo "$sha  $name" | tee results/releases.txt | sha256sum -c -
-          mkdir release24
-          tar -xJf "$name" -C release24
-          mapfile -t apps < <(find release24 -type f -name sanderling)
+          mkdir release25
+          tar -xJf "$name" -C release25
+          mapfile -t apps < <(find release25 -type f -name sanderling)
           test "${#apps[@]}" = 1
           assets=$(dirname "${apps[0]}")
           cp -a "$assets/lists" engines/J/
@@ -89,13 +89,13 @@ jobs:
           export SANDERLING_PAGE_ERRORS="$PWD/results/jobs.log"
           xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/trace_linux.py
           gzip results/scheduler.jsonl
-          grep -c '^J8EXIT ' results/jobs.log
-          python3 harness/tools/trace_call_exits.py results/jobs.log
+          grep -c '^J8HOST ' results/jobs.log
+          python3 harness/tools/trace_host_calls.py results/jobs.log
           gzip results/jobs.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: speedometer-linux-exits24-${{ matrix.label }}
+          name: speedometer-linux-host25-${{ matrix.label }}
           path: results/
           retention-days: 7
           if-no-files-found: warn
