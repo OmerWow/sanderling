@@ -154,7 +154,17 @@ def check(stem, run, keys, rounds):
     hashes = WINDOWS if windows else LINUX
     labels = LABELS
     page_counts = (("pricing", 40), ("reports", 24))
-    if stem in RELEASE24:
+    if stem == "linux-paths24":
+        hashes = {
+            "R": RELEASE24["linux-tier24"]["R"],
+            "J": RELEASE24["linux-tier24"]["S"],
+            "P": "72ea3176ec8810c08f17be47959fe4a82c4056ec12ad6d3330cee2ea79d08629",
+            "F": "66a124ef36fcea947e97ee8e2e017225ba7b5d78027e0847ab516c4d4fc1d3f8",
+        }
+        labels = {"R": "Preview 24", "J": "Depth and size", "P": "Cached paths", "F": "Four calls"}
+        page_counts = (("pricing", 60), ("reports", 36))
+        names = {k: k for k in keys}
+    elif stem in RELEASE24:
         hashes = RELEASE24[stem]
         labels = dict(zip(keys, ("Preview 24", "PR 9 on 24", "Depth", "Depth and size"), strict=True))
         page_counts = (("pricing", 60), ("reports", 36))
@@ -243,3 +253,4 @@ if __name__ == "__main__":
             check(stem, run, keys, 8)
         check_suites(platforms)
         check_replication()
+        check("linux-paths24", 52882720973, "RJPF", 8)

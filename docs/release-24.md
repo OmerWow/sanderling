@@ -1,8 +1,10 @@
 # Speedometer 3.1 on Sanderling Preview 24
 
-The [depth and size build](https://github.com/sanderlingbrowser/sanderling/tree/c249297b8d637d314845118122cd288f456b7b40) beat the [published Preview 24 browser](https://github.com/sanderlingbrowser/sanderling/releases/tag/v0.1.0-preview.24) in all eight rounds on each VM. The paired gain was **1.64% on Linux** and **1.27% on Windows**. The fastest median was 5.523. Reaching 30 would take another 5.43× on that host.
+The [depth and size build](https://github.com/sanderlingbrowser/sanderling/tree/c249297b8d637d314845118122cd288f456b7b40) beat the [published Preview 24 browser](https://github.com/sanderlingbrowser/sanderling/releases/tag/v0.1.0-preview.24) in all eight rounds on each VM. The paired gain was **1.64% on Linux** and **1.27% on Windows**. The fastest median on those two VMs was 5.523. Reaching 30 would take another 5.43× on that host.
 
 I kept the scheduling experiment on the benchmark branch. Its incremental Windows result against the PR control was +0.36% (−0.86% to +1.60%). Cold pricing calls took 5.57% longer on the first Linux VM. A second Linux host did not reproduce the slowdown. The two runs leave first-call performance unresolved.
+
+A [second Linux comparison](linux-paths24.md) used an AMD EPYC 9V45. The same depth and size build gained 3.52% against Preview 24 in that run. Neither change to the compiled code cache improved on it.
 
 ## Scores
 
