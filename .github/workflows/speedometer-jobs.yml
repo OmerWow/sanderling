@@ -1,8 +1,8 @@
-name: Speedometer 3.1 - diagnose J8 path reuse on Preview 24 without scoring
+name: Speedometer 3.1 - count J8 call and property dispatch on Preview 24 without scoring
 on:
   push:
     branches: [bench/speedometer-windows]
-    paths: [.github/workflows/speedometer-jobs.yml, tools/trace_jit_jobs.py]
+    paths: [.github/workflows/speedometer-jobs.yml, tools/trace_dispatch.py]
 permissions:
   contents: read
 
@@ -15,8 +15,6 @@ jobs:
         include:
           - label: prior
             revision: c249297b8d637d314845118122cd288f456b7b40
-          - label: paths
-            revision: 8ab5780ecc4d916592b8ef2b210a7e35dfcdf3c3
     runs-on: ubuntu-24.04
     timeout-minutes: 115
     steps:
@@ -54,7 +52,7 @@ jobs:
           git rev-parse HEAD > ../results/revision.txt
           rustc -vV > ../results/rust.txt
           sha256sum Cargo.lock packaging/profile/often.profdata.xz > ../results/inputs.sha256
-          python3 ../harness/tools/trace_jit_jobs.py
+          python3 ../harness/tools/trace_dispatch.py
           git diff --check
           git diff -- js > ../results/instrumentation.patch
           python3 packaging/profile/build.py --profile preview --locked --bin sanderling
@@ -91,17 +89,13 @@ jobs:
           export SANDERLING_PAGE_ERRORS="$PWD/results/jobs.log"
           xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/trace_linux.py
           gzip results/scheduler.jsonl
-          grep -c '^J8JOB .* request ' results/jobs.log
-          grep -c '^J8JOB .* compiled ' results/jobs.log
-          grep -c '^J8JOB .* adopt ' results/jobs.log
-          grep -c '^J8PATH ' results/jobs.log
-          awk '/^J8PATH /{n++; ins+=$2; cold+=$3; if ($3 < $2) reuse++} END {print "cache hits", n, "instructions", ins, "cold", cold, "with prior paths", reuse+0}' results/jobs.log
-          awk '/^J8JOB .* request /{seen[$6]++} END {for (kind in seen) print kind, seen[kind]}' results/jobs.log
+          grep -c '^J8DISPATCH ' results/jobs.log
+          python3 harness/tools/trace_dispatch.py results/jobs.log
           gzip results/jobs.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: speedometer-linux-jobs24-${{ matrix.label }}
+          name: speedometer-linux-dispatch24-${{ matrix.label }}
           path: results/
           retention-days: 7
           if-no-files-found: warn
