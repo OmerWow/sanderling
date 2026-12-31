@@ -1403,12 +1403,24 @@ impl ScriptThread {
     /// Added for Sanderling: nearly all that scripts make while a page builds itself is still in
     /// use then, so collections would find little garbage and only hold up the page. The memory is
     /// tidied up afterwards in any case.
+    ///
+    /// A YouTube video makes about 250 MiB until it is there. With [`ROOM`] that takes three
+    /// collections of 30 to 50 ms, and one with [`MOST_ROOM`]. So a page gets more of it if the
+    /// computer has much memory that nobody uses. Of many pages that load at once, the later ones
+    /// find less.
     fn leave_room_while_loading(&self, cx: &mut JSContext) {
-        const ROOM: u32 = 96 << 20;
+        const ROOM: usize = 96 << 20;
+        const MOST_ROOM: usize = 192 << 20;
+        const SHARE: usize = 128;
 
         let needs_room = self.is_settling.get() || self.is_loading_a_page();
         if self.has_room.replace(needs_room) != needs_room {
-            let bytes = if needs_room { ROOM } else { 0 };
+            let bytes = if needs_room {
+                let unused = servo_allocator::unused_memory().unwrap_or(0);
+                (ROOM + unused / SHARE).min(MOST_ROOM) as u32
+            } else {
+                0
+            };
             // SAFETY: This only sets a number.
             unsafe { JS_SetGCParameter(cx, JSGCParamKey::JSGC_MAX_NURSERY_BYTES, bytes) };
         }

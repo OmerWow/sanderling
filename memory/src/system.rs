@@ -89,7 +89,9 @@ mod windows {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
-    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::System::SystemInformation::{
+        GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     /// Whether memory has to be asked for before its first use. The system counts it from then on.
@@ -145,5 +147,20 @@ mod windows {
         // SAFETY: there is room for `size` bytes.
         let done = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
         (done != 0 && counters.PagefileUsage > 0).then_some(counters.PagefileUsage)
+    }
+
+    fn status() -> Option<MEMORYSTATUSEX> {
+        let mut status = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `dwLength` says how much room there is.
+        let done = unsafe { GlobalMemoryStatusEx(&mut status) };
+        (done != 0).then_some(status)
+    }
+
+    /// How much of the computer's memory nobody uses, in bytes.
+    pub fn unused_memory() -> Option<usize> {
+        Some(status()?.ullAvailPhys as usize)
     }
 }

@@ -95,6 +95,14 @@ pub fn process_memory() -> Option<usize> {
     None
 }
 
+/// Sanderling: how much of the computer's memory nobody uses, in bytes, where that is easy to know.
+pub fn unused_memory() -> Option<usize> {
+    #[cfg(all(windows, sanderling_memory_enabled))]
+    return sanderling_memory::unused_memory();
+    #[cfg(not(all(windows, sanderling_memory_enabled)))]
+    None
+}
+
 type EnclosingSizeFn = unsafe extern "C" fn(*const c_void) -> usize;
 
 /// # Safety
