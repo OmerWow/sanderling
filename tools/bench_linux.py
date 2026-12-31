@@ -18,7 +18,7 @@ def timeout(*_):
 
 def compare(mode):
     tiers = mode != '--tags'
-    names = {"R": "Preview 24", "J": "PR on Preview 24"}
+    names = {"R": "Preview 25", "J": "PR on Preview 25"}
     if mode in ("--paths", "--dispatch"):
         names["J"] = "Depth and size"
     if tiers:
@@ -49,8 +49,8 @@ def compare(mode):
     hashes = {k: hashlib.sha256(p.read_bytes()).hexdigest() for k,p in executables.items()}
     require(len(set(hashes.values())) == len(names), "Duplicate executable")
     require(hashes["J"] == (out/"builds.sha256").read_text().split()[0], "Wrong J8 control executable")
-    require(hashes["R"] == "0075eba9ff85c0012e62ac9beb8681572b3117753a62925dc4ef1168f08da332",
-            "Expected the published Preview 24 Linux x64 executable")
+    require(hashes["R"] == "2d64689924ac3515ffa772636fa3f5c1041e682397dc2bf839565459b049cf79",
+            "Expected the published Preview 25 Linux x64 executable")
     if not tiers:
         require(hashes["T"] == (out/"tags.sha256").read_text().split()[0], "Wrong tag build")
     if tiers:
