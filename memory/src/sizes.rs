@@ -6,7 +6,7 @@ pub const COUNT: usize = 88;
 /// The largest one. Anything above gets slices of its own.
 pub const LARGEST: usize = 64 << 10;
 
-pub const SMALL: usize = 1 << 10;
+const SMALL: usize = 1 << 10;
 
 static SMALL_ONES: [u8; SMALL / 8 + 1] = {
     let mut table = [0; SMALL / 8 + 1];

@@ -18,9 +18,6 @@ const LOOK: u32 = 16;
 pub struct Heap {
     /// The first page of each size. It is never null, so that nothing has to be checked.
     first: [Cell<*const Page>; sizes::COUNT],
-    /// The same heads indexed by the request rounded up to eight bytes.
-    /// Only set_first changes them. Walk the lists through first, once per class.
-    direct: [Cell<*const Page>; sizes::SMALL / 8 + 1],
     last: [Cell<*const Page>; sizes::COUNT],
     /// Pages that were full until another thread freed one of their blocks.
     woken: AtomicPtr<Page>,
@@ -75,7 +72,6 @@ impl Heap {
     const fn new() -> Self {
         Self {
             first: [const { Cell::new(&raw const EMPTY_PAGE.0) }; sizes::COUNT],
-            direct: [const { Cell::new(&raw const EMPTY_PAGE.0) }; sizes::SMALL / 8 + 1],
             last: [const { Cell::new(null()) }; sizes::COUNT],
             woken: AtomicPtr::new(null_mut()),
             next_left: Cell::new(null()),
@@ -89,16 +85,10 @@ impl Heap {
     }
 
     #[inline(always)]
-    pub fn allocate(&'static self, size: usize) -> *mut u8 {
-        let page = if size <= sizes::SMALL {
-            self.direct[size.div_ceil(8)].get()
-        } else {
-            self.first[sizes::class(size)].get()
-        };
-        // SAFETY: both tables refer to the same list head or the empty page.
-        // Only this thread can unlink a page, updating both before recycling it.
-        let block = unsafe { &*page }.pop();
-        if block.is_null() { self.allocate_slowly(sizes::class(size)) } else { block }
+    pub fn allocate(&'static self, class: usize) -> *mut u8 {
+        // SAFETY: there always is a first page, and it stays while it is in the list.
+        let block = unsafe { &*self.first[class].get() }.pop();
+        if block.is_null() { self.allocate_slowly(class) } else { block }
     }
 
     #[cold]
@@ -340,19 +330,6 @@ impl Heap {
         }
     }
 
-    /// A class covers the requests above its predecessor's size through its
-    /// own size. Zero-byte requests also belong to the first class.
-    fn set_first(&self, class: usize, page: *const Page) {
-        self.first[class].set(page);
-        let high = sizes::size(class);
-        if high <= sizes::SMALL {
-            let low = if class == 0 { 0 } else { sizes::size(class - 1) / 8 + 1 };
-            for head in &self.direct[low..=high / 8] {
-                head.set(page);
-            }
-        }
-    }
-
     fn link_first(&self, page: &Page) {
         let class = usize::from(page.class.get());
         let next = self.first[class].get();
@@ -365,7 +342,7 @@ impl Heap {
             // SAFETY: it is in the list.
             unsafe { &*next }.previous.set(page);
         }
-        self.set_first(class, page);
+        self.first[class].set(page);
     }
 
     fn link_last(&self, page: &Page) {
@@ -394,8 +371,8 @@ impl Heap {
         // SAFETY: as above.
         match unsafe { previous.as_ref() } {
             Some(previous) => previous.next.set(next),
-            None if next.is_null() => self.set_first(class, &raw const EMPTY_PAGE.0),
-            None => self.set_first(class, next),
+            None if next.is_null() => self.first[class].set(&raw const EMPTY_PAGE.0),
+            None => self.first[class].set(next),
         }
         page.next.set(null());
         page.previous.set(null());
@@ -449,38 +426,4 @@ pub fn collect() {
     }
     // Last, as the others put their pages there.
     spare::collect();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn small_requests_follow_the_current_head() {
-        let heap = Heap::new();
-        let a = Page::EMPTY;
-        let b = Page::EMPTY;
-        let empty = &raw const EMPTY_PAGE.0;
-        for class in 0..sizes::COUNT {
-            let check = |head: *const Page| {
-                assert_eq!(heap.first[class].get(), head);
-                for bytes in 0..=sizes::SMALL {
-                    let index = sizes::class(bytes);
-                    let expected = if index == class { head } else { empty };
-                    assert_eq!(heap.direct[bytes.div_ceil(8)].get(), expected, "{class} {bytes}");
-                }
-            };
-            check(empty);
-            a.class.set(class as u8);
-            b.class.set(class as u8);
-            heap.link_last(&a);
-            check(&a);
-            heap.link_first(&b);
-            check(&b);
-            heap.unlink(&b);
-            check(&a);
-            heap.unlink(&a);
-            check(empty);
-        }
-    }
 }

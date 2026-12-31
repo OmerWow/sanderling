@@ -45,7 +45,7 @@ fn padded(size: usize, align: usize) -> usize {
 fn allocate(size: usize, align: usize) -> *mut u8 {
     let size = padded(size, align);
     if size <= sizes::LARGEST {
-        heap::mine().allocate(size)
+        heap::mine().allocate(sizes::class(size))
     } else {
         allocate_large(size, align)
     }
