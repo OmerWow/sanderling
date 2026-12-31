@@ -1,0 +1,105 @@
+name: Speedometer follow-up - Preview 24 page times in all 24 orders on Linux
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/speedometer-page-rotation.yml, tools/bench_rotation.py]
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  linux:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            packaging/profile
+            metrics
+            pages
+            tests
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52862539982
+          name: linux-inline24
+          path: archive
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52862539982
+          name: linux-depth24
+          path: depth
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52862539982
+          name: linux-size24
+          path: size
+      - name: Verify sources, matching toolchains and identical release resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir -p results engines/{R,J,D,S}
+          test "$(cat depth/revision.txt)" = 25ef581bca5b00436a11fe0af87cca13be165e2c
+          test "$(cat size/revision.txt)" = c249297b8d637d314845118122cd288f456b7b40
+          echo '67273caf2728ad990603b4397ff4248619b4c845507ff3b5171cd565081d95a1  depth/sanderling' | sha256sum -c -
+          echo '19ad59685d88f895ea02acd74ca1afe6a1bcb08bd2563d9739f80e2f8555a3bb  size/sanderling' | sha256sum -c -
+          for slot in D S; do
+            source=depth
+            if [[ "$slot" == S ]]; then source=size; fi
+            cmp "$source/rust.txt" archive/rust.txt
+            cmp "$source/inputs.sha256" archive/inputs.sha256
+            (cd "$source" && head -1 builds.sha256 | sha256sum -c -)
+            cp "$source/builds.sha256" "results/$slot.sha256"
+            cp "$source/revision.txt" "results/$slot-revision.txt"
+            install -m 755 "$source/sanderling" "engines/$slot/sanderling"
+          done
+          (cd archive && head -1 builds.sha256 | sha256sum -c -)
+          echo '634fdfb7688b75accf13c90cc8a7319527a84898c401d87c70e776b1d561a832  archive/sanderling' | sha256sum -c -
+          (cd harness && sha256sum -c ../archive/inputs.sha256)
+          test "$(cat archive/revision.txt)" = 71d1bd33a7a7e851b04455241156617773f892ce
+          cp archive/*.txt archive/*.sha256 results/
+          install -m 755 archive/sanderling engines/J/sanderling
+          name="sanderling-0.1.0-preview.24-linux-x64.tar.xz"
+          url="https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.24/$name"
+          curl -fsSL --retry 2 "$url" -o "$name"
+          sha=51acd604e1bc0909093c9da59e7704692b3ca1592f2bebd914b26b87c91d5230
+          echo "$sha  $name" | tee results/releases.txt | sha256sum -c -
+          mkdir release24
+          tar -xJf "$name" -C release24
+          mapfile -t apps < <(find release24 -type f -name sanderling)
+          test "${#apps[@]}" = 1
+          install -m 755 "${apps[0]}" engines/R/sanderling
+          echo '0075eba9ff85c0012e62ac9beb8681572b3117753a62925dc4ef1168f08da332  engines/R/sanderling' | sha256sum -c -
+          assets=$(dirname "${apps[0]}")
+          for slot in R J D S; do
+            cp -a "$assets/lists" "engines/$slot/"
+            if [[ -d "$assets/extensions" ]]; then cp -a "$assets/extensions" "engines/$slot/"; fi
+          done
+          sha256sum engines/*/sanderling | tee results/executables.txt
+          command -v xvfb-run
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y libegl1 libgl1 libgl1-mesa-dri \
+            libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
+            libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          dpkg-query -W libegl1 libgl1 libgl1-mesa-dri > results/graphics.txt
+      - name: Measure 120 pricing rounds and 72 report rounds
+        run: |
+          set -euo pipefail
+          lscpu > results/cpu.txt
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_rotation.py \
+            engines/R/sanderling engines/J/sanderling engines/D/sanderling engines/S/sanderling
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: speedometer-linux-pages24
+          path: results/
+          retention-days: 7
+          if-no-files-found: warn
