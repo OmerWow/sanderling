@@ -916,6 +916,21 @@ pub(crate) fn is_question(message: &ScriptToConstellationMessage) -> bool {
     )
 }
 
+/// Answers such a question as if the page were not there, as the process waits for an answer.
+pub(crate) fn answer_nothing(question: ScriptToConstellationMessage) {
+    use ScriptToConstellationMessage as Message;
+    match question {
+        Message::GetTopForBrowsingContext(_, answer) => drop(answer.send(None)),
+        Message::GetBrowsingContextInfo(_, answer) => drop(answer.send(None)),
+        Message::GetChildBrowsingContextCount(_, answer) => drop(answer.send(0)),
+        Message::GetChildBrowsingContextId(_, _, answer) => drop(answer.send(None)),
+        Message::GetIsClosed(_, answer) => drop(answer.send(true)),
+        Message::IsCurrentlyFullyActive(_, answer) => drop(answer.send(false)),
+        // Who asks for an origin hears that the channel is closed.
+        _ => {},
+    }
+}
+
 fn refuse(rights: &Rights, what: &str) {
     warn!("A page process ({rights:?}) may not ask for this: {what}");
 }

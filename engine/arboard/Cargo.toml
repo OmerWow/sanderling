@@ -50,6 +50,11 @@ path = "src/lib.rs"
 
 [dependencies]
 
+# Its tests need this. To run them: cargo test --manifest-path engine/arboard/Cargo.toml
+[dev-dependencies.env_logger]
+version = "0.11"
+default-features = false
+
 [target.'cfg(all(unix, not(any(target_os="macos", target_os="android", target_os="emscripten"))))'.dependencies.image]
 version = "0.25"
 features = ["png"]

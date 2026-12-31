@@ -38,6 +38,11 @@ const FETCH_PATH: &str = "_sanderling/fetch";
 /// Where they save files through.
 const DOWNLOAD_PATH: &str = "_sanderling/download";
 
+/// The least that pages of newer extensions forbid, whatever their manifest says: scripts that are
+/// not among the extension's files, and code from strings. Chrome does not install an extension that
+/// allows itself more.
+const LEAST_POLICY: &str = "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'";
+
 const NO_FILE: &str = "the extension has no such file";
 
 /// The extensions whose files are served, by id. Shared with Servo's network threads.
@@ -305,6 +310,17 @@ impl Entry {
             if let Ok(value) = value.parse() {
                 response.headers.insert(name, value);
             }
+        }
+        // In addition to the extension's own policy. What one of them forbids is forbidden.
+        if extension.manifest_version > 2 && !is_sandboxed {
+            let mut least = with_own_address(LEAST_POLICY, &extension.id);
+            if self.background_html(path).is_some() {
+                least = with_nonce(&least, &self.nonce);
+            }
+            match least.parse() {
+                Ok(least) => response.headers.append(http::header::CONTENT_SECURITY_POLICY, least),
+                Err(_) => return failure(NO_FILE),
+            };
         }
         response
     }

@@ -14,7 +14,6 @@ use sanderling_store::Store;
 use sanderling_store::redb::{Error, ReadableTable, TableDefinition};
 use servo_config::pref;
 use servo_url::ImmutableOrigin;
-use servo_url::ServoUrl;
 use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock};
 
 use crate::http_cache::{
@@ -95,8 +94,8 @@ impl DiskCacheInner {
             for entry in change.open_table(ENTRIES)?.iter()? {
                 let (key, entry) = entry?;
                 let (place, size) = entry.value();
-                if let Ok(url) = ServoUrl::parse(key.value()) {
-                    index.insert(CacheKey::from_url(url), place, size as usize);
+                if let Some(key) = CacheKey::from_text(key.value()) {
+                    index.insert(key, place, size as usize);
                 }
             }
         }
@@ -123,7 +122,7 @@ impl DiskCacheInner {
         {
             let mut entries = change.open_table(ENTRIES)?;
             let mut parts = change.open_table(DATA)?;
-            let before = entries.insert(key.as_ref(), (place, data.len() as u64))?;
+            let before = entries.insert(&*key.to_text(), (place, data.len() as u64))?;
             if let Some(before) = before {
                 let before = before.value().0;
                 parts.retain_in((before, 0)..(before + 1, 0), |_, _| false)?;
@@ -146,7 +145,7 @@ impl DiskCacheInner {
                 let mut table = change.open_table(ENTRIES)?;
                 let mut data = change.open_table(DATA)?;
                 for (key, place) in entries {
-                    table.remove(key.as_ref())?;
+                    table.remove(&*key.to_text())?;
                     data.retain_in((place, 0)..(place + 1, 0), |_, _| false)?;
                 }
             }

@@ -20,6 +20,7 @@ use servo_constellation_traits::{LoadData, ServiceWorkerManagerFactory, TargetSn
 use servo_url::ServoUrl;
 
 use crate::Constellation;
+use crate::constellation::BrowsingContextGroupRef;
 use crate::event_loop::EventLoop;
 
 /// A `Pipeline` is the constellation's view of a `Window`. Each pipeline has an event loop
@@ -38,6 +39,9 @@ pub struct Pipeline {
 
     /// The event loop handling this pipeline.
     pub event_loop: Rc<EventLoop>,
+
+    /// Sanderling: the group of the windows that its scripts may know of.
+    pub(crate) group: BrowsingContextGroupRef,
 
     /// A channel to `Paint`.
     pub paint_proxy: PaintProxy,
@@ -109,6 +113,7 @@ impl Pipeline {
     pub(crate) fn spawn<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory>(
         new_pipeline_info: NewPipelineInfo,
         event_loop: Rc<EventLoop>,
+        group: BrowsingContextGroupRef,
         constellation: &Constellation<STF, SWF>,
         webview_hidden: bool,
     ) -> Result<Self, SendError> {
@@ -132,6 +137,7 @@ impl Pipeline {
             new_pipeline_info.webview_state.id,
             new_pipeline_info.opener,
             event_loop,
+            group,
             constellation.paint_proxy.clone(),
             webview_hidden,
             new_pipeline_info.load_data,
@@ -143,23 +149,26 @@ impl Pipeline {
 
     /// Creates a new `Pipeline`, after it has been spawned in its [`EventLoop`].
     #[expect(clippy::too_many_arguments)]
-    pub fn new_already_spawned(
+    pub(crate) fn new_already_spawned(
         id: PipelineId,
         browsing_context_id: BrowsingContextId,
         webview_id: WebViewId,
         opener: Option<BrowsingContextId>,
         event_loop: Rc<EventLoop>,
+        group: BrowsingContextGroupRef,
         paint_proxy: PaintProxy,
         webview_hidden: bool,
         load_data: LoadData,
     ) -> Self {
         event_loop.add_webview(webview_id);
+        event_loop.note_page(id);
         let pipeline = Self {
             id,
             browsing_context_id,
             webview_id,
             opener,
             event_loop,
+            group,
             paint_proxy,
             url: load_data.url.clone(),
             children: vec![],

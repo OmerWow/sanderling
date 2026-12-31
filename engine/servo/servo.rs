@@ -96,6 +96,7 @@ use servo_geometry::{
     DeviceIndependentIntRect, convert_rect_to_css_pixel, convert_size_to_css_pixel,
 };
 use servo_media::ServoMedia;
+use servo_url::outside::OutsideLink;
 use servo_media::player::context::GlContext;
 use servo_wakelock::DefaultWakeLockDelegate;
 use storage::new_storage_threads;
@@ -546,6 +547,9 @@ impl ServoInner {
                 self.site_data_manager
                     .handle_cookie_response(operation_id, CookieOperationResponse::Done);
             },
+            NetToEmbedderMsg::OutsideLink(webview_id, link) => {
+                self.request_outside_link(webview_id, link);
+            },
             NetToEmbedderMsg::ClearStorageForOrigin(url, is_private) => {
                 // The origin is derived here from the net-authenticated response URL, never from a
                 // value the page supplied. Clear-Site-Data "storage" is scoped per origin, so a
@@ -560,6 +564,12 @@ impl ServoInner {
                     );
                 }
             },
+        }
+    }
+
+    fn request_outside_link(&self, webview_id: WebViewId, link: OutsideLink) {
+        if let Some(webview) = self.get_webview_handle(webview_id) {
+            webview.delegate().request_outside_link(webview, link);
         }
     }
 
@@ -1001,6 +1011,9 @@ impl ServoInner {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.request_create_new(url, has_activation, response_sender);
                 }
+            },
+            ConstellationToEmbedderMsg::OutsideLink(webview_id, link) => {
+                self.request_outside_link(webview_id, link);
             },
             ConstellationToEmbedderMsg::PageChanged(webview_id) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {

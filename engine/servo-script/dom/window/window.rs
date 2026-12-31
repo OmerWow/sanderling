@@ -1763,7 +1763,9 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     fn Closed(&self) -> bool {
         self.window_proxy
             .get()
-            .map(|ref proxy| proxy.is_browsing_context_discarded() || proxy.is_closing())
+            .map(|ref proxy| {
+                proxy.is_browsing_context_discarded() || proxy.is_closing() || proxy.is_elsewhere()
+            })
             .unwrap_or(true)
     }
 
@@ -2189,7 +2191,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-crossoriginisolated>
     fn CrossOriginIsolated(&self) -> bool {
-        false
+        script_bindings::shared_memory::is_isolated(&self.upcast::<GlobalScope>().origin())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-window-locationbar>
@@ -2829,7 +2831,7 @@ impl Window {
         transfer: CustomAutoRooterGuard<Vec<*mut JSObject>>,
     ) -> ErrorResult {
         // Step 1-2, 6-8.
-        let data = structuredclone::write(cx, message, Some(transfer))?;
+        let data = structuredclone::write_shared(cx, self.upcast(), message, Some(transfer))?;
 
         // Step 3-5.
         let target_origin = match target_origin.0[..].as_ref() {
