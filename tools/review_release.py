@@ -1,4 +1,4 @@
-"""Verify the paired Preview 23 and Preview 24 tables, including the order of every timed run."""
+"""Verify the paired release tables, including the order of every timed run."""
 import argparse
 import csv
 from itertools import combinations, pairwise, permutations
@@ -78,6 +78,22 @@ RELEASE24 = {
 }
 
 
+RELEASE25 = {
+    "windows-tier25": {
+        "R": "3faeeee6983212ec3096d33c403a805d3e16d65d150d673536e89ee6ea38492f",
+        "A": "476ed4d7dcd1aa76e85eba4d65f1a87e4f51d1647c17a296d9fe70e7ace2ebdc",
+        "B": "1a5dfd72a993342a7c3428b4e25b4b18952ad40ea78f8334951aff550dde27d0",
+        "C": "6fdb145a028c04f059aeb907f3b8bf2dad7120fa52d4d916fb9df27a0cc53393",
+    },
+    "linux-tier25": {
+        "R": "2d64689924ac3515ffa772636fa3f5c1041e682397dc2bf839565459b049cf79",
+        "J": "bf6163628a58b7224c827adacc54a3b521080e7b7f38fd86ade361ace2472326",
+        "D": "89bddd7e7e4383bdc60962265a178f3103abf44b47f3612d0fc20b0cc8b27fa4",
+        "S": "127f18ca57c7c64d22a6b8e5bfa1492462fd96fde6e67f22fabd758589e7a62b",
+    },
+}
+
+
 def page_timings(stem, run, names, page_counts, *, balanced=False):
     keys = tuple(names)
     nav = read_rows(stem + "-pages", run)
@@ -148,12 +164,12 @@ def linux_comparisons():
         yield f"| {name} | {n} | {math.expm1(mean):+.2%} | {interval} | {wins}/{total} |"
 
 
-def check_replication():
+def check_replication(preview, run):
     keys = "RJDS"
     names = {k: k for k in keys}
-    labels = dict(zip(keys, ("Preview 24", "PR 9 on 24", "Depth", "Depth and size"), strict=True))
-    timings = page_timings("linux-repeat24", 52875567584, names, (("pricing", 120), ("reports", 72)), balanced=True)
-    rows = (DOCS / "linux-repeat24.md").read_text(encoding="utf8").splitlines()
+    labels = dict(zip(keys, (f"Preview {preview}", f"PR 9 on {preview}", "Depth", "Depth and size"), strict=True))
+    timings = page_timings(f"linux-repeat{preview}", run, names, (("pricing", 120), ("reports", 72)), balanced=True)
+    rows = (DOCS / f"linux-repeat{preview}.md").read_text(encoding="utf8").splitlines()
     for base, candidate in combinations(keys, 2):
         pair = labels[candidate] + " vs " + labels[base]
         for name, group in timings.items():
@@ -163,8 +179,8 @@ def check_replication():
     print("\nVerified 768 additional navigations and every four-browser order.")
 
 
-def check_suites(platforms):
-    report = (DOCS/"release-24.md").read_text(encoding="utf8").splitlines()
+def check_suites(platforms, preview):
+    report = (DOCS / f"release-{preview}.md").read_text(encoding="utf8").splitlines()
     table = {}
     for stem, run, keys in platforms:
         rows = read_rows(stem + "-suites", run)
@@ -213,11 +229,12 @@ def check(stem, run, keys, rounds):
             labels[key] = label
         page_counts = (("pricing", 60), ("reports", 36))
         names = {k: k for k in keys}
-    elif stem in RELEASE24:
-        hashes = RELEASE24[stem]
-        labels = dict(zip(keys, ("Preview 24", "PR 9 on 24", "Depth", "Depth and size"), strict=True))
+    elif stem in RELEASE24 or stem in RELEASE25:
+        version, release = ("25", RELEASE25) if stem in RELEASE25 else ("24", RELEASE24)
+        hashes = release[stem]
+        labels = dict(zip(keys, (f"Preview {version}", f"PR 9 on {version}", "Depth", "Depth and size"), strict=True))
         page_counts = (("pricing", 60), ("reports", 36))
-        builds = ("preview24", "inline24", "depth24", "size24") if windows else keys
+        builds = tuple(build + version for build in ("preview", "inline", "depth", "size")) if windows else keys
         names = dict(zip(keys, builds, strict=True))
     elif stem == "windows-tier23":
         hashes = {
@@ -288,7 +305,7 @@ def check(stem, run, keys, rounds):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--preview", choices=("23", "24"), help="Limit verification to one release.")
+    parser.add_argument("--preview", choices=("23", "24", "25"), help="Limit verification to one release.")
     args = parser.parse_args()
     if args.preview in (None, "23"):
         check("windows-release23", 52843069765, "RABC", 4)
@@ -300,11 +317,17 @@ if __name__ == "__main__":
         platforms = [("linux-tier24", 52865707631, "RJDS"), ("windows-tier24", 52867013891, "RABC")]
         for stem, run, keys in platforms:
             check(stem, run, keys, 8)
-        check_suites(platforms)
-        check_replication()
+        check_suites(platforms, "24")
+        check_replication("24", 52875567584)
         check("linux-paths24", 52882720973, "RJPF", 8)
         check("linux-dispatch24", 52889986779, "RJPF", 8)
         summary = (DOCS / "release-24.md").read_text(encoding="utf8").splitlines()
         for row in linux_comparisons():
             require(summary.count(row) == 1, f"Check the Linux summary against {row}")
             print(row)
+    if args.preview in (None, "25"):
+        platforms = [("linux-tier25", 52904423298, "RJDS"), ("windows-tier25", 52904855680, "RABC")]
+        for stem, run, keys in platforms:
+            check(stem, run, keys, 8)
+        check_suites(platforms, "25")
+        check_replication("25", 52912062640)
