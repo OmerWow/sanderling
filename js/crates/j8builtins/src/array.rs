@@ -491,8 +491,11 @@ impl Arrays {
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "both are integers from 0 to the array's length")]
             let (from, count) = (k as usize, count as usize);
             a.work(count / Self::ELEMENTS_PER_UNIT)?;
-            let items = o.elements().copied(from, count);
-            return Ok(a.array(items).into());
+            let out = a.array_from_slice(&[]);
+            if count > 0 {
+                out.elements().replace_range(a.mc, o.elements(), from, count);
+            }
+            return Ok(out.into());
         }
         let (arr, own) = Self::species_create(a, o, count)?;
         let filled = if own { Filled::of(a, o, k, end)? } else { None };
