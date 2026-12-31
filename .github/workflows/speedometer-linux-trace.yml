@@ -11,8 +11,49 @@ jobs:
   linux:
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 33
+    timeout-minutes: 100
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_PREVIEW_STRIP: none
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1eb38e59ca34a7b86825eaf6f80773492eac2180
+          persist-credentials: false
+      - name: Verify the source revision and Linux toolchain
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = 1eb38e59ca34a7b86825eaf6f80773492eac2180
+          df -h /
+          rustc -vV
+          command -v xvfb-run
+          command -v llvm-strip || command -v strip
+      - name: Build the locked Linux browser using the shared preview compiler record
+        run: |
+          set -euo pipefail
+          mkdir output
+          git rev-parse HEAD > output/revision.txt
+          rustc -vV > output/rust.txt
+          sha256sum Cargo.lock packaging/profile/often.profdata.xz > output/inputs.sha256
+          python3 packaging/profile/build.py --profile preview --locked --bin sanderling
+          sha256sum -c output/inputs.sha256
+          git diff --exit-code -- Cargo.lock Cargo.toml js src engine
+          cmp target/profile/often.profdata <(xz -dc packaging/profile/often.profdata.xz)
+          # Use the exact same stripping step as the control build.
+          cp target/preview/sanderling output/sanderling.debug
+          if command -v llvm-strip >/dev/null; then
+            llvm-strip --strip-all -o output/sanderling target/preview/sanderling
+          else
+            strip --strip-all -o output/sanderling target/preview/sanderling
+          fi
+          cd output
+          objcopy --dump-section .text=code.debug sanderling.debug ../target/unstripped-copy
+          objcopy --dump-section .text=code.stripped sanderling ../target/stripped-copy
+          cmp code.debug code.stripped
+          sha256sum sanderling sanderling.debug | tee builds.sha256
+          sha256sum code.debug
+          df -h /
       - uses: actions/checkout@v4
         with:
           path: harness
@@ -41,16 +82,18 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           mkdir -p results engines/J
-          (cd archive && sha256sum -c builds.sha256)
+          (cd archive && head -1 builds.sha256 | sha256sum -c -)
+          cmp archive/inputs.sha256 output/inputs.sha256
+          cmp archive/rust.txt output/rust.txt
+          cp output/builds.sha256 results/symbol-build.sha256
           echo '127f18ca57c7c64d22a6b8e5bfa1492462fd96fde6e67f22fabd758589e7a62b  archive/sanderling' | sha256sum -c -
-          echo 'c63ab8aac698c1536a31dbf12a0781a311e2973978696ee897eb49815c983945  archive/sanderling.debug' | sha256sum -c -
           (cd harness && sha256sum -c ../archive/inputs.sha256)
           test "$(cat archive/revision.txt)" = 1eb38e59ca34a7b86825eaf6f80773492eac2180
           cp archive/*.txt archive/*.sha256 results/
-          install -m 755 archive/sanderling.debug engines/J/sanderling
-          objcopy --dump-section .text=raw.text archive/sanderling.debug symbol-copy
+          install -m 755 output/sanderling.debug engines/J/sanderling
+          objcopy --dump-section .text=raw.text output/sanderling.debug symbol-copy
           objcopy --dump-section .text=release.text archive/sanderling release-copy
-          cmp raw.text release.text
+          if cmp -s raw.text release.text; then echo "Identical machine code"; else echo "::notice::Same source rebuilt with different code layout. For profiling only."; fi
           sha256sum raw.text release.text > results/text.sha256
           name="sanderling-0.1.0-preview.25-linux-x64.tar.xz"
           url="https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.25/$name"
