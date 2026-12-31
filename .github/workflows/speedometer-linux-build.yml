@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - build both J8 path coverage variants on Preview 24 Linux
+name: Speedometer 3.1 - build independent J8 property and call variants on Preview 24 Linux
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -12,10 +12,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: paths24
-            revision: 8ab5780ecc4d916592b8ef2b210a7e35dfcdf3c3
-          - label: learn24
-            revision: 22b7ad2d064c25498ca1a76bfd3e3b3b12775e32
+          - label: reads24
+            revision: 05e5be89d901df6d827e68d207811bc4f97b5f10
+          - label: calls24
+            revision: c0177c8e51099ec236f7967b97ca0e56d118ac3e
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
