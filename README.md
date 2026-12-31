@@ -44,6 +44,8 @@ flowchart LR
 
 How they work, what failed and where they are still slow: [Inside Sanderling's engines](docs/blog/README.md), a series of seven posts.
 
+Why everything is as it is, what did not work and what is left to do: [the technical wiki](docs/wiki/Home.md), for engineers.
+
 ## Built for speed
 
 Pages should snap on, not trickle in. So Sanderling:
