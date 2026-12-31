@@ -2719,6 +2719,11 @@ impl ScriptThread {
             ScriptThreadMessage::UpdateWebViewState(state) => {
                 self.handle_update_webview_state(cx, state);
             },
+            ScriptThreadMessage::SetWindowIsElsewhere(browsing_context_id, is_elsewhere) => {
+                if let Some(proxy) = self.window_proxies.find_window_proxy(browsing_context_id) {
+                    proxy.set_is_elsewhere(is_elsewhere);
+                }
+            },
             ScriptThreadMessage::GetDocumentOrigin(pipeline_id, result_sender) => {
                 self.handle_get_document_origin(pipeline_id, result_sender);
             },
@@ -4333,6 +4338,10 @@ impl ScriptThread {
         };
 
         let load = self.incomplete_loads.borrow_mut().remove(idx);
+        // Added for Sanderling.
+        if load.parent_info.is_none() && metadata.is_some_and(|metadata| metadata.is_isolated) {
+            script_bindings::shared_memory::isolate_for(origin.immutable().clone());
+        }
         metadata.map(|meta| self.load(cx, meta, load, origin))
     }
 
@@ -4921,7 +4930,9 @@ impl ScriptThread {
             .and_then(|headers| headers.get("origin-agent-cluster"))
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.trim() == "?1");
-        document.set_origin_keyed(origin_keyed);
+        // <https://html.spec.whatwg.org/multipage/#obtain-similar-origin-window-agent>
+        let is_isolated = script_bindings::shared_memory::isolated_for().is_some();
+        document.set_origin_keyed(origin_keyed || is_isolated);
 
         self.documents
             .borrow_mut()
@@ -5379,7 +5390,7 @@ impl ScriptThread {
         }
 
         let source_origin = origin_from_snapshot();
-        let context = ParserContext::new(
+        let mut context = ParserContext::new(
             incomplete.webview_id(),
             incomplete.pipeline_id,
             incomplete.load_data.url.clone(),
@@ -5388,6 +5399,7 @@ impl ScriptThread {
             incomplete.target_snapshot_params,
             source_origin,
         );
+        context.set_initiator_policy_container(incomplete.load_data.policy_container.clone());
         self.incomplete_parser_contexts
             .0
             .borrow_mut()

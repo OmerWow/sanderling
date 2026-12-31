@@ -179,6 +179,9 @@ pub enum ScriptThreadMessage {
     Resize(PipelineId, ViewportDetails, WindowSizeType),
     /// Inform the ScriptThread that some aspect of the WebViewState has changed.
     UpdateWebViewState(WebViewState),
+    /// Added for Sanderling: whether this window shows a page that must not have anything to do with
+    /// those here, because of `Cross-Origin-Opener-Policy`. To them it looks closed.
+    SetWindowIsElsewhere(BrowsingContextId, bool),
     /// Notifies script that window has been resized but to not take immediate action.
     ResizeInactive(PipelineId, ViewportDetails),
     /// Window switched from fullscreen mode.

@@ -819,33 +819,6 @@ pub fn show_in_folder(path: &Path) {
     show_folder(path.parent().unwrap_or(path));
 }
 
-/// Opens a mail in the person's mail program. The address is a `mailto:` one that is encoded.
-pub fn open_mail(address: &str) {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-        let address: Vec<u16> = address.encode_utf16().chain([0]).collect();
-        let nothing = std::ptr::null();
-        // SAFETY: the address ends with a zero, and lives until this returns.
-        unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                nothing,
-                address.as_ptr(),
-                nothing,
-                nothing,
-                SW_SHOWNORMAL,
-            )
-        };
-    }
-    #[cfg(target_os = "macos")]
-    run(std::process::Command::new("open").arg(address));
-    #[cfg(not(any(windows, target_os = "macos")))]
-    run(std::process::Command::new("xdg-open").arg(address));
-}
-
 /// Shows a folder in the system's file manager.
 pub fn show_folder(path: &Path) {
     let program = if cfg!(windows) {

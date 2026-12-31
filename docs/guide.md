@@ -234,6 +234,7 @@ These parts work:
 - `chrome.idle`. On Windows it knows about the whole system, and whether the screen is locked. Elsewhere it only knows about Sanderling's own window.
 - `chrome.runtime.connectNative` and `sendNativeMessage`, for extensions with a companion program on your computer. See below.
 - Databases (`indexedDB`), and `navigator.locks` between an extension's own pages.
+- Pages of extensions with manifest version 3 run only scripts from the extension's own files, and no code from strings, whatever `content_security_policy` says. Unlike Chrome, Sanderling still installs an extension that asks for more. Sandboxed pages have a policy of their own.
 - `navigator.clipboard`: without the permission `clipboardRead`, you are asked before an extension's page reads what you copied. Writing without a click or a key needs `clipboardWrite`.
 
 The original uBlock Origin, which Chrome no longer runs, works without changes, as far as it was tried on Linux: it blocks requests, hides ads, and its popup, settings, filter lists, element picker and "Block element…" in the right-click menu open.

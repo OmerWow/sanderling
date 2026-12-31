@@ -7,6 +7,7 @@
 //! A memory cache implementing the logic specified in <http://tools.ietf.org/html/rfc7234>
 //! and <http://tools.ietf.org/html/rfc7232>.
 
+use std::borrow::Cow;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc as StdArc, LazyLock};
@@ -114,20 +115,40 @@ impl std::ops::Div<u64> for ApproxDuration {
 #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
 pub struct CacheKey {
     url: ServoUrl,
+    /// Added for Sanderling: whether this is for pages that get files of other sites only without
+    /// cookies (`Cross-Origin-Embedder-Policy: credentialless`). They must not get what the server
+    /// has made for the user.
+    is_credentialless: bool,
 }
 
-impl AsRef<str> for CacheKey {
-    fn as_ref(&self) -> &str {
-        self.url.as_str()
-    }
-}
+/// Added for Sanderling: what the key of an entry for credentialless pages starts with in the file.
+/// No address can have a space in its scheme.
+const CREDENTIALLESS: &str = "credentialless ";
 
 impl CacheKey {
     /// Create a cache-key from a request.
     pub fn new(request: &Request) -> CacheKey {
         CacheKey {
             url: request.current_url(),
+            is_credentialless: request.embedder_policy_forbids_credentials(),
         }
+    }
+
+    /// Added for Sanderling: the key in the file.
+    pub(crate) fn to_text(&self) -> Cow<'_, str> {
+        match self.is_credentialless {
+            true => format!("{CREDENTIALLESS}{}", self.url).into(),
+            false => self.url.as_str().into(),
+        }
+    }
+
+    /// Added for Sanderling: the opposite of [`Self::to_text`].
+    pub(crate) fn from_text(text: &str) -> Option<CacheKey> {
+        let url = text.strip_prefix(CREDENTIALLESS);
+        Some(CacheKey {
+            is_credentialless: url.is_some(),
+            url: ServoUrl::parse(url.unwrap_or(text)).ok()?,
+        })
     }
 
     pub(crate) fn url(&self) -> &ServoUrl {
@@ -136,7 +157,10 @@ impl CacheKey {
 
     /// Create a cache-key from a resolved URL.
     pub fn from_url(url: ServoUrl) -> CacheKey {
-        CacheKey { url }
+        CacheKey {
+            url,
+            is_credentialless: false,
+        }
     }
 }
 
